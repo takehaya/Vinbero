@@ -64,6 +64,7 @@ const srPolicyManifestVersion = 5
 // manifestScope is the persisted form of a Scope: the five lists nested so
 // they travel as a unit.
 type manifestScope struct {
+	Maps                  []string `json:"maps,omitempty"`
 	SRPolicyColors        []string `json:"sr_policy_colors,omitempty"`
 	SRPolicyEndpoints     []string `json:"sr_policy_endpoints,omitempty"`
 	SRPolicyMaxPreference uint32   `json:"sr_policy_max_preference,omitempty"`
@@ -296,7 +297,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if reg.Backend == BackendNative {
 		version = nativeManifestVersion
 	}
-	if reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
+	if reg.Capabilities.Has(wasm.CapMap) || reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
 		version = srPolicyManifestVersion
 	}
 	m := manifest{
@@ -317,6 +318,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 			PrefixSIDSubSubTLVs:   reg.Scope.PrefixSIDSubSubTLVs,
 			LargeCommunityAdmins:  reg.Scope.LargeCommunityAdmins,
 			OpaqueFamilies:        reg.Scope.OpaqueFamilies,
+			Maps:                  reg.Scope.Maps,
 			SRPolicyColors:        reg.Scope.SRPolicyColors,
 			SRPolicyEndpoints:     reg.Scope.SRPolicyEndpoints,
 			SRPolicyMaxPreference: reg.Scope.SRPolicyMaxPreference,
@@ -573,6 +575,7 @@ func (s *Store) Unloadable() []UnloadableManifest {
 						PrefixSIDSubSubTLVs:   m.Scope.PrefixSIDSubSubTLVs,
 						LargeCommunityAdmins:  m.Scope.LargeCommunityAdmins,
 						OpaqueFamilies:        m.Scope.OpaqueFamilies,
+						Maps:                  m.Scope.Maps,
 						SRPolicyColors:        m.Scope.SRPolicyColors,
 						SRPolicyEndpoints:     m.Scope.SRPolicyEndpoints,
 						SRPolicyMaxPreference: m.Scope.SRPolicyMaxPreference,
@@ -796,6 +799,7 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		PrefixSIDSubSubTLVs:   sc.PrefixSIDSubSubTLVs,
 		LargeCommunityAdmins:  sc.LargeCommunityAdmins,
 		OpaqueFamilies:        sc.OpaqueFamilies,
+		Maps:                  sc.Maps,
 		SRPolicyColors:        sc.SRPolicyColors,
 		SRPolicyEndpoints:     sc.SRPolicyEndpoints,
 		SRPolicyMaxPreference: sc.SRPolicyMaxPreference,

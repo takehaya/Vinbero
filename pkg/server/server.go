@@ -313,6 +313,9 @@ func (s *Server) RestoreBGPRuntimeState(ctx context.Context) error {
 	)
 }
 
+// PluginMaps supplies the map registry shared with XDP registration.
+func (s *Server) PluginMaps() *PluginServer { return s.pluginService() }
+
 // SetPluginServer makes the server serve p, which the start built early to
 // load the recorded XDP plugins before the devices are attached. Call it
 // before the server is set up.

@@ -35,6 +35,12 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
+	mapBook            *mapBook
+	mapHandles         map[string]PluginMap
+	mapSweeper         *sweeper
+	mapReplay          *worker
+	mapEpoch           uint64
+	mapPending         bool
 	policies           *policyBook
 	policyName         string
 	policySweeper      *sweeper
@@ -250,6 +256,8 @@ type PluginOps struct {
 
 // applyTxn is one open desired-set declaration.
 type applyTxn struct {
+	mapItems    []*v1.PluginMapEntry
+	maps        mapDeclaration
 	policyItems []*v1.PluginSrPolicyCandidate
 	policies    srSet
 	policyErr   error
@@ -469,6 +477,9 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 		epoch = p.headendReplay.replayEnd.Load()
 	}
 	p.open[gen] = &applyTxn{kind: applyKind, inputEpoch: epoch}
+	if applyKind == mapKind && p.mapReplay != nil {
+		p.open[gen].policyEpoch = p.mapReplay.replayEnd.Load()
+	}
 	if applyKind == policyKind && p.policyReplay != nil {
 		p.open[gen].policyEpoch = p.policyReplay.replayEnd.Load()
 	}
@@ -479,7 +490,7 @@ func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) 
 	// The kind is checked against the granted capabilities here because
 	// one apply_begin serves them all: a plugin granted only advertise
 	// would otherwise open a headend transaction through the same door.
-	if p.strictInputs && applyKind != policyKind &&
+	if p.strictInputs && applyKind != mapKind && applyKind != policyKind &&
 		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
 		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID &&
 		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS &&
@@ -487,6 +498,10 @@ func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) 
 		return fmt.Errorf("context input requires composition output")
 	}
 	switch applyKind {
+	case mapKind:
+		if !p.caps.Has(wasm.CapMap) || p.mapHandles == nil {
+			return fmt.Errorf("apply begin: missing map capability or binding")
+		}
 	case policyKind:
 		if !p.caps.Has(wasm.CapSRPolicy) {
 			return fmt.Errorf("apply begin: missing sr_policy capability")
@@ -650,6 +665,8 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 		n = quota(q.MaxAdvertisedRoutes)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
 		n = quota(q.MaxLocalSIDs)
+	case mapKind:
+		n = quota(q.MaxMapEntries)
 	case policyKind:
 		n = quota(q.MaxSRPolicyCandidates)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
@@ -689,8 +706,8 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	if !ok {
 		return fmt.Errorf("apply put: no open transaction %d", generation)
 	}
-	declared := len(msg.SrPolicies) + len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg) + groupsCount(msg.GetGroupReplaces())
-	held := len(txn.policyItems) + groupsCount(txn.groups)
+	declared := len(msg.MapEntries) + len(msg.SrPolicies) + len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg) + groupsCount(msg.GetGroupReplaces())
+	held := len(txn.mapItems) + len(txn.policyItems) + groupsCount(txn.groups)
 	if txn.composition != nil {
 		held += compositionCount(txn.composition)
 	}
@@ -753,6 +770,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 		sids = append(sids, sid)
 	}
 	txn.bytes += size
+	txn.mapItems = append(txn.mapItems, msg.MapEntries...)
 	txn.policyItems = append(txn.policyItems, msg.SrPolicies...)
 	txn.entries = append(txn.entries, entries...)
 	txn.routes = append(txn.routes, routes...)
@@ -957,7 +975,7 @@ func deferPath(r AdvertisedRoute, retained map[netip.Addr]struct{}) bool {
 // holdForRetry keeps one failed declaration, replacing any older one of
 // the same kind.
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
-	if !p.strictInputs || txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+	if !p.strictInputs || txn.kind == mapKind || txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 		return
 	}
 	p.holdRefused(txn)
@@ -1121,6 +1139,9 @@ func (p *PluginOps) PendingDeclarations() int {
 	defer p.mu.Unlock()
 	// A condemned group still installed waits on its removal.
 	n := len(p.pending) + p.groups.sources.pendingRemovals()
+	if p.mapPending {
+		n++
+	}
 	if p.policyPending {
 		n++
 	}
@@ -1170,6 +1191,12 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		return p.commitGroupsLocked(txn, pause)
 	}
+	if txn.kind == mapKind {
+		if err := p.checkMapsLocked(txn); err != nil {
+			p.mu.Unlock()
+			return err
+		}
+	}
 	if txn.kind == policyKind {
 		if err := p.checkPolicies(txn); err != nil {
 			p.mu.Unlock()
@@ -1211,7 +1238,7 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 		p.edits.markRoutes()
 	}
 	delete(p.pending, txn.kind)
-	if txn.kind != policyKind && p.headendReplay != nil && p.restoredSweepDueLocked(txn.inputEpoch) {
+	if txn.kind != mapKind && txn.kind != policyKind && p.headendReplay != nil && p.restoredSweepDueLocked(txn.inputEpoch) {
 		txn.complete = p.headendReplay.completeReplay(txn.inputEpoch)
 	}
 	if p.strictInputs && txn.composition != nil {
@@ -1363,6 +1390,9 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	// a local SID allocation, can fail and need a declaration retry.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		return p.applyCompositionTxnLocked(txn)
+	}
+	if txn.kind == mapKind {
+		return p.declareMapsLocked(txn)
 	}
 	if txn.kind == policyKind {
 		return p.declarePoliciesLocked(txn)
@@ -1688,6 +1718,10 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	if err := checkChunkKind(kind, msg); err != nil {
 		return err
 	}
+	if kind == mapKind {
+		_, err := decodeMaps(msg.MapEntries, nil, nil)
+		return err
+	}
 	if kind == policyKind {
 		_, err := decodePolicies(msg.SrPolicies, nil)
 		return err
@@ -1727,6 +1761,13 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 // decidable outside a daemon, so those stay the daemon's; naming a locator,
 // a VRF or a slot the plugin was not given is decidable here.
 func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, scope Scope) error {
+	if kind == mapKind {
+		if err := checkChunkKind(kind, msg); err != nil {
+			return err
+		}
+		_, err := decodeMaps(msg.MapEntries, &scope, nil)
+		return err
+	}
 	if kind == policyKind {
 		if err := checkChunkKind(kind, msg); err != nil {
 			return err
@@ -1776,6 +1817,9 @@ func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, sco
 // transaction was opened for.
 func checkChunkKind(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	var unexpected []string
+	if len(msg.MapEntries) > 0 && kind != mapKind {
+		unexpected = append(unexpected, "map entries")
+	}
 	if len(msg.SrPolicies) > 0 && kind != policyKind {
 		unexpected = append(unexpected, "SR Policy candidates")
 	}
@@ -1817,6 +1861,8 @@ func kindName(kind v1.PluginApplyKind) string {
 		return "groups"
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 		return "composition"
+	case mapKind:
+		return "map"
 	case policyKind:
 		return "sr_policy"
 	default:
@@ -1839,7 +1885,7 @@ func kindName(kind v1.PluginApplyKind) string {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || txn.seq < p.lastDesired[txn.kind] || (txn.seq != 0 && (txn.seq < p.lastApplied[txn.kind] || txn.seq < p.clearOrder.Load())) ||
+	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || (txn.kind != mapKind && (txn.seq < p.lastDesired[txn.kind] || txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])) || (txn.seq != 0 && txn.seq < p.clearOrder.Load()) ||
 		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && txn.seq < p.advertiseDeclSeq)
 }
 
@@ -1899,7 +1945,7 @@ func (p *PluginOps) BeginInstance() {
 	}
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
-	if w := cmp.Or(p.headendReplay, p.policyReplay); w != nil {
+	if w := cmp.Or(p.headendReplay, p.policyReplay, p.mapReplay); w != nil {
 		// Even a replay end queued for the failed instance is now stale.
 		w.mu.Lock()
 		w.snapshotEpoch++
@@ -2784,6 +2830,9 @@ func (p *PluginOps) flush(policies bool) error {
 		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
 			firstErr = err
 		}
+	}
+	if firstErr == nil && policies {
+		firstErr = p.flushMapsLocked()
 	}
 	p.groups.reset()
 	if p.leases != nil {

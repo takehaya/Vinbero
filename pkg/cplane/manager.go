@@ -102,6 +102,7 @@ const maxRestarts = 5
 
 // Registration describes a plugin to run.
 type Registration struct {
+	mapHandles map[string]PluginMap
 	// Backend defaults to native; a supplied Module selects WASM for older callers.
 	Backend string
 	// NativeID defaults to Name and NativeVersion to the linked catalog version.
@@ -147,6 +148,7 @@ const MinTickInterval = 100 * time.Millisecond
 
 // Manager owns the running control-plane plugins.
 type Manager struct {
+	mapBook                mapBook
 	policies               policyBook
 	allowNative            bool
 	resolveInputTarget     func(bgp.RouteEvent) (string, uint16, bool)
@@ -346,6 +348,7 @@ type plugin struct {
 
 // ManagerConfig builds a Manager.
 type ManagerConfig struct {
+	Maps         MapRegistry
 	SRPolicies   SRPolicyWriter
 	SRPolicyPool int
 	// AllowNative permits trusted controllers statically linked into this daemon.
@@ -514,6 +517,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		snapshots:        snapshots,
 		claims:           cfg.Claims,
 		headend:          reconciler,
+		mapBook:          mapBook{registry: cfg.Maps},
 		policies:         policyBook{writer: cfg.SRPolicies, pool: cfg.SRPolicyPool, store: cfg.Store, syncDir: syncDir},
 		headendHolds:     make(map[bpf.OwnerTag]*headendHold),
 		quotas:           cfg.Quotas.withDefaults(),
@@ -590,6 +594,11 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 // visible and their grants reserved, including when their WASM cannot be
 // loaded. slotsLeft reads the slots their headend entries point at.
 func (m *Manager) recordInventoryOwners(slotsLeft func(string) headendSlotsRead) error {
+	if r := m.mapBook.registry; r != nil {
+		for name, ids := range r.MapOwners() {
+			m.recordUnrestored(Registration{Name: name, Scope: mapScope(ids)}, fmt.Errorf("pinned maps awaiting plugin registration"))
+		}
+	}
 	for name, scope := range m.localSIDs.inventoryScopes() {
 		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
 	}
@@ -784,6 +793,15 @@ var ErrGrantHeld = errors.New("scope grant is held by another plugin")
 // name again is an upgrade and does not conflict with itself. Called with
 // registerMu held.
 func (m *Manager) checkGrantsExclusive(name string, scope Scope) error {
+	if r := m.mapBook.registry; r != nil {
+		for owner, ids := range r.MapOwners() {
+			if owner != name {
+				if err := grantsOf(owner, mapScope(ids)).conflictsWith(scope); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	for _, h := range m.heldGrantsExcept(name) {
 		if err := h.conflictsWith(scope); err != nil {
 			return err
@@ -1008,6 +1026,12 @@ func (m *Manager) validateRegistration(reg *Registration) (*inputPolicy, error) 
 	// which reads as a broken plugin. Refused here rather than at the RPC
 	// so the restore path is held to it too -- a stored registration gone
 	// incoherent is refused instead of restored into that state.
+	if err := reg.Scope.validateMaps(); err != nil {
+		return nil, err
+	}
+	if len(reg.Scope.Maps) > 0 && m.mapBook.registry == nil {
+		return nil, fmt.Errorf("map registry unavailable")
+	}
 	if reg.Capabilities.Has(wasm.CapSRPolicy) && m.policies.writer == nil {
 		return nil, fmt.Errorf("SR Policy applier unavailable")
 	}
@@ -1162,6 +1186,17 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		_ = lease.release(ctx)
 		return err
 	}
+	rollback, err := m.bindMaps(&reg)
+	if err != nil {
+		_ = lease.release(ctx)
+		return err
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			rollback()
+		}
+	}()
 	previousClaims, err := m.acquirePluginClaims(reg)
 	if err != nil {
 		_ = lease.release(ctx)
@@ -1193,6 +1228,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
+	installed = true
 	unstopped := old
 	if !existed {
 		unstopped = nil
@@ -1929,6 +1965,9 @@ func (m *Manager) Forget(name string) error {
 	if err != nil {
 		return err
 	}
+	if m.mapBook.registry != nil && len(m.mapBook.registry.OwnerMaps(name)) != 0 {
+		return fmt.Errorf("%w: unregister %q to remove maps", ErrPluginInUse, name)
+	}
 	if s := m.policies.owners[name]; s != nil && len(s.installed) > 0 {
 		return fmt.Errorf("%w: unregister %q to remove SR Policies", ErrPluginInUse, name)
 	}
@@ -2018,6 +2057,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		return nil, err
 	}
 	ops.headendHolds = m.headendHolds
+	ops.mapBook, ops.mapHandles = &m.mapBook, reg.mapHandles
 	ops.policies, ops.policyName = &m.policies, reg.Name
 	var sources *sourceTracker
 	if policy != nil {
@@ -2167,7 +2207,11 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	// still installed, and removing it from the store first would mean a
 	// restart does not even bring back the plugin whose state was left
 	// behind.
-	if err := p.ops.Flush(); err != nil {
+	err := p.ops.Flush()
+	if err == nil {
+		err = m.releaseMaps(name)
+	}
+	if err != nil {
 		// It is out of the registry and its instance is closed, so it is
 		// no longer running; the state it could not remove is what is left
 		// to deal with. Put it back so the operator can retry.
@@ -2277,6 +2321,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// now, before a successor can take the groups over.
 		p.input.sweeper.close()
 		p.ops.settleCondemned()
+	}
+	if p.ops.mapSweeper != nil {
+		p.ops.mapSweeper.close()
 	}
 	if p.ops.policySweeper != nil {
 		p.ops.policySweeper.close()

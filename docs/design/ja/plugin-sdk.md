@@ -304,7 +304,7 @@ RO の 28 本のうち 25 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 **破壊的な変更**: 25 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
-- 25 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) に置きます。
+- 25 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (controller に割り当てなければ登録時に新規作成されます) に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
 - 古い SDK の header で build した plugin も、そのまま登録できます。loader が共有 map の宣言の flag と容量を実 map に合わせてから差し替えるためです。書き込みを含む plugin だけが拒否されます。verifier は、こうした map の値の pointer を global 関数 (static でない `__noinline` 関数) に渡すことも書き込みとみなすことがあるので、そうした plugin も拒否されることがあります。
 
@@ -358,7 +358,19 @@ BGP 経路から ID を写すだけでは参照数は増えません。
 
 ### plugin 固有 map
 
-ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に ELF の宣言する初期値で新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
+ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、controller に割り当てたものを除き、登録時に ELF の宣言する初期値で新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
+
+[controller](cplane-plugin.md) に割り当てられるのは、ELF で初期値を指定していない `HASH`、`ARRAY`、`PERCPU_HASH`、`PERCPU_ARRAY`、`LPM_TRIE` です。
+user space から読み書きできるようにします。
+LRU は宣言した key を追い出すことがあるため対象外です。
+可能なら `BPF_F_RDONLY_PROG` を付けてください。
+静的解析で program からの書き込みが見つかると、warn でも登録時に割り当てを断ります。
+この検査はすべての書き込みを検出できるわけではありません。
+ほかから書き込むと、host が前回の宣言と比較しても差分を正しく求められなくなります。
+
+差し替え先の program には slot に入れる前に同じ map を渡します。
+map の名前、種類、key や value のサイズ、BTF の型名、flag、容量を変えたり、その map に書き込んだりする program への差し替えと、program の登録解除は、controller 名を示して `FAILED_PRECONDITION` で断ります。
+形を変えるときは先に controller の登録を解除してください。
 
 ### plugin aux (SID 単位の設定値)
 
@@ -557,7 +569,7 @@ vinbero -s http://127.0.0.1:8080 \
 2. 同じ `--type` と `--index` で `vinbero plugin register` を実行する。
 3. `vinbero plugin list -v` で稼働中の program と map を確かめる。
 
-その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は書き込みごとに原子的に置き換わります。load がエラーを返すと daemon は前の記録に戻します。復元に失敗した場合と、program を差し替えた後に記録を完了する書き込みに失敗した場合は、`vinbero plugin list -v` で稼働中の slot を確かめ、再起動の前に登録し直してください。slot を変えている途中で登録が panic すると、その slot は一覧に出ず、記録も未完了のまま残るので、再起動の前に登録し直してください。起動時は、完了していない記録を読み飛ばします。
+その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。controller に割り当てていない plugin 固有の map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は書き込みごとに原子的に置き換わります。load がエラーを返すと daemon は前の記録に戻します。復元に失敗した場合と、program を差し替えた後に記録を完了する書き込みに失敗した場合は、`vinbero plugin list -v` で稼働中の slot を確かめ、再起動の前に登録し直してください。slot を変えている途中で登録が panic すると、その slot は一覧に出ず、記録も未完了のまま残るので、再起動の前に登録し直してください。起動時は、完了していない記録を読み飛ばします。
 
 ### 空の slot に向かうパケット
 
@@ -594,7 +606,7 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
     owned:     [plugin_counter_map]
 ```
 
-`shared_ro` / `shared_rw` / `owned` は plugin ELF が参照した map の分類で、「plugin 固有 map」節の通り `owned` 側は登録時に新規作成された vinbero の管理外 map です。
+`shared_ro` / `shared_rw` / `owned` は plugin ELF が参照した map の分類で、「plugin 固有 map」節の通り `owned` には controller が管理する map も含まれます。
 
 ## 観測
 

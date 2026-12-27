@@ -317,7 +317,7 @@ func (p *PluginOps) endPolicyHoldLocked(s *policyState) {
 	s.held = nil
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if w := p.policyReplay; w != nil && p.headendReplay == nil {
+	if w := p.policyReplay; w != nil && p.mapReplay == nil && p.headendReplay == nil {
 		w.trackLive.Store(false)
 	}
 	p.policyReplay = nil

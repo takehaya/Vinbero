@@ -371,6 +371,36 @@ exists twice at any instant. The "transaction" that the ABI's `apply_begin` open
 staging unit for stacking declaration chunks: nothing is applied until commit. It does
 not mean the map update is atomic.
 
+### Populate a private XDP map
+
+Run `make l4lb` from the repository root to register both halves of the [IPv4 load balancer](../../../sdk/examples/cplane-l4lb/README.md).
+The controller builds a Maglev table from BGP /32 routes.
+The program in `headend_v4` slot 16 uses the inner flow hash to look up the backend MAC address.
+
+For another program, register the XDP half first.
+Give its controller `--capability map`, the matching slot grant and one `--map` per private map, for example `--headend-v4-slot 16 --map headend_v4:16/maglev`.
+Use `endpoint`, `headend_v4` or `headend_v6`.
+Only one controller can own a map.
+The [XDP SDK](plugin-sdk.md) describes which maps qualify.
+
+Use `Client.ApplyMaps` (kind `MAP`, 8) to replace the entries of the named maps.
+Omitted maps keep their declarations.
+A `PluginMapEntry` carries the full grant name, key and value.
+An entry with both byte strings empty clears that map.
+A duplicate key, an invalid size, an out-of-range array index, a noncanonical LPM prefix, a missing grant or a quota violation rejects the declaration.
+
+List a backend map before a map that refers to it.
+The host writes additions and changes in order of first appearance and removes old keys in reverse order.
+Leave room for both old and new keys during a change.
+The updates are visible individually.
+On a write error the host keeps the declaration, reads back the affected maps and retries with a delay that doubles from one second to one minute.
+The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for a failed batch, or `map/<grant>` if reading the map failed.
+
+A recoverable trap keeps the declaration.
+A replacement controller must restate each inherited map before the takeover deadline.
+Strict input loss and unregister clear the maps after local SID cleanup.
+If cleanup fails, retry unregister before removing the XDP program.
+
 ### Select a transport path by color
 
 Use `SR_POLICY` to choose the transport SIDs for a VPN route while the built-in applier continues to handle the VPN.
@@ -1204,7 +1234,7 @@ What the host provides. All are imported from the `vinbero` module.
 | `now_monotonic() -> i64` | Monotonically increasing ns on the same clock as `on_tick` |
 | `input_features() -> i64` | Bitmap of the input formats the host can pass and the features the host supports (such as headend VRF) |
 | `grants(ptr, cap) -> i32` | Writes the registration (`PluginGrants`) into the guest's buffer and returns its length |
-| `apply_begin(kind) -> i64` | Opens a desired-set transaction (headend v4/v6, advertise, local SID, composition, groups) |
+| `apply_begin(kind) -> i64` | Opens a desired-set transaction (headend v4/v6, advertise, local SID, composition, groups, SR Policy, MAP) |
 | `apply_put(gen, ptr, len) -> i32` | Stacks a declaration chunk |
 | `apply_commit(gen) -> i32` | Applies the difference |
 | `apply_abort(gen)` | Discards the transaction |
@@ -1306,6 +1336,7 @@ opened.
 |---|---|
 | `headend` | Declaring headend encap entries |
 | `advertise` | Originating BGP routes |
+| `map` | Declare entries of private XDP maps in granted slots |
 | `sr_policy` | Declare a candidate for each (color, endpoint) |
 | `local_sid` | Allocating SIDs from a locator and pointing them at its own slot |
 | `mup` | Declaring MUP uplinks (also needs headend) |

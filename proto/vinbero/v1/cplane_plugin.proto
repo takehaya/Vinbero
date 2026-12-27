@@ -327,6 +327,7 @@ enum PluginApplyKind {
   PLUGIN_APPLY_KIND_COMPOSITION = 5;
   // One candidate per (color, endpoint) for this registration.
   PLUGIN_APPLY_KIND_SR_POLICY = 7;
+  PLUGIN_APPLY_KIND_MAP = 8;
   // The plugin's headend_v4_map entries.
   PLUGIN_APPLY_KIND_HEADEND_V4 = 1;
   // The plugin's headend_v6_map entries.
@@ -522,6 +523,13 @@ message PluginSrPolicyCandidate {
   repeated PluginSegmentList lists = 4;
 }
 
+// An empty key and value replace the named map with an empty set.
+message PluginMapEntry {
+  string map = 1;
+  bytes key = 2;
+  bytes value = 3;
+}
+
 // PluginApplyChunk is one instalment of a declared set.
 //
 // A set is chunked because it may not fit in one call, and because a
@@ -549,6 +557,7 @@ message PluginApplyChunk {
   // sessions if the host refuses the additions for quota or ownership.
   bool prune_mup_on_refusal = 11;
   repeated PluginSrPolicyCandidate sr_policies = 12;
+  repeated PluginMapEntry map_entries = 41;
 }
 
 // PluginConfig is the operator's configuration for a plugin instance,
@@ -635,6 +644,7 @@ message PluginGrants {
   repeated string sr_policy_colors = 14;
   repeated string sr_policy_endpoints = 15;
   uint32 sr_policy_max_preference = 16;
+  repeated string maps = 41; // map_type:slot/name
 }
 
 message PluginForwardingHeadend {

@@ -1,0 +1,331 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cilium/ebpf"
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	backends = "headend_v4:16/backends"
+	buckets  = "headend_v4:16/buckets"
+)
+
+type testMaps struct {
+	tables map[string]*testMap
+	log    []string
+	fail   string
+}
+type testMap struct {
+	*testMaps
+	name, owner string
+	live        map[string]string
+}
+
+func (f *testMaps) BindMap(owner, id string) (PluginMap, bool, error) {
+	t := f.tables[id]
+	if t == nil || t.owner != "" && t.owner != owner {
+		return nil, false, errors.New("cannot bind")
+	}
+	fresh := t.owner == ""
+	t.owner = owner
+	return t, fresh, nil
+}
+func (f *testMaps) ReleaseMap(owner, id string) error {
+	if f.tables[id].owner != owner {
+		return errors.New("wrong owner")
+	}
+	f.tables[id].owner = ""
+	return nil
+}
+func (f *testMaps) MapOwners() map[string][]string {
+	owners := map[string][]string{}
+	for id, m := range f.tables {
+		if m.owner != "" {
+			owners[m.owner] = append(owners[m.owner], id)
+		}
+	}
+	return owners
+}
+
+func (f *testMaps) OwnerMaps(owner string) []string {
+	var ids []string
+	for id, t := range f.tables {
+		if t.owner == owner {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+func (f *testMap) Shape() bpf.PluginMapShape {
+	return bpf.PluginMapShape{Type: ebpf.Hash, KeySize: 1, ValueSize: 1, MaxEntries: 10}
+}
+func (f *testMap) Snapshot() (map[string]string, error) { return maps.Clone(f.live), nil }
+func (f *testMap) Write(add map[string]string, del []string) error {
+	if len(add) != 0 {
+		f.log = append(f.log, "+"+f.name)
+		maps.Copy(f.live, add)
+	}
+	if len(del) != 0 {
+		f.log = append(f.log, "-"+f.name)
+		if f.fail != f.name {
+			for _, k := range del {
+				delete(f.live, k)
+			}
+		}
+	}
+	if f.fail == f.name {
+		return errors.New("write failure")
+	}
+	return nil
+}
+func mapManager(t *testing.T, gr bool) (*Manager, *testMaps, Registration) {
+	f := &testMaps{tables: map[string]*testMap{}}
+	for _, id := range []string{backends, buckets} {
+		f.tables[id] = &testMap{testMaps: f, name: id, live: map[string]string{}}
+	}
+	m, err := NewManager(ManagerConfig{AllowNative: true, Source: newFakeSource(), Claims: newFakeClaims(), Headend: newFakeHeadendOps(), Maps: f, AwaitRestartDecision: gr, Quotas: Quotas{MaxMapEntries: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(context.Background()) })
+	r := Registration{Name: "lb", Module: declareModule(t), Capabilities: wasm.Capabilities{wasm.CapMap: {}}, Scope: Scope{HeadendV4Slots: []uint32{16}, Maps: []string{backends, buckets}}}
+	return m, f, r
+}
+func entry(id, key, value string) *v1.PluginMapEntry {
+	return &v1.PluginMapEntry{Map: id, Key: []byte(key), Value: []byte(value)}
+}
+func declareMaps(p *PluginOps, entries ...*v1.PluginMapEntry) error {
+	gen, err := p.ApplyBegin(uint32(mapKind))
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		b, err := proto.Marshal(&v1.PluginApplyChunk{MapEntries: []*v1.PluginMapEntry{e}})
+		if err != nil {
+			return err
+		}
+		if err = p.ApplyPut(gen, b); err != nil {
+			return err
+		}
+	}
+	return p.ApplyCommit(gen)
+}
+func TestMapDeclaration(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	a, b := entry(backends, "a", "1"), entry(buckets, "b", "2")
+	for range 2 {
+		if err := declareMaps(p, a, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range [][]*v1.PluginMapEntry{{a, a}, {a, entry(backends, "b", "2")}, {entry(backends, "b", "22")}, {entry("other", "a", "1")}} {
+		if err := declareMaps(p, bad...); err == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+	if err := declareMaps(p, entry(backends, "c", "1"), entry(buckets, "d", "2")); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.log, []string{"+" + backends, "+" + buckets, "+" + backends, "+" + buckets, "-" + buckets, "-" + backends}) {
+		t.Fatal(f.log)
+	}
+	if err := declareMaps(p, entry(backends, "", "")); err != nil || len(f.tables[backends].live) != 0 || len(f.tables[buckets].live) != 1 {
+		t.Fatalf("partial clear %v: %v", err, f.log)
+	}
+	wire, err := EncodeGrants(r.Capabilities, nil, nil, r.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := sdk.DecodeGrants(wire)
+	if err != nil || !slices.Equal(g.Maps, r.Scope.Maps) {
+		t.Fatalf("grants %+v %v", g, err)
+	}
+	r.Name = "other"
+	if err = m.Register(context.Background(), r); !errors.Is(err, ErrGrantHeld) {
+		t.Fatal(err)
+	}
+}
+func TestMapPartialFailure(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	f.fail = backends
+	if err := declareMaps(p, entry(backends, "a", "1"), entry(buckets, "a", "2")); !acceptedWaiting(err) {
+		t.Fatalf("write returned %v", err)
+	}
+	if len(f.tables[buckets].live) != 0 {
+		t.Fatal("wrote dependent map")
+	}
+	if err := m.Unregister(context.Background(), r.Name); err == nil || f.tables[backends].owner == "" {
+		t.Fatalf("lost failed cleanup %v", err)
+	}
+	f.fail = ""
+	if err := m.Unregister(context.Background(), r.Name); err != nil || len(f.tables[backends].live) != 0 || f.tables[backends].owner != "" {
+		t.Fatalf("retry %v", err)
+	}
+}
+func TestMapRestartAndReplacement(t *testing.T) {
+	m, f, r := mapManager(t, true)
+	a := f.tables[backends]
+	a.live["a"] = "1"
+	a.owner = r.Name
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "2"), entry(backends, "b", "3")); err != nil || a.live["a"] != "1" || a.live["b"] != "3" {
+		t.Fatalf("hold %v %v", a.live, err)
+	}
+	p = policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "4")); err != nil || a.live["a"] != "1" {
+		t.Fatalf("handover %v %v", a.live, err)
+	}
+	m.applyMu.Lock()
+	p.restoredHoldOverride = time.Millisecond
+	m.applyMu.Unlock()
+	m.RestartDecided()
+	deadline := time.Now().Add(time.Second)
+	for {
+		m.applyMu.Lock()
+		done := a.live["a"] == "4"
+		m.applyMu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deferred value not applied")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r.Scope.Maps = []string{buckets}
+	policyRegister(t, m, r)
+	if len(a.live) != 0 || a.owner != "" {
+		t.Fatal("scope did not revoke map")
+	}
+}
+func TestMapScope(t *testing.T) {
+	for _, id := range []string{"headend_v4:016/backends", "endpoint:16/backends", "headend_v4:16/../m", "headend_v4:17/m"} {
+		if _, err := ParseScope(ScopeSpec{Maps: []string{id}, HeadendV4Slots: []uint32{16}}); err == nil || !strings.Contains(err.Error(), "map") {
+			t.Fatalf("%q %v", id, err)
+		}
+	}
+}
+
+func TestMapTrapAndLoss(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	r.Backend, r.NativeID, r.Module = BackendNative, "bgp-observer", nil
+	r.Families = []bgp.Family{bgp.FamilyVPNv4}
+	r.Input = customInputPolicy(1, 0)
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.failInputSparing("trap"); err != nil {
+		t.Fatal(err)
+	}
+	p.BeginInstance()
+	if f.tables[backends].live["a"] != "1" {
+		t.Fatal("trap cleared table")
+	}
+	if err := p.failInput("incomplete"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.tables[backends].live) != 0 {
+		t.Fatal("strict loss left table")
+	}
+}
+
+func TestMapSilentReplacement(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	if err := declareMaps(policyRegister(t, m, r), entry(backends, "a", "1"), entry(buckets, "b", "2")); err != nil {
+		t.Fatal(err)
+	}
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	m.applyMu.Lock()
+	p.restoredHoldOverride = time.Nanosecond
+	m.applyMu.Unlock()
+	p.sweepMaps()
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if len(f.tables[buckets].live) != 0 || f.tables[backends].live["a"] != "1" {
+		t.Fatalf("wrong expiry: %v", f.log)
+	}
+}
+
+func TestMapStageAndPoison(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	p.mu.Lock()
+	p.published = false
+	p.mu.Unlock()
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := declareMaps(p, entry(buckets, "b", "2")); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.log) != 0 {
+		t.Fatal("applied before publication")
+	}
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.log) != 2 {
+		t.Fatal(f.log)
+	}
+	gen, err := p.ApplyBegin(uint32(mapKind))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ApplyPut(gen, []byte{0xff}) == nil || p.ApplyCommit(gen) == nil {
+		t.Fatal("committed malformed transaction")
+	}
+}
+
+func TestMapFailedPrune(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	if err := declareMaps(policyRegister(t, m, r), entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	f.fail = backends
+	r.Scope.Maps = []string{buckets}
+	if m.Register(context.Background(), r) == nil || m.Forget(r.Name) == nil {
+		t.Fatal("lost owner")
+	}
+	f.fail = ""
+	if err := m.Unregister(context.Background(), r.Name); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.tables[backends].live) != 0 || len(f.OwnerMaps(r.Name)) != 0 {
+		t.Fatal("unrestored cleanup failed")
+	}
+}
+
+func TestMapManifest(t *testing.T) {
+	_, _, r := mapManager(t, false)
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Save(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.load(r.Name)
+	if err != nil || !slices.Equal(got.Scope.Maps, r.Scope.Maps) || !got.Capabilities.Has(wasm.CapMap) {
+		t.Fatalf("grants %v %v", got.Scope.Maps, err)
+	}
+}

@@ -1,0 +1,92 @@
+package bpf
+
+import (
+	"encoding/binary"
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"golang.org/x/sys/unix"
+	"maps"
+	"os"
+	"testing"
+)
+
+func TestControllerMapWrites(t *testing.T) {
+	program := roSpec("test", asm.Instructions{asm.LoadMapPtr(asm.R1, 0).WithReference("counter"), asm.FnMapDeleteElem.Call()})
+	spec := &ebpf.CollectionSpec{Programs: map[string]*ebpf.ProgramSpec{"test": program}, Maps: map[string]*ebpf.MapSpec{
+		"counter": {Type: ebpf.Hash}, "cache": {Type: ebpf.LRUHash}, "pool": {Type: ebpf.Array}}}
+	allowed := ControllerMaps(spec, "test", []string{"counter", "cache", "pool"})
+	if len(allowed) != 1 || allowed["pool"].Type != ebpf.Array {
+		t.Fatal(allowed)
+	}
+}
+
+func TestControllerMapKernel(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF maps")
+	}
+	for _, typ := range []ebpf.MapType{ebpf.Hash, ebpf.Array, ebpf.PerCPUHash, ebpf.PerCPUArray, ebpf.LPMTrie} {
+		t.Run(typ.String(), func(t *testing.T) {
+			spec := &ebpf.MapSpec{Type: typ, KeySize: 4, ValueSize: 6, MaxEntries: 16}
+			if typ == ebpf.LPMTrie {
+				spec.Flags = unix.BPF_F_NO_PREALLOC
+				spec.KeySize = 8
+			}
+			raw, err := ebpf.NewMap(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			m := &ControllerMap{Map: raw, Layout: PluginMapShape{Type: typ, KeySize: spec.KeySize, ValueSize: 6, MaxEntries: 16}}
+			add := map[string]string{}
+			var remove []string
+			for i := range uint32(8) {
+				var key []byte
+				if typ == ebpf.LPMTrie {
+					key = binary.LittleEndian.AppendUint32(key, 32)
+				}
+				key = binary.LittleEndian.AppendUint32(key, i)
+				if !m.Layout.ValidEntry(key, []byte("123456")) {
+					t.Fatal("invalid", key)
+				}
+				add[string(key)] = "123456"
+				remove = append(remove, string(key))
+			}
+			if err = m.Write(add, nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Snapshot()
+			if err != nil || !maps.Equal(got, add) {
+				t.Fatalf("readback %v %v", got, err)
+			}
+			if typ == ebpf.PerCPUArray || typ == ebpf.PerCPUHash {
+				var values [][6]byte
+				if err = raw.Lookup([]byte(remove[0]), &values); err != nil {
+					t.Fatal(err)
+				}
+				for _, v := range values {
+					if string(v[:]) != "123456" {
+						t.Fatal(v)
+					}
+				}
+			}
+			if err = m.Write(nil, remove); err != nil {
+				t.Fatal(err)
+			}
+			got, err = m.Snapshot()
+			if err != nil || len(got) > 0 {
+				t.Fatalf("removed %v %v", got, err)
+			}
+		})
+	}
+}
+func TestControllerMapKeys(t *testing.T) {
+	layout := PluginMapShape{Type: ebpf.LPMTrie, KeySize: 8, ValueSize: 1}
+	for _, k := range [][]byte{{33, 0, 0, 0, 0, 0, 0, 0}, {9, 0, 0, 0, 1, 1, 0, 0}, {24, 0, 0, 0, 1, 2, 3, 4}} {
+		if layout.ValidEntry(k, []byte{1}) {
+			t.Fatal(k)
+		}
+	}
+	if !layout.ValidEntry([]byte{9, 0, 0, 0, 1, 128, 0, 0}, []byte{1}) {
+		t.Fatal("valid /9")
+	}
+}

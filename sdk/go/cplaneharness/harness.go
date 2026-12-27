@@ -40,6 +40,7 @@ type Declaration struct {
 	// Entries are the headend entries the plugin asked for, in the order
 	// it declared them.
 	Entries    []*v1.PluginHeadendEntry
+	MapEntries []*v1.PluginMapEntry
 	SRPolicies []*v1.PluginSrPolicyCandidate
 	// Routes are the routes it asked to have originated.
 	Routes []*v1.PluginAdvertisedRoute
@@ -496,6 +497,10 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	// declaring something it was not granted passes conformance and is
 	// refused in production.
 	switch applyKind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_MAP:
+		if !r.caps.Has(wasm.CapMap) {
+			return 0, fmt.Errorf("apply begin: missing map capability")
+		}
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY:
 		if !r.caps.Has(wasm.CapSRPolicy) {
 			return 0, fmt.Errorf("apply begin: missing sr_policy capability")
@@ -532,7 +537,7 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 func (r *recorder) RefusePut(generation uint64, _ string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.openKinds[generation] == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+	if r.openKinds[generation] == v1.PluginApplyKind_PLUGIN_APPLY_KIND_MAP || r.openKinds[generation] == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
 		delete(r.open, generation)
 		delete(r.openKinds, generation)
 	}
@@ -573,6 +578,7 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) (err error) {
 	if err := validate(kind, &msg); err != nil {
 		return err
 	}
+	acc.MapEntries = append(acc.MapEntries, msg.MapEntries...)
 	acc.SrPolicies = append(acc.SrPolicies, msg.SrPolicies...)
 	acc.HeadendEntries = append(acc.HeadendEntries, msg.GetHeadendEntries()...)
 	acc.AdvertisedRoutes = append(acc.AdvertisedRoutes, msg.GetAdvertisedRoutes()...)
@@ -609,7 +615,7 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	delete(r.open, generation)
 	kind := r.openKinds[generation]
 	delete(r.openKinds, generation)
-	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_MAP || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
 		if err := cplane.ValidateChunk(kind, acc); err != nil {
 			return err
 		}
@@ -624,6 +630,7 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	}
 	decl := Declaration{
 		Kind:       kind,
+		MapEntries: acc.MapEntries,
 		SRPolicies: acc.SrPolicies,
 		Entries:    acc.GetHeadendEntries(),
 		Routes:     acc.GetAdvertisedRoutes(),

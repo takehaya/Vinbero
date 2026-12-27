@@ -297,6 +297,7 @@ message CplanePluginScope {
   repeated string sr_policy_colors = 10;
   repeated string sr_policy_endpoints = 11;
   uint32 sr_policy_max_preference = 12; // Zero selects the default of 100.
+  repeated string maps = 41; // map_type:slot/name
 }
 
 message CplanePluginRegisterResponse {

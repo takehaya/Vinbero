@@ -297,6 +297,26 @@ Stable SID names retain their addresses across guest replacement with the same l
 within one daemon run. Changing the locator reallocates the SID; daemon restarts
 do not guarantee the name/address mapping.
 
+### Populate a private XDP map
+
+Run `make l4lb` to try the [BGP load balancer](../../examples/cplane-l4lb/README.md).
+Its controller uses `Grants.Maps` to check the grant and `ApplyMaps` to replace every bucket in one transaction.
+The following smaller declaration sets bucket 1 and zeroes the other buckets.
+
+```go
+const table = "headend_v4:16/maglev"
+err := client.ApplyMaps(cplane.MapEntry{
+    Map: table, Key: []byte{1, 0, 0, 0}, Value: []byte{2, 0, 192, 0, 2, 7},
+})
+```
+
+Pass all desired entries for each named map in order of dependency.
+A map omitted from the call keeps its entries.
+Use `client.ApplyMaps(cplane.MapEntry{Map: table})` to clear it.
+Encode integer fields in little-endian order and include the padding the XDP layout expects.
+The host replicates a per-CPU value on all CPUs and zeroes omitted array slots.
+The client returns `ErrNoMap` before opening a transaction if the host lacks `FeatureMap` (256).
+
 ### Declare SR Policy candidates
 
 Call `ApplySRPolicies` with one candidate per color and endpoint.

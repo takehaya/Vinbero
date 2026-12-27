@@ -1,0 +1,137 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+)
+
+func TestControllerMapSlot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF_PROG_LOAD")
+	}
+	elf, err := os.ReadFile("../../sdk/examples/plugin-l4lb/plugin.o")
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("make -C sdk/examples/plugin-l4lb")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fs unix.Statfs_t
+	if unix.Statfs("/sys/fs/bpf", &fs) != nil || fs.Type != unix.BPF_FS_MAGIC {
+		t.Skip("bpffs unavailable")
+	}
+	root, err := os.MkdirTemp("/sys/fs/bpf", "vinbero-l4lb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	records := t.TempDir()
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer objs.Close()
+	start := func() *PluginServer {
+		s := NewPluginServer(bpf.NewMapOperations(objs), nil, bpf.ROEnforceEnforce, zap.NewNop())
+		s.SetRecordDir(records)
+		if err := s.OpenMapPins(root, true); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.CloseMaps)
+		return s
+	}
+	s := start()
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeHeadendV4, Index: 16, Program: "plugin_l4lb", BpfElf: elf}
+	ctx := context.Background()
+	register := func() {
+		if _, err := s.PluginRegister(ctx, connect.NewRequest(req)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register()
+	const id = "headend_v4:16/maglev"
+	h, fresh, err := s.BindMap("lb", id)
+	if err != nil || !fresh {
+		t.Fatalf("bind: %v %v", fresh, err)
+	}
+	if _, _, err := s.BindMap("second", id); err == nil {
+		t.Fatal("two owners")
+	}
+	key := "\x01\x00\x00\x00"
+	if err := h.Write(map[string]string{key: "123456"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := h.(*bpf.ControllerMap).Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapID, ok := info.ID()
+	if !ok {
+		t.Fatal("no map ID")
+	}
+	check := func() {
+		var prog *ebpf.Program
+		if err := objs.HeadendV4Progs.Lookup(uint32(16), &prog); err != nil {
+			t.Fatal(err)
+		}
+		defer prog.Close()
+		info, err := prog.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, ok := info.MapIDs()
+		if !ok || !slices.Contains(ids, mapID) {
+			t.Fatalf("slot uses %v instead of %d", ids, mapID)
+		}
+		entries, err := h.Snapshot()
+		if err != nil || entries[key] != "123456" {
+			t.Fatalf("lost contents: %v %v", entries, err)
+		}
+	}
+	check()
+	register()
+	check()
+	spec, err := s.prepare(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Maps["maglev"].MaxEntries++
+	if err = s.registerRecorded(req, spec); connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "lb") {
+		t.Fatalf("shape change %v", err)
+	}
+	check()
+	s.CloseMaps()
+	s = start()
+	if s.RestoreRecorded() != 1 {
+		t.Fatal("reload")
+	}
+	h, fresh, err = s.BindMap("lb", id)
+	if err != nil || fresh {
+		t.Fatalf("reuse %v %v", fresh, err)
+	}
+	check()
+	unregister := func() error {
+		_, err := s.PluginUnregister(ctx, connect.NewRequest(&v1.PluginUnregisterRequest{MapType: bpf.MapTypeHeadendV4, Index: 16}))
+		return err
+	}
+	if err := unregister(); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseMap("lb", id); err != nil {
+		t.Fatal(err)
+	}
+	if err := unregister(); err != nil {
+		t.Fatal(err)
+	}
+}

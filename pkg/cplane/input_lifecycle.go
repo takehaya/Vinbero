@@ -240,7 +240,7 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 
 	// A trap restarts the guest with its standing policy declaration.
 	// A concurrent loss, or a loss whose cleanup is owed, takes precedence.
-	p.keepPoliciesOnTrap = p.policySweeper != nil && ask != recoverAfterWait && !p.inputCleanupPending
+	p.keepPoliciesOnTrap = (p.mapSweeper != nil || p.policySweeper != nil) && ask != recoverAfterWait && !p.inputCleanupPending
 	p.inputFault = reason
 	switch ask {
 	case recoverNow:
@@ -361,6 +361,11 @@ func (p *PluginOps) cleanupInputLocked() error {
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
 	strict, errs = p.pruneAndReleaseSIDsLocked(strict, left, errs)
+	if !keepPolicies && len(errs) == 0 {
+		if err := p.flushMapsLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if strict || !left.replaced {
 		p.keptRoutes, p.keptServices = nil, nil
 	}

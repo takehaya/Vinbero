@@ -67,6 +67,8 @@ type PluginEntryInfo struct {
 }
 
 type PluginServer struct {
+	tables       map[string]*slotMap // slotMu
+	mapPins      string
 	mapOps       *bpf.MapOperations
 	bpfConstants map[string]any
 	roEnforce    bpf.ROEnforceMode
@@ -110,6 +112,7 @@ func NewPluginServer(mapOps *bpf.MapOperations, bpfConstants map[string]any, roE
 		roEnforce:    roEnforce,
 		logger:       logger,
 		registry:     make(map[pluginSlotKey]*pluginEntry),
+		tables:       make(map[string]*slotMap),
 	}
 	s.loadFn = s.load
 	return s
@@ -548,10 +551,15 @@ func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.Collection
 		}
 	}
 	replacements, usedRO, usedRW, ownedMaps := s.buildPluginMapReplacements(spec, msg)
+	prefix := mapPrefix(msg.MapType, msg.Index)
+	layouts := bpf.ControllerMaps(spec, msg.Program, ownedMaps)
+	if err := s.reuseMapsLocked(prefix, layouts, replacements); err != nil {
+		return err
+	}
 
 	// Load the collection with shared map references from vinbero.
 	// This allows the plugin to access tailcall_ctx_map, stats_map, etc.
-	// Plugin-specific maps (e.g., plugin_counter_map) are created fresh.
+	// Unbound plugin maps are created fresh.
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
 		MapReplacements: replacements,
 	})
@@ -572,6 +580,7 @@ func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.Collection
 		return connect.NewError(slotWriteCode(err), fmt.Errorf("failed to register plugin: %w", err))
 	}
 
+	s.installMapsLocked(prefix, layouts, coll)
 	// Capture the plugin's aux struct type, if it declared one via
 	// VINBERO_PLUGIN_AUX_TYPE. The struct lives on in the server after
 	// Collection.Close() because *btf.Struct is a pure Go value copied out
@@ -640,6 +649,10 @@ func (s *PluginServer) PluginUnregister(
 	}
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()
+	prefix := mapPrefix(msg.MapType, msg.Index)
+	if err := s.reuseMapsLocked(prefix, nil, nil); err != nil {
+		return nil, err
+	}
 	record, err := s.records.take(msg.MapType, msg.Index)
 	if err != nil {
 		// The slot keeps its program. The record may be gone too (its
@@ -661,6 +674,7 @@ func (s *PluginServer) PluginUnregister(
 	}
 
 	s.mu.Lock()
+	s.installMapsLocked(prefix, nil, nil)
 	delete(s.registry, pluginSlotKey{MapType: msg.MapType, Slot: msg.Index})
 	s.mu.Unlock()
 

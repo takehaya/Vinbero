@@ -303,11 +303,17 @@ func (p *PluginOps) undeclaredSIDs(kept bool) []AllocatedSID {
 func (p *PluginOps) decideRestored(now time.Time) bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	held := p.policyReplay != nil || p.headendReplay != nil || len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
+	held := p.mapReplay != nil || p.policyReplay != nil || p.headendReplay != nil || len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.restoredState.decided {
 		p.decideRestoredLocked(now)
+	}
+	if w := p.mapReplay; w != nil {
+		w.mu.Lock()
+		p.mapEpoch = w.snapshotEpoch
+		w.mu.Unlock()
+		p.mapSweeper.wake()
 	}
 	if w := p.policyReplay; w != nil {
 		w.mu.Lock()

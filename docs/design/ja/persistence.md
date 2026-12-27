@@ -18,6 +18,7 @@
 | L2 headend の回線 (`hl2 create`) と ESI | `state.json` | VRF table を閉じるかの判断と XDP attach より前に復元 ([L2 headend の回線](#l2-headend-の回線)) |
 | Ethernet Segment (`es create`、`es df-set` / `df-clear`) | `state.json` | 回線より前、XDP attach より前に復元 ([Ethernet Segment](#ethernet-segment)) |
 | cplane plugin の module、SID 名と割り当て | cplane store (有効時) | locator 登録より前に予約を復元。再宣言が pin した entry と同じなら entry を残して grant だけ書き、locator、argument の長さ、decap VRF を変える再宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移し、それ以外の違いなら作り直す |
+| controller に割り当てた XDP program の map | pin directory の `plugin_maps/` | `pin_maps` が有効なら XDP program を load する前に pin を開く |
 | plugin の SR Policy candidate | cplane store の `<name>.srpolicy` | graceful restart では neighbor を追加する前に segment list、preference と owner の distinguisher を復元。通常起動では新しい宣言を使う |
 | auto-advertise の service SID (End.DT4 / DT6 / DT2U / DT2M) と広告 | `state.json` + binding / locator | 起動時に `service_sids` に保存された SID を同じ VRF / bridge domain と locator で再利用する (`pin_maps` や `graceful_restart` の有無を問わない) ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
 | SID function / aux (`sid create`)、SID owner、SID の保留 | `pin_maps` | 起動時および実行時の `locator create` で、pin 済み / 既存 entry の canonical な SID の function を locator の allocator で使用中に戻す ([locator](#locator))。保留中のアドレスは改めて `sid_hold_time_sec` いっぱい保留する ([configuration.md](configuration.md#settingssid_hold_time_sec)) |
@@ -570,6 +571,26 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 `vinbero device attach` で実行時に attach した device は `state.json` の `devices` に記録され、次の起動で attach し直されます。interface が消えている entry は起動を止めずに捨てます。詳細は [device_attach.md](device_attach.md) を参照してください。
 
+## controller に割り当てた XDP program の map
+
+daemon の再起動後も XDP program の map を使い続けるには `pin_maps` を有効にします。
+pin 名で slot、map、controller と map の形を識別します。
+登録時の権限は manifest version 5 に記録します。
+書き込んだ entry は kernel の map だけに残ります。
+pin しない場合は controller が入力から表を作り直します。
+
+graceful restart の間、host は既存の key と値を保留します。
+新しい key はすぐに追加し、保留した key の変更は控えておきます。
+再起動の判定後に始めた replay が完了してその map の宣言が届くか、判定から 5 秒たつか、早い方で保留を解きます。
+controller を差し替えても保留は引き継ぎます。
+権限を取り消したときや STRICT で入力を失ったときは保留した entry も消します。
+復元した件数が設定した quota を超えた場合も保留を解きます。
+graceful restart が無効なら新しい宣言から始めます。
+
+`MAP` に対応していない版に戻すときや pin を無効にするときは、今の daemon が entry と pin を消せるうちに controller の登録を解除してください。
+古い版では権限を復元できず、別の map で program を load します。
+pin が残っていると、再び新しい版にしたときに古い値を読み込むおそれがあります。
+
 ## plugin の SR Policy candidate
 
 SR Policy の権限を与えた登録には manifest version 5 を使います。
@@ -600,7 +621,7 @@ table と保存する集合の両方に空きがあれば、新しい key はす
 - 記録を書く前に、kernel を使わずにできる検査 (要求の内容、slot の範囲、ELF の読み込み、plugin の検査、定数) を済ませます。ELF が壊れている登録は、記録に触れずに invalid argument で断ります
 - 未完了の記録を書いた後で失敗した場合 (記録の fsync、program の load、slot の更新) は、slot の前の記録を書き戻します。loader が panic した場合も、slot を更新する前なら書き戻します。更新を始めた後の panic では、slot がどちらの program を持つか分からないので、未完了の記録を残します。書き戻しにも失敗した場合は未完了の記録が残り、次の起動ではその slot を空のままにします。完了への書き換えに失敗した場合は、program は slot に入ったまま RPC はエラーを返します。書き換え (rename) 自体が失敗した場合、次の起動ではその slot を空のままにします。rename の後の directory の fsync だけが失敗した場合は、完了した記録が disk に残っていれば次の起動はこの program を load し、残っていなければ slot を空のままにします。どちらも、登録の RPC が返った時点で slot にある program です
 - cplane plugin が戻らなくても、記録した XDP plugin は load し直します。cplane plugin が宣言し直さない SID は未確認のままなので、その SID を使う VRF の経路は広報しません。decap の grant も書かないので、DecapVRF の SID では plugin から End.DT への受け渡しが落ちます
-- plugin が自分で持つ map (counter など) は、load し直すと空から始まります。独立 aux の扱いは [plugin-sdk.md](plugin-sdk.md) を参照してください
+- plugin が持つ map のうち controller に割り当てていないもの (counter など) は、load し直すと空から始まります。独立 aux の扱いは [plugin-sdk.md](plugin-sdk.md) を参照してください
 
 ## Stats 値
 
@@ -661,7 +682,7 @@ downgrade で flag の無い build に戻すと、古い build はこの flag �
 | operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
 | operator の BGP 広告 (`bgp advertise-*`)・MUP (`mup create`)・local SR Policy (`sr-policy`) | `state.json`、および graceful restart の family では相手の経路 (stale) | neighbor を足す前に `state.json` から再登録・再広告する。graceful restart の family の経路はこの node の End-of-RIB より前に更新され、それ以外は session 確立後に再広告される |
 | cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、locator、argument の長さ、decap VRF を変える宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移し、それ以外の違いなら作り直す。宣言しなかった local SID は消す。input policy を持たない plugin では、pin した headend のうち scope に入るものは、同期が決まった後に始まる replay で最初の完全な宣言が届くか、同期が決まってから 5 秒たつまで転送を続ける ([plugin の再起動](cplane-plugin.md#daemon-の再起動と復元した-group))。input policy が bridge domain を委譲している plugin の EVPN の FDB entry と bridge domain の peer は、掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
-| XDP plugin | 登録の記録 | 起動の初め (device の attach、cplane plugin の restore、差し替えより前) に、記録した ELF を同じ slot に load し直す。plugin が自分で持つ map は空から始まる |
+| XDP plugin | 登録の記録 | 起動の初め (device の attach、cplane plugin の restore、差し替えより前) に、記録した ELF を同じ slot に load し直す。controller に割り当てて pin した map は引き継ぎ、割り当てていない map は空から始まる |
 
 BGP の neighbor を足す前に宣言を待つ時間と、同期が決まった後に headend を残す時間は別です。
 停止中に経路が消えていても、同期が決まってから最大 5 秒は以前の宛先へ転送し続けることがあります。
@@ -713,7 +734,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
 - input policy を持つ plugin は、key を持つ group を宣言したかどうかによらず、scope に入る local SID を残し、宣言し直したときに引き継ぎます。広告は登録のときに消すので、SID を使う経路は replay の後の宣言で戻ります ([cplane-plugin.md](cplane-plugin.md#local-sid-と-daemon-再起動))。
 - plugin の最初の宣言が 5 秒の待ちに間に合わないと、その SID を使う VRF の経路は、この node の End-of-RIB の後に BGP に入ります。相手はその間、その経路を消します。
 - 記録した XDP plugin を load し直せなかった slot は空のままです。登録し直すまで、その slot に dispatch する SID と headend entry の packet は、kernel が転送するものなら落として `SLOT_EMPTY_DROP` に数え、転送しないもの (この node のアドレスあて、経路の無い宛先) は先へ進めます。tenant の VRF の headend entry のパケットは kernel へ渡し、kernel がその VRF で経路を引きます。その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。
-- XDP plugin が自分で持つ map (counter など) は、再起動で空から始まります。
+- XDP plugin が持つ map のうち controller に割り当てていないもの (counter など) は、再起動で空から始まります。
 
 完全に止めたいとき (相手にも経路を消させたいとき) は、`graceful_restart.enabled` と `graceful_restart.long_lived.enabled` を両方とも false にして再起動してから止めます。
 

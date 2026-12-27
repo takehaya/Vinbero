@@ -66,6 +66,8 @@ func sharedModule(t *testing.T, id string) []byte {
 	t.Helper()
 	path := filepath.Join("..", "..", "..", "out", "cplane-bgp-observer.wasm")
 	switch id {
+	case L4LB:
+		path = filepath.Join("..", "..", "..", "out", "cplane-l4lb.wasm")
 	case ColorSteer:
 		path = filepath.Join("..", "..", "..", "out", "cplane-color-steer.wasm")
 	case CustomBehavior:
@@ -106,6 +108,9 @@ func sharedInstancesWithGrants(t *testing.T, id string, config, grants []byte) (
 	ops := []*sharedOps{{}, {}}
 	for index := range instances {
 		cfg := wasm.Config{Name: id, Ops: ops[index], ConfigBlob: config, Grants: grants}
+		if id == L4LB {
+			cfg.Capabilities = wasm.Capabilities{wasm.CapMap: {}}
+		}
 		if id == ColorSteer {
 			cfg.Capabilities = wasm.Capabilities{wasm.CapSRPolicy: {}}
 		}
@@ -409,5 +414,33 @@ func TestColorSteerParity(t *testing.T) {
 	sharedCompare(t, ops)
 	if calls := ops[0].Calls; len(calls) != 5 || calls[3].Value != 7 || calls[4].Method != "commit" {
 		t.Fatalf("lost algorithm did not withdraw: %v", calls)
+	}
+}
+
+func TestL4LBParity(t *testing.T) {
+	grants := sharedGrants(t, &v1.PluginGrants{Capabilities: []string{"map"}, HeadendV4Slots: []uint32{16}, Maps: []string{"headend_v4:16/maglev"}})
+	instances, ops := sharedInstancesWithGrants(t, L4LB, nil, grants)
+	route := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Route: &v1.PluginRoute{Family: "ipv4_unicast", Prefix: "192.0.2.7/32", Peer: "192.0.2.1"}}
+	sharedDeliver(t, instances, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: cplane.BGPSource}, route)
+	sharedTick(t, instances, ops)
+	if len(ops[0].Calls) != 0 {
+		t.Fatal("partial replay")
+	}
+	sharedDeliver(t, instances, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: cplane.BGPSource})
+	sharedCompare(t, ops)
+	calls := ops[0].Calls
+	var out v1.PluginApplyChunk
+	if len(calls) != 3 || calls[0].Value != 8 || proto.Unmarshal(calls[1].Data, &out) != nil || len(out.MapEntries) != 257 {
+		t.Fatalf("wrong table, %d calls", len(calls))
+	}
+	if !bytes.Equal(out.MapEntries[256].Key, []byte{0, 1, 0, 0}) || !bytes.Equal(out.MapEntries[256].Value, []byte{2, 0, 192, 0, 2, 7}) {
+		t.Fatal(out.MapEntries[256])
+	}
+	route.Route.IsWithdraw = true
+	sharedDeliver(t, instances, route)
+	sharedTick(t, instances, ops)
+	calls = ops[0].Calls
+	if len(calls) != 6 || proto.Unmarshal(calls[4].Data, &out) != nil || len(out.MapEntries) != 1 || len(out.MapEntries[0].Key) != 0 {
+		t.Fatal("last backend not cleared")
 	}
 }

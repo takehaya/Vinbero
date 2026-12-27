@@ -32,6 +32,7 @@ import (
 // safe default for a plugin whose operator said nothing about where it may
 // write.
 type Scope struct {
+	Maps                  []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
 	SRPolicyMaxPreference uint32
@@ -103,6 +104,9 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 	// this refuses is a *partial* scope: one that names something but not what
 	// a granted capability needs, which is a misconfiguration rather than an
 	// intentional deny-all.
+	if caps.Has(wasm.CapMap) != (len(scope.Maps) > 0) {
+		return fmt.Errorf("%w: grant map capability and named maps together", ErrScopeDoesNotCoverCapabilities)
+	}
 	if scope.Empty() {
 		return nil
 	}
@@ -140,6 +144,7 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 // transposition of locators and VRFs would otherwise compile and scope a
 // plugin to a VRF named after a locator.
 type ScopeSpec struct {
+	Maps                  []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
 	SRPolicyMaxPreference uint32
@@ -158,6 +163,7 @@ type ScopeSpec struct {
 // shape the checks compare against.
 func ParseScope(spec ScopeSpec) (Scope, error) {
 	s := Scope{
+		Maps:                  dedupeStrings(spec.Maps),
 		SRPolicyColors:        dedupeStrings(spec.SRPolicyColors),
 		SRPolicyEndpoints:     dedupeStrings(spec.SRPolicyEndpoints),
 		SRPolicyMaxPreference: spec.SRPolicyMaxPreference,
@@ -203,6 +209,9 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 		if err := bpf.ValidatePluginSlot(bpf.MapTypeEndpoint, slot); err != nil {
 			return Scope{}, fmt.Errorf("cplane scope: endpoint slot: %w", err)
 		}
+	}
+	if err := s.validateMaps(); err != nil {
+		return Scope{}, err
 	}
 	if err := s.validateSRPolicyScope(); err != nil {
 		return Scope{}, err
@@ -250,7 +259,7 @@ func (s Scope) HeadendPrefixStrings() []string {
 func (s Scope) Empty() bool {
 	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
 		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
-		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && !s.hasSRPolicyScope()
+		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && !s.hasSRPolicyScope() && len(s.Maps) == 0
 }
 
 // allowsLocator reports whether the plugin may name this locator.

@@ -285,6 +285,26 @@ host は VPN の RD/RT を、宣言された VRF から導きます。
 locator を変えると SID を割り当て直します。
 daemon の再起動では、名前と address の対応は保証されません。
 
+### XDP program の map に書き込む
+
+`make l4lb` で [BGP で転送先を受け取る負荷分散の例](../../examples/cplane-l4lb/README.ja.md) を試せます。
+controller は `Grants.Maps` で権限を確かめ、`ApplyMaps` で全 bucket を一度に宣言します。
+次の例では bucket 1 だけを指定するので、ほかの bucket は 0 になります。
+
+```go
+const table = "headend_v4:16/maglev"
+err := client.ApplyMaps(cplane.MapEntry{
+    Map: table, Key: []byte{1, 0, 0, 0}, Value: []byte{2, 0, 192, 0, 2, 7},
+})
+```
+
+指定する map ごとに必要な entry をすべて渡し、参照される map を先に書きます。
+省略した map の中身は変わりません。
+空にするときは `client.ApplyMaps(cplane.MapEntry{Map: table})` を呼びます。
+整数は little-endian で書き、XDP 側の配置に合わせて padding も入れてください。
+host は per-CPU の値を全 CPU に複製し、配列で省略された要素に 0 を書きます。
+host に `FeatureMap` (256) がなければ、client は transaction を開く前に `ErrNoMap` を返します。
+
 ### SR Policy の candidate を宣言する
 
 `ApplySRPolicies` に color と endpoint の組ごとに 1 つの candidate を渡します。

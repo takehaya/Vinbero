@@ -688,9 +688,10 @@ const maxListedViolations = 32
 
 // roCheck collects the violations of one program.
 type roCheck struct {
-	flow   *pluginFlow
-	coll   *ebpf.CollectionSpec // the ELF, or nil
-	roMaps map[string]struct{}
+	removeWritten bool
+	flow          *pluginFlow
+	coll          *ebpf.CollectionSpec // the ELF, or nil
+	roMaps        map[string]struct{}
 
 	violations []roViolation // the first maxListedViolations
 	count      int           // all of them
@@ -698,6 +699,14 @@ type roCheck struct {
 }
 
 func (c *roCheck) add(v roViolation) {
+	if c.removeWritten {
+		if v.mapName == "" {
+			clear(c.roMaps)
+		} else {
+			delete(c.roMaps, v.mapName)
+		}
+		return
+	}
 	c.count++
 	c.fatal = c.fatal || v.fatal
 	if len(c.violations) < maxListedViolations {

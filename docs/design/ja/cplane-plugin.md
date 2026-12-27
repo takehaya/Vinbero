@@ -359,6 +359,37 @@ apply は transaction ではありません。BPF map に複数 entry を atomic
 積むための staging の単位で、commit までは何も適用されないという意味です。
 map への適用が atomic だという意味ではありません。
 
+### XDP program の map に書き込む
+
+リポジトリのルートで `make l4lb` を実行すると、[IPv4 の負荷分散の例](../../../sdk/examples/cplane-l4lb/README.ja.md) の controller と XDP program を一緒に登録できます。
+controller は BGP で受け取った /32 の経路から Maglev の表を作ります。
+`headend_v4` の slot 16 にある program は、内側の packet の flow hash でこの表を引き、転送先の MAC address を選びます。
+
+自分の program を使う場合は、先に XDP program を登録します。
+controller に `--capability map` と対象の slot を許可し、書き込む map ごとに `--map` を指定します。
+たとえば `--headend-v4-slot 16 --map headend_v4:16/maglev` です。
+指定できるのは `endpoint`、`headend_v4`、`headend_v6` です。
+一つの map に書き込める controller は一つです。
+対象になる map の条件は [XDP SDK](plugin-sdk.md) を参照してください。
+
+`Client.ApplyMaps` (kind `MAP`、8) は、名前を挙げた map の中身を入れ替えます。
+省略した map の宣言は残ります。
+`PluginMapEntry` には許可された map の名前を slot も含めて書き、key と value を渡します。
+両方を空にした entry を一つ渡すと、その map を空にできます。
+key の重複、サイズの誤り、配列の範囲外の index、host 部が 0 でない LPM prefix、権限の不足、quota の超過があると、host は宣言全体を断ります。
+
+backend の map は、それを参照する map より先に指定してください。
+host は map が初めて現れた順に entry を追加、更新し、逆順に古い key を削除します。
+新旧両方の key が入るだけの空きを確保してください。
+更新の途中も program から見えます。
+書き込みに失敗すると host は宣言を残し、該当する map を読み直して、1 秒から 1 分まで間隔を倍にしながら再試行します。
+`self` には失敗した batch の `map/<grant>/<hex key>`、読み取りに失敗した場合は `map/<grant>` の下に `APPLY` が出ます。
+
+復旧できる trap では宣言が残ります。
+controller を差し替えたら、引き継いだ map ごとに引継ぎの期限までに宣言し直してください。
+STRICT で入力を失ったときと登録を解除するときは、local SID の撤去後に map を空にします。
+撤去に失敗したら、XDP program を外す前に登録の解除を再試行してください。
+
 ### color で transport path を選ぶ
 
 `SR_POLICY` を使うと、VPN 経路の処理を組み込みの applier に任せたまま、transport SID を選べます。
@@ -1171,7 +1202,7 @@ host が提供するもの。すべて `vinbero` module から import します�
 | `now_monotonic() -> i64` | `on_tick` と同じ clock による単調増加の ns |
 | `input_features() -> i64` | host が渡せる入力形式と、host が対応する機能 (headend の VRF など) の bitmap |
 | `grants(ptr, cap) -> i32` | 登録内容 (`PluginGrants`) を guest の buffer に書き、長さを返す |
-| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups) |
+| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups、SR Policy、MAP) |
 | `apply_put(gen, ptr, len) -> i32` | 宣言の chunk を積む |
 | `apply_commit(gen) -> i32` | 差分を適用する |
 | `apply_abort(gen)` | transaction を捨てる |
@@ -1272,6 +1303,7 @@ plugin は登録時に何をしてよいかを宣言し、host はそれが覆�
 |---|---|
 | `headend` | headend の encap entry を宣言する |
 | `advertise` | BGP 経路を originate する |
+| `map` | 許可された slot の XDP program が持つ map の entry を宣言する |
 | `sr_policy` | (color, endpoint) ごとに candidate を宣言する |
 | `local_sid` | locator から SID を確保し自分の slot に向ける |
 | `mup` | MUP の uplink を宣言する (headend も要る) |
