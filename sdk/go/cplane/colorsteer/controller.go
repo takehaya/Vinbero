@@ -2,6 +2,7 @@
 package colorsteer
 
 import (
+	"container/heap"
 	"errors"
 	"maps"
 	"net/netip"
@@ -15,7 +16,14 @@ import (
 type Controller struct {
 	client *cplane.Client
 	log    func(cplane.LogLevel, string)
-	view   cplane.RouteView
+	accept func(cplane.Route) bool
+	paths  map[cplane.PathKey]*locator
+	byBGP  map[cplane.BGPPathKey]cplane.PathKey
+	// Color is fixed at 128. Each endpoint has its own minimum SID.
+	byEndpoint         map[netip.Addr]*locators
+	touched            map[netip.Addr]struct{}
+	best               map[string]netip.Addr
+	replaying, pending bool
 }
 
 func grants128(raw string) bool {
@@ -41,7 +49,8 @@ func New(grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, 
 		endpoints = append(endpoints, p)
 	}
 	c := &Controller{client: client, log: log}
-	c.view.Accept = func(r cplane.Route) bool {
+	c.reset()
+	c.accept = func(r cplane.Route) bool {
 		p, _ := netip.ParsePrefix(r.Prefix)
 		nh, _ := netip.ParseAddr(r.NextHop)
 		return r.Family == "ipv6_unicast" && p.Bits() == 64 && p.Addr().IsGlobalUnicast() && nh.Is6() && !nh.Is4In6() && nh.Zone() == "" && nh.IsGlobalUnicast() &&
@@ -51,33 +60,134 @@ func New(grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, 
 	return c, nil
 }
 
+// Keeping each path's heap index makes withdrawal logarithmic even when
+// many locators share a next hop. Equal SIDs can come from different peers.
+type locator struct {
+	endpoint, sid netip.Addr
+	bgp           cplane.BGPPathKey
+	index         int
+}
+
+type locators []*locator
+
+func (h locators) Len() int           { return len(h) }
+func (h locators) Less(i, j int) bool { return h[i].sid.Less(h[j].sid) }
+func (h locators) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *locators) Push(x any) {
+	l := x.(*locator)
+	l.index = len(*h)
+	*h = append(*h, l)
+}
+func (h *locators) Pop() any {
+	last := len(*h) - 1
+	l := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return l
+}
+
+func (c *Controller) reset() {
+	c.paths = make(map[cplane.PathKey]*locator)
+	c.byBGP = make(map[cplane.BGPPathKey]cplane.PathKey)
+	c.byEndpoint = make(map[netip.Addr]*locators)
+	c.touched = make(map[netip.Addr]struct{})
+	c.best = make(map[string]netip.Addr)
+}
+
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
-	c.view.Update(events)
+	for _, ev := range events {
+		switch ev.Kind {
+		case cplane.EventStartOfReplay:
+			if ev.ReplaySource == cplane.BGPSource {
+				c.reset()
+				c.replaying = true
+			}
+		case cplane.EventEndOfReplay:
+			if ev.ReplaySource == cplane.BGPSource {
+				// An empty or identical replay must also release a restart hold.
+				c.replaying, c.pending = false, true
+			}
+		case cplane.EventRoute:
+			c.route(ev.Route)
+		}
+	}
 	c.Tick(0)
 	return nil
 }
 
-func (c *Controller) Tick(_ int64) {
-	if !c.view.Pending() {
+func (c *Controller) route(r cplane.Route) {
+	key, ok := r.Key()
+	bgp, hasBGP := r.BGPKey()
+	if !ok && r.Withdraw && hasBGP {
+		key, ok = c.byBGP[bgp]
+	}
+	if !ok {
 		return
 	}
-	// Each PE assigns its first address in each /64 to End. For several
-	// matching locators of one PE, choose the numerically lowest SID.
-	best := map[string]netip.Addr{}
-	c.view.Range(func(_ cplane.PathKey, r cplane.Route) {
-		endpoint := netip.MustParseAddr(r.NextHop).String()
-		sid := netip.MustParsePrefix(r.Prefix).Addr().Next()
-		if old, ok := best[endpoint]; !ok || sid.Less(old) {
-			best[endpoint] = sid
+	// Replace by path identity even when the next hop or algorithm changed.
+	if old := c.paths[key]; old != nil {
+		h := c.byEndpoint[old.endpoint]
+		heap.Remove(h, old.index)
+		if h.Len() == 0 {
+			delete(c.byEndpoint, old.endpoint)
 		}
-	})
+		c.touched[old.endpoint] = struct{}{}
+		delete(c.paths, key)
+		if c.byBGP[old.bgp] == key {
+			delete(c.byBGP, old.bgp)
+		}
+	}
+	if r.Withdraw || !c.accept(r) {
+		return
+	}
+	ep := netip.MustParseAddr(r.NextHop)
+	// Each PE assigns the first address after the /64 base to End.
+	l := &locator{endpoint: ep, sid: netip.MustParsePrefix(key.Prefix).Addr().Next(), bgp: bgp}
+	if c.byEndpoint[ep] == nil {
+		c.byEndpoint[ep] = new(locators)
+	}
+	heap.Push(c.byEndpoint[ep], l)
+	c.paths[key] = l
+	if hasBGP {
+		c.byBGP[bgp] = key
+	}
+	c.touched[ep] = struct{}{}
+}
+
+func (c *Controller) Tick(_ int64) {
+	if c.replaying {
+		return
+	}
+	for ep := range c.touched {
+		key := ep.String()
+		if h := c.byEndpoint[ep]; h == nil {
+			if _, ok := c.best[key]; ok {
+				delete(c.best, key)
+				c.pending = true
+			}
+		} else if sid := (*h)[0].sid; sid != c.best[key] {
+			c.best[key] = sid
+			c.pending = true
+		}
+	}
+	if len(c.touched) != 0 {
+		c.touched = make(map[netip.Addr]struct{})
+	}
+	if !c.pending {
+		return
+	}
 	var entries []cplane.SRPolicyCandidate
-	for _, ep := range slices.Sorted(maps.Keys(best)) {
-		entries = append(entries, cplane.SRPolicyCandidate{Color: 128, Endpoint: ep, Preference: 100, Segments: []string{best[ep].String()}})
+	for _, ep := range slices.Sorted(maps.Keys(c.best)) {
+		entries = append(entries, cplane.SRPolicyCandidate{Color: 128, Endpoint: ep, Preference: 100, Segments: []string{c.best[ep].String()}})
 	}
 	if err := c.client.ApplySRPolicies(entries); !cplane.Accepted(err) {
-		c.log(cplane.LogWarn, err.Error())
+		if c.log != nil {
+			c.log(cplane.LogWarn, err.Error())
+		}
 		return
 	}
-	c.view.Applied()
+	c.pending = false
 }
