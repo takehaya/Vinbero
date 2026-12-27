@@ -1,0 +1,41 @@
+package cplane
+
+import (
+	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
+)
+
+func TestHeadendPathsIDWrap(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	pool := &pathPool{maps: f, prober: f}
+	p := f.plugin(pool, "chain")
+	if err := pool.seed(); err != nil {
+		t.Fatal(err)
+	}
+	// One ID reserved at startup, one live ID and one awaiting deletion.
+	const base = bpf.PluginGroupBase
+	pool.reserved[base] = true
+	a := pathDeclaration("10.0.0.0/24", "fd00:2::1")
+	b := pathDeclaration("10.0.1.0/24", "fd00:3::1")
+	c := pathDeclaration("10.0.2.0/24", "fd00:5::1")
+	if err := commitPaths(p, AFv4, a, b); err != nil {
+		t.Fatal(err)
+	}
+	f.failRemove = true
+	if err := commitPaths(p, AFv4, a); err == nil {
+		t.Fatal("expected failed removal")
+	}
+	pool.next = bpf.PluginGroupEnd - 1
+	if err := commitPaths(p, AFv4, a, c); err == nil || f.v4[c.TriggerPrefix].GroupId != bpf.PluginGroupEnd-1 {
+		t.Fatal("last ID was unavailable", err)
+	}
+	f.failRemove = false
+	if err := commitPaths(p, AFv4, a, b, c); err != nil || f.v4[b.TriggerPrefix].GroupId != base+3 {
+		t.Fatal("wrap must skip all three occupied IDs", err)
+	}
+	pool.next = bpf.PluginGroupEnd
+	if err := commitPaths(p, AFv4, a, b, c, pathDeclaration("10.0.3.0/24", "fd00:6::1")); err != nil || f.v4["10.0.3.0/24"].GroupId != base+2 {
+		t.Fatal("retired ID was not reusable", err)
+	}
+}

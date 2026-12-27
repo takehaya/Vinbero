@@ -276,14 +276,21 @@ func (p *PluginOps) pathTargetsSID(e bpf.HeadendEntry, prefixes map[int]map[neti
 }
 
 func (pool *pathPool) install(owner bpf.OwnerTag, s *pathSet) (uint32, error) {
-	for pool.reserved[pool.next] {
-		pool.next++
-	}
-	if pool.used >= pluginGroupLimit || pool.next >= bpf.PluginGroupEnd {
+	if pool.used >= pluginGroupLimit || len(pool.reserved) >= int(bpf.PluginGroupEnd-bpf.PluginGroupBase) {
 		return 0, errPathCapacity
 	}
-	id := pool.next
-	pool.next++
+	// At most len(reserved) occupied IDs can precede the next free one.
+	var id uint32
+	for {
+		if pool.next >= bpf.PluginGroupEnd {
+			pool.next = bpf.PluginGroupBase
+		}
+		id = pool.next
+		pool.next++
+		if !pool.reserved[id] {
+			break
+		}
+	}
 	if pool.store != nil {
 		data, err := json.Marshal(storedPaths{owner, s})
 		if err != nil {
@@ -294,6 +301,7 @@ func (pool *pathPool) install(owner bpf.OwnerTag, s *pathSet) (uint32, error) {
 		}
 	}
 	paths, mask := s.policy()
+	pool.reserved[id] = true
 	g := pool.owner(owner).track(id, s)
 	pool.used++
 	if err := pool.maps.PutEcmpGroupPolicy(id, paths, owner, mask, s.FailClosed); err != nil {
@@ -362,6 +370,7 @@ func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) er
 		}
 	}
 	delete(o.groups, id)
+	delete(pool.reserved, id)
 	pool.used--
 	return nil
 }
