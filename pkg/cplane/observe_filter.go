@@ -34,7 +34,7 @@ func (f *HostFeed) filters(grants []string, limit int) (map[string]hostFilter, e
 			}
 		case "peer":
 			addr, err := netip.ParseAddr(key)
-			if f.ReadPeer == nil || err != nil || addr.Unmap().String() != key || len(key) > 64 {
+			if f.ReadPeers == nil || err != nil || addr.Unmap().String() != key || len(key) > 64 {
 				return nil, fmt.Errorf("observe %q: narrow peer to peer:<neighbor-address> on a host with BGP", g)
 			}
 			a[key] = true

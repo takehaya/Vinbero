@@ -51,11 +51,13 @@ func TestHostObservationDeltas(t *testing.T) {
 		}
 		return []netlink.Route{r}, nil
 	}
-	f.ReadPeer = func(_ context.Context, key string) (bgp.PeerStatus, error) {
-		if key != peer.Neighbor {
-			t.Fatalf("read unrelated peer %s", key)
+	f.dump = func(int, uint32, func(*netlink.Route)) error { return nil }
+	f.ReadPeers = func(_ context.Context, peers map[string]*bgp.PeerStatus) error {
+		if _, ok := peers[peer.Neighbor]; !ok || len(peers) != 1 {
+			t.Fatal("unexpected peer read", peers)
 		}
-		return peer, nil
+		peers[peer.Neighbor] = &peer
+		return nil
 	}
 	o := watchHost(t, f, "peer:"+peer.Neighbor, "route:global:192.0.2.0/24")
 	drain := func() (events []sdk.Event) {
@@ -127,7 +129,7 @@ func TestHostObservationDeltas(t *testing.T) {
 
 func TestHostFeedUnrelatedLock(t *testing.T) {
 	f := NewHostFeed(nil)
-	f.ReadPeer = func(context.Context, string) (bgp.PeerStatus, error) { return bgp.PeerStatus{}, nil }
+	f.ReadPeers = func(context.Context, map[string]*bgp.PeerStatus) error { return nil }
 	o := watchHost(t, f, "route:blue:10.0.0.0/8", "peer:192.0.2.1", "link:svc0")
 	o.mu.Lock()
 	done := make(chan struct{})

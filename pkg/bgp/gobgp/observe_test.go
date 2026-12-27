@@ -67,9 +67,19 @@ func TestHostFeedPeerReuse(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("missing peer notification")
 		}
-		p, err := s.ObservedPeer(t.Context(), target)
-		if err != nil || !slices.Equal(p.Families, families) || len(families) == 0 && p.SessionState != "" || len(families) > 0 && p.SessionState != "idle" {
-			t.Fatalf("want families %v, got %+v, %v", families, p, err)
+		peers := map[string]*bgp.PeerStatus{target: nil}
+		if err := s.ObservedPeers(t.Context(), peers); err != nil {
+			t.Fatal(err)
+		}
+		p := peers[target]
+		if len(families) == 0 {
+			if p != nil {
+				t.Fatalf("removed peer %+v still present", p)
+			}
+			return
+		}
+		if p == nil || !slices.Equal(p.Families, families) || p.SessionState != "idle" {
+			t.Fatalf("want families %v, got %+v", families, p)
 		}
 	}
 	add := func(addr string, family bgp.Family, down bool) {
@@ -94,4 +104,8 @@ func TestHostFeedPeerReuse(t *testing.T) {
 	check(bgp.FamilyIPv6Unicast)
 	close(resume)
 	check(bgp.FamilyIPv6Unicast) // delayed IDLE of the IPv4 peer
+	peers := map[string]*bgp.PeerStatus{target: nil, "192.0.2.6": nil}
+	if err := s.ObservedPeers(t.Context(), peers); err != nil || len(peers) != 2 || peers[target] == nil || peers["192.0.2.6"] != nil {
+		t.Fatal(peers, err)
+	}
 }

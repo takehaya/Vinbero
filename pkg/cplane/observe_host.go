@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"maps"
 	"net"
 	"net/netip"
 	"strings"
@@ -47,7 +48,7 @@ type hostWatch struct {
 type HostFeed struct {
 	WatchKernel func(*netlinkwatch.KernelObserver)
 	WatchPeers  func(func(string))
-	ReadPeer    func(context.Context, string) (bgp.PeerStatus, error)
+	ReadPeers   func(context.Context, map[string]*bgp.PeerStatus) error
 	link        func(string) (netlink.Link, error)
 	lookup      func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error)
 	dump        func(int, uint32, func(*netlink.Route)) error
@@ -193,9 +194,7 @@ func (f *HostFeed) Route(u netlink.RouteUpdate) {
 	id := routeKey{uint32(u.Table), routeNetwork(&u.Route)}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for e := range f.routes[id] {
-		f.dirty[e] = true
-	}
+	maps.Copy(f.dirty, f.routes[id])
 }
 
 func (f *HostFeed) RoutesChanged() {
@@ -230,22 +229,5 @@ func (f *HostFeed) setIndexLocked(e *hostEntry, index int) {
 	e.index = index
 	if index != 0 {
 		f.links[index] = e
-	}
-}
-
-func (f *HostFeed) setTableLocked(e *hostEntry, table uint32) {
-	if e.table == table {
-		return
-	}
-	delete(f.routes[e.routeKey], e)
-	if len(f.routes[e.routeKey]) == 0 {
-		delete(f.routes, e.routeKey)
-	}
-	e.table = table
-	if table != 0 {
-		if f.routes[e.routeKey] == nil {
-			f.routes[e.routeKey] = map[*hostEntry]bool{}
-		}
-		f.routes[e.routeKey][e] = true
 	}
 }

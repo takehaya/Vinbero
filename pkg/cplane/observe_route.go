@@ -35,6 +35,23 @@ func (f *HostFeed) readPrefix(e *hostEntry, values hostValues, pending unresolve
 	pending[table][e.prefix] = append(pending[table][e.prefix], e)
 }
 
+func (f *HostFeed) setTableLocked(e *hostEntry, table uint32) {
+	if e.table == table {
+		return
+	}
+	delete(f.routes[e.routeKey], e)
+	if len(f.routes[e.routeKey]) == 0 {
+		delete(f.routes, e.routeKey)
+	}
+	e.table = table
+	if table != 0 {
+		if f.routes[e.routeKey] == nil {
+			f.routes[e.routeKey] = map[*hostEntry]bool{}
+		}
+		f.routes[e.routeKey][e] = true
+	}
+}
+
 func (f *HostFeed) device(name string) (uint32, int) {
 	if name == vrf.GlobalVRFName {
 		return unix.RT_TABLE_MAIN, 0
@@ -68,7 +85,10 @@ func (f *HostFeed) readRoute(p netip.Prefix, table uint32, index int) (proto.Mes
 	}
 	routes, err := f.lookup(dst, &netlink.RouteGetOptions{FIBMatch: true, OifIndex: index})
 	if errors.Is(err, unix.ENETUNREACH) {
-		return nil, true
+		// A more specific throw at the network address also returns
+		// ENETUNREACH. Keep the single lookup for the default probes
+		// and for host routes, which cannot have a longer prefix.
+		return nil, p.Bits() == 0 || p.Bits() == p.Addr().BitLen()
 	}
 	if err != nil || len(routes) != 1 {
 		return nil, false

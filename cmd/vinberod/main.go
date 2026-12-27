@@ -919,7 +919,7 @@ func run(cliCtx *cli.Context) error {
 	defer bc.sweepRetry.Stop()
 	if bc.session != nil {
 		bc.hostFeed = feed
-		feed.ReadPeer = bc.session.ObservedPeer
+		feed.ReadPeers = bc.session.ObservedPeers
 		feed.WatchPeers = bc.session.SetPeerObserver
 	}
 

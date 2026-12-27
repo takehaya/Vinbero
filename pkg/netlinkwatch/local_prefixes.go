@@ -333,12 +333,15 @@ func (w *LocalPrefixWatcher) record(typ, flags uint16, data []byte) error {
 		if _, ok := localRoutePrefix(&r); ok || replaces(u) {
 			w.enqueue(localQueued{update: u})
 		}
-	case unix.RTM_DELADDR:
+	case unix.RTM_DELADDR, unix.RTM_DELNEXTHOP:
+		// Both can silently remove IPv4 routes before the local worker
+		// consumes the batch, including when it is marked missed.
 		if o := w.observer.Load(); o != nil {
 			o.RoutesChanged()
 		}
-		return w.deletedAddress(data)
-	case unix.RTM_DELNEXTHOP:
+		if typ == unix.RTM_DELADDR {
+			return w.deletedAddress(data)
+		}
 		return w.deletedNexthop(data)
 	case unix.RTM_NEWLINK, unix.RTM_DELLINK:
 		if len(data) < unix.SizeofIfInfomsg {

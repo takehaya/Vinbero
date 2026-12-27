@@ -1282,7 +1282,7 @@ At registration the host counts the distinct keys across all three topics, inclu
 The [`max_observed_keys`](configuration.md#settingscplane_plugins) limit defaults to 1,024 per registration and can only be lowered.
 
 The daemon reads each affected key at most once every 100 ms and shares the result with every plugin that observes it.
-If a link goes down or disappears, or an address is removed, Linux can remove routes silently, so the daemon checks all observed route keys.
+Linux can remove routes silently when a link goes down or disappears or when an address or next hop is deleted. The daemon then checks all observed route keys.
 It reads the keys in sequence and delivers changes together within the guest's batch limits.
 A brief change between reads can go unnoticed.
 

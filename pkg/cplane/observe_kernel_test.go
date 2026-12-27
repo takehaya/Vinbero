@@ -98,7 +98,7 @@ func TestHostFeedKernel(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, key+" via "+want, func() bool {
-			f.refresh(t.Context(), time.Now(), next)
+			f.refresh(t.Context(), time.Now().Add(2*time.Second), next)
 			if routeGateway(t, o, "global:"+key) != want {
 				return false
 			}
@@ -124,6 +124,10 @@ func TestHostFeedKernel(t *testing.T) {
 	ip("nexthop", "replace", "id", "734", "via", "10.55.0.5", "dev", "obs0")
 	check(b)
 	ip("route", "del", b)
+	check(b)
+	ip("route", "add", b, "nhid", "734")
+	check(b)
+	ip("nexthop", "del", "id", "734")
 	check(b)
 	ip("route", "add", "blackhole", c)
 	check(c)
@@ -166,6 +170,16 @@ func TestHostFeedFallback(t *testing.T) {
 	f.refresh(t.Context(), now.Add(2*time.Second), next)
 	if dumps != 2 || len(f.dirty) != 0 {
 		t.Fatal("did not retry ambiguous lookup", dumps, len(f.dirty))
+	}
+
+	// A throw route can terminate the lookup before it reaches a covering unicast.
+	ip("route", "replace", "throw", "192.0.2.0/25")
+	rs, err := netlink.RouteGetWithOptions(net.ParseIP("192.0.2.0"), &netlink.RouteGetOptions{FIBMatch: true})
+	t.Logf("FIB match with more-specific throw: %v, %v", rs, err)
+	f.Resync()
+	f.refresh(t.Context(), time.Now().Add(4*time.Second), next)
+	if got := routeGateway(t, o, "global:"+a); got != "10.55.0.2" {
+		t.Errorf("throw hid the unicast route: %s", got)
 	}
 }
 

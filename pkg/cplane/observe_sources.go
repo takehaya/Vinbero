@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
 // Swap out the set before reading. Hints during a read belong to the
@@ -55,28 +56,25 @@ func (f *HostFeed) takeDirty(ctx context.Context) (map[*hostEntry]bool, uint64) 
 func (f *HostFeed) read(ctx context.Context, dirty map[*hostEntry]bool, now time.Time, nextDump map[uint32]time.Time) hostValues {
 	values := hostValues{}
 	pending := unresolvedRoutes{}
+	peers := map[string]*bgp.PeerStatus{}
 	for e := range dirty {
 		if ctx.Err() != nil {
 			return nil
 		}
 		switch e.topic {
 		case "peer":
-			p, err := f.ReadPeer(ctx, e.key)
-			if err == nil {
-				values[e] = nil
-				if p.SessionState != "" {
-					state := &v1.PluginPeerState{State: p.SessionState}
-					for _, family := range p.Families {
-						state.Families = append(state.Families, string(family))
-					}
-					slices.Sort(state.Families)
-					values[e] = state
-				}
-			}
+			peers[e.key] = nil
 		case "link":
 			f.readLink(e, values)
 		case "route":
 			f.readPrefix(e, values, pending)
+		}
+	}
+	if len(peers) > 0 && f.ReadPeers(ctx, peers) == nil {
+		for e := range dirty {
+			if e.topic == "peer" {
+				values[e] = observedPeer(peers[e.key])
+			}
 		}
 	}
 	maps.DeleteFunc(nextDump, func(_ uint32, t time.Time) bool { return !now.Before(t) })
@@ -143,4 +141,16 @@ func (f *HostFeed) readLink(e *hostEntry, values hostValues) {
 		f.dirty[e] = true
 	}
 	f.setIndexLocked(e, index)
+}
+
+func observedPeer(p *bgp.PeerStatus) proto.Message {
+	if p == nil || p.SessionState == "" {
+		return nil
+	}
+	state := &v1.PluginPeerState{State: p.SessionState}
+	for _, family := range p.Families {
+		state.Families = append(state.Families, string(family))
+	}
+	slices.Sort(state.Families)
+	return state
 }

@@ -1249,7 +1249,7 @@ host は登録時に 3 つの topic で許可する key を合計します。
 [`max_observed_keys`](configuration.md#settingscplane_plugins) の既定値は 1 登録あたり 1,024 件で、これより少ない値に設定できます。
 
 daemon は通知に対応する key を 100 ms に 1 回まで読み直し、その key を観測するすべての plugin で結果を共有します。
-link が down になったときや、link またはアドレスが削除されたときは、Linux が通知せずに経路を消すことがあるので、観測中の経路をすべて調べます。
+link が down になったり、link、アドレス、next hop のいずれかが削除されたりすると、Linux が通知せずに経路を消すことがあります。このときは観測中の経路をすべて調べます。
 daemon は key を順に読み、guest の batch に収まる範囲で変化をまとめて渡します。
 次に読み取るまでに元に戻った変化は届かないことがあります。
 

@@ -75,7 +75,7 @@ func TestAdvertisePrefixGrant(t *testing.T) {
 
 func TestHostObservationLimits(t *testing.T) {
 	f := NewHostFeed(nil)
-	f.ReadPeer = func(context.Context, string) (bgp.PeerStatus, error) { return bgp.PeerStatus{}, nil }
+	f.ReadPeers = func(context.Context, map[string]*bgp.PeerStatus) error { return nil }
 	for _, bad := range [][]string{{"link:eth*"}, {"link:eth[0-9]"}, {"peer"}, {"route:blue"}, {"route:blue:2001:db8::1/64"}, {"peer:192.0.2.1", "peer:192.0.2.2"}, {"link:svc", "peer:192.0.2.1"}} {
 		if _, err := f.filters(bad, 1); err == nil {
 			t.Fatalf("accepted %v", bad)
@@ -86,6 +86,21 @@ func TestHostObservationLimits(t *testing.T) {
 	}
 	if _, err := f.filters([]string{"link:eth[0-9]", "peer:192.0.2.1", "route:blue:2001:db8::/64"}, 12); err != nil {
 		t.Fatal(err)
+	}
+
+	if DefaultQuotas().MaxObservedKeys != 1024 {
+		t.Fatal("wrong observed key quota")
+	}
+	calls := 0
+	keys := make([]string, 1024)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("peer:2001:db8::%x", i+1)
+	}
+	f.ReadPeers = func(context.Context, map[string]*bgp.PeerStatus) error { calls++; return nil }
+	o := watchHost(t, f, keys...)
+	f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+	if !o.external[0].active || calls != 1 {
+		t.Fatalf("%d reads for a single peer batch", calls)
 	}
 }
 

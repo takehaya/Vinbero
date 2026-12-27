@@ -754,6 +754,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	}
 	s.trackPeerGroupMember(key, p)
 	s.setPeerDescription(key, p.Description)
+	s.notePeer(afterAddr) // a family change on an idle session need not cause a transition
 	s.logger.Info("BGP peer updated",
 		zap.String("neighbor", afterAddr),
 		zap.String("neighbor_interface", p.NeighborInterface),

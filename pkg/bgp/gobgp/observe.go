@@ -34,18 +34,25 @@ func (s *Session) notePeer(addr string) {
 	}
 }
 
-// ObservedPeer reads the current session, without advertised path counts.
-// A queued IDLE can belong to a previous peer at the same address.
-func (s *Session) ObservedPeer(ctx context.Context, addr string) (bgp.PeerStatus, error) {
+// ObservedPeers fills just the requested addresses, leaving a missing
+// peer nil. GoBGP walks its neighbor map even with an address filter.
+// Share that walk across a batch and skip advertised route counts.
+func (s *Session) ObservedPeers(ctx context.Context, peers map[string]*bgp.PeerStatus) error {
 	srv := s.bgpServer()
 	if srv == nil {
-		return bgp.PeerStatus{}, bgp.ErrSessionNotStarted
+		return bgp.ErrSessionNotStarted
 	}
-	var status bgp.PeerStatus
-	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{Address: addr}, func(p *gobgpapi.Peer) {
-		if st := peerStatusFromAPI(p); canonicalPeerAddr(st.Neighbor) == addr {
-			status = st
+	req := &gobgpapi.ListPeerRequest{}
+	if len(peers) == 1 {
+		for addr := range peers {
+			req.Address = addr
+		}
+	}
+	return srv.ListPeer(ctx, req, func(p *gobgpapi.Peer) {
+		addr := canonicalPeerAddr(p.GetState().GetNeighborAddress())
+		if _, wanted := peers[addr]; wanted {
+			status := peerStatusFromAPI(p)
+			peers[addr] = &status
 		}
 	})
-	return status, err
 }
