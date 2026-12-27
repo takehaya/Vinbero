@@ -194,5 +194,25 @@ func TestAssignmentChangeThatCannotOpenItsAddressSaysSo(t *testing.T) {
 	}
 	if _, err := peers.PeerEnable(ctx, connect.NewRequest(&v1.PeerEnableRequest{Neighbor: addr})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Errorf("PeerEnable of the address still held = %v, want FailedPrecondition", err)
+	} else if strings.Contains(err.Error(), "set or delete") {
+		t.Errorf("PeerEnable suggests changing an assignment already deleted: %v", err)
+	}
+}
+
+func TestAssignmentSetReportsUnconfirmedEnable(t *testing.T) {
+	const addr = "192.0.2.18"
+	peers := NewBgpPeerServer(&releaseRecorder{enableErr: errors.New("timed out")}, nil, zap.NewNop())
+	peers.SeedBootState([]bgp.PeerConfig{{Neighbor: addr}}, nil, nil, nil)
+	peers.SeedPendingBootState(nil, nil, nil, map[string]string{addr: "held"}, nil)
+	store := &failingPolicyStore{}
+	srv := NewBgpPolicyServer(newFakePolicyController(), store, zap.NewNop())
+	prev := bgp.PolicyAssignment{Target: addr, Direction: bgp.PolicyDirectionImport, Policies: []string{"gone"}}
+	srv.SeedBootState(nil, nil, nil, nil, nil, []bgp.PolicyAssignment{prev})
+	srv.SeedPendingBootState(nil, map[bgp.PolicyAssignmentKey]string{prev.Key(): "held"}, peers.UpdateHeldPeer)
+	_, err := srv.BgpPolicyAssignmentSet(context.Background(), connect.NewRequest(&v1.BgpPolicyAssignmentSetRequest{Assignment: &v1.BgpPolicyAssignment{
+		Target: addr, Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT, DefaultAction: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_REJECT,
+	}}))
+	if len(store.assigns) != 1 || err == nil || !strings.Contains(err.Error(), "set and saved") || !strings.Contains(err.Error(), "if still down") {
+		t.Fatalf("unconfirmed enable after saving the replacement: %v, saved %v", err, store.assigns)
 	}
 }

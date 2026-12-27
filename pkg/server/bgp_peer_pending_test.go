@@ -147,6 +147,7 @@ type releaseRecorder struct {
 	bgp.PeerManager
 	calls     []string
 	deleteErr error
+	enableErr error
 }
 
 func (r *releaseRecorder) GetPeer(_ context.Context, addr string) (bgp.PeerStatus, error) {
@@ -155,7 +156,7 @@ func (r *releaseRecorder) GetPeer(_ context.Context, addr string) (bgp.PeerStatu
 
 func (r *releaseRecorder) EnablePeer(_ context.Context, addr string) error {
 	r.calls = append(r.calls, "enable:"+addr)
-	return nil
+	return r.enableErr
 }
 
 func (r *releaseRecorder) DeletePeer(_ context.Context, addr string) error {

@@ -187,7 +187,7 @@ func (s *BgpPeerServer) UpdateHeldPeer(ctx context.Context, addr, reason string)
 			return nil
 		}
 		if err := s.mgr.EnablePeer(ctx, addr); err != nil {
-			return fmt.Errorf("its peer could not be enabled (%w); it stays administratively down until it is enabled or the next start", err)
+			return fmt.Errorf("could not confirm that peer %s was enabled (%w). Check its state and, if still down, enable it or restart vinberod", addr, err)
 		}
 		return nil
 	}
@@ -195,7 +195,7 @@ func (s *BgpPeerServer) UpdateHeldPeer(ctx context.Context, addr, reason string)
 		// The neighbor still holds the address: keep refusing changes there,
 		// so that nothing enables it. A start without the assignment has
 		// no neighbor there.
-		err = fmt.Errorf("the neighbor that held the address for a pending policy assignment could not be deleted (%w); it stays administratively down until the next start", err)
+		err = fmt.Errorf("the address is still closed because its neighbor could not be deleted (%w). It stays administratively down until the next start", err)
 		s.heldPeers[addr] = err.Error()
 		return err
 	}
@@ -210,7 +210,7 @@ func (s *BgpPeerServer) refuseHeldPeerLocked(key string) error {
 		return nil
 	}
 	return connect.NewError(connect.CodeFailedPrecondition,
-		fmt.Errorf("peer %s is held administratively down (%s); put the policy the assignment names again, in the config or with the API, and restart, or set or delete the assignment", key, reason))
+		fmt.Errorf("peer %s is held administratively down (%s)", key, reason))
 }
 
 // clonePendingReasons copies reasons into a map of its own, never nil.
