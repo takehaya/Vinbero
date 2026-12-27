@@ -163,7 +163,7 @@ func (plan *bootBGPPolicyPlan) pendAssignments(lg *zap.Logger) {
 			closed = fmt.Sprintf("every %s route that the assignment applies to is rejected", a.Direction)
 			rejects = append(rejects, server.PendingAssignmentReject(a.Key()))
 		}
-		reason := fmt.Sprintf("%s policy assignment of %s is pending (%s); %s until a start has what it names, or the assignment is replaced or deleted",
+		reason := fmt.Sprintf("%s policy assignment of %s is pending (%s); %s until the policy is put again, in the config or with the API, and vinberod restarts, or the assignment is set or deleted",
 			a.Direction, a.Target, strings.Join(reasons, "; "), closed)
 		if !reject {
 			markPending(&plan.heldPeers, a.Target, "")

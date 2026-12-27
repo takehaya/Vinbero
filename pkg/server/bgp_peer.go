@@ -210,7 +210,7 @@ func (s *BgpPeerServer) refuseHeldPeerLocked(key string) error {
 		return nil
 	}
 	return connect.NewError(connect.CodeFailedPrecondition,
-		fmt.Errorf("peer %s is held administratively down (%s); set or delete the policy assignment first", key, reason))
+		fmt.Errorf("peer %s is held administratively down (%s); put the policy the assignment names again, in the config or with the API, and restart, or set or delete the assignment", key, reason))
 }
 
 // clonePendingReasons copies reasons into a map of its own, never nil.
@@ -231,7 +231,7 @@ func (s *BgpPeerServer) refusePendingPeerLocked(key string) error {
 		return s.refuseHeldPeerLocked(key)
 	}
 	return connect.NewError(connect.CodeFailedPrecondition,
-		fmt.Errorf("peer %s is pending (%s); it is added at the first start that has what it names, or delete it and add it again", key, reason))
+		fmt.Errorf("peer %s is pending (%s); give it back what it names, in the config or with the API, and restart; or stop the remote, or a dynamic neighbor range that covers the address, which would take the retrying remote in between, then delete the peer and add it again", key, reason))
 }
 
 // refusePendingGroupLocked refuses a new member or range of a pending group.
@@ -245,11 +245,19 @@ func (s *BgpPeerServer) refusePendingGroupLocked(name string) error {
 }
 
 // pendingPeerStatusLocked is the status of a pending peer: its saved
-// record, never established, with the reason it waits for.
+// record, never established and administratively down as the neighbor that
+// holds its address is, with the reason it waits for and what else holds
+// the address, or why no neighbor holds it.
 func (s *BgpPeerServer) pendingPeerStatusLocked(key string) (*v1.BgpPeerStatus, bool) {
 	reason, ok := s.pendingPeers[key]
 	if !ok {
 		return nil, false
+	}
+	if held, ok := s.heldPeers[key]; ok && held != "" {
+		reason += "; " + held
+	}
+	if unheld, ok := s.unheldPeers[key]; ok {
+		reason += "; no neighbor holds the address: " + unheld
 	}
 	p := s.runtimePeers[key]
 	st := bgp.PeerStatus{
@@ -267,17 +275,14 @@ func (s *BgpPeerServer) pendingPeerStatusLocked(key string) (*v1.BgpPeerStatus, 
 		Passive:           p.Passive,
 		AddPathsReceive:   p.AddPathsReceive,
 		EbgpMultihop:      p.EbgpMultihop,
-		AdminDown:         p.AdminDown,
-		AdminState:        "up",
+		AdminDown:         true,
+		AdminState:        "down",
 		SessionState:      "idle",
 		AuthMode:          p.Auth.Mode.Normalized(),
 		AuthConfigured:    p.Auth.IsConfigured(),
 		TcpAoKeychain:     p.Auth.TcpAoKeychain,
 		TcpAoSendID:       p.Auth.TcpAoSendID,
 		PendingReason:     reason,
-	}
-	if p.AdminDown {
-		st.AdminState = "down"
 	}
 	if p.Bfd != nil && p.Bfd.Enabled {
 		st.BfdEnabled = true

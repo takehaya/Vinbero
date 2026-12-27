@@ -433,3 +433,139 @@ func TestGroupOfAWaitingConfigRangeIsNotChanged(t *testing.T) {
 		t.Errorf("put of the group of an installed range without import protection = %v, want %v", err, bgp.ErrDynamicNeighborOpenImport)
 	}
 }
+
+// heldPendingPeerState saves a peer whose group is gone, and an import and
+// an export assignment of its address whose policy is gone.
+const heldPendingPeerState = `{"vrfs":[],"bridges":[],
+"runtime_bgp_peers":[{"neighbor":"127.0.0.21","peer_asn":65481,"peer_group":"gone","passive":true}],
+"runtime_bgp_policy_assignments":[
+ {"target":"127.0.0.21","direction":"import","policies":["gone"],"default_action":"accept"},
+ {"target":"127.0.0.21","direction":"export","policies":["gone"],"default_action":"accept"}]}`
+
+// heldPendingPeerConfig has a dynamic neighbor range that covers the
+// address of heldPendingPeerState.
+func heldPendingPeerConfig() *config.Config {
+	return &config.Config{BGP: config.BGPConfig{
+		PeerGroups:       []config.BGPPeerGroupConfig{{Name: "accept", Families: []string{"ipv6_unicast"}, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1}},
+		DynamicNeighbors: []config.BGPDynamicNeighborConfig{{Prefix: "127.0.0.0/24", PeerGroup: "accept", AllowOpenImport: true}},
+	}}
+}
+
+// pendingPeerRow is the PeerList row of addr; it fails the test unless the
+// row is administratively down and its reason has each of want.
+func pendingPeerRow(t *testing.T, srv *server.BgpPeerServer, addr string, want ...string) *v1.BgpPeerStatus {
+	t.Helper()
+	list, err := srv.PeerList(context.Background(), connect.NewRequest(&v1.PeerListRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list.Msg.GetPeers() {
+		if p.GetNeighbor() != addr {
+			continue
+		}
+		if p.GetAdminState() != "down" || !p.GetAdminDown() {
+			t.Errorf("row of %s: admin_state=%s admin_down=%v, want it down as GoBGP has it", addr, p.GetAdminState(), p.GetAdminDown())
+		}
+		for _, w := range want {
+			if !strings.Contains(p.GetPendingReason(), w) {
+				t.Errorf("row of %s: reason %q does not name %q", addr, p.GetPendingReason(), w)
+			}
+		}
+		return p
+	}
+	t.Fatalf("PeerList has no row of %s", addr)
+	return nil
+}
+
+// The first way to take in a pending peer held by pending assignments:
+// give back what the records name, with the API, and restart. Nothing is
+// deleted, and a remote that retries meanwhile does not come in through
+// the range that covers the address; after the restart it is the peer.
+func TestPendingPeerIsTakenInByGivingBackWhatItNames(t *testing.T) {
+	ctx := context.Background()
+	const addr = "127.0.0.21"
+	res, _ := resourceManagerAt(t, heldPendingPeerState)
+	cfg := heldPendingPeerConfig()
+	hub, peerSrv, pol, port := pendingLiveSpeaker(t, cfg, res)
+	policySrv := server.NewBgpPolicyServer(hub, res, zap.NewNop())
+	seedBootBGPPolicyServer(policySrv, pol, peerSrv)
+	pendingPeerRow(t, peerSrv, addr, `peer group "gone"`, "import policy assignment", "export policy assignment")
+	remote := pendingLiveNeighbor(t, addr, port)
+
+	if _, err := peerSrv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: &v1.BgpPeerGroupConfig{
+		Name: "gone", Families: []string{"ipv6_unicast"}, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+	}})); err != nil {
+		t.Fatalf("PeerGroupPut of the missing group: %v", err)
+	}
+	if _, err := policySrv.BgpPolicyPut(ctx, connect.NewRequest(&v1.BgpPolicyPutRequest{Policy: &v1.BgpRoutePolicy{
+		Name: "gone", Statements: []*v1.BgpPolicyStatement{{Name: "10", Actions: &v1.BgpPolicyActions{Disposition: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_ACCEPT}}},
+	}})); err != nil {
+		t.Fatalf("BgpPolicyPut of the missing policy: %v", err)
+	}
+	if waitEstablished(t, hub, addr, 3*time.Second) {
+		t.Fatal("the remote came in before the restart")
+	}
+	_ = remote.Stop(ctx)
+	if err := hub.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	hub, peerSrv, _, port = pendingLiveSpeaker(t, cfg, res)
+	pendingLiveNeighbor(t, addr, port)
+	if !waitEstablished(t, hub, addr, 15*time.Second) {
+		t.Fatal("the peer did not come up after the restart")
+	}
+	if st, err := hub.GetPeer(ctx, addr); err != nil || st.Dynamic || st.PeerGroup != "gone" {
+		t.Errorf("after the restart %s = %+v, %v; want the saved peer of group gone", addr, st, err)
+	}
+	got, err := peerSrv.PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: addr}))
+	if err != nil || got.Msg.GetPeer().GetPendingReason() != "" {
+		t.Errorf("after the restart PeerGet = %v, %v; want it no longer pending", got, err)
+	}
+}
+
+// The second way deletes: with the remote stopped first, delete both
+// assignments, then the pending peer, and add the peer again. The row
+// names what holds the address at each step, and the remote comes back
+// as the peer, not through the range.
+func TestPendingPeerIsReplacedAfterTheRemoteStops(t *testing.T) {
+	ctx := context.Background()
+	const addr = "127.0.0.21"
+	res, _ := resourceManagerAt(t, heldPendingPeerState)
+	hub, peerSrv, pol, port := pendingLiveSpeaker(t, heldPendingPeerConfig(), res)
+	policySrv := server.NewBgpPolicyServer(hub, res, zap.NewNop())
+	seedBootBGPPolicyServer(policySrv, pol, peerSrv)
+	remote := pendingLiveNeighbor(t, addr, port)
+	if waitEstablished(t, hub, addr, 2*time.Second) {
+		t.Fatal("the remote came in while the address was held")
+	}
+	_ = remote.Stop(ctx)
+
+	for _, dir := range []v1.BgpPolicyDirection{v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT, v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT} {
+		if _, err := policySrv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{Target: addr, Direction: dir})); err != nil {
+			t.Fatalf("delete of the %v assignment: %v", dir, err)
+		}
+		if dir == v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT {
+			if row := pendingPeerRow(t, peerSrv, addr, `peer group "gone"`, "export policy assignment"); strings.Contains(row.GetPendingReason(), "import policy assignment") {
+				t.Errorf("row after the import assignment is deleted still names it: %q", row.GetPendingReason())
+			}
+		}
+	}
+	pendingPeerRow(t, peerSrv, addr, `peer group "gone"`)
+	if _, err := peerSrv.PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: addr})); err != nil {
+		t.Fatalf("PeerDelete of the pending peer: %v", err)
+	}
+	passive := true
+	if _, err := peerSrv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		Neighbor: addr, PeerAsn: 65481, Passive: &passive, Families: []string{"ipv6_unicast"},
+	}})); err != nil {
+		t.Fatalf("PeerAdd again: %v", err)
+	}
+	pendingLiveNeighbor(t, addr, port)
+	if !waitEstablished(t, hub, addr, 15*time.Second) {
+		t.Fatal("the peer added again did not come up")
+	}
+	if st, err := hub.GetPeer(ctx, addr); err != nil || st.Dynamic {
+		t.Errorf("%s = %+v, %v; want the peer added again, not a dynamic peer", addr, st, err)
+	}
+}
