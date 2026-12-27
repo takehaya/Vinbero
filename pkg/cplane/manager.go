@@ -1395,7 +1395,7 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	// whether they were taken over or not.
 	defer p.ops.groups.sources.adopt(nil)
 	if m.isFlushPending(reg.Name) {
-		return m.flushPendingOwner(ctx, reg, p, true)
+		return m.flushPendingOwner(ctx, reg, p, true, true)
 	}
 	restore := false
 	if old == nil && p.firstStart {
@@ -1420,7 +1420,8 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		old.ops.mu.Lock()
 		keepPolicies := old.ops.trapPending && old.ops.keepPoliciesOnTrap
 		old.ops.mu.Unlock()
-		return m.flushPendingOwner(ctx, reg, p, !keepPolicies)
+		// Adding an input policy is not a loss of the previous input.
+		return m.flushPendingOwner(ctx, reg, p, !keepPolicies, old.ops.strictInputs && !keepPolicies)
 	}
 	if removed, err := p.ops.pruneOutOfScope(ctx, restore, p.worker); err != nil {
 		return m.failPrune(ctx, reg, p, removed, err)
@@ -1515,9 +1516,9 @@ func (m *Manager) setFlushPending(name string, pending bool) {
 	delete(m.flushPending, name)
 }
 
-func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, policies bool) error {
+func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, policies, clearMaps bool) error {
 	m.setFlushPending(reg.Name, true)
-	if err := p.ops.flush(policies); err != nil {
+	if err := p.ops.flush(policies, clearMaps); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
 	m.ownerFlushed(reg.Name)

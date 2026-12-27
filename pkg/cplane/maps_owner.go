@@ -209,7 +209,12 @@ func (p *PluginOps) sweepMaps() time.Time {
 	}
 	p.mu.Lock()
 	state, gen := p.restoredState, p.gen
+	clearing := p.inputCleanupPending && !p.keepPoliciesOnTrap
 	p.mu.Unlock()
+	if clearing {
+		// The input cleanup retries the removal after dispatch is gone.
+		return time.Time{}
+	}
 	if !gen.followsBindings() {
 		switch gen {
 		case genTakingOver, genHandingOver, genDiedTakingOver, genDiedHandingOver:

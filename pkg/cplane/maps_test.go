@@ -253,10 +253,7 @@ func TestMapScope(t *testing.T) {
 
 func TestMapTrapAndLoss(t *testing.T) {
 	m, f, r := mapManager(t, false)
-	r.Backend, r.NativeID, r.Module = BackendNative, "bgp-observer", nil
-	r.Families = []bgp.Family{bgp.FamilyVPNv4}
-	r.Input = customInputPolicy(1, 0)
-	p := policyRegister(t, m, r)
+	p := policyRegister(t, m, strictMapRegistration(r))
 	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
 		t.Fatal(err)
 	}
@@ -495,5 +492,53 @@ func testMapSecondRestart(t *testing.T) {
 		if (len(a.live) == 3) != (prior == 2) {
 			t.Fatalf("prior limit %d: %v", prior, a.live)
 		}
+	}
+}
+
+func strictMapRegistration(r Registration) Registration {
+	r.Backend, r.NativeID, r.Module = BackendNative, "bgp-observer", nil
+	r.Families = []bgp.Family{bgp.FamilyVPNv4}
+	r.Input = customInputPolicy(1, 0)
+	return r
+}
+
+func TestMapAddingInputPreservesHold(t *testing.T) {
+	m, f, r := mapManager(t, true)
+	a := f.tables[backends]
+	a.owner, a.live["a"] = r.Name, "1"
+	policyRegister(t, m, r)
+	p := policyRegister(t, m, strictMapRegistration(r))
+	if err := declareMaps(p, entry(backends, "a", "2")); err != nil || a.live["a"] != "1" {
+		t.Fatalf("adding input dropped the restart hold: %v %v", err, f.log)
+	}
+}
+
+func TestMapRetryDuringStrictCleanup(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, strictMapRegistration(r))
+	f.fail = backends
+	if err := declareMaps(p, entry(backends, "a", "1"), entry(buckets, "a", "2")); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	const prefix = "10.99.0.0/24"
+	f.dispatch.seedV4(prefix, p.owner)
+	f.dispatch.failDelete(prefix)
+	if err := p.failInput("lost"); err == nil {
+		t.Fatal("expected incomplete cleanup")
+	}
+	m.applyMu.Lock()
+	f.fail = ""
+	p.mapOwner().retry = time.Now().Add(-time.Second)
+	m.applyMu.Unlock()
+	p.sweepMaps()
+	m.applyMu.Lock()
+	written := len(f.tables[buckets].live) > 0
+	m.applyMu.Unlock()
+	if written {
+		t.Fatal("retried a stale declaration during strict cleanup")
+	}
+	clearDeleteFailure(f.dispatch)
+	if err := p.cleanupInput(); err != nil {
+		t.Fatal(err)
 	}
 }
