@@ -668,7 +668,7 @@ func TestMUPDuplicateDoesNotWithdrawSessions(t *testing.T) {
 }
 
 func TestMUPInventoryErrorIsNotARefusal(t *testing.T) {
-	if refusedMUPAddition(errors.New("owner map unavailable")) {
+	if refusedForwardingAddition(errors.New("owner map unavailable")) {
 		t.Fatal("a map read failure would prune working sessions")
 	}
 }

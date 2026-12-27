@@ -172,12 +172,16 @@ func (p *PluginOps) removeForbiddenLocked(ctx context.Context, old *PluginOps, n
 // prefix. Index by prefix length to avoid comparing every SID to every
 // segment. The caller holds applyMu.
 func (p *PluginOps) removeSIDHeadendsLocked(drop func(AllocatedSID) bool) error {
-	if len(p.groups.groups) == 0 {
+	h := p.headendHolds[p.owner]
+	if len(p.groups.groups) == 0 && h == nil {
 		return nil
 	}
 	prefixes := p.localSIDs.dispatchPrefixes(p.owner, drop)
 	if len(prefixes) == 0 {
 		return nil
+	}
+	if h != nil {
+		return p.dropSIDHeadendsLocked(h, prefixes)
 	}
 	var remove []string
 	for key, g := range p.groups.groups {

@@ -641,12 +641,16 @@ downgrade で flag の無い build に戻すと、古い build はこの flag �
 | EVPN auto-advertise | 相手の経路 (stale)、End.DT2 / DT2M の SID | 起動時に有効にする bridge domain は SID を引き継ぎ、RT3 と、bridge の FDB にある MAC の RT2 を広告し直す。`state.json` から戻した Ethernet Segment も経路を広告し直す。neighbor を足す前に済ませるので、この node の End-of-RIB より先に届く。bridge から消えた MAC は、この node の End-of-RIB で相手が消す |
 | operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
 | operator の BGP 広告 (`bgp advertise-*`)・MUP (`mup create`)・local SR Policy (`sr-policy`) | `state.json`、および graceful restart の family では相手の経路 (stale) | neighbor を足す前に `state.json` から再登録・再広告する。graceful restart の family の経路はこの node の End-of-RIB より前に更新され、それ以外は session 確立後に再広告される |
-| cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、locator、argument の長さ、decap VRF を変える宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移し、それ以外の違いなら作り直す。宣言しなかった entry は消す。headend などは、経路が届く前に宣言すると、その間 entry が消える。input policy が bridge domain を委譲している plugin の EVPN の FDB entry と bridge domain の peer は、掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
+| cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、locator、argument の長さ、decap VRF を変える宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移し、それ以外の違いなら作り直す。宣言しなかった local SID は消す。input policy を持たない plugin では、pin した headend のうち scope に入るものは、同期が決まった後に始まる replay で最初の完全な宣言が届くか、同期が決まってから 5 秒たつまで転送を続ける ([plugin の再起動](cplane-plugin.md#daemon-の再起動と復元した-group))。input policy が bridge domain を委譲している plugin の EVPN の FDB entry と bridge domain の peer は、掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
 | XDP plugin | 登録の記録 | 起動の初め (device の attach、cplane plugin の restore、差し替えより前) に、記録した ELF を同じ slot に load し直す。plugin が自分で持つ map は空から始まる |
+
+BGP の neighbor を足す前に宣言を待つ時間と、同期が決まった後に headend を残す時間は別です。
+停止中に経路が消えていても、同期が決まってから最大 5 秒は以前の宛先へ転送し続けることがあります。
+graceful restart が無効なら、input policy を持たない plugin の最初の宣言で、pin した headend がすぐに消えることがあります。
 
 対象外のもの:
 
-- cplane plugin が書いた headend や MUP の uplink などの状態は、restore した plugin が、経路が届く前に宣言し直して消します ([cplane-plugin.md](cplane-plugin.md))。local SID と EVPN の entry は上の表のとおりです。
+- MUP の uplink は、復元した plugin が経路を受け取る前に宣言し直すと消えることがあります。
 - 停止中に binding を変えた場合、前回の entry は掃除まで前の binding のまま転送します (最大 `restart_time_sec`)。
 - 掃除までは、前回と今回の ECMP group が `ecmp_group_map` に同時に載ります。`settings.entries.ecmp_group.capacity` に両方の余裕が要ります。余裕が無いと、新しい group を書き込めなかった prefix は、掃除まで前回の trigger と group で転送します。掃除で前回の group を消すとすぐに新しい group を書き込みます ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行))。書き込むまでの間は、前回の trigger が持つ 1 本の SID で転送します。
 - 掃除では、受け直した policy が引き継がなかった前回の `sr_policy_map` の entry を消します。掃除の後も前回の VPN の trigger や ECMP group が残っているとき (撤去に失敗したものや、受け直した prefix の新しい trigger をまだ書き込めていないもの) は、headend の entry か ECMP の path がまだ指している entry を、指すものがなくなったと確認できるまで残し、その policy_id をほかの policy に渡しません。前回の trigger や group が減ると、次に追跡中の状態を書き直すときに参照先を調べ直します。掃除の後に受けた policy には、ほかの掃除の後と同じく新しい policy_id を割り当てるので、そうした entry は前回の起動が書いた transport のままです。ほかの entry は掃除で消します。この起動の経路が指していても、受け直さなかった policy の entry は消します。指しているものを読めなかったときは entry をすべて残し、再試行 ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行)) で読み直します。
