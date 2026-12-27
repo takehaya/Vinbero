@@ -76,10 +76,9 @@ type Options struct {
 	// declared key, so a test can check what the plugin does when the host
 	// refuses it.
 	DenyCommits bool
-	// Capabilities are what the plugin is granted. Empty grants everything
-	// the host defines, which is what a plugin author testing their own
-	// module wants by default; narrow it to check that a plugin degrades
-	// the way it should when an operator grants it less.
+	// Capabilities defaults to headend, advertise and local_sid. Name
+	// sr_policy explicitly to test SR Policy declarations. Use the same
+	// capability list and scope that the operator will grant.
 	Capabilities []string
 	// Scope is where those capabilities may be exercised, as the
 	// registration will state it. It is given in the operator-facing form
@@ -428,8 +427,7 @@ func (h *Harness) Logs() []string { return h.ops.logLines() }
 // that leaves transactions open is leaking them.
 func (h *Harness) Aborted() int { return h.ops.abortCount() }
 
-// capabilitiesFor turns the option into a granted set, defaulting to
-// everything the host defines.
+// Keep the original defaults so existing scopes still cover them.
 func capabilitiesFor(names []string) (wasm.Capabilities, error) {
 	if len(names) == 0 {
 		return wasm.ParseCapabilities([]string{

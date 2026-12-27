@@ -317,6 +317,7 @@ A zero preference selects 100.
 Each candidate has one unweighted list of 1–9 SIDs.
 The client returns `ErrNoSRPolicy` before opening a transaction when the host lacks `FeatureSRPolicy` (2048).
 Use `ApplySRPolicies(nil)` to withdraw the entire set.
+When testing with `cplaneharness`, include `sr_policy` in `Options.Capabilities` and set the color and endpoint grants in `Options.Scope`.
 
 
 ## Tracking declarations after a commit

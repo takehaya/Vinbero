@@ -305,6 +305,7 @@ preference に 0 を指定すると 100 になります。
 candidate には重みを付けず、1〜9 個の SID からなる list を 1 本だけ指定します。
 host が `FeatureSRPolicy` (2048) に対応していなければ、client は transaction を開く前に `ErrNoSRPolicy` を返します。
 `ApplySRPolicies(nil)` で全件を撤去できます。
+`cplaneharness` でテストするには、`Options.Capabilities` に `sr_policy` を加え、`Options.Scope` に許可する color と endpoint を指定します。
 
 
 ## commit 後の宣言を追う
