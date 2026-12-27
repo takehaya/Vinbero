@@ -167,7 +167,7 @@ func (m *Manager) takeMaps(p *plugin) error {
 	}
 	if q := ops.quotas.MaxMapEntries; retain && q >= 0 && held > q && (s.saved.Quota <= 0 || s.saved.Quota > q) {
 		for _, t := range s.tables {
-			t.held = nil
+			t.held, t.clean = nil, false
 		}
 		held = 0
 		s.reducing = true
@@ -199,7 +199,7 @@ func (m *Manager) pruneMaps(p *plugin) error {
 	s := ops.mapOwner()
 	for id, t := range s.tables {
 		if ops.mapHandles[id] == nil {
-			t.declared, t.held = nil, nil
+			t.declared, t.held, t.clean = nil, nil, false
 		}
 	}
 	if err := ops.reconcileMapsLocked(s); err != nil && len(s.tables) != len(ops.mapHandles) {
@@ -249,11 +249,11 @@ func (p *PluginOps) sweepMaps() time.Time {
 	for _, t := range s.tables {
 		if !t.inherited.IsZero() && due(t.inherited.Add(p.restoredHold())) {
 			t.inherited = time.Time{}
-			t.declared = nil
+			t.declared, t.clean = nil, false
 			changed = true
 		}
 		if len(t.held) > 0 && state.decided && due(state.at.Add(grace)) {
-			t.held = nil
+			t.held, t.clean = nil, false
 			changed = true
 		}
 	}

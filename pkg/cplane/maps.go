@@ -176,7 +176,7 @@ func (p *PluginOps) checkMapsLocked(t *applyTxn) error {
 type mapState struct {
 	table                   PluginMap
 	declared, current, held rows
-	uncertain               bool
+	uncertain, clean        bool
 	inherited               time.Time
 	seq                     uint64
 }
@@ -224,6 +224,7 @@ func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
 			continue
 		}
 		wait = wait && maps.Equal(m.declared, d.sets[id]) && !(d.complete[id] && len(m.held) > 0)
+		m.clean = false
 		m.declared, m.inherited, m.seq = d.sets[id], time.Time{}, t.seq
 		if d.complete[id] {
 			m.held = nil
@@ -290,6 +291,9 @@ func (m *mapState) diff() (mapDiff, error) {
 func (s *mapOwner) apply(changes map[string]mapDiff) (string, error) {
 	for _, id := range s.order {
 		m := s.tables[id]
+		if m.clean {
+			continue
+		}
 		d, err := m.diff()
 		if err != nil {
 			return id, err
@@ -303,14 +307,18 @@ func (s *mapOwner) apply(changes map[string]mapDiff) (string, error) {
 		}
 	}
 	for _, id := range slices.Backward(s.order) {
-		m, d := s.tables[id], changes[id]
+		m := s.tables[id]
+		if m.clean {
+			continue
+		}
+		d := changes[id]
 		if len(d.remove) > 0 {
 			m.uncertain = true
 			if err := m.table.Write(nil, d.remove); err != nil {
 				return id, err
 			}
 		}
-		m.current, m.uncertain = d.want, false
+		m.current, m.uncertain, m.clean = d.want, false, true
 	}
 	return "", nil
 }
@@ -338,6 +346,9 @@ func (p *PluginOps) applyMapsLocked(s *mapOwner, changes map[string]mapDiff) (st
 func (s *mapOwner) pendingIssues(failed string) issues {
 	out := issues{}
 	for id, m := range s.tables {
+		if m.clean {
+			continue
+		}
 		d, err := m.diff()
 		if err != nil {
 			out["map/"+id] = v1.PluginItemStatus_REASON_APPLY
@@ -406,6 +417,7 @@ func (p *PluginOps) flushMapsLocked() error {
 	p.mapCounts = nil
 	p.mu.Unlock()
 	for _, m := range s.tables {
+		m.clean = false
 		m.declared, m.held, m.inherited = nil, nil, time.Time{}
 	}
 	return p.reconcileMapsLocked(s)

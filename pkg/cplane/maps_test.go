@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -647,5 +648,32 @@ func TestMapStrictLossAcrossFailedTakeover(t *testing.T) {
 	defer m.applyMu.Unlock()
 	if len(f.tables[backends].live) != 0 || m.isFlushPending(r.Name) {
 		t.Fatalf("unfinished strict cleanup: %v", f.log)
+	}
+}
+
+func TestMapOmittedRows(t *testing.T) {
+	f := &testMaps{}
+	large := rows{}
+	for i := range 100_000 {
+		large[strconv.Itoa(i)] = "x"
+	}
+	s := &mapOwner{order: []string{backends}, tables: map[string]*mapState{
+		backends: {table: &testMap{testMaps: f, name: backends, live: rows{}}, declared: large},
+	}}
+	if _, err := s.apply(map[string]mapDiff{}); err != nil {
+		t.Fatal(err)
+	}
+	s.order = append(s.order, buckets)
+	s.tables[buckets] = &mapState{table: &testMap{testMaps: f, name: buckets, live: rows{}}, declared: rows{"a": "1"}}
+	changes := map[string]mapDiff{}
+	if _, err := s.apply(changes); err != nil {
+		t.Fatal(err)
+	}
+	compared := 0
+	for _, d := range changes {
+		compared += len(d.want)
+	}
+	if compared != 1 {
+		t.Fatalf("compared %d declared rows, want 1", compared)
 	}
 }
