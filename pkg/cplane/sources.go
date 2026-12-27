@@ -191,9 +191,6 @@ type sourcePath struct {
 	// replay's start. The latter took it out of no context, so a record made
 	// while a replay is unpublished has none.
 	outGen uint64
-	// born is when the record was made, also during a replay: the path was
-	// gone before, and what a plugin declared from it then is void.
-	born uint64
 }
 
 type lossMark struct {
@@ -571,7 +568,7 @@ func (t *sourceTracker) pathLocked(h uint64, key sdk.BGPPathKey) (*sourcePath, b
 
 // newPathLocked makes the record of a path. The caller holds t.mu.
 func (t *sourceTracker) newPathLocked(h uint64, key sdk.BGPPathKey) *sourcePath {
-	path := &sourcePath{key: key, born: t.gen + 1} // handing it advances t.gen
+	path := &sourcePath{key: key}
 	if !t.unpublished {
 		path.outGen = t.gen
 	}
@@ -1269,31 +1266,6 @@ func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) (ok bool, gen uint6
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return len(g.Headends) == 0 || len(g.Sources) == 0 || t.liveLocked(g.Sources, g.Context), t.gen
-}
-
-// applyStamp checks that no source of a pending group was withdrawn or lost
-// since commit. The stamp is as of now: a withdrawal since commit may have
-// condemned the old group for a source the replacement does not name. A
-// plugin need not declare again when a source changes and its group does
-// not, so such a declaration stands.
-func (t *sourceTracker) applyStamp(pg *pendingGroup) (bool, uint64) {
-	g := pg.g
-	if t == nil || len(g.Headends) == 0 || len(g.Sources) == 0 {
-		return t.declarable(g)
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	newer := func(m lossMark) bool { return m.gen > pg.gen }
-	if !t.liveLocked(g.Sources, g.Context) || slices.ContainsFunc(t.traps, newer) {
-		return false, 0
-	}
-	for _, h := range g.Sources {
-		path := t.paths[h]
-		if max(path.left[g.Context], path.born) > pg.gen || slices.ContainsFunc(path.losses, newer) {
-			return false, 0
-		}
-	}
-	return true, t.gen
 }
 
 // name records the sources of a group the store holds, or forgets them.

@@ -502,7 +502,7 @@ func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendi
 		if quota >= 0 && len(pg.g.Headends) > quota {
 			continue
 		}
-		if ok, _ := p.groups.sources.applyStamp(pg); !ok {
+		if ok, _ := p.groups.sources.declarable(pg.g); !ok {
 			continue
 		}
 		if g, err := p.normalizeGroup(pg.g); err == nil {

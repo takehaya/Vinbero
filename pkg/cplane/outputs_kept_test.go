@@ -2065,7 +2065,7 @@ func TestKeptSharedMapProtectsOtherGroups(t *testing.T) {
 	// Each group grows by one entry, so the retries keep that order.
 	a, k := grp("a", [2]byte{0, 2}), grp("k", [2]byte{1, 3}, [2]byte{3, 1})
 	a.Sources, k.Sources = nil, nil
-	failed, err, _ := p.applyGroupsLocked(map[string]*pendingGroup{"a": {g: a}, "k": {g: k}}, false, false, nil)
+	failed, err, _ := p.applyGroupsLocked(map[string]*v1.PluginGroupReplace{"a": a, "k": k}, false, false, nil)
 	if err != nil || !errors.Is(failed["a"], syscall.ENOSPC) || !errors.Is(failed["k"], syscall.ENOSPC) || m.owner4["10.0.0.1/32"] != p.owner {
 		t.Fatalf("claimed headend displaced: owners %v, failed %v, sweep %v", m.owner4, failed, err)
 	}
@@ -2830,8 +2830,7 @@ func allowRouteRetry(p *PluginOps) {
 }
 
 // A pending group protects the headend it takes over past the hold's bound,
-// also after a source changed. Once a source left, even if it returned, the
-// declaration is void and protects nothing.
+// also after a source changed, until a source leaves.
 func TestPendingGroupExtendsAHeadendHoldUntilItsSourceLeaves(t *testing.T) {
 	old, f := compositionOps(t)
 	if err := putGroups(old, grp("old", [2]byte{1, 1})); err != nil {
@@ -2854,7 +2853,6 @@ func TestPendingGroupExtendsAHeadendHoldUntilItsSourceLeaves(t *testing.T) {
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1")
 	tr.see(w, 4)
-	handPath(tr, "one", 5, "mobile")
 	p.expireKept()
 	wantOwned(t, p, f)
 }

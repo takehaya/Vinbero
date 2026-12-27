@@ -2561,20 +2561,6 @@ func installVPNGroup(t *testing.T, p *PluginOps, h uint64) {
 	}
 }
 
-// A withdrawal and reannouncement while the declaration waits cannot
-// make the pending value current again before the worker sees either.
-func TestPendingGroupWhoseSourceLeftAndReturned(t *testing.T) {
-	p, f, d := lossOps(t, lossRemove)
-	tr := d.sources
-	p.beginInputReplay()
-	tr.beginReplay(1)
-	installVPNGroup(t, p, handVPNRoute(t, d, lossRoute(t, "fd00:2::1"), 2))
-	tr.see(EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24")), 3)
-	tr.see(lossRoute(t, "fd00:2::2"), 4)
-	publishReplay(t, p)
-	wantOwned(t, p, f)
-}
-
 // A replay replaces the source of a key. A withdrawal for its old source
 // is still in the queue when the replay installs the replacement, whose own
 // source may have changed since.
@@ -2633,34 +2619,6 @@ func TestPendingGroupStandsWhenItsSourceChanges(t *testing.T) {
 	f.failOn = ""
 	p.RetryPending()
 	wantOwned(t, p, f, "10.1.0.0/24/1", "10.1.9.0/24/1")
-}
-
-// A held withdrawal and reannouncement reach the plugin within the replay,
-// and the host refuses what it declares from the new route. The tracker has
-// forgotten the withdrawn path, but the old declaration is void.
-func TestPendingGroupWhoseSourceWasForgottenInTheReplay(t *testing.T) {
-	p, f, d := lossOps(t, lossRemove)
-	p.beginInputReplay()
-	d.sources.beginReplay(1)
-	h := handVPNRoute(t, d, lossRoute(t, "fd00:2::1"), 2)
-	other := handVPNRoute(t, d, EncodeRouteEvent(vpnPath(t, "10.1.8.0/24", "fd00:2::1")), 2)
-	if err := putGroups(p, vpnGroup("g", "vpn", "10.1.0.0/24", h), vpnGroup("other", "vpn", "10.1.8.0/24", other)); err != nil {
-		t.Fatal(err)
-	}
-	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
-	d.sources.see(w, 3)
-	handVPNRoute(t, d, w, 3)
-	b := lossRoute(t, "fd00:2::2")
-	d.sources.see(b, 4)
-	handVPNRoute(t, d, b, 4)
-	p.maxEntries = 2
-	replacement := vpnGroup("g", "vpn", "10.1.0.0/24", h)
-	replacement.Headends = append(replacement.Headends, vpnGroup("", "vpn", "10.1.2.0/24").Headends...)
-	if err := putGroups(p, replacement); err == nil {
-		t.Fatal("replacement should have been refused")
-	}
-	publishReplay(t, p)
-	wantOwned(t, p, f, "10.1.8.0/24/1")
 }
 
 // The replay returns to the value from before it began, and the plugin
