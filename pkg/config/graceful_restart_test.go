@@ -200,3 +200,18 @@ bgp:
 		t.Fatalf("zero long_lived.restart_time_sec err = %v, want out of range", err)
 	}
 }
+
+func TestLSLongLivedRequiresExplicitGR(t *testing.T) {
+	g := GracefulRestartConfig{
+		Enabled: true, RestartTimeSec: 120,
+		LongLived: LongLivedGRConfig{Enabled: true, RestartTimeSec: 3600, Families: []string{"ls"}},
+	}
+	pin := PinMapsConfig{Enabled: true}
+	if err := g.Validate(pin); err == nil {
+		t.Fatal("accepted LLGR on LS outside the default GR families")
+	}
+	g.Families = []string{"ls"}
+	if err := g.Validate(pin); err != nil {
+		t.Fatal(err)
+	}
+}

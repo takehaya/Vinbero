@@ -522,7 +522,7 @@ type BGPPeerConfig struct {
 	// HoldTimeSec. When the neighbor offers a shorter Hold Time, gobgp sends
 	// KEEPALIVEs at a third of that one instead.
 	KeepaliveSec uint32   `yaml:"keepalive_sec,omitempty"`
-	Families     []string `yaml:"families,omitempty"` // vpnv4 / vpnv6 / ipv6_unicast / sr_policy_ipv6 / evpn / mup_ipv4
+	Families     []string `yaml:"families,omitempty"` // vpnv4 / vpnv6 / ipv4_unicast / ipv6_unicast / sr_policy_ipv6 / evpn / mup_ipv4 / mup_ipv6 / ls
 	// Passive stops this peer from dialing out; it only accepts the
 	// neighbor's inbound connection. Set it on exactly one end of each
 	// iBGP full-mesh pair: when both ends dial, a connection collision can

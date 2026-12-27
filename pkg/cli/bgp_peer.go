@@ -85,7 +85,7 @@ func bgpPeerConfigFlags() []cli.Flag {
 		&cli.UintFlag{Name: "hold-time", Value: 90, Usage: "Hold timer in seconds"},
 		&cli.UintFlag{Name: "keepalive", Value: 30, Usage: "Keepalive interval in seconds"},
 		&cli.UintFlag{Name: "connect-retry", Value: 5, Usage: "ConnectRetry timer in seconds"},
-		&cli.StringFlag{Name: "families", Usage: "Comma-separated address families (vpnv4,vpnv6,evpn,ipv4_unicast,ipv6_unicast,sr_policy_ipv6,mup_ipv4,mup_ipv6)"},
+		&cli.StringFlag{Name: "families", Usage: "Comma-separated address families (vpnv4,vpnv6,evpn,ipv4_unicast,ipv6_unicast,sr_policy_ipv6,mup_ipv4,mup_ipv6,ls)"},
 		&cli.BoolFlag{Name: "passive", Usage: "Accept inbound TCP connections only"},
 		&cli.BoolFlag{Name: "add-paths-receive", Usage: "Negotiate ADD-PATH receive"},
 		&cli.UintFlag{Name: "ebgp-multihop", Usage: "eBGP multihop TTL (0 = disabled)"},

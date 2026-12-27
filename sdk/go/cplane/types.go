@@ -43,6 +43,9 @@ type Observation struct {
 // reporting the same bit. Older hosts ignore the guest export.
 const FeatureObservation uint64 = 1024
 
+// FeatureLS says an input context can request BGP-LS paths by peer.
+const FeatureLS uint64 = 8192
+
 // Route owns its strings and bytes; they survive the host freeing its buffer.
 type Route struct {
 	Family              string
