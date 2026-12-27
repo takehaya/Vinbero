@@ -278,7 +278,7 @@ func sameAdjacency(sid, link *gobgppath.LSPath, x gobgppath.LSEndX) bool {
 	return sid != nil && sid.Type == bgp.LS_NLRI_TYPE_SRV6_SID &&
 		sid.ProtocolID == link.ProtocolID && sid.Identifier == link.Identifier &&
 		sid.Local.Descriptor == link.Local.Descriptor && sid.Attributes.End != nil &&
-		*sid.Attributes.End == x.LSEndpoint
+		sid.Attributes.End.Behavior == x.Behavior && sid.Attributes.End.Algorithm == x.Algorithm
 }
 
 const noMetric = ^uint64(0)

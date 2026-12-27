@@ -345,6 +345,8 @@ func TestSharedSIDs(t *testing.T) {
 	also.Attributes.End.Flags = 0
 	paths[cplane.BGPPathKey{Destination: "also"}] = also
 	check(adj.SID.String())
+	link.Attributes.EndX[1].Flags = 0x80
+	check(adj.SID.String())
 	also.Local = b
 	check()
 }

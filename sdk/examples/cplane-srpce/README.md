@@ -99,7 +99,7 @@ With no active candidate, traffic goes straight to the service SID.
 Replay ends with a full declaration, even for an empty set.
 Live changes are batched until the next tick, which also retries refused or waiting declarations.
 
-In `BenchmarkSRPCETick`, a dirty tick averaged 90 ms natively and 995 ms in WASM over five iterations with `-race` and `GOMAXPROCS=2` on an Intel Core i9-12900K.
+In `BenchmarkSRPCETick`, a dirty tick averaged 56 ms natively and 595 ms in WASM over five iterations with `-race` and `GOMAXPROCS=2` on an Intel Core i9-12900K.
 Both fit the default 2 s call limit for this case.
 The graph had 1,000 nodes, 4,000 directed links and 50 intents with one segment each.
 The metric change left the candidates unchanged.

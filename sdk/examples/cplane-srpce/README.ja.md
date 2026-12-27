@@ -101,7 +101,7 @@ node、経路、必要な SID が欠けた場合や、transport segment が host
 replay の終了時には、候補が 0 件でも全体を宣言します。
 その後の変更は次の tick でまとめて処理し、拒否された宣言や待ち状態の宣言も tick で再試行します。
 
-`BenchmarkSRPCETick` で変更後の tick にかかった時間は、Intel Core i9-12900K で `-race` と `GOMAXPROCS=2` を指定して 5 回測った平均で、native が 90 ms、WASM が 995 ms でした。
+`BenchmarkSRPCETick` で変更後の tick にかかった時間は、Intel Core i9-12900K で `-race` と `GOMAXPROCS=2` を指定して 5 回測った平均で、native が 56 ms、WASM が 595 ms でした。
 この条件では、どちらも 1 回の呼び出しの上限（デフォルトで 2 秒）に収まりました。
 node は 1,000、片方向の link は 4,000、intent は 50 件で、各候補の segment は 1 個です。
 metric を変更しても候補が変わらない場合を測りました。
