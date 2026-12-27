@@ -22,7 +22,7 @@ group の定義は 3 つの map に分かれます。書き手ごとに map を�
 ECMP の各 member は `headend_entry` に mode、src_addr、policy_id と service SID の畳み込みに必要な情報を持ちます。
 経路を受け取った時点で SR Policy がなくてもこの情報を記録し、SID Structure の変更で値が変われば member と fallback 用の entry を書き直します。
 `resolve_sr_policy` は member を選んだ後で、その policy の最後の [C-SID container](usid.md) に service SID が入るかを調べます。
-policy の変更は `sr_policy_map` の 1 件の更新で済みます。
+policy を変更しても group や経路は書き換えません。
 probe の宛先は引き続き PE のアドレスなので、データと probe で SRH の有無が異なることがあります。
 
 NEXT の container が 1 つだけなら、service SID を畳み込むと外側の宛先が変わります。
@@ -188,7 +188,9 @@ transport は list ごとに最大 9 entry に詰め、末尾に service SID の
 `--list` と `--advertise` は併用できません。
 
 XDP はまず VPN や headend の group で生きている member を選びます。
-その member が policy を参照していれば、1 回の検索ですべての転送列と畳み込み位置を取得します。
+hash の `sr_policy_map` には、入力順で最初に採用した list が入ります。
+複数の list を示す印があるときだけ、policy ID の 32 bit 全体を key にして trie の `sr_policy_lists_map` を引きます。
+trie に entry がなければ hash の list を使います。trie が書き込みを拒んでも先頭の list は使えます。残りの list が再試行を待っている理由は CLI で確認できます。
 list が複数あれば、weight に応じて区間を分け、計算済みの inner flow hash が入る区間で list を選びます。
 採用した各 list には、0 以外の hash 値を少なくとも 1 つ割り当てます。
 古い kernel でも設定件数の上限で policy を差し替えられるよう、policy の trie には設定件数に加えて 1 件分の空きを確保します。

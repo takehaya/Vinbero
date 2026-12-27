@@ -213,13 +213,12 @@ Once the ELF parses, the control-flow and pointer dataflow pass (`pkg/bpf/plugin
 
 ### Available shared maps
 
-At registration and when restoring a saved registration, vinberod ignores shared map declarations that no program in the ELF references.
-An older plugin that only includes `<vinbero/maps.h>` can therefore keep loading after the layout of `sr_policy_map` changes.
-If a program looks up that map with the old integer key, registration fails with an error naming the map.
-Rebuild the plugin with the current SDK headers and use `struct sr_policy_key` with a prefix length of 32.
+`sr_policy_map` still uses a 32-bit policy ID and a 164-byte value.
+Plugins built with the previous headers can register and reload unchanged.
+They read the first installed segment list in input order.
+Only built-in headends use `sr_policy_lists_map` for weighted selection. The SDK does not declare it.
 
-The loader links each referenced shared map to vinbero's map of the same name.
-`vinbero plugin list -v` shows the access category of each linked map.
+When a plugin declares a map with the same name, the loader replaces it with vinbero's real map at load time. The maps fall into two categories by access intent, and `vinbero plugin list -v` shows each map's category:
 
 | Category | Example maps | Purpose | How plugins may use them |
 |---|---|---|---|
@@ -312,7 +311,7 @@ This is a breaking change. Writes to the 25 maps fail registration even with `ro
 
 - Do not write to the 25 maps. Keep the plugin's own state in maps the ELF declares itself, which start fresh unless bound to a controller.
 - If you want the control plane to change some state, pass it to the control plane through cplane plugin declarations or RPCs.
-- When only the flags or capacity have changed, a plugin built with older SDK headers still loads because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Writes to these maps can still cause rejection. The verifier can count passing a value pointer of such a map to a global (non-static `__noinline`) function as a write, so such a plugin can be rejected too.
+- A plugin built with the headers of an older SDK can still be registered as it is, because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Only plugins that contain writes are rejected. The verifier can count passing a value pointer of such a map to a global (non-static `__noinline`) function as a write, so such a plugin can be rejected too.
 
 When plugins are loaded again from their registration records at startup, the rules of this section and of "Return contract" are checked too: writes to RO maps, tail calls across kinds, programs other than `SEC("xdp")` and so on. Before upgrading, check the recorded plugins with `vinbero plugin validate --type <kind>`.
 
@@ -346,7 +345,7 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 The raw keys that `bpftool map dump` shows have the same form. On a little-endian host, `10.1.2.0/24` in vrf_id 0 is `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56), and `2001:db8::/64` has prefixlen 96. APIs such as `vinbero headend-v4 list` show the prefix length as it is (`/24`, `/64`) and show the VRF in separate columns (`vrf_name` and `vrf_id`).
 
-This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin references are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. Rebuild plugins that use these maps with the current SDK headers.
+This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 or later headers.
 
 In SDK v8, zero-initialize the whole `struct headend_entry`, including padding, even when passing it to a built-in headend by tail call.
 The two bytes formerly called `_pad_policy` now hold `fold_csid_len` and `fold_slots`.

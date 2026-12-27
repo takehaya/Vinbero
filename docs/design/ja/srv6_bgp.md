@@ -386,9 +386,15 @@ JSON で intent を渡し、`sr_policy` を許可すると、指定した admini
 
 ### policy_id という間接参照
 
-経路と SR Policy を直結させず、間に policy_id という不透明な番号を置きます。{color, endpoint} ごとに policy_id を 1 つ割り当て、それを経路側 (encap エントリ) に書きます。すべての転送列を、policy_id の 32 bit 全体を鍵とする LPM trie (`sr_policy_map`) の 1 entry に置きます。{color, endpoint} と policy_id の対応や candidate の集合は、in-process の SR Policy table ({color, endpoint} を鍵にした in-memory の map) が持ちます。
+経路と SR Policy を直結させず、間に policy_id という不透明な番号を置きます。{color, endpoint} ごとに policy_id を 1 つ割り当て、それを経路側 (encap エントリ) に書きます。transport segment の並びは policy_id を鍵にした eBPF の hash (sr_policy_map) に置きます。{color, endpoint} と policy_id の対応や candidate の集合は、in-process の SR Policy table ({color, endpoint} を鍵にした in-memory の map) が持ちます。
 
-この間接参照のおかげで、SR Policy の中身が変わってもテーブル 1 本を書き換えるだけで済み、その policy_id を指すすべての経路に一度に反映されます。経路側のエントリは触りません。
+hash の `sr_policy_map` には、入力順で最初に採用した list が入ります。list が複数あるときは、未使用の 10 番目の slot の先頭 1 byte に印を付けます。
+[weight による選択](ecmp.md#sr-policy-の-weighted-segment-list) に使う list は、印を付ける前にすべて `sr_policy_lists_map` にまとめて書き込みます。
+この LPM trie の key はすべて /32 です。パケットごとに同じ node から weight と SID と詰め方の情報を読み取ります。
+trie が書き込みを拒むと、先頭の list を印なしで登録し、残りを後で再試行します。
+1 本に戻すときや撤去するときは、hash の entry を更新または削除してから trie の entry を削除します。経路側の policy ID は変わりません。
+pin を有効にすると、両方の map を pin します。旧版で pin した hash は空の trie と組み合わせてそのまま使えます。旧版は印を読み飛ばします。
+旧版の vinberod は `lists` を含む `state.json` を読み込めません。旧版に戻す前に、運用者が `lists` で設定した policy を list が 1 本の形式に直してください。
 
 ```mermaid
 flowchart LR
@@ -408,25 +414,31 @@ flowchart LR
 
 policy_id は、それを指す経路の数で参照を数えます。経路も candidate も無くなった {color, endpoint} は table から外し、空いた番号は free list (slice) に戻して次の {color, endpoint} で再利用します。
 
-sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR Policy は table に残り、経路は map にあるものを使い続けます。前の transport か、entry が無ければ service SID への直行です。撤去に失敗したときも、同じように古い transport が残ります。applier は、前述の追跡している状態の再試行の中で entry を書き直し、または撤去し直します。policy の再広告は要りません。sr_policy_map が満杯で書き込みを待つ SR Policy がある間に、ほかの SR Policy の entry の撤去や、graceful restart の掃除による前回の entry の撤去で空きができたときは、ECMP group のときと同じく、再試行が止まった後の 5 分の間でもすぐにその再試行を行います。書き込みを拒まれた local の SR Policy でも `SrPolicyCreate` は成功します。`SrPolicyList` (`vinbero sr-policy list`) は、transport が sr_policy_map に入っている candidate だけを active と表示します。最初の書き込みを拒まれた policy には active な candidate がなく、新しく選んだ candidate の書き込みを拒まれている間は、map に transport が残っている candidate が active のままです。graceful restart では、前回の起動がその policy の policy_id に残した transport を、前回のほかの entry と同じく掃除まで残します。この起動が書いたものではないので、その間 active と表示する candidate はありません。掃除がそれを消した後は、書き込みが通るまで、経路は probe と同じく service SID へ直行します。
+applier は書き込みや撤去が途中で止まると、再広告を待たずに再試行します。
+hash の書き込みに失敗すると、以前の entry で転送を続けます。entry がなければ service SID に直行します。
+以前の entry に印があり、trie の更新が済んでいれば、hash の更新に失敗しても新しい list で転送します。
+印や hash の entry を消した後で trie の削除に失敗しても、残った entry は転送に使いません。次の更新や撤去、再起動後の掃除で削除します。
+`SrPolicyCreate` は書き込み待ちの local policy も受け付けます。転送に使っている list は `vinbero sr-policy list` で確認できます。
+graceful restart では、掃除が済むまで active と表示する candidate がなくても、前回の entry で転送を続ける場合があります。
 
 ### 転送時の合成
 
 転送時に policy_id で transport を引き、その末尾に経路の service SID をつなげます (RFC 9252 §8)。
 最後の [C-SID container](usid.md) に service SID が収まる場合は、両者を 1 つの entry に詰めます。
 pin した map に畳み込みの情報がない経路や policy が残っていれば、従来どおり別々の entry を使います。
-更新後の起動時に、旧版が pin した hash の各 entry を新しい trie の先頭の list に写します。
-旧版に戻すには、旧版が読める pin と保存済みの状態を復元するか、どちらも使わずに起動します。
+旧版に戻すと、旧版は追加の情報を読み飛ばします。
 
-XDP は [weight 付きの list](ecmp.md#sr-policy-の-weighted-segment-list) とその詰め方を同じ entry から読み取ります。
-更新前の entry を使うパケットの処理が終わるまで、kernel は古い trie の node を残します。
-旧版の list に畳み込みの印がない場合や、コピーした block や空き領域が条件を満たさない場合は、service SID を独立した entry として追加します。
+service SID を畳み込む余地のある policy には、未使用の 10 番目の slot の先頭から 4〜11 byte 目 (0 起点) に通し番号を記録します。
+hash の転送列を使い、畳み込める候補に限り、XDP はコピーの前後に計 2 回、同じ policy を引いて通し番号を確かめます。
+classic End の SID も NEXT の container と同じ位置が 0 になりうるので、詰め方の情報と転送列が同じ書き込みのものかを確かめるためです。
+通し番号がないか途中で変わった場合や、コピーした block や空き領域が条件を満たさない場合は、転送列の後ろに service SID を独立した entry として追加します。
 policy 自体が見つからない場合は、従来どおり service SID に直接送ります。
 
 更新後も `vinbero sr-policy list` には元の SID が並びます。
 パケット上では [C-SID の詰め方](usid.md) が変わり、転送列の 1 entry に入る SID が増える場合があります。
-policy を変更すると、転送列と最後の container の空き位置をまとめて `sr_policy_map` に 1 回書き込みます。
+各転送列は最後の container の空き位置と一緒に書き込みます。
 経路の書き直しはありません。
+予約済みの 3 byte は古い版では読み飛ばし、書くときは 0 を入れます。
 死活監視への影響は [ECMP](ecmp.md) を参照してください。
 
 ```mermaid

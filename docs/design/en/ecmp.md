@@ -22,7 +22,7 @@ A group is defined across three maps. Giving each writer its own map makes each 
 Each ECMP member carries its own mode, src_addr, policy_id and service SID folding information in `headend_entry`.
 The applier records this information even before the policy arrives and rewrites the member and fallback entry when a change in SID Structure changes the values.
 After member selection, `resolve_sr_policy` checks whether the service SID fits in that policy's last [C-SID container](usid.md).
-A policy change takes one update to `sr_policy_map`.
+Changing the policy leaves the group and its routes in place.
 Probes still target the PE address, so a probe can carry an SRH even when the data packet has none.
 
 A service folded into the only NEXT container changes the outer destination.
@@ -183,7 +183,9 @@ If an update fails and no current candidate matches the policy still in use, row
 The weighted form does not support `--advertise`.
 
 XDP selects a live VPN or headend group member first.
-For a member with a policy, one lookup returns all its transports and fold boundaries.
+The hash `sr_policy_map` holds the first installed list in input order.
+Only a marker for multiple lists triggers a lookup in `sr_policy_lists_map`, a trie keyed by all 32 bits of the policy ID.
+A trie miss falls back to the hash entry. If the trie refuses a write, the first list still works and the CLI explains why the others are waiting for retry.
 With multiple lists, XDP uses the existing inner flow hash to select a weighted interval.
 Each installed list gets at least one nonzero hash value.
 The policy trie reserves one extra slot so policies can be replaced at the configured capacity even on older kernels.
