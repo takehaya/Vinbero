@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
-	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -245,7 +244,7 @@ func TestPluginRegisterFailurePointsKeepTheInvariant(t *testing.T) {
 			loadFail := false
 			s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 			s.SetRecordDir(dir)
-			s.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+			s.loadFn = func(msg *v1.PluginRegisterRequest, _ *preparedPlugin) error {
 				if loadFail {
 					return connect.NewError(connect.CodeInvalidArgument, errors.New("verifier refused"))
 				}
@@ -275,7 +274,7 @@ func TestPluginRegisterFailurePointsKeepTheInvariant(t *testing.T) {
 			restarted := map[uint32]string{}
 			next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 			next.SetRecordDir(dir)
-			next.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+			next.loadFn = func(msg *v1.PluginRegisterRequest, _ *preparedPlugin) error {
 				restarted[msg.Index] = sum(msg)
 				return nil
 			}
@@ -329,7 +328,7 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 			s.SetRecordDir(dir)
 			// Registering A changes the slot, as load does, which leaves the
 			// mark set: B's registration has to start from a clear one.
-			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+			s.loadFn = func(*v1.PluginRegisterRequest, *preparedPlugin) error {
 				s.slotWritten = true
 				return nil
 			}
@@ -337,7 +336,7 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+			s.loadFn = func(*v1.PluginRegisterRequest, *preparedPlugin) error {
 				if tc.slotWritten {
 					s.slotWritten = true
 				}
@@ -355,7 +354,7 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 			loads := 0
 			next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 			next.SetRecordDir(dir)
-			next.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+			next.loadFn = func(msg *v1.PluginRegisterRequest, _ *preparedPlugin) error {
 				loads++
 				if !bytes.Equal(msg.BpfElf, req.BpfElf) {
 					t.Error("the next start loads B, which never was in the slot")
@@ -368,7 +367,7 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 			}
 
 			// The slot lock was released, and the slot can be registered again.
-			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
+			s.loadFn = func(*v1.PluginRegisterRequest, *preparedPlugin) error { return nil }
 			if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
 				t.Errorf("register after the panic: %v", err)
 			}
@@ -432,7 +431,7 @@ func TestPluginRegisterPanicAfterSlotChangeBPF(t *testing.T) {
 
 	next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 	next.SetRecordDir(dir)
-	next.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+	next.loadFn = func(*v1.PluginRegisterRequest, *preparedPlugin) error {
 		t.Error("the next start loads a program")
 		return nil
 	}
@@ -625,7 +624,7 @@ func TestPluginRegisterRefusedWhenTheRecordDirectoryCannotBeSynced(t *testing.T)
 	srv.SetRecordDir(filepath.Join(t.TempDir(), "xdp-plugins"))
 	srv.records.sync = func(string) error { return errors.New("sync failed") }
 	loaded := false
-	srv.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { loaded = true; return nil }
+	srv.loadFn = func(*v1.PluginRegisterRequest, *preparedPlugin) error { loaded = true; return nil }
 	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 33, Program: "plugin_end", BpfElf: elf}
 	if _, err := srv.PluginRegister(context.Background(), connect.NewRequest(req)); err == nil || loaded {
 		t.Fatalf("a registration whose record directory could not be synced: %v, loaded %v", err, loaded)

@@ -102,6 +102,7 @@ const maxRestarts = 5
 
 // Registration describes a plugin to run.
 type Registration struct {
+	mapHandles map[string]PluginMap
 	// Backend defaults to native; a supplied Module selects WASM for older callers.
 	Backend string
 	// NativeID defaults to Name and NativeVersion to the linked catalog version.
@@ -148,6 +149,7 @@ const MinTickInterval = 100 * time.Millisecond
 // Manager owns the running control-plane plugins.
 type Manager struct {
 	feed                   *HostFeed
+	mapBook                mapBook
 	publications           publicationBook
 	policies               policyBook
 	allowNative            bool
@@ -228,11 +230,9 @@ type Manager struct {
 	// such a plugin may have routes naming its drains even after it
 	// stopped, so the drain loop never advances its drains without routes.
 	ran map[string]bool
-	// flushPending holds plugin names whose previous strict-input replacement
-	// required a full Flush that failed partway (removing the plugin from
-	// m.plugins). A retry with old == nil must finish Flush before entering
-	// any SID preservation path. Guarded by mu.
-	flushPending map[string]bool
+	// Under registerMu, only while a failed prune or unregister has left
+	// the owner without a running generation.
+	detachedCleanup map[string]cleanupDebt
 	// ownerFlushes counts the successful flushes of each name's owner state,
 	// and the takeovers that kept its outputs only until a new declaration. A
 	// loss a replaced generation reports late escalates only while none ran
@@ -350,6 +350,7 @@ type plugin struct {
 // ManagerConfig builds a Manager.
 type ManagerConfig struct {
 	HostFeed     *HostFeed
+	Maps         MapRegistry
 	SRPolicies   SRPolicyWriter
 	SRPolicyPool int
 	// AllowNative permits trusted controllers statically linked into this daemon.
@@ -519,6 +520,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		snapshots:        snapshots,
 		claims:           cfg.Claims,
 		headend:          reconciler,
+		mapBook:          mapBook{registry: cfg.Maps},
 		policies:         policyBook{writer: cfg.SRPolicies, pool: cfg.SRPolicyPool, store: cfg.Store, syncDir: syncDir},
 		headendHolds:     make(map[bpf.OwnerTag]*headendHold),
 		quotas:           cfg.Quotas.withDefaults(),
@@ -533,7 +535,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		groupResyncDelay: groupResyncDelay,
 		plugins:          make(map[string]*plugin),
 		ran:              make(map[string]bool),
-		flushPending:     make(map[string]bool),
+		detachedCleanup:  make(map[string]cleanupDebt),
 		ownerFlushes:     make(map[string]uint64),
 		routelessFrom:    cfg.PeerRoutesHeldUntil,
 		unrestored:       make(map[string]UnrestoredPlugin),
@@ -595,6 +597,11 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 // visible and their grants reserved, including when their WASM cannot be
 // loaded. slotsLeft reads the slots their headend entries point at.
 func (m *Manager) recordInventoryOwners(slotsLeft func(string) headendSlotsRead) error {
+	if r := m.mapBook.registry; r != nil {
+		for name, ids := range r.MapOwners() {
+			m.recordUnrestored(Registration{Name: name, Scope: mapScope(ids)}, fmt.Errorf("pinned maps awaiting plugin registration"))
+		}
+	}
 	for name, scope := range m.localSIDs.inventoryScopes() {
 		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
 	}
@@ -794,6 +801,15 @@ func (m *Manager) checkGrantsExclusive(name string, scope Scope) error {
 	}
 	if err := m.checkAdvertisementSpace(scope.AdvertisePrefixes); err != nil {
 		return err
+	}
+	if r := m.mapBook.registry; r != nil {
+		for owner, ids := range r.MapOwners() {
+			if owner != name {
+				if err := grantsOf(owner, mapScope(ids)).conflictsWith(scope); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	for _, h := range m.heldGrantsExcept(name) {
 		if err := h.conflictsWith(scope); err != nil {
@@ -1033,6 +1049,12 @@ func (m *Manager) validateRegistration(reg *Registration) (*inputPolicy, error) 
 		return nil, err
 	}
 
+	if err := reg.Scope.validateMaps(); err != nil {
+		return nil, err
+	}
+	if len(reg.Scope.Maps) > 0 && m.mapBook.registry == nil {
+		return nil, fmt.Errorf("map registry unavailable")
+	}
 	if reg.Capabilities.Has(wasm.CapSRPolicy) && m.policies.writer == nil {
 		return nil, fmt.Errorf("SR Policy applier unavailable")
 	}
@@ -1190,6 +1212,17 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		_ = lease.release(ctx)
 		return err
 	}
+	rollback, err := m.bindMaps(&reg)
+	if err != nil {
+		_ = lease.release(ctx)
+		return err
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			rollback()
+		}
+	}()
 	previousClaims, err := m.acquirePluginClaims(reg)
 	if err != nil {
 		_ = lease.release(ctx)
@@ -1221,6 +1254,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
+	installed = true
 	unstopped := old
 	if !existed {
 		unstopped = nil
@@ -1386,8 +1420,8 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	// What the source handoff kept for the adoption of the groups goes
 	// whether they were taken over or not.
 	defer p.ops.groups.sources.adopt(nil)
-	if m.isFlushPending(reg.Name) {
-		return m.flushPendingOwner(ctx, reg, p, true)
+	if debt := p.ops.handoverCleanup(); debt != cleanupNone {
+		return m.flushPendingOwner(ctx, reg, p, debt)
 	}
 	restore := false
 	if old == nil && p.firstStart {
@@ -1407,12 +1441,7 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		if m.inheritPredecessor(reg, p, old, preserveInput) || m.keepPredecessor(ctx, reg, p, old) {
 			return nil
 		}
-		// A recoverable trap bars inheritance of the input-dependent
-		// outputs. Its standing SR Policy declaration survives takeover.
-		old.ops.mu.Lock()
-		keepPolicies := old.ops.trapPending && old.ops.keepPoliciesOnTrap
-		old.ops.mu.Unlock()
-		return m.flushPendingOwner(ctx, reg, p, !keepPolicies)
+		return m.flushPendingOwner(ctx, reg, p, cleanupFull)
 	}
 	if removed, err := p.ops.pruneOutOfScope(ctx, restore, p.worker); err != nil {
 		return m.failPrune(ctx, reg, p, removed, err)
@@ -1491,29 +1520,11 @@ func (m *Manager) awaitsRestartDecision() bool {
 	return !m.restartDecided
 }
 
-func (m *Manager) isFlushPending(name string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.flushPending[name]
-}
-
-func (m *Manager) setFlushPending(name string, pending bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if pending {
-		m.flushPending[name] = true
-		return
-	}
-	delete(m.flushPending, name)
-}
-
-func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, policies bool) error {
-	m.setFlushPending(reg.Name, true)
-	if err := p.ops.flush(policies); err != nil {
+func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, debt cleanupDebt) error {
+	if err := p.ops.flush(debt); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
 	m.ownerFlushed(reg.Name)
-	m.setFlushPending(reg.Name, false)
 	return nil
 }
 
@@ -1539,6 +1550,12 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 //     on it.
 func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, removed int, cause error) error {
 	m.teardown(ctx, p)
+	// Include any escalation that arrived during adoption.
+	p.ops.mu.Lock()
+	if p.ops.cleanup != cleanupNone {
+		m.detachedCleanup[p.name] = p.ops.cleanup
+	}
+	p.ops.mu.Unlock()
 	m.publications.remove(reg.Name)
 	m.mu.Lock()
 	// Only drop the entry this call installed; a concurrent re-register
@@ -1963,6 +1980,9 @@ func (m *Manager) Forget(name string) error {
 	if err != nil {
 		return err
 	}
+	if m.mapBook.registry != nil && len(m.mapBook.registry.OwnerMaps(name)) != 0 {
+		return fmt.Errorf("%w: unregister %q to remove maps", ErrPluginInUse, name)
+	}
 	if s := m.policies.owners[name]; s != nil && len(s.installed) > 0 {
 		return fmt.Errorf("%w: unregister %q to remove SR Policies", ErrPluginInUse, name)
 	}
@@ -2052,6 +2072,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		return nil, err
 	}
 	ops.headendHolds = m.headendHolds
+	ops.mapBook, ops.mapHandles = &m.mapBook, reg.mapHandles
 	if reg.Capabilities.Has(wasm.CapPublish) {
 		ops.publications = &m.publications
 	}
@@ -2205,7 +2226,12 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	// still installed, and removing it from the store first would mean a
 	// restart does not even bring back the plugin whose state was left
 	// behind.
-	if err := p.ops.Flush(); err != nil {
+	m.detachedCleanup[name] = cleanupFull
+	err := p.ops.Flush()
+	if err == nil {
+		err = m.releaseMaps(name)
+	}
+	if err != nil {
 		// It is out of the registry and its instance is closed, so it is
 		// no longer running; the state it could not remove is what is left
 		// to deal with. Put it back so the operator can retry.
@@ -2270,7 +2296,7 @@ func (m *Manager) releaseReservations(name string, refresh bool) {
 		m.releaseToBuiltins(released)
 	}
 	m.dropRefusal(name)
-	m.setFlushPending(name, false)
+	delete(m.detachedCleanup, name)
 	m.clearUnrestored(name)
 }
 
@@ -2321,6 +2347,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// now, before a successor can take the groups over.
 		p.input.sweeper.close()
 		p.ops.settleCondemned()
+	}
+	if p.ops.mapSweeper != nil {
+		p.ops.mapSweeper.close()
 	}
 	if p.ops.policySweeper != nil {
 		p.ops.policySweeper.close()

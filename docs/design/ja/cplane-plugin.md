@@ -383,6 +383,58 @@ apply は transaction ではありません。BPF map に複数 entry を atomic
 積むための staging の単位で、commit までは何も適用されないという意味です。
 map への適用が atomic だという意味ではありません。
 
+### XDP program の map に書き込む
+
+リポジトリのルートで `make l4lb` を実行すると、[IPv4 の負荷分散の例](../../../sdk/examples/cplane-l4lb/README.ja.md) の controller と XDP program を一緒に登録できます。
+controller は BGP で受け取った IPv6 /128 の経路から Maglev の表を作ります。
+`headend_v4` の slot 16 にある program は、内側の packet の flow hash でこの表を引き、転送先の MAC address を選びます。
+
+自分の program を使う場合は、先に XDP program を登録します。
+controller に `--capability map` と対象の slot を許可し、書き込む map ごとに `--map` を指定します。
+たとえば `--headend-v4-slot 16 --map headend_v4:16/maglev` です。
+指定できるのは `endpoint`、`headend_v4`、`headend_v6` です。
+一つの map に書き込める controller は一つです。
+対象になる map の条件は [XDP SDK](plugin-sdk.md) を参照してください。
+
+`Client.ApplyMaps` (kind `MAP`、8) は、名前を挙げた map の中身を入れ替えます。
+省略した map の宣言は残ります。
+`PluginMapEntry` には許可された map の名前を slot も含めて書き、key と value を渡します。
+両方を空にした entry を一つ渡すと、その map で宣言した行をすべて取り下げられます。
+key の重複、サイズの誤り、配列の範囲外の index、host 部が 0 でない LPM prefix、権限の不足、quota の超過があると、host は宣言全体を断ります。
+`MAP` の `apply_commit` は、quota を超えて宣言を断るときは 2 を、宣言を受け付けて書き込みの再試行を待つときは 4 を返します。
+
+XDP program も同じ行に書き込めます。
+たとえば Maglev の各 bucket に MAC address と packet 数を並べ、program が packet を数えます。
+host は宣言した値を前回の宣言と byte 単位で比べます。
+同じ宣言を繰り返しても、ほかの bucket を変えても、packet 数は残ります。
+MAC address を変えると、その行は packet 数も含めて丸ごと書き換わります。
+guest を再起動したときや、前回の宣言を引き継いで controller を差し替えたときも同じです。
+
+host は初めて map を管理するときに中身を読みます。
+daemon の再起動後や、前回の宣言が残っていないときの引継ぎでも読み直します。
+書き込みが途中で失敗した場合も同じです。
+[再起動時に保留した key](persistence.md#controller-に割り当てた-xdp-program-の-map) には、保留を解いてから宣言を反映します。
+宣言と異なる行は丸ごと書き換え、宣言にない key は program が追加したものも消します。
+配列では削除する要素に 0 を書きます。
+次に読み直すまでは宣言の差分だけを反映するので、空の宣言を送っても program が追加した行は残ることがあります。
+per-CPU map には全 CPU に同じ値を書きます。読み直したときに宣言と比べるのは CPU 0 の値だけです。
+配列で宣言にない要素は、どれか一つの CPU でも値が 0 でなければ、全 CPU に 0 を書きます。
+
+backend の map は、それを参照する map より先に指定してください。
+host は map が初めて現れた順に entry を追加、更新し、逆順に古い key を削除します。
+新旧両方の key が入るだけの空きを確保してください。
+更新の途中も program から見えます。
+書き込みに失敗すると host は宣言を残し、該当する map を読み直して、1 秒から 1 分まで間隔を倍にしながら再試行します。
+`self` には差分が残る key ごとに `map/<grant>/<hex key>`、key を特定できない場合は `map/<grant>` の下に `APPLY` が出ます。
+
+復旧できる trap では宣言が残ります。
+controller を差し替えたら、引き継いだ map ごとに引継ぎの期限までに宣言し直してください。
+`STRICT` で入力を失ったときと登録を解除するときは、dispatch の entry と local SID を撤去してから、宣言した行と保留中の行を消します。
+input policy を持つ plugin が trap からの復旧中に停止した場合も、書き込み待ちの行を破棄します。
+撤去が途中で失敗すると、次の登録で map を読み出せなくても、host は撤去が済んでいないことを覚えています。
+その後の登録では、撤去を終えてから新しい宣言を反映します。
+撤去に失敗したら、XDP program を外す前に登録の解除を再試行してください。
+
 ### color で transport path を選ぶ
 
 `SR_POLICY` を使うと、VPN 経路の処理を組み込みの applier に任せたまま、transport SID を選べます。
@@ -854,16 +906,17 @@ replay が届く前の group は trap の時点から影響を受けたものと
 失敗し続けても、`KEEP` なら T_stale で、`REMOVE` ならすぐに消えます。source を
 挙げない出力の削除が一時的に失敗しても、instance は再起動し、公開の前に削除を
 再試行します。再起動回数が上限を超えて plugin が停止するときは、厳格な喪失として
-すべての出力を消し、停止の原因になった失敗を入力障害として記録します。`STRICT`
-では、最初の trap で group を含むすべての出力を消します。
-ただし、どの設定でも SR Policy は登録ごとに宣言を保持するため、instance を作り直すだけなら残します。
+すべての出力を消し、停止の原因になった失敗を入力障害として記録します。
+`STRICT` では、最初の trap ですべての group を消します。
+撤去に失敗すると、host は plugin を停止し、すべての出力の撤去を再試行します。
+どの設定でも、復旧できる trap なら登録に属する map の宣言と SR Policy を残し、公開した値を stale にします。
 
 登録の更新では、`KEEP`、`REMOVE`、`STRICT` のいずれも、新しい instance が前の
 instance の出力を引き継ぐか、新しい instance が宣言し終えるまで host が前の出力を
 残します ([動いている plugin の再登録](#動いている-plugin-の再登録))。判定の時点で、
 前の instance に、回復していない入力の喪失、trap、終わっていない削除のどれかが
 あれば、新しい instance は前の出力を消します。
-ただし、復旧できる trap だけなら登録の宣言は有効なので、SR Policy は新しい宣言を受け入れるか引継ぎの期限が来るまで残します。
+ただし、復旧できる trap だけなら、各 map と SR Policy は新しい宣言を受け入れるか引継ぎの期限が来るまで残します。
 出力を group ごと引き継いだときは、判定の後で前の instance に届いた drop や trap や
 未実行の配送を、その時点で稼働している世代の厳格な入力喪失として扱い、出力を
 全部消します。
@@ -1035,10 +1088,10 @@ host は input grant の route target を wire 上の値で比べます。たと
   新しい quota は、新しい instance の宣言に適用します。
 - 新しい instance が出力を宣言する前に入力を失ったときは、`on_input_loss` に従います。`KEEP`
   では広告を withdraw し、ほかの出力は引き続き宣言か上限を待ちます。`REMOVE` と `STRICT` では、
-  すぐに消します。入力の喪失で掃除するときは、どの設定でも SR Policy を撤去します。
+  すぐに消します。入力の喪失で掃除するときは、どの設定でも map の entry と SR Policy を撤去します。
 - 前の instance が停止していたときや、入力障害、回復していない入力の喪失、終わっていない削除の
   いずれかがあるときは、登録時に owner の出力を消し、新しい instance の replay で書き直します。
-  trap からの復旧中も同じですが、SR Policy は登録に属するため、引継ぎの期限まで残します。
+  trap からの復旧中も、map の宣言と SR Policy には引継ぎの期限が適用されます。
 - 新しい instance が引き継ぎの前に停止したときも、何も残しません。登録がエラーを返す前に、その owner の
   出力をすべて消します。消せなかったものは、消えるまでやり直します。
 
@@ -1204,7 +1257,7 @@ host が提供するもの。すべて `vinbero` module から import します�
 | `now_monotonic() -> i64` | `on_tick` と同じ clock による単調増加の ns |
 | `input_features() -> i64` | host が渡せる入力形式と、host が対応する機能 (headend の VRF など) の bitmap |
 | `grants(ptr, cap) -> i32` | 登録内容 (`PluginGrants`) を guest の buffer に書き、長さを返す |
-| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups) |
+| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups、SR Policy、MAP) |
 | `apply_put(gen, ptr, len) -> i32` | 宣言の chunk を積む |
 | `apply_commit(gen) -> i32` | 差分を適用する |
 | `apply_abort(gen)` | transaction を捨てる |
@@ -1434,6 +1487,7 @@ plugin は登録時に何をしてよいかを宣言し、host はそれが覆�
 |---|---|
 | `headend` | headend の encap entry を宣言する |
 | `advertise` | BGP 経路を originate する |
+| `map` | 許可された slot の XDP program が持つ map の entry を宣言する |
 | `sr_policy` | (color, endpoint) ごとに candidate を宣言する |
 | `local_sid` | locator から SID を確保し自分の slot に向ける |
 | `mup` | MUP の uplink を宣言する (headend も要る) |

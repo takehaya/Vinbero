@@ -243,7 +243,22 @@ func TestAnycastObservationParity(t *testing.T) {
 			routeUp.Store(false)
 			feed.Route(netlink.RouteUpdate{Route: route, Type: unix.RTM_DELROUTE})
 			check(0)
+			routeUp.Store(true)
+			feed.Route(netlink.RouteUpdate{Route: route, Type: unix.RTM_NEWROUTE})
+			check(1)
+			adv.failWithdraw = anycastPrefix
+			if err := m.Unregister(t.Context(), reg.Name); err == nil {
+				t.Fatal("expected failed withdrawal")
+			}
+			prefix := netip.MustParsePrefix(anycastPrefix)
+			if err := m.WithLocator(prefix, func() error { return nil }); !errors.Is(err, ErrGrantHeld) {
+				t.Fatalf("prefix not held after failed unregister: %v", err)
+			}
+			adv.failWithdraw = ""
 			if err := m.Unregister(t.Context(), reg.Name); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.WithLocator(prefix, func() error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			if feed.kernel.Load() != 0 {

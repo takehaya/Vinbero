@@ -75,15 +75,15 @@ func FitSelfEvent(ev *v1.PluginEvent, limit int) int {
 // The parts of the self topic change independently. Only route
 // reconciliation compares the route part, never a tick or a group edit.
 type observations struct {
-	mu                      sync.Mutex
-	worker                  *worker
-	seq                     *atomic.Uint64
-	limit                   int
-	routes, kinds, policies issues
-	observationTopic        // self
-	external                []*observationTopic
-	cursor                  int
-	publish                 func()
+	mu                                 sync.Mutex
+	worker                             *worker
+	seq                                *atomic.Uint64
+	limit                              int
+	routes, kinds, policies, mapIssues issues
+	observationTopic                   // self
+	external                           []*observationTopic
+	cursor                             int
+	publish                            func()
 
 	// The worker can hold a refused composition while a route pass is
 	// retrying an earlier one. Each reports only its own completed work.
@@ -195,8 +195,8 @@ func (o *observations) snapshotLocked(t *observationTopic) map[string][]byte {
 	if t != &o.observationTopic {
 		return maps.Clone(t.current)
 	}
-	snapshot := make(map[string][]byte, len(o.routes)+len(o.kinds)+len(o.policies))
-	for _, part := range []issues{o.routes, o.kinds, o.policies} {
+	snapshot := make(map[string][]byte, len(o.routes)+len(o.kinds)+len(o.policies)+len(o.mapIssues))
+	for _, part := range []issues{o.routes, o.kinds, o.policies, o.mapIssues} {
 		for k, r := range part {
 			snapshot[k] = selfValues[r]
 		}
@@ -342,6 +342,9 @@ func (m *Manager) observeRestart(p *plugin, inst pluginInstance) {
 		ops.observations = next
 		if s := ops.policyState(); s != nil {
 			next.policies = s.issues
+		}
+		if s := ops.mapOwner(); s != nil {
+			next.mapIssues = s.problems
 		}
 		// An omitted route awaiting withdrawal has no declaration to
 		// count. Rebuild before replay, still honoring each BGP deadline.

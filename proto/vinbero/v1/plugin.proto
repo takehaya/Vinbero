@@ -301,6 +301,10 @@ message CplanePluginScope {
   repeated string sr_policy_colors = 10;
   repeated string sr_policy_endpoints = 11;
   uint32 sr_policy_max_preference = 12; // Zero selects the default of 100.
+  // Private XDP maps granted by map_type:slot/name. The program can
+  // write them too. See PluginGrants.maps for when a declaration
+  // overwrites program updates.
+  repeated string maps = 41;
   // Exact IPv6 unicast prefixes outside locator space.
   repeated string advertise_prefixes = 30;
   // link:<pattern>, route:<vrf>:<prefix>, peer:<address> or plugin:<name>.

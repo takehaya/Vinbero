@@ -118,6 +118,15 @@ type bgpComponents struct {
 	installedSIDs *export.InstalledSIDs
 }
 
+func (bc *bgpComponents) connectHostFeed(feed *cplane.HostFeed) {
+	if bc.session == nil {
+		return
+	}
+	bc.hostFeed = feed
+	feed.ReadPeers = bc.session.ObservedPeers
+	feed.WatchPeers = bc.session.SetPeerObserver
+}
+
 func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
 	if bc == nil {
 		return
@@ -560,6 +569,7 @@ func peerRoutesHeldUntil(start time.Time, gr config.GracefulRestartConfig) time.
 }
 
 func buildDaemonCplaneManager(
+	pluginMaps cplane.MapRegistry,
 	cfg *config.Config,
 	vin *vinbero.Vinbero,
 	bc *bgpComponents,
@@ -575,6 +585,7 @@ func buildDaemonCplaneManager(
 ) (*cplane.Manager, error) {
 	return cplane.NewManager(cplane.ManagerConfig{
 		HostFeed:   bc.hostFeed,
+		Maps:       pluginMaps,
 		SRPolicies: bc.applier, SRPolicyPool: cfg.Setting.CplanePlugins.SRPolicyPool,
 		AllowNative:          cfg.Setting.CplanePlugins.NativeEnabled,
 		EVPNEntriesRemoved:   evpnEntriesRemoved,
@@ -685,6 +696,7 @@ func buildDaemonCplaneManager(
 		// defaults whatever the file said, and reported the configured value
 		// back as though it were in force.
 		Quotas: cplane.Quotas{
+			MaxMapEntries:         cfg.Setting.CplanePlugins.Quotas.MaxMapEntries,
 			MaxPublications:       cfg.Setting.CplanePlugins.Quotas.MaxPublications,
 			MaxSRPolicyCandidates: cfg.Setting.CplanePlugins.Quotas.MaxSRPolicyCandidates,
 			MaxHeadendEntries:     cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
@@ -860,6 +872,10 @@ func run(cliCtx *cli.Context) error {
 	// (whose SIDs dispatch to these slots) are restored, and before a
 	// graceful restart takes the links over.
 	xdpPlugins := server.NewPluginServerFromConfig(cfg, vin.GetMapOperations(), lg)
+	defer xdpPlugins.CloseMaps()
+	if err := xdpPlugins.OpenMapPins(bpf.PinPath(cfg), cfg.Setting.PinMaps.Enabled); err != nil {
+		return fmt.Errorf("open controller map pins: %w", err)
+	}
 	xdpPlugins.SetRecordDir(xdpPluginRecordDir(vin.GetResourceManager().StatePath()))
 	if n := xdpPlugins.RestoreRecorded(); n > 0 {
 		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
@@ -920,11 +936,7 @@ func run(cliCtx *cli.Context) error {
 	// bc.sweepRetry is still nil here: the BGP runtime builds and stops its
 	// own). It deletes SIDs, so it stops before the maps close.
 	defer bc.sweepRetry.Stop()
-	if bc.session != nil {
-		bc.hostFeed = feed
-		feed.ReadPeers = bc.session.ObservedPeers
-		feed.WatchPeers = bc.session.SetPeerObserver
-	}
+	bc.connectHostFeed(feed)
 
 	var routeDemux *demux.Demux
 	vpnReplay := makeBGPReplayHook(bc, &routeDemux)
@@ -989,6 +1001,9 @@ func run(cliCtx *cli.Context) error {
 	// With pin_maps off, the pins an earlier run left go once the start is
 	// complete: a start that failed before here changed nothing they hold.
 	vin.RemoveStaleControlPins()
+	if err := xdpPlugins.RemoveDisabledMapPins(bpf.PinPath(cfg)); err != nil {
+		lg.Warn("could not remove stale controller map pins", zap.Error(err))
+	}
 	defer func() {
 		if err := shutdown(srv, lg); err != nil {
 			lg.Error("server shutdown error", zap.Error(err))
@@ -1216,7 +1231,7 @@ func startBGPRuntime(
 	if ops := vin.GetMapOperations(); ops != nil {
 		ops.SetLearnedRemovedHook(bridgeReplay.Request)
 	}
-	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore,
+	cplaneMgr, err := buildDaemonCplaneManager(srv.PluginMaps(), cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore,
 		peerRoutesUntil, bridgeReplay.Request, lg)
 	if err != nil {
 		return nil, fmt.Errorf("build control-plane plugin manager: %w", err)

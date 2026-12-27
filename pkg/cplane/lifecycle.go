@@ -17,9 +17,8 @@ var ErrStoppedBeforeTakeover = errors.New("plugin stopped before it took over")
 // generationState is a generation's life: one *plugin, one PluginOps, one
 // worker, from the registration that builds it until a successor or an
 // unregistration takes its owner over. Whether the generation is dead, is
-// fenced (applies nothing the plugin declares), holds the owner or owes the
-// removal of the owner's state is read from it; none of these is kept
-// anywhere else.
+// fenced (applies nothing the plugin declares), or holds the owner is read
+// from it. The cleanup the owner owes survives the generation.
 //
 // A registration makes its new generation current before it has retired
 // the one it replaces: events route to the new one while the old one may
@@ -40,10 +39,8 @@ const (
 	// genHandingOver: the registration's handover writes through these ops.
 	genHandingOver
 	// genDiedTakingOver: died before the handover. Fenced; removes nothing.
-	// The registration decides, once the predecessor is retired, whether a
-	// removal is owed; without an input policy it is then all there is of
-	// the plugin and is kept dead as a holder is (genDeadKept), the
-	// predecessor's last outputs installed as far as its grants cover them.
+	// Once the predecessor retires, a generation without an input policy
+	// keeps what its grants cover unless the owner already owes removal.
 	genDiedTakingOver
 	// genDiedHandingOver: died while the handover ran. Not fenced, since the
 	// handover writes through these ops; it dies as the holder once the
@@ -52,8 +49,8 @@ const (
 	// genDeadKept: a holder without an input policy died. Its state stays
 	// for inspection and follows binding edits.
 	genDeadKept
-	// genDeadRemoving: a holder with an input policy died. Fenced, and the
-	// removal of the owner's state is owed until it succeeds.
+	// genDeadRemoving: a stopped holder owes full removal, either from
+	// its input policy or from a previous unregister. Fenced until removed.
 	genDeadRemoving
 	// genDeadRemoved: that removal succeeded.
 	genDeadRemoved
@@ -121,6 +118,11 @@ func (p *PluginOps) moveLocked(to generationState) bool {
 	for _, next := range generationMoves[p.gen] {
 		if next == to {
 			p.gen = to
+			// Adoption and prune can retry pending writes before the
+			// stopped generation is ready to run its removal.
+			if to == genDeadRemoving || p.strictInputs && (to == genDiedTakingOver || to == genDiedHandingOver) {
+				p.cleanup, p.removeAllGroups = cleanupFull, true
+			}
 			return true
 		}
 	}
@@ -215,19 +217,7 @@ func (p *PluginOps) dieAsHolderLocked(fault string) {
 	if fault != "" {
 		p.inputFault = fault
 	}
-	p.oweRemovalLocked()
-}
-
-// oweRemovalLocked moves the generation to genDeadRemoving, where the
-// removal of the owner's state is owed. It shows as cleanup pending from
-// then on, which also keeps the sweeper from releasing a restored local SID
-// ahead of the headends. The caller holds applyMu and p.mu.
-func (p *PluginOps) oweRemovalLocked() bool {
-	if !p.moveLocked(genDeadRemoving) {
-		return false
-	}
-	p.inputCleanupPending = true
-	return true
+	p.moveLocked(genDeadRemoving)
 }
 
 // beginHandover starts the registration's handover into these ops, unless
@@ -261,26 +251,63 @@ func (p *PluginOps) endHandover() deathOutcome {
 func (p *PluginOps) owesInputCleanup() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.strictInputs && p.inputCleanupPending
+	return p.strictInputs && p.cleanup != cleanupNone
 }
 
 // owesRemoval makes the removal of the owner's state owed by a generation
 // that died while taking over, once its predecessor is retired: it is all
-// there is of the plugin. Only a plugin with an input policy removes its
-// state when it dies; without one it keeps it, dead as a holder without
-// one is (genDeadKept), and follows binding edits from then on.
+// there is of the plugin. Without an input policy the stopped plugin keeps
+// its state unless the owner already owes full removal.
 func (p *PluginOps) owesRemoval() bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.strictInputs {
+	if !p.strictInputs && p.cleanup != cleanupFull {
 		if p.gen == genDiedTakingOver {
 			p.moveLocked(genDeadKept)
 		}
 		return false
 	}
-	return p.oweRemovalLocked()
+	return p.moveLocked(genDeadRemoving)
+}
+
+// A cleanup belongs to the owner. While attached it is guarded by the
+// generation's mu. Only a successful removal can discharge it. A trap
+// spares the standing MAP, SR Policy and publication sets.
+type cleanupDebt uint8
+
+const (
+	cleanupNone cleanupDebt = iota
+	cleanupSpare
+	cleanupFull
+)
+
+// Take the debt before the first fallible adoption. An identified input
+// drop in the incoming generation can still spare unaffected groups at
+// endHandover. A predecessor's debt covers all of its groups.
+func (m *Manager) takeCleanup(p, old *plugin) {
+	debt := m.detachedCleanup[p.name]
+	delete(m.detachedCleanup, p.name)
+	if old != nil {
+		old.ops.mu.Lock()
+		debt = max(debt, old.ops.cleanup)
+		old.ops.mu.Unlock()
+	}
+	if debt != cleanupNone {
+		p.ops.mu.Lock()
+		p.ops.cleanup, p.ops.removeAllGroups = max(p.ops.cleanup, debt), true
+		p.ops.mu.Unlock()
+	}
+}
+
+func (p *PluginOps) handoverCleanup() cleanupDebt {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.removeAllGroups {
+		return cleanupNone
+	}
+	return p.cleanup
 }
 
 // handOver takes the owner over into p once its predecessor is retired:
@@ -289,6 +316,10 @@ func (p *PluginOps) owesRemoval() bool {
 // dies as the holder once it is done. A cleanup an input failure left owed
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	m.takeCleanup(p, old)
+	if err := m.takeMaps(p); err != nil {
+		return m.failPrune(ctx, reg, p, 0, err)
+	}
 	m.publications.take(p)
 	if err := m.takePolicies(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
@@ -297,6 +328,14 @@ func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin
 		return m.diedTakingOver(ctx, reg, p)
 	}
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
+	if debt := p.ops.handoverCleanup(); err == nil && debt != cleanupNone {
+		err = m.flushPendingOwner(ctx, reg, p, debt)
+	}
+	if err == nil {
+		if pruneErr := m.pruneMaps(p); pruneErr != nil {
+			err = m.failPrune(ctx, reg, p, 0, pruneErr)
+		}
+	}
 	m.endHandover(ctx, p)
 	return err
 }
@@ -348,8 +387,8 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 
 // diedTakingOver ends a registration whose new generation died while it
 // took over. What the handover would have removed goes all the same: the
-// whole owner's state with an input policy (finishDiedTakingOver), and
-// without one what the new grants no longer cover, so that a narrowed
+// whole owner's state with an input policy or an unfinished unregister
+// (finishDiedTakingOver), otherwise what the new grants no longer cover, so that a narrowed
 // registration is in force although its plugin is stopped. The
 // registration is persisted, as a failed prune's is, so a restart restores
 // the grants asked for, and it reports the stop; the caller commits its
@@ -372,6 +411,11 @@ func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugi
 		}
 		m.reconcileOwedBindings(ctx, p)
 	}
+	if p.ops.generation() != genDeadRemoving {
+		if err := m.pruneMaps(p); err != nil {
+			return m.failPrune(ctx, reg, p, 0, err)
+		}
+	}
 	if err := m.store.Save(reg); err != nil {
 		m.logger.Error("could not persist the registration of a plugin that stopped before it took over",
 			zap.String("plugin", reg.Name), zap.Error(err))
@@ -389,9 +433,9 @@ func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugi
 
 // finishDiedTakingOver runs where the handover would have, once the
 // predecessor is retired, for a generation that died while taking over.
-// With an input policy it owes the removal of the owner's state, the
-// predecessor's last writes included, which the host runs now and retries
-// on the worker's timer. Without one, the predecessor's last outputs stay
+// An input policy or an unfinished unregister requires full removal,
+// including the predecessor's last writes. The host tries now and retries
+// on the worker's timer. Otherwise the predecessor's last outputs stay
 // installed, as far as the handover leaves them, as a dead plugin's do,
 // and the operator is told.
 func (m *Manager) finishDiedTakingOver(p *plugin) {

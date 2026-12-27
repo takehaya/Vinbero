@@ -42,6 +42,7 @@ type Declaration struct {
 	Entries      []*v1.PluginHeadendEntry
 	Publications []*v1.PluginPublication
 	SRPolicies   []*v1.PluginSrPolicyCandidate
+	MapEntries   []*v1.PluginMapEntry
 	// Routes are the routes it asked to have originated.
 	Routes []*v1.PluginAdvertisedRoute
 	// LocalSIDs are the SIDs it asked the host to allocate.
@@ -78,7 +79,7 @@ type Options struct {
 	// refuses it.
 	DenyCommits bool
 	// Capabilities defaults to headend, advertise and local_sid. Name
-	// sr_policy or publish explicitly to test those declarations. Use the same
+	// map, sr_policy or publish explicitly to test those declarations. Use the same
 	// capability list and scope that the operator will grant.
 	Capabilities []string
 	// Scope is where those capabilities may be exercised, as the
@@ -491,6 +492,10 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	// declaring something it was not granted passes conformance and is
 	// refused in production.
 	switch applyKind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_MAP:
+		if !r.caps.Has(wasm.CapMap) {
+			return 0, fmt.Errorf("apply begin: missing map capability")
+		}
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH:
 		if !r.caps.Has(wasm.CapPublish) {
 			return 0, fmt.Errorf("apply begin: missing publish capability")
@@ -531,7 +536,7 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 func (r *recorder) RefusePut(generation uint64, _ string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if kind := r.openKinds[generation]; kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH {
+	if kind := r.openKinds[generation]; kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_MAP || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH {
 		delete(r.open, generation)
 		delete(r.openKinds, generation)
 	}
@@ -572,6 +577,7 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) (err error) {
 	if err := validate(kind, &msg); err != nil {
 		return err
 	}
+	acc.MapEntries = append(acc.MapEntries, msg.MapEntries...)
 	acc.Publications = append(acc.Publications, msg.Publications...)
 	acc.SrPolicies = append(acc.SrPolicies, msg.SrPolicies...)
 	acc.HeadendEntries = append(acc.HeadendEntries, msg.GetHeadendEntries()...)
@@ -609,7 +615,7 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	delete(r.open, generation)
 	kind := r.openKinds[generation]
 	delete(r.openKinds, generation)
-	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_MAP || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
 		if err := cplane.ValidateChunk(kind, acc); err != nil {
 			return err
 		}
@@ -629,6 +635,7 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 		Entries:      acc.GetHeadendEntries(),
 		Routes:       acc.GetAdvertisedRoutes(),
 		LocalSIDs:    acc.GetLocalSids(),
+		MapEntries:   acc.MapEntries,
 	}
 	r.committed = append(r.committed, decl)
 

@@ -328,3 +328,11 @@ func TestEncodeResultsKeepsAReasonTheHostCanDecode(t *testing.T) {
 		t.Fatalf("status = %v", &status)
 	}
 }
+
+func TestMapHostFeature(t *testing.T) {
+	h := &recordingHost{}
+	c := &cplane.Client{Host: h}
+	if err := c.ApplyMaps(cplane.MapEntry{Map: "headend_v4:16/maglev"}); !errors.Is(err, cplane.ErrNoMap) || h.begins != 0 {
+		t.Fatalf("old host %v %d", err, h.begins)
+	}
+}

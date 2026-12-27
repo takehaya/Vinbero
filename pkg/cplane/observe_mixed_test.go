@@ -36,6 +36,12 @@ func TestMixedObservationGrants(t *testing.T) {
 		if got := manifestForSave(Registration{Scope: scope}, "").Version; got != tc.version {
 			t.Fatalf("%v version %d", tc.topics, got)
 		}
+		scope.Maps = []string{"headend_v4:16/backends"}
+		scope.HeadendV4Slots = []uint32{16}
+		reg := Registration{Scope: scope, Capabilities: wasm.Capabilities{wasm.CapMap: {}}}
+		if got := manifestForSave(reg, "").Version; got != max(tc.version, 8) || !knownManifestVersion(got) {
+			t.Fatalf("%v with map version %d", tc.topics, got)
+		}
 	}
 	if manifestForSave(publicationReg("w"), "").Version != 9 {
 		t.Fatal("publisher needs version 9")

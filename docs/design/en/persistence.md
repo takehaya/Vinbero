@@ -18,6 +18,7 @@ The table below groups resources by what they come back from after a restart. Ro
 | L2 headend circuits (`hl2 create`) and ESIs | `state.json` | Restored before deciding whether to close VRF tables and before XDP attach ([L2 headend circuits](#l2-headend-circuits)) |
 | Ethernet Segments (`es create`, `es df-set` / `df-clear`) | `state.json` | Restored before the circuits and before XDP attach ([Ethernet Segment](#ethernet-segment)) |
 | cplane plugin modules, SID names and allocations | cplane store (when enabled) | Reservations are restored before locator registration. If a re-declaration matches the pinned entry, the entry is kept and only the grant is written; one that changes the locator, argument length or decap VRF moves the SID to a new address while the old one, if still pinned as recorded, drains; otherwise the entry is recreated |
+| Private XDP maps granted to controllers | `plugin_maps/` under the pin directory | With `pin_maps` enabled, the loader opens the pins before loading the XDP programs. |
 | Plugin SR Policy candidates | `<name>.srpolicy` in the cplane store | Graceful restart restores the segment lists, preferences and owner distinguisher before adding neighbors. A cold start uses fresh declarations. |
 | Auto-advertised service SIDs (End.DT4 / DT6 / DT2U / DT2M) and their advertisements | `state.json` + binding / locator | At startup, the SIDs saved in `service_sids` are reused for the same VRF / bridge domain and locator (with or without `pin_maps` or `graceful_restart`) ([Auto-advertise service SIDs](#auto-advertise-service-sids)) |
 | SID functions / aux (`sid create`), SID owners, SID holds | `pin_maps` | At startup and on `locator create` at runtime, the functions of the canonical SIDs of pinned / existing entries are marked in use again in the locator's allocator ([Locator](#locator)). Each held address is held again for the whole `sid_hold_time_sec` ([configuration.md](configuration.md#settingssid_hold_time_sec)) |
@@ -581,6 +582,29 @@ XDP and TC (TCX) programs are attached with bpf_link.
 
 Devices attached at runtime with `vinbero device attach` are recorded in `devices` in `state.json` and attached again at the next startup. Entries whose interface is gone are dropped without stopping startup. For details, see [device_attach.md](device_attach.md).
 
+## Controller-owned XDP maps
+
+Enable `pin_maps` to reuse private XDP maps after a daemon restart.
+The pin identifies the slot, map, controller and layout.
+Map grants require manifest version 8 or later. The store uses the highest version required by the registration.
+The file `xdp-plugins/<controller>.map-order` records the dependency order and quota so that cleanup after restart still follows the declaration.
+Only the kernel map holds the installed entries.
+Without pins, the controller rebuilds the tables from input.
+
+During graceful restart, the host protects existing keys and their values, accepts new keys and stages changes to held keys.
+It releases a map's hold when a complete replay begun after the restart decision declares that map, or five seconds after the decision, whichever comes first.
+A replacement inherits the hold.
+Revoked grants and strict input cleanup remove held entries.
+During a handover or restart, inherited keys may temporarily raise the installed count above the quota for new declarations.
+A second restart preserves this hold unless a reduced quota no longer covers the set.
+Without graceful restart, the first declaration for a map replaces the pinned entries immediately.
+If the controller stays silent, the entries expire at the takeover deadline.
+
+A successful startup with pinning disabled removes old controller map pins.
+Before downgrading to a daemon without `MAP`, unregister the controllers while the current daemon can still clear and unpin their maps.
+An older daemon cannot restore the grant and loads the program with a separate map.
+A later upgrade could reuse stale pins.
+
 ## Plugin SR Policy candidates
 
 SR Policy grants require manifest version 5 or later. The store uses the highest version required by the registration.
@@ -611,7 +635,7 @@ Custom BPF plugins registered with `vinbero plugin register` go into slots of th
 - Before the record is written, the checks that need no kernel (the request contents, the slot range, reading the ELF, the plugin checks, constants) are done. A registration with a broken ELF is refused with invalid argument without touching the record
 - If something fails after the incomplete record is written (the record's fsync, the program load, the slot update), the slot's previous record is written back. If the loader panics, the record is also written back as long as the slot update has not started yet. On a panic after the update has started, it is unknown which program the slot holds, so the incomplete record is left. If writing back also fails, the incomplete record remains, and the next startup leaves that slot empty. If rewriting the record as complete fails, the program stays in the slot and the RPC returns an error. If the rewrite (rename) itself failed, the next startup leaves that slot empty. If only the directory fsync after the rename failed, the next startup loads this program if the complete record survived on disk, and leaves the slot empty if it did not. Either way, the result is the program that was in the slot when the registration RPC returned
 - Recorded XDP plugins are loaded again even if the cplane plugins do not come back. SIDs that a cplane plugin does not declare again stay unconfirmed, so routes of VRFs that use those SIDs are not advertised. The decap grant is not written either, so for DecapVRF SIDs the handoff from the plugin to End.DT drops packets
-- Maps that a plugin owns itself (counters and the like) start empty after it is loaded again. For how standalone aux is handled, see [plugin-sdk.md](plugin-sdk.md)
+- Unbound private maps such as counters start empty after it is loaded again. For how standalone aux is handled, see [plugin-sdk.md](plugin-sdk.md)
 
 ## Stats values
 
@@ -673,7 +697,7 @@ What survives a restart under `graceful_restart`, by creator:
 | Operator RPC entries (`sid`, `hv4` / `hv6`, `peer`, `fdb`, etc.) | Entries in pinned maps (they survive through `pin_maps`, independent of `graceful_restart`) | Unchanged |
 | Operator BGP advertisements (`bgp advertise-*`), MUP (`mup create`), local SR Policies (`sr-policy`) | `state.json`, plus the peers' routes (stale) for the graceful restart families | Re-registered and re-advertised from `state.json` before neighbors are added. The routes of the graceful restart families are updated before this node's End-of-RIB, and the others are re-advertised after the session is established |
 | cplane plugins | Registrations (cplane store, with `settings.cplane_plugins.enabled` and `--bgp-enabled`), entries in pinned maps | Restored before neighbors are added, waiting up to 5 seconds for the first declaration. A local SID keeps its entry if the declaration matches the pinned entry; a declaration that changes its locator, argument length or decap VRF moves it to a new address while the old one, if still pinned as recorded, drains, and any other change recreates it. Undeclared local SIDs are removed. For a plugin without an input policy, pinned headends in scope keep forwarding until the first complete declaration from a replay begun after synchronization settles, or 5 seconds after settlement, whichever comes first ([plugin restart](cplane-plugin.md#daemon-restart-and-restored-groups)). The EVPN FDB entries and bridge domain peers of a plugin that the input policy delegates a bridge domain to are kept until the sweep ([EVPN entries under graceful restart](#evpn-entries-under-graceful-restart)) |
-| XDP plugins | Registration records | At the start of startup (before device attach, the cplane plugin restore and the replacement), the recorded ELF is loaded again into the same slot. Maps the plugin owns start empty |
+| XDP plugins | Registration records | At the start of startup (before device attach, the cplane plugin restore and the replacement), the recorded ELF is loaded again into the same slot. The loader reuses pinned controller maps. Unbound private maps start empty |
 
 The wait before adding BGP neighbors and the hold after synchronization are separate.
 A route withdrawn during the outage can still forward traffic to the old destination for up to 5 seconds after synchronization settles.
@@ -725,7 +749,7 @@ Plugin local SIDs and the routes of the VRFs that use them have these limits:
 - A plugin with an input policy keeps its local SIDs within its scope and takes them over when it declares them again, whether or not it declared keyed groups. Its advertisements are deleted at registration, so the routes using its SIDs come back with its declarations after the replay ([cplane-plugin.md](cplane-plugin.md#local-sids-and-daemon-restart)).
 - If a plugin's first declaration misses the 5-second wait, the routes of the VRFs that use its SIDs enter BGP after this node's End-of-RIB. Peers delete those routes in the meantime.
 - A slot whose recorded XDP plugin could not be loaded again stays empty. Until the plugin is registered again, packets to SIDs and headend entries that dispatch to that slot are dropped and counted as `SLOT_EMPTY_DROP` when the kernel would forward them, and go on when it would not (an address of this node, a destination without a route); the packets of a headend entry in a tenant VRF go to the kernel, which routes them in that VRF. The routes of VRFs that use those SIDs are not advertised. Registering again is possible only after the RPC server starts, that is, after the replacement.
-- Maps that an XDP plugin owns itself (counters and the like) start empty after a restart.
+- Unbound XDP maps such as counters start empty after a restart.
 
 To stop completely, so that peers also delete the routes, set both `graceful_restart.enabled` and `graceful_restart.long_lived.enabled` to false, restart, and then stop.
 

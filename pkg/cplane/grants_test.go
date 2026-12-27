@@ -17,6 +17,7 @@ func TestEncodeGrantsRoundTripsThroughSDK(t *testing.T) {
 		Locators: []string{"main"}, VRFs: []string{"vpn-a"},
 		HeadendPrefixes: []string{"10.2.0.0/16", "10.1.0.0/16"},
 		HeadendV4Slots:  []uint32{16}, EndpointSlots: []uint32{33},
+		Maps:              []string{"headend_v4:16/backends"},
 		AdvertisePrefixes: []string{anycastPrefix}, Observe: []string{"link:svc0", "plugin:w"},
 		SRPolicyColors: []string{"128-130"}, SRPolicyEndpoints: []string{"2001:db8::/64"}, SRPolicyMaxPreference: 120,
 	})
@@ -40,6 +41,7 @@ func TestEncodeGrantsRoundTripsThroughSDK(t *testing.T) {
 		Locators: []string{"main"}, VRFs: []string{"vpn-a"},
 		HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16"), netip.MustParsePrefix("10.2.0.0/16")},
 		HeadendV4Slots:  []uint32{16}, EndpointSlots: []uint32{33},
+		Maps:              []string{"headend_v4:16/backends"},
 		AdvertisePrefixes: []string{anycastPrefix}, Observe: []string{"link:svc0", "plugin:w"},
 		SRPolicyColors: []string{"128-130"}, SRPolicyEndpoints: []string{"2001:db8::/64"}, SRPolicyMaxPreference: 120,
 	}

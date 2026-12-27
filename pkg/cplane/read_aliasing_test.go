@@ -15,6 +15,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
 // scribble changes every value reachable from v through exported fields,
@@ -129,7 +130,10 @@ func statsAliasManager(t *testing.T, reader bool) (*Manager, *delegationRecorder
 	t.Helper()
 	src := &delegationRecorder{compositionSource: &compositionSource{newFakeSource()}}
 	f := newServiceFake()
+	registry := &testMaps{tables: map[string]*testMap{}}
+	registry.tables[backends] = &testMap{testMaps: registry, name: backends, live: rows{}}
 	m, err := NewManager(ManagerConfig{
+		Maps:        registry,
 		AllowNative: true, Source: src, Headend: f, ForwardingMaps: f, Claims: newFakeClaims(),
 		HostFeed:           NewHostFeed(nil),
 		ResolveMUPInstance: func(string) (uint32, error) { return 7, nil },
@@ -148,6 +152,8 @@ func statsAliasManager(t *testing.T, reader bool) (*Manager, *delegationRecorder
 	reg.Scope.Locators = []string{"main"}
 	reg.Scope.VRFs = []string{"tenant"}
 	reg.Scope.HeadendV4Slots = []uint32{16}
+	reg.Scope.Maps = []string{backends}
+	reg.Capabilities[wasm.CapMap] = struct{}{}
 	reg.Scope.HeadendV6Slots = []uint32{17}
 	reg.Scope.EndpointSlots = []uint32{32}
 	reg.Scope.PrefixSIDSubSubTLVs = []uint32{200}

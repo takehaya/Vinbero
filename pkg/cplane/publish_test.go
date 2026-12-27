@@ -429,3 +429,25 @@ func testPublishDelayedReader(t *testing.T) {
 	}
 	drain("absent", start, end)
 }
+
+// A loss can reach the successor before the old worker finishes its last
+// call. The full removal during handover must also clear published values.
+func TestPublishLossDuringTakeover(t *testing.T) {
+	m, _ := policyManager(t, nil, false, 0)
+	r := strictMapRegistration(publicationReg("source"))
+	r.Input.OnInputLoss = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT
+	p := policyRegister(t, m, r)
+	if err := publishValues(p, &v1.PluginPublication{Key: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	ev := vpnPath(t, "10.1.1.0/24", "fd00:2::1")
+	succ, release, done := replacingInTheWindow(t, m, m.source.(*fakeSource), m.plugins[r.Name], ev)
+	succ.ops.noteStrictInputLoss()
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if state, values := m.publicationMap(r.Name); state != "pending" || len(values) != 0 {
+		t.Fatalf("after strict loss during takeover: %s %v", state, values)
+	}
+}

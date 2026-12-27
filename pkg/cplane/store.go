@@ -61,11 +61,12 @@ const contextManifestVersion = 3
 const nativeManifestVersion = 4
 const srPolicyManifestVersion = 5
 const hostGrantManifestVersion = 7
+const mapManifestVersion = 8
 const publishManifestVersion = 9
 
 func knownManifestVersion(version int) bool {
 	switch version {
-	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, hostGrantManifestVersion, publishManifestVersion:
+	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, hostGrantManifestVersion, mapManifestVersion, publishManifestVersion:
 		return true
 	}
 	return false
@@ -74,6 +75,7 @@ func knownManifestVersion(version int) bool {
 // manifestScope is the persisted form of a Scope: the five lists nested so
 // they travel as a unit.
 type manifestScope struct {
+	Maps                  []string `json:"maps,omitempty"`
 	SRPolicyColors        []string `json:"sr_policy_colors,omitempty"`
 	SRPolicyEndpoints     []string `json:"sr_policy_endpoints,omitempty"`
 	SRPolicyMaxPreference uint32   `json:"sr_policy_max_preference,omitempty"`
@@ -314,6 +316,9 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if len(reg.Scope.AdvertisePrefixes)+len(reg.Scope.Observe) > 0 {
 		version = hostGrantManifestVersion
 	}
+	if reg.Capabilities.Has(wasm.CapMap) || len(reg.Scope.Maps) > 0 {
+		version = mapManifestVersion
+	}
 	if reg.Capabilities.Has(wasm.CapPublish) || reg.Scope.hasPublications() {
 		version = publishManifestVersion
 	}
@@ -340,6 +345,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 			PrefixSIDSubSubTLVs:   reg.Scope.PrefixSIDSubSubTLVs,
 			LargeCommunityAdmins:  reg.Scope.LargeCommunityAdmins,
 			OpaqueFamilies:        reg.Scope.OpaqueFamilies,
+			Maps:                  reg.Scope.Maps,
 			SRPolicyColors:        reg.Scope.SRPolicyColors,
 			SRPolicyEndpoints:     reg.Scope.SRPolicyEndpoints,
 			SRPolicyMaxPreference: reg.Scope.SRPolicyMaxPreference,
@@ -806,6 +812,7 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		PrefixSIDSubSubTLVs:   sc.PrefixSIDSubSubTLVs,
 		LargeCommunityAdmins:  sc.LargeCommunityAdmins,
 		OpaqueFamilies:        sc.OpaqueFamilies,
+		Maps:                  sc.Maps,
 		SRPolicyColors:        sc.SRPolicyColors,
 		SRPolicyEndpoints:     sc.SRPolicyEndpoints,
 		SRPolicyMaxPreference: sc.SRPolicyMaxPreference,

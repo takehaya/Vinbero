@@ -304,11 +304,17 @@ func (p *PluginOps) undeclaredSIDs(kept bool) []AllocatedSID {
 func (p *PluginOps) decideRestored(now time.Time) bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	held := p.policyReplay != nil || p.headendReplay != nil || len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
+	held := p.mapReplay != nil || p.policyReplay != nil || p.headendReplay != nil || len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.restoredState.decided {
 		p.decideRestoredLocked(now)
+	}
+	if w := p.mapReplay; w != nil {
+		w.mu.Lock()
+		p.mapEpoch = w.snapshotEpoch
+		w.mu.Unlock()
+		p.mapSweeper.wake()
 	}
 	if w := p.policyReplay; w != nil {
 		w.mu.Lock()
@@ -507,7 +513,7 @@ func (p *PluginOps) keepRestoredEVPN(keep bool) {
 // try again. The caller holds applyMu.
 func (p *PluginOps) expireUnadoptedSIDsLocked(due func(AllocatedSID) bool) bool {
 	p.mu.Lock()
-	cleanupPending := p.inputCleanupPending
+	cleanupPending := p.cleanup != cleanupNone
 	p.mu.Unlock()
 	if cleanupPending {
 		return true
@@ -530,7 +536,7 @@ func (p *PluginOps) expireUnadoptedSIDsLocked(due func(AllocatedSID) bool) bool 
 	aborted, err := p.localSIDs.ReleaseUnadoptedIf(p.owner, due, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return !p.inputCleanupPending
+		return p.cleanup == cleanupNone
 	})
 	if err != nil {
 		p.logger.Warn("could not release the local SIDs that were not declared again within their bound; retrying",

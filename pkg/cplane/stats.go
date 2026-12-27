@@ -26,6 +26,7 @@ import (
 // deliberate escape hatch rather than a value anyone should reach for.
 // Observations always have a hard limit of 1,024 host keys per registration.
 type Quotas struct {
+	MaxMapEntries         int
 	MaxPublications       int
 	MaxSRPolicyCandidates int
 	// MaxHeadendEntries caps owned forwarding keys: v4/v6 headends, MUP
@@ -47,6 +48,7 @@ type Quotas struct {
 // plane is still usable.
 func DefaultQuotas() Quotas {
 	return Quotas{
+		MaxMapEntries:         131072,
 		MaxPublications:       1024,
 		MaxSRPolicyCandidates: 256,
 		MaxHeadendEntries:     4096,
@@ -59,6 +61,9 @@ func DefaultQuotas() Quotas {
 // withDefaults fills zero fields from DefaultQuotas.
 func (q Quotas) withDefaults() Quotas {
 	d := DefaultQuotas()
+	if q.MaxMapEntries == 0 {
+		q.MaxMapEntries = d.MaxMapEntries
+	}
 	if q.MaxPublications == 0 {
 		q.MaxPublications = d.MaxPublications
 	}
