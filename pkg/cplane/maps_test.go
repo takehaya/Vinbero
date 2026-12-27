@@ -24,9 +24,10 @@ const (
 )
 
 type testMaps struct {
-	tables map[string]*testMap
-	log    []string
-	fail   string
+	dispatch *fakeHeadendOps
+	tables   map[string]*testMap
+	log      []string
+	fail     string
 }
 type testMap struct {
 	*testMaps
@@ -93,11 +94,11 @@ func (f *testMap) Write(add map[string]string, del []string) error {
 	return nil
 }
 func mapManager(t *testing.T, gr bool) (*Manager, *testMaps, Registration) {
-	f := &testMaps{tables: map[string]*testMap{}}
+	f := &testMaps{dispatch: newFakeHeadendOps(), tables: map[string]*testMap{}}
 	for _, id := range []string{backends, buckets} {
 		f.tables[id] = &testMap{testMaps: f, name: id, live: map[string]string{}}
 	}
-	m, err := NewManager(ManagerConfig{AllowNative: true, Source: newFakeSource(), Claims: newFakeClaims(), Headend: newFakeHeadendOps(), Maps: f, AwaitRestartDecision: gr, Quotas: Quotas{MaxMapEntries: 2}})
+	m, err := NewManager(ManagerConfig{AllowNative: true, Source: newFakeSource(), Claims: newFakeClaims(), Headend: f.dispatch, Maps: f, AwaitRestartDecision: gr, Quotas: Quotas{MaxMapEntries: 2}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,6 +299,7 @@ func TestMapStageAndPoison(t *testing.T) {
 }
 
 func TestMapFailedPrune(t *testing.T) {
+	t.Run("prune dispatch first", testMapPruneAfterDispatch)
 	m, f, r := mapManager(t, false)
 	if err := declareMaps(policyRegister(t, m, r), entry(backends, "a", "1")); err != nil {
 		t.Fatal(err)
@@ -348,5 +350,28 @@ func testMapStageOrder(t *testing.T) {
 	}
 	if !slices.Equal(f.log, []string{"+" + backends, "+" + buckets}) || f.tables[backends].live["a"] != "3" {
 		t.Fatalf("partial staged declaration changed dependency order: %v", f.log)
+	}
+}
+
+func testMapPruneAfterDispatch(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "10.99.0.0/24"
+	f.dispatch.seedV4(prefix, p.owner)
+	f.dispatch.failDelete(prefix)
+	r.Scope.Maps = []string{buckets}
+	if err := m.Register(context.Background(), r); err == nil {
+		t.Fatal("registration succeeded despite failed headend prune")
+	}
+	a := f.tables[backends]
+	if a.owner != r.Name || a.live["a"] != "1" {
+		t.Fatal("removed the backing map before the headend")
+	}
+	clearDeleteFailure(f.dispatch)
+	if err := m.Unregister(context.Background(), r.Name); err != nil || a.owner != "" || len(a.live) != 0 {
+		t.Fatalf("failed to finish cleanup: %v", err)
 	}
 }

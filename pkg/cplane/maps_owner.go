@@ -124,7 +124,6 @@ func (m *Manager) takeMaps(p *plugin) error {
 	held := 0
 	for id, t := range s.tables {
 		if ops.mapHandles[id] == nil {
-			t.declared, t.held = nil, nil
 			continue
 		}
 		if len(t.declared) > 0 && t.inherited.IsZero() {
@@ -138,12 +137,6 @@ func (m *Manager) takeMaps(p *plugin) error {
 		}
 		held = 0
 	}
-	if err = ops.reconcileMapsLocked(s); err != nil && len(s.tables) != len(ops.mapHandles) {
-		return err
-	}
-	if err = b.release(p.name, ops.mapHandles); err != nil {
-		return err
-	}
 	if len(ops.mapHandles) == 0 {
 		return nil
 	}
@@ -156,6 +149,27 @@ func (m *Manager) takeMaps(p *plugin) error {
 	ops.mapSweeper = startSweeper(ops.sweepMaps)
 	ops.mapSweeper.wake()
 	return nil
+}
+
+// Only revoke a binding once the old forwarding entries have been
+// pruned. On failure the old map and its owner stay available for retry.
+func (m *Manager) pruneMaps(p *plugin) error {
+	if m.mapBook.owners[p.name] == nil {
+		return nil
+	}
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	ops := p.ops
+	s := ops.mapOwner()
+	for id, t := range s.tables {
+		if ops.mapHandles[id] == nil {
+			t.declared, t.held = nil, nil
+		}
+	}
+	if err := ops.reconcileMapsLocked(s); err != nil && len(s.tables) != len(ops.mapHandles) {
+		return err
+	}
+	return m.mapBook.release(p.name, ops.mapHandles)
 }
 
 func (p *PluginOps) sweepMaps() time.Time {

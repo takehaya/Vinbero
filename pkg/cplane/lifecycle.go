@@ -294,6 +294,11 @@ func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin
 		return m.diedTakingOver(ctx, reg, p)
 	}
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
+	if err == nil {
+		if pruneErr := m.pruneMaps(p); pruneErr != nil {
+			err = m.failPrune(ctx, reg, p, 0, pruneErr)
+		}
+	}
 	m.endHandover(ctx, p)
 	return err
 }
@@ -368,6 +373,11 @@ func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugi
 			m.settleRestartDecision(p)
 		}
 		m.reconcileOwedBindings(ctx, p)
+	}
+	if p.ops.generation() != genDeadRemoving {
+		if err := m.pruneMaps(p); err != nil {
+			return m.failPrune(ctx, reg, p, 0, err)
+		}
 	}
 	if err := m.store.Save(reg); err != nil {
 		m.logger.Error("could not persist the registration of a plugin that stopped before it took over",
