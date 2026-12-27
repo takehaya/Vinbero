@@ -239,3 +239,159 @@ func TestQueryBound(t *testing.T) {
 		t.Fatal(status)
 	}
 }
+
+// Expire the page between two lookups without depending on scheduler timing.
+type pageDeadline struct {
+	context.Context
+	checks int
+}
+
+func (d *pageDeadline) Err() error {
+	if d.checks <= 0 {
+		return context.DeadlineExceeded
+	}
+	d.checks--
+	return nil
+}
+
+func TestQueryPartialPage(t *testing.T) {
+	m := newQueryMap(t, ebpf.Array, 16)
+	s := mapScope([]string{backends})
+	s.Observe = []string{"map:" + backends}
+	ops := &PluginOps{guard: NewGuard(s, nil, nil), mapBook: &mapBook{registry: querySource{m: m}}}
+	keys := [][]byte{{9, 0, 0, 0}, {4, 0, 0, 0}, {3, 0, 0, 0}}
+	req := &v1.PluginMapQuery{Map: backends, KeySize: 4}
+	for _, k := range keys {
+		req.Keys = append(req.Keys, k...)
+	}
+	raw, err := proto.Marshal(&v1.PluginQuery{Request: &v1.PluginQuery_Map{Map: req}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &pageDeadline{Context: t.Context(), checks: 3}
+	if _, status := ops.Query(ctx, raw, 4096); status != QueryRetry {
+		t.Fatalf("first lookup exceeded deadline: %d", status)
+	}
+	ctx.checks = 5
+	b, status := ops.Query(ctx, raw, 4096)
+	var first v1.PluginQueryResult
+	if status != 0 || proto.Unmarshal(b, &first) != nil || len(first.Rows) != 1 || len(first.Cursor) == 0 || first.Rows[0].Key[0] != 9 {
+		t.Fatal(status, b)
+	}
+	c := sdk.Client{Host: queryHost{ops: ops}}
+	last, err := c.ReadMap(backends, keys, first.Cursor)
+	if err != nil || len(last.Rows) != 2 || last.Rows[0].Key[0] != 4 || last.Rows[1].Key[0] != 3 || len(last.Cursor) != 0 {
+		t.Fatal(last, err)
+	}
+	if _, err := c.ReadMap(backends, keys, []byte{0}); !errors.Is(err, sdk.ErrQueryInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadMap(backends, [][]byte{{1}}, nil); !errors.Is(err, sdk.ErrQueryInvalid) {
+		t.Fatal(err)
+	}
+	ops.mapBook.registry = querySource{m: newQueryMap(t, ebpf.Array, 16)}
+	if _, err := c.ReadMap(backends, keys, first.Cursor); !errors.Is(err, sdk.ErrQueryAbsent) {
+		t.Fatal("mixed maps", err)
+	}
+}
+
+func TestQueryCursorSpace(t *testing.T) {
+	m := newQueryMap(t, ebpf.Array, 128)
+	s := Scope{Observe: []string{"map:" + backends}}
+	ops := &PluginOps{guard: NewGuard(s, nil, nil), mapBook: &mapBook{registry: querySource{m: m}}}
+	r := &v1.PluginMapQuery{Map: backends, KeySize: 4, Keys: make([]byte, 256)}
+	req, err := proto.Marshal(&v1.PluginQuery{Request: &v1.PluginQuery_Map{Map: r}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, status := ops.Query(t.Context(), req, len(req)); status != QueryInvalid {
+		t.Fatalf("unusable continuation accepted: %d", status)
+	}
+}
+
+func TestQueryTrieDeletePrevious(t *testing.T) {
+	m := newQueryMap(t, ebpf.LPMTrie, 3)
+	unseen := map[string]bool{}
+	for i := range uint32(3) {
+		key := binary.NativeEndian.AppendUint32(nil, 32)
+		key = binary.BigEndian.AppendUint32(key, i)
+		if err := m.Put(key, [6]byte{}); err != nil {
+			t.Fatal(err)
+		}
+		unseen[string(key)] = true
+	}
+	ops := &PluginOps{}
+	r := &v1.PluginMapQuery{}
+	for step := 0; ; step++ {
+		if step > 12 {
+			t.Fatal("cursor loop")
+		}
+		page, status := ops.readMapPage(t.Context(), m, r, 40)
+		if status != 0 {
+			t.Fatal(status)
+		}
+		for _, row := range page.Rows {
+			delete(unseen, string(row.Key))
+			if step == 1 {
+				if err := m.Delete(row.Key); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		r.Cursor = page.Cursor
+		if len(r.Cursor) == 0 {
+			break
+		}
+	}
+	if len(unseen) != 0 {
+		t.Fatal("missed stable key", unseen)
+	}
+}
+
+// Lower the scratch bound so ordinary collisions take the large-bucket
+// path without allocating multi-megabyte values in the fixture.
+func TestQueryLargeBucket(t *testing.T) {
+	m := newQueryMap(t, ebpf.Hash, 128)
+	for i := range uint32(128) {
+		if err := m.Put(i, [6]byte{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := m.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := info.ID()
+	p := mapPage{Map: m, id: uint32(id), width: 4, stride: 6, cpus: 1, bucket: true, capacity: 1}
+	ops := &PluginOps{}
+	for range 128 {
+		page, status := p.hashPage(t.Context(), ops, 40, 10)
+		if status != 0 {
+			t.Fatal(status)
+		}
+		if len(page.Cursor) == 16 {
+			seen := map[string]bool{}
+			for len(page.Cursor) > 0 {
+				for _, row := range page.Rows {
+					seen[string(row.Key)] = true
+				}
+				page, status = ops.readMapPage(t.Context(), m, &v1.PluginMapQuery{Cursor: page.Cursor}, 40)
+				if status != 0 {
+					t.Fatal(status)
+				}
+			}
+			for _, row := range page.Rows {
+				seen[string(row.Key)] = true
+			}
+			if len(seen) != 128 {
+				t.Fatal(len(seen))
+			}
+			return
+		}
+		if len(page.Cursor) == 0 {
+			break
+		}
+		p.result.Reset()
+	}
+	t.Fatal("no colliding bucket")
+}

@@ -14,10 +14,11 @@ import (
 
 type mapPage struct {
 	*ebpf.Map
+	bucket                        bool
 	id                            uint32
 	width, cpus, stride, capacity int
 	offset                        uint32
-	previous                      []byte
+	pending                       []byte
 	result                        v1.PluginQueryResult
 }
 
@@ -43,19 +44,19 @@ func (ops *PluginOps) readMapPage(ctx context.Context, m *ebpf.Map, r *v1.Plugin
 		p.stride = (p.stride + 7) &^ 7
 	}
 	hash := len(r.Keys) == 0 && (m.Type() == ebpf.Hash || m.Type() == ebpf.PerCPUHash)
-	cursorSize := 8
+	size := 8
 	if hash {
-		cursorSize = 12
+		size = 12
+		p.bucket = true
 	}
-	if len(r.Keys) == 0 && m.Type() == ebpf.LPMTrie {
-		cursorSize += p.width
+	if len(r.Keys) == 0 && (m.Type() == ebpf.LPMTrie || hash && len(r.Cursor) == 12+p.width) {
+		size += p.width
+		hash = false
 	}
-	if status := p.resume(r.Cursor, cursorSize, hash); status != 0 {
+	if status := p.resume(r.Cursor, size, hash); status != 0 {
 		return nil, status
 	}
-	row := 1 + protowire.SizeBytes(p.width) + p.cpus*(1+protowire.SizeBytes(int(m.ValueSize())))
-	p.capacity = min(4096, (limit-1-protowire.SizeBytes(cursorSize))/(1+protowire.SizeBytes(row)))
-	if p.capacity < 1 {
+	if !p.fit(limit, size) {
 		return nil, QueryInvalid
 	}
 	if ctx.Err() != nil {
@@ -69,9 +70,15 @@ func (ops *PluginOps) readMapPage(ctx context.Context, m *ebpf.Map, r *v1.Plugin
 			}
 			return tail.page(int(binary.LittleEndian.Uint32(r.Cursor[8:])), p.capacity)
 		}
-		return p.hashPage(ctx, ops)
+		return p.hashPage(ctx, ops, limit, 4<<20)
 	}
 	return p.lookupPage(ctx, r.Keys)
+}
+
+func (p *mapPage) fit(limit, cursorSize int) bool {
+	row := 1 + protowire.SizeBytes(p.width) + p.cpus*(1+protowire.SizeBytes(int(p.ValueSize())))
+	p.capacity = min(4096, (limit-1-protowire.SizeBytes(cursorSize))/(1+protowire.SizeBytes(row)))
+	return p.capacity > 0
 }
 
 func (p *mapPage) add(key, value []byte) {
@@ -86,88 +93,112 @@ func (p *mapPage) add(key, value []byte) {
 func (p *mapPage) more() (*v1.PluginQueryResult, int64) {
 	c := binary.LittleEndian.AppendUint32(nil, p.id)
 	c = binary.LittleEndian.AppendUint32(c, p.offset)
-	p.result.Cursor = append(c, p.previous...)
+	if p.bucket {
+		c = binary.LittleEndian.AppendUint32(c, 0)
+	}
+	p.result.Cursor = append(c, p.pending...)
 	return &p.result, 0
+}
+
+func (p *mapPage) expired() (*v1.PluginQueryResult, int64) {
+	if len(p.result.Rows) == 0 {
+		return nil, QueryRetry
+	}
+	return p.more()
 }
 
 func (p *mapPage) lookupPage(ctx context.Context, keys []byte) (*v1.PluginQueryResult, int64) {
 	end := p.MaxEntries()
+	walk := len(keys) == 0 && (p.Type() == ebpf.LPMTrie || p.bucket)
 	if len(keys) > 0 {
 		end = uint32(len(keys) / p.width)
+	}
+	if walk {
+		// Carry the next key so deleting the last row cannot restart the walk.
+		// If repeated deletions of unread keys keep restarting it, expire the
+		// cursor instead of reporting an incomplete traversal as finished.
+		end = uint32(min(uint64(end)*8, 1<<32-1))
+	}
+	if walk && p.pending == nil {
+		key, err := p.NextKeyBytes(nil)
+		if err != nil || ctx.Err() != nil {
+			return nil, QueryRetry
+		}
+		p.pending = key
 	}
 	if p.offset >= end {
 		return nil, QueryInvalid
 	}
 	for n := 0; p.offset < end; n++ {
+		if walk && p.pending == nil {
+			break
+		}
 		if ctx.Err() != nil {
-			if len(p.result.Rows) == 0 {
-				return nil, QueryRetry
-			}
-			return p.more()
+			return p.expired()
 		}
 		if n == p.capacity {
 			return p.more()
 		}
-		key, err := p.next(keys)
-		if err != nil {
-			return nil, QueryRetry
-		}
-		if key == nil {
-			break
-		}
+		key := p.key(keys)
 		value, err := p.LookupBytes(key)
 		if err != nil {
 			return nil, QueryRetry
+		}
+		if ctx.Err() != nil {
+			return p.expired()
 		}
 		if value != nil {
 			p.add(key, value)
 		}
 		p.offset++
+		if walk {
+			p.pending, err = p.NextKeyBytes(key)
+			if err != nil {
+				return nil, QueryRetry
+			}
+		}
+	}
+	if p.pending != nil {
+		return nil, QueryAbsent
 	}
 	return &p.result, 0
 }
 
-func (p *mapPage) next(keys []byte) ([]byte, error) {
+func (p *mapPage) key(keys []byte) []byte {
 	if len(keys) > 0 {
 		i := int(p.offset) * p.width
-		return keys[i : i+p.width], nil
+		return keys[i : i+p.width]
 	}
-	if p.Type() != ebpf.LPMTrie {
-		return binary.NativeEndian.AppendUint32(nil, p.offset), nil
+	if p.pending != nil {
+		return p.pending
 	}
-	var prev any
-	if p.previous != nil {
-		prev = p.previous
-	}
-	key, err := p.NextKeyBytes(prev)
-	p.previous = key
-	return key, err
+	return binary.NativeEndian.AppendUint32(nil, p.offset)
 }
 
 // A hash batch resumes at a bucket, even if the last returned key was
 // deleted. The library's opaque cursor is tied to a particular open FD.
 // Use the Linux hash cursor (u32) so no descriptor survives a call.
-func (p *mapPage) hashPage(ctx context.Context, ops *PluginOps) (*v1.PluginQueryResult, int64) {
+func (p *mapPage) hashPage(ctx context.Context, ops *PluginOps, limit, batchLimit int) (*v1.PluginQueryResult, int64) {
 	count := min(p.capacity, int(p.MaxEntries()))
 	for ctx.Err() == nil {
-		errno := p.batch(count)
+		errno := p.batch(ctx, count)
 		if errno == unix.ENOSPC {
 			// The kernel cannot split a bucket. Bound the temporary batch even
 			// when a single value is very large.
 			count *= 2
-			if count*(p.width+p.stride*p.cpus) > 4<<20 {
-				return nil, QueryInvalid
+			if count*(p.width+p.stride*p.cpus) > batchLimit {
+				if !p.fit(limit, 12+p.width) {
+					return nil, QueryInvalid
+				}
+				p.offset = 0
+				return p.lookupPage(ctx, nil)
 			}
 			continue
 		}
 		if errno != 0 && errno != unix.ENOENT {
 			return nil, QueryRetry
 		}
-		if len(p.result.Rows) == 0 && ctx.Err() != nil {
-			return nil, QueryRetry
-		}
 		if errno == 0 {
-			p.previous = make([]byte, 4)
 			p.more()
 		}
 		if len(p.result.Rows) <= p.capacity {
@@ -210,7 +241,7 @@ func (h *hashTail) page(start, n int) (*v1.PluginQueryResult, int64) {
 	return r, 0
 }
 
-func (p *mapPage) batch(count int) unix.Errno {
+func (p *mapPage) batch(ctx context.Context, count int) unix.Errno {
 	keys := make([]byte, count*p.width)
 	size := p.stride * p.cpus
 	values := make([]byte, count*size)
@@ -236,6 +267,9 @@ func (p *mapPage) batch(count int) unix.Errno {
 	}
 	_, _, errno := unix.Syscall(unix.SYS_BPF, unix.BPF_MAP_LOOKUP_BATCH, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr))
 	runtime.KeepAlive(p)
+	if ctx.Err() != nil {
+		return unix.EAGAIN
+	}
 	if errno != 0 && errno != unix.ENOENT {
 		return errno
 	}
@@ -261,7 +295,7 @@ func (p *mapPage) resume(cursor []byte, size int, hash bool) int64 {
 	}
 	p.offset = binary.LittleEndian.Uint32(cursor[4:])
 	if size > 8 && !hash {
-		p.previous = cursor[8:]
+		p.pending = cursor[size-p.width:]
 	}
 	return 0
 }

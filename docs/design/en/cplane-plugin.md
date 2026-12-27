@@ -1509,6 +1509,7 @@ To look up specific keys, concatenate them in `keys` and set `key_size`.
 Missing keys are omitted and a trie uses longest prefix match.
 Leave both fields empty to walk a map.
 Repeat the same request with the returned cursor until it is empty, finishing one walk before starting another.
+Leave room for the cursor in the request buffer too. Split a key list into smaller requests if the host returns −1.
 Each page holds at most 4,096 rows and `max_buffer_bytes`.
 The host stops reading after 50 ms and returns the rows it has with a cursor, or a retry error if it has none.
 The guest's call budget keeps running.
@@ -1516,7 +1517,9 @@ The guest's call budget keeps running.
 Pages sample live values at different times.
 A hash walk advances by bucket and visits keys present throughout the walk, even when another key disappears.
 Treat changed keys as possibly repeated or missing.
-A trie walk stops after at most the map's capacity in steps and can lose coverage if deletion restarts iteration.
+If a bucket needs more than 4 MiB of scratch space, the host restarts the walk one key at a time, so deduplicate by key.
+This fallback and trie walks save the next key before returning a page.
+Repeated deletion of unread keys can restart these walks. After eight times the map capacity in steps the cursor expires with −4.
 Read a quiet table for a complete inventory.
 
 Each call holds its own reference to one map.

@@ -41,6 +41,13 @@ func (s Scope) RunQuery(ctx context.Context, data []byte, limit int, read func(c
 	if r == nil || len(r.Rows) > 4096 || proto.Size(r) > limit {
 		return nil, QueryInvalid
 	}
+	// A continuation has to fit in the request buffer as well.
+	if m := q.GetMap(); m != nil && len(r.Cursor) > 0 {
+		m.Cursor = r.Cursor
+		if proto.Size(&q) > limit {
+			return nil, QueryInvalid
+		}
+	}
 	out, err := proto.Marshal(r)
 	if err != nil {
 		return nil, QueryInvalid
