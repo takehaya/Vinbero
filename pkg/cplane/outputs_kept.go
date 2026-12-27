@@ -114,6 +114,12 @@ func (p *PluginOps) keepOutputs(ctx context.Context, old *PluginOps, now time.Ti
 		return removed, err
 	}
 	p.carryRestoredLocked(old)
+	// An owner lookup can fail after a successful removal. Only carry
+	// restart protection for headends the new inventory still holds.
+	maps.DeleteFunc(p.groups.left, func(o headendOutput, _ struct{}) bool {
+		_, held := p.groups.byOutput[o]
+		return !held
+	})
 	if err := p.startKeptLocked(old, now); err != nil {
 		return removed, err
 	}
@@ -365,7 +371,7 @@ func (p *PluginOps) startKeptLocked(old *PluginOps, now time.Time) error {
 		}
 	}
 	p.keptServices = outputHolds[serviceOutput]{}
-	return p.services.selectServices(p.owner, compositionDesired{}, func(key serviceOutput, _ bool) bool {
+	return p.services.selectServices(p.owner, compositionDesired{}, nil, func(key serviceOutput, _ bool) bool {
 		p.keptServices.carry(key, old.keptServices, old.forwardSince(now))
 		return true
 	}, false)
@@ -439,7 +445,7 @@ func (p *PluginOps) expireKept() time.Duration {
 	removed("service entries", p.keptServices.expire(&b, func(due map[serviceOutput]bool) error {
 		p.serviceEntries = -1
 		d, _ := pending()
-		return p.services.selectServices(p.owner, d, func(key serviceOutput, match bool) bool {
+		return p.services.selectServices(p.owner, d, due, func(key serviceOutput, match bool) bool {
 			if due[key] && match {
 				delete(due, key)
 				b.wait(restoredRetryEvery)
