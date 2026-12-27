@@ -55,6 +55,9 @@ type keptGroup struct {
 type groupStore struct {
 	groups   map[string]*outputGroup
 	byOutput map[headendOutput]string
+	// A pending composition can release these keys. A keyed path edit
+	// checks that reservation without listing unrelated live groups.
+	keptKeys map[string]bool
 	// stamp is the headend reconciler's stamp after the store's last
 	// successful apply. While the reconciler's records still carry it, a
 	// declaration is applied as the store's difference; zero applies the
@@ -385,6 +388,7 @@ func (s *groupStore) dropGone(gone map[headendOutput]bool) {
 		case len(kept.headends) == 0:
 			s.sources.name(key, old, false)
 			delete(s.groups, key)
+			delete(s.keptKeys, key)
 			delete(s.condemned, key)
 		default:
 			// Same sources and stamp: the tracker's index and the
@@ -399,10 +403,19 @@ func (s *groupStore) dropGone(gone map[headendOutput]bool) {
 func (s *groupStore) install(key string, next *outputGroup) {
 	if next == nil {
 		delete(s.groups, key)
+		delete(s.keptKeys, key)
 		delete(s.condemned, key)
 		return
 	}
 	s.groups[key] = next
+	if next.endedBy != 0 {
+		if s.keptKeys == nil {
+			s.keptKeys = map[string]bool{}
+		}
+		s.keptKeys[key] = true
+	} else {
+		delete(s.keptKeys, key)
+	}
 	for o := range next.headends {
 		s.byOutput[o] = key
 	}
@@ -428,6 +441,7 @@ func (s *groupStore) condemn(key string, gen uint64) {
 // reset forgets every group, after the plugin's outputs were removed
 // outside the store. The next declaration is applied in full.
 func (s *groupStore) reset() {
+	s.keptKeys = nil
 	s.groups, s.byOutput, s.stamp, s.condemned, s.left = nil, nil, 0, nil, nil
 	s.settleAfter, s.settleErr, s.unsureCompositionSeq, s.unchecked = time.Time{}, nil, 0, nil
 	s.sources.groupsReset()
@@ -482,6 +496,7 @@ func (s *groupStore) keepOnly(keep map[string]bool) {
 		}
 		s.sources.name(key, g, false)
 		delete(s.groups, key)
+		delete(s.keptKeys, key)
 		delete(s.condemned, key)
 	}
 	s.stamp = 0

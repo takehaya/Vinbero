@@ -101,8 +101,13 @@ func (s *groupStore) restored() []string { return s.heldFor(0) }
 // heldFor is the keys of the groups the host holds until a declaration of
 // kind ends them, or with zero the restored ones, sorted.
 func (s *groupStore) heldFor(kind v1.PluginApplyKind) []string {
-	var keys []string
-	for _, key := range s.keyed() {
+	var keys, candidates []string
+	if kind == 0 {
+		candidates = s.keyed()
+	} else {
+		candidates = s.kept()
+	}
+	for _, key := range candidates {
 		if isRestoredKey(key) && s.groups[key].endedBy == kind {
 			keys = append(keys, key)
 		}
@@ -112,26 +117,9 @@ func (s *groupStore) heldFor(kind v1.PluginApplyKind) []string {
 
 // kept is the keys of the groups the host holds since a registration replaced
 // the instance that declared them, sorted.
-func (s *groupStore) kept() []string {
-	var keys []string
-	for key, g := range s.groups {
-		if g.endedBy != 0 {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	return keys
-}
+func (s *groupStore) kept() []string { return slices.Sorted(maps.Keys(s.keptKeys)) }
 
-// keepsAny reports whether kept names any.
-func (s *groupStore) keepsAny() bool {
-	for _, g := range s.groups {
-		if g.endedBy != 0 {
-			return true
-		}
-	}
-	return false
-}
+func (s *groupStore) keepsAny() bool { return len(s.keptKeys) != 0 }
 
 // keptBy is how the host holds each of the store's outputs for a successor
 // registered now. One the store's instance declared starts to wait, for a
@@ -232,7 +220,7 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 // map state into the reconciler. Nothing is written. The store has no groups
 // before. Caller holds applyMu.
 func (p *PluginOps) holdHeadendsLocked(kept func(headendOutput) keptGroup, snapshot *[2][]HeadendDesired) error {
-	p.groups.groups, p.groups.byOutput = map[string]*outputGroup{}, map[headendOutput]string{}
+	p.groups.groups, p.groups.byOutput, p.groups.keptKeys = map[string]*outputGroup{}, map[headendOutput]string{}, nil
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		var held []HeadendDesired
 		if snapshot != nil {
@@ -254,8 +242,7 @@ func (p *PluginOps) holdHeadendsLocked(kept func(headendOutput) keptGroup, snaps
 			}
 			o := headendOutput{af: af, id: id}
 			key := restoredKey(o)
-			p.groups.groups[key] = &outputGroup{headends: map[headendOutput]bpf.HeadendEntry{o: *e.Entry}, keptGroup: kept(o)}
-			p.groups.byOutput[o] = key
+			p.groups.install(key, &outputGroup{headends: map[headendOutput]bpf.HeadendEntry{o: *e.Entry}, keptGroup: kept(o)})
 		}
 	}
 	// The maps' entries become the reconciler's record, so the replay's

@@ -234,6 +234,7 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
 	// The doubt about the maps goes with the groups, and the next successful
 	// apply ends it.
+	p.groups.keptKeys, old.groups.keptKeys = old.groups.keptKeys, nil
 	p.groups.unsure, old.groups.unsure = old.groups.unsure, false
 	p.groups.unchecked, old.groups.unchecked = old.groups.unchecked, nil
 	p.carryRestoredLocked(old)
