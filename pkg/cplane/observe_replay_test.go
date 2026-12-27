@@ -51,7 +51,7 @@ func TestHostObservationDeltas(t *testing.T) {
 		}
 		return []netlink.Route{r}, nil
 	}
-	f.dump = func(int, uint32, func(*netlink.Route)) error { return nil }
+	f.dump = func(int, uint32, map[uint8]bool, func(*netlink.Route)) error { return nil }
 	f.ReadPeers = func(_ context.Context, peers map[string]*bgp.PeerStatus) error {
 		if _, ok := peers[peer.Neighbor]; !ok || len(peers) != 1 {
 			t.Fatal("unexpected peer read", peers)
@@ -184,7 +184,7 @@ func TestHostFeedReplay(t *testing.T) {
 				}
 				return nil, unix.EINVAL
 			}
-			f.dump = func(int, uint32, func(*netlink.Route)) error { dumps.Add(1); return nil }
+			f.dump = func(int, uint32, map[uint8]bool, func(*netlink.Route)) error { dumps.Add(1); return nil }
 			m, err := NewManager(ManagerConfig{HostFeed: f, Source: newFakeSource(), AllowNative: true, Headend: newFakeHeadendOps(), Advertiser: &fakeAdvertiser{}, LocatorInfo: testLocators(), Store: newTestStore(t)})
 			if err != nil {
 				t.Fatal(err)
@@ -331,7 +331,7 @@ func TestHostFeedFailedDump(t *testing.T) {
 	f.refresh(t.Context(), time.Now(), next)
 	r.Table = unix.RT_TABLE_LOCAL
 	fail := true
-	f.dump = func(int, uint32, func(*netlink.Route)) error {
+	f.dump = func(int, uint32, map[uint8]bool, func(*netlink.Route)) error {
 		if fail {
 			return netlink.ErrDumpInterrupted
 		}
@@ -356,6 +356,7 @@ func TestHostFeedSettledRoute(t *testing.T) {
 	o := watchHost(t, f, "route:"+key)
 	_, dst, _ := net.ParseCIDR("192.0.2.1/32")
 	present := true
+	f.dump = func(int, uint32, map[uint8]bool, func(*netlink.Route)) error { return nil }
 	f.lookup = func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) {
 		if !present {
 			return nil, unix.ENETUNREACH

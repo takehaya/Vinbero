@@ -48,7 +48,6 @@ func (f *HostFeed) takeDirty(ctx context.Context, now time.Time) (map[*hostEntry
 	if f.all || f.allRoutes || settled {
 		for _, e := range f.entries {
 			if f.all || e.topic == "route" {
-				e.clearProbe = false
 				f.dirty[e] = true
 			}
 		}

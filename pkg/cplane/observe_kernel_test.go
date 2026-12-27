@@ -87,7 +87,7 @@ func TestHostFeedKernel(t *testing.T) {
 	check := func(key string) {
 		t.Helper()
 		want := "absent"
-		if err := netlinkwatch.WalkTableRoutes(unix.AF_INET, unix.RT_TABLE_MAIN, func(r *netlink.Route) {
+		if err := netlinkwatch.WalkTableRoutes(unix.AF_INET, unix.RT_TABLE_MAIN, nil, func(r *netlink.Route) {
 			if r.Dst.String() == key && r.Type == unix.RTN_UNICAST {
 				t.Logf("kernel %s via %s, metric %d", key, r.Gw, r.Priority)
 				if want == "absent" {
@@ -108,7 +108,7 @@ func TestHostFeedKernel(t *testing.T) {
 	}
 	ip("-6", "route", "add", "2001:db8:1234::/64", "table", "734", "dev", "obs0")
 	count := 0
-	if err := netlinkwatch.WalkTableRoutes(unix.AF_UNSPEC, 734, func(*netlink.Route) { count++ }); err != nil || count != 1 {
+	if err := netlinkwatch.WalkTableRoutes(unix.AF_UNSPEC, 734, nil, func(*netlink.Route) { count++ }); err != nil || count != 1 {
 		t.Fatal(count, err)
 	}
 	ip("route", "add", "blackhole", a)
@@ -148,12 +148,12 @@ func TestHostFeedFallback(t *testing.T) {
 	f := NewHostFeed(nil)
 	o := watchHost(t, f, "route:global:"+a, "route:global:"+b)
 	dumps := 0
-	f.dump = func(family int, table uint32, visit func(*netlink.Route)) error {
+	f.dump = func(family int, table uint32, lengths map[uint8]bool, visit func(*netlink.Route)) error {
 		dumps++
 		if family != unix.AF_INET || table != unix.RT_TABLE_MAIN {
 			t.Fatalf("dump of %d %d", family, table)
 		}
-		return netlinkwatch.WalkTableRoutes(family, table, visit)
+		return netlinkwatch.WalkTableRoutes(family, table, lengths, visit)
 	}
 	next := map[uint32]time.Time{}
 	now := time.Now()
@@ -224,6 +224,18 @@ func TestHostFeedVRF(t *testing.T) {
 	if len(f.routes) != 1 {
 		t.Fatal("stale table index")
 	}
+	ip("link", "add", "mgmt0", "type", "dummy")
+	ip("link", "set", "mgmt0", "up")
+	ip("route", "add", "default", "dev", "mgmt0")
+	ip("route", "add", "table", "200", "throw", "192.0.2.0/25")
+	l, err := netlink.LinkByName("blue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := netlink.RouteGetWithOptions(net.ParseIP("192.0.2.0"), &netlink.RouteGetOptions{OifIndex: l.Attrs().Index, FIBMatch: true})
+	t.Logf("VRF with throw: %v, %v", rs, err)
+	f.Resync()
+	check("10.55.0.3")
 }
 
 func TestHostFeedSharedDefault(t *testing.T) {
@@ -250,11 +262,17 @@ func TestHostFeedSharedDefault(t *testing.T) {
 		}
 		return netlink.RouteGetWithOptions(ip, opt)
 	}
-	f.dump = func(int, uint32, func(*netlink.Route)) error { dumps++; return unix.EIO }
+	f.dump = func(family int, table uint32, lengths map[uint8]bool, visit func(*netlink.Route)) error {
+		dumps++
+		return netlinkwatch.WalkTableRoutes(family, table, lengths, visit)
+	}
 	a, b := watchHost(t, f, "route:"+key), watchHost(t, f, "route:"+key)
 	next := map[uint32]time.Time{}
+	now := time.Now()
 	read := func(want bool) {
-		f.refresh(t.Context(), time.Now(), next)
+		// Separate measured flaps by more than the dump cooldown.
+		now = now.Add(2 * time.Second)
+		f.refresh(t.Context(), now, next)
 		for _, o := range []*observations{a, b} {
 			if !o.external[0].active || (o.external[0].current[key] != nil) != want {
 				t.Fatalf("want present=%t, requests=%d, dumps=%d", want, requests, dumps)
@@ -274,23 +292,32 @@ func TestHostFeedSharedDefault(t *testing.T) {
 	}
 	_, dst, _ := net.ParseCIDR("0.0.0.0/0")
 	route := netlink.Route{Table: unix.RT_TABLE_MAIN, LinkIndex: l.Attrs().Index, Dst: dst, Scope: netlink.SCOPE_LINK}
-	flap := func() {
+	flap := func(sampleDeletion bool) {
 		if err := netlink.RouteDel(&route); err != nil {
 			t.Fatal(err)
 		}
 		f.Route(netlink.RouteUpdate{Route: route, Type: unix.RTM_DELROUTE})
-		read(false)
+		if sampleDeletion {
+			read(false)
+		}
 		if err := netlink.RouteAdd(&route); err != nil {
 			t.Fatal(err)
 		}
 		f.Route(netlink.RouteUpdate{Route: route, Type: unix.RTM_NEWROUTE})
 		read(true)
 	}
-	allocs := testing.AllocsPerRun(1, flap) // warmup plus one measured delete/add
-	if requests != 5 || dumps != 0 {
-		t.Fatal(requests, dumps)
+	for _, split := range []bool{false, true} {
+		requests, dumps = 0, 0
+		allocs := testing.AllocsPerRun(1, func() { flap(split) }) // one warmup and one measured flap
+		wantReads, wantDumps := 1, 0
+		if split {
+			wantReads, wantDumps = 2, 1
+		}
+		if requests != 2*wantReads || dumps != 2*wantDumps {
+			t.Fatal(split, requests, dumps)
+		}
+		t.Logf("100000 routes, two observers, sampled deletion=%t: %d lookups/flap, %d dumps/flap, %.0f allocations/flap including writes and deliveries", split, requests/2, dumps/2, allocs)
 	}
-	t.Logf("100000 routes, two observers: %d requests/flap, %d dumps, %.0f allocations/flap including netlink writes and both deliveries", (requests-1)/2, dumps, allocs)
 }
 
 // A throw covering the probe looks like a missing default in a FIB lookup.
@@ -322,4 +349,45 @@ func TestHostFeedDefaultThrow(t *testing.T) {
 	hostIP(t, "route", "del", "default")
 	f.Resync()
 	read(false)
+}
+
+func TestHostFeedHostThrow(t *testing.T) {
+	hostNetns(t)
+	hostIP(t, "link", "add", "obs0", "type", "dummy")
+	hostIP(t, "link", "set", "obs0", "up")
+	hostIP(t, "addr", "add", "10.55.0.1/24", "dev", "obs0")
+	const prefix = "192.0.2.1/32"
+	hostIP(t, "route", "add", "throw", prefix, "metric", "10")
+	hostIP(t, "route", "add", prefix, "via", "10.55.0.2", "metric", "20")
+	f := NewHostFeed(nil)
+	o := watchHost(t, f, "route:global:"+prefix)
+	f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+	if got := routeGateway(t, o, "global:"+prefix); got != "10.55.0.2" {
+		t.Errorf("throw hid same-prefix unicast: %s", got)
+	}
+}
+
+func TestHostFeedDefaultAliases(t *testing.T) {
+	hostNetns(t)
+	hostIP(t, "link", "add", "obs0", "type", "dummy")
+	hostIP(t, "link", "set", "obs0", "up")
+	hostIP(t, "addr", "add", "10.55.0.1/24", "dev", "obs0")
+	hostIP(t, "route", "add", "default", "via", "10.55.0.2", "metric", "10")
+	hostIP(t, "route", "add", "throw", "default", "metric", "20")
+	hostIP(t, "route", "add", "default", "via", "10.55.0.3", "metric", "30")
+	const key = "global:0.0.0.0/0"
+	f := NewHostFeed(nil)
+	o := watchHost(t, f, "route:"+key)
+	next := map[uint32]time.Time{}
+	f.refresh(t.Context(), time.Now(), next)
+	if got := routeGateway(t, o, key); got != "10.55.0.2" {
+		t.Fatal(got)
+	}
+	hostIP(t, "route", "del", "default", "via", "10.55.0.2", "metric", "10")
+	_, dst, _ := net.ParseCIDR("0.0.0.0/0")
+	f.Route(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: netlink.Route{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, Dst: dst, Priority: 10}})
+	f.refresh(t.Context(), time.Now(), next)
+	if got := routeGateway(t, o, key); got != "10.55.0.3" {
+		t.Errorf("hidden surviving default: %s", got)
+	}
 }

@@ -12,9 +12,10 @@ import (
 )
 
 // WalkTableRoutes streams one table, including multipath routes too large
-// for an unprimed socket. The route is valid only during the callback.
-func WalkTableRoutes(family int, table uint32, visit func(*netlink.Route)) error {
-	err := dumpTableEach(family, table, true, visit)
+// for an unprimed socket. Only decode routes of the requested prefix
+// lengths (nil for all). The route is valid only during the callback.
+func WalkTableRoutes(family int, table uint32, lengths map[uint8]bool, visit func(*netlink.Route)) error {
+	err := dumpTableOnLinkEach(family, table, 0, true, lengths, visit)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
@@ -54,11 +55,11 @@ func dumpTable(family int, table uint32, prime bool) ([]netlink.Route, error) {
 // route fn gets is valid only during the call. On an error other than
 // netlink.ErrDumpInterrupted, fn may have had a part of the routes.
 func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)) error {
-	return dumpTableOnLinkEach(family, table, 0, prime, fn)
+	return dumpTableOnLinkEach(family, table, 0, prime, nil, fn)
 }
 
 // A nonzero ifindex asks the kernel to filter the dump by output device.
-func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, fn func(*netlink.Route)) error {
+func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, lengths map[uint8]bool, fn func(*netlink.Route)) error {
 	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
 		return fmt.Errorf("open a route socket: %w", err)
@@ -90,6 +91,9 @@ func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, fn f
 	// One route read into, rather than one allocated per route.
 	var r netlink.Route
 	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(m []byte) bool {
+		if lengths != nil && len(m) >= unix.SizeofRtMsg && !lengths[nl.DeserializeRtMsg(m).Dst_len] {
+			return true
+		}
 		var ok bool
 		var err error
 		if r, ok, err = parseDumpedRoute(m, family, table); err != nil {

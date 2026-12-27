@@ -623,7 +623,7 @@ func (w *LocalPrefixWatcher) dropThrough(ifindex int, table uint32, keep map[hel
 // could otherwise make the kernel return an empty successful dump.
 func listLinkRoutes(family int, table uint32, ifindex int) ([]netlink.Route, error) {
 	var routes []netlink.Route
-	err := dumpTableOnLinkEach(family, table, ifindex, true, func(r *netlink.Route) { routes = append(routes, *r) })
+	err := dumpTableOnLinkEach(family, table, ifindex, true, nil, func(r *netlink.Route) { routes = append(routes, *r) })
 	return routes, err
 }
 

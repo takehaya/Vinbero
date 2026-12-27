@@ -1291,7 +1291,8 @@ For a route, the kernel lookup skips dead next hops.
 If the route uses a next hop object and `net.ipv4.nexthop_compat_mode=0`, Linux omits the gateway from the route. The gateway field then stays empty even for IPv6.
 A more specific route can hide the requested prefix.
 For example, a lookup of `192.0.2.0` can return `192.0.2.0/25` even if the observed `192.0.2.0/24` is present.
-A `throw` route can even make the lookup report that the network is unreachable.
+A `throw` route can hide a unicast route for the same prefix, even a default route.
+The lookup can then report an unreachable network or return a route from another table. Neither result proves absence.
 When the lookup cannot settle the question, the daemon checks the unresolved prefixes together in one table dump, at most once per second per table.
 Only unicast routes count.
 

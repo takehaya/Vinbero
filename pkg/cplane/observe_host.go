@@ -24,8 +24,7 @@ type routeKey struct {
 
 type hostEntry struct {
 	hostKey
-	vrf        string
-	clearProbe bool
+	vrf string
 	routeKey
 	index     int
 	value     []byte
@@ -50,7 +49,7 @@ type HostFeed struct {
 	ReadPeers   func(context.Context, map[string]*bgp.PeerStatus) error
 	link        func(string) (netlink.Link, error)
 	lookup      func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error)
-	dump        func(int, uint32, func(*netlink.Route)) error
+	dump        func(int, uint32, map[uint8]bool, func(*netlink.Route)) error
 	vrfs        *vrf.Manager
 
 	mu               sync.Mutex
@@ -209,7 +208,6 @@ func (f *HostFeed) TableChanged(name string) {
 	defer f.mu.Unlock()
 	for _, e := range f.entries {
 		if e.vrf == name {
-			e.clearProbe = false
 			f.dirty[e] = true
 		}
 	}

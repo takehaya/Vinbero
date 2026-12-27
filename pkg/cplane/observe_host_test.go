@@ -224,6 +224,7 @@ func TestAnycastObservationParity(t *testing.T) {
 				t.Fatalf("watchers after restart: %d", feed.kernel.Load())
 			}
 			route := netlink.Route{Dst: &net.IPNet{IP: net.IPv4(192, 0, 2, 1), Mask: net.CIDRMask(32, 32)}, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Family: unix.AF_INET}
+			feed.dump = func(int, uint32, map[uint8]bool, func(*netlink.Route)) error { return nil }
 			feed.lookup = func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) {
 				if routeUp.Load() {
 					return []netlink.Route{route}, nil
@@ -332,7 +333,7 @@ func TestObservedLargeFirstRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	count := 0
-	if err := netlinkwatch.WalkTableRoutes(unix.AF_INET, 100, func(*netlink.Route) { count++ }); err != nil || count != 2 {
+	if err := netlinkwatch.WalkTableRoutes(unix.AF_INET, 100, nil, func(*netlink.Route) { count++ }); err != nil || count != 2 {
 		t.Fatalf("got %d routes, %v", count, err)
 	}
 	f := NewHostFeed(nil)
