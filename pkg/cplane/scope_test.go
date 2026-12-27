@@ -372,7 +372,7 @@ func TestChangedBindingRedrivesWhatAPluginAdvertises(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		NextHop: "2001:db8::1", RouteTargets: []string{testRD},
 	}}, unlimited); err != nil {
@@ -417,7 +417,7 @@ func TestLoweredCapWithdrawsWhatNoLongerFits(t *testing.T) {
 		{Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24", NextHop: "2001:db8::1"},
 		{Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.1.0/24", NextHop: "2001:db8::1"},
 	}
-	if _, err := set.Apply(context.Background(), ownerA, desired, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), set, ownerA, desired, unlimited); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 
@@ -454,7 +454,7 @@ func TestRemovedBindingWithdrawsThePluginsRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		NextHop: "2001:db8::1",
 	}}, unlimited); err != nil {
@@ -539,7 +539,7 @@ func TestARDChangeRetiresTheOldKeyEvenWhenTheNewOneIsTaken(t *testing.T) {
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		NextHop: "2001:db8::1",
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{route}, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{route}, unlimited); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 
@@ -753,7 +753,7 @@ func TestPruneKeepsSIDUntilItsAdvertisementIsWithdrawn(t *testing.T) {
 				}
 				routes = append(routes, vpnRoute(prefix, sid.SID.String()))
 			}
-			if _, err := advertise.Apply(context.Background(), ownerA, routes, unlimited); err != nil {
+			if _, err := putRoutes(context.Background(), advertise, ownerA, routes, unlimited); err != nil {
 				t.Fatal(err)
 			}
 			caps, wantRemaining := testCaps(), 1
@@ -852,10 +852,12 @@ func TestPruneRemovesLocalSIDsOutsideANarrowedScope(t *testing.T) {
 	}
 }
 
-// B3: a declaration that fails must not raise the applied-sequence mark, or
-// an older declaration of the same kind still waiting to be retried is
-// silently dropped as stale.
-func TestAFailedApplyDoesNotVoidAPendingOne(t *testing.T) {
+// A later declaration of the same kind replaces the one held for retry even
+// when it fails: the plugin was told it failed and declares again, and the
+// retry must not apply the older set it replaced. (A failed apply still does
+// not raise the applied-sequence mark: TestAFailedCommitDropsTheOlderHeldDeclaration
+// and the retry below show that the mark is the commit's, not the apply's.)
+func TestAFailedCommitReplacesThePendingOne(t *testing.T) {
 	alloc := &fakeAllocator{failOn: "late"}
 	sids := newFakeSIDOps()
 	set := NewLocalSIDSet(alloc, sids, nil, nil)
@@ -891,8 +893,7 @@ func TestAFailedApplyDoesNotVoidAPendingOne(t *testing.T) {
 	}
 
 	// A later declaration of the same kind fails too (its allocation also
-	// names the failing locator). Before the fix this stamped the sequence
-	// mark and voided the pending one.
+	// names the failing locator).
 	gen2, _ := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID))
 	chunk2, _ := proto.Marshal(&v1.PluginApplyChunk{LocalSids: []*v1.PluginLocalSid{
 		{Name: "svc", Locator: "late", Slot: 34},
@@ -904,14 +905,18 @@ func TestAFailedApplyDoesNotVoidAPendingOne(t *testing.T) {
 		t.Fatal("a second failing declaration reported success")
 	}
 
-	// The locator starts working; the retry must now apply the pending
-	// declaration rather than treat it as stale.
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("pending = %d after a newer commit, want none", n)
+	}
+
+	// The locator starts working; the retry applies neither declaration:
+	// the older one was replaced, and the plugin was told the newer failed.
 	alloc.mu.Lock()
 	alloc.failOn = ""
 	alloc.mu.Unlock()
 	ops.RetryPending()
-	if got := sids.installs; got == 0 {
-		t.Fatal("the pending declaration was lost: nothing installed after the locator recovered")
+	if got := sids.installs; got != 0 {
+		t.Fatalf("the retry installed %d SIDs of a declaration a newer commit replaced", got)
 	}
 }
 
@@ -975,7 +980,7 @@ func TestANonCanonicalBindingRDDoesNotFlapOnReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		SRv6SID: "fd00:1::1", NextHop: "2001:db8::1",
 	}}, unlimited); err != nil {
@@ -1054,7 +1059,7 @@ func TestReconcileIsConsistentUnderAConcurrentBindingEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		SRv6SID: "fd00:1::1", NextHop: "2001:db8::1",
 	}}, unlimited); err != nil {

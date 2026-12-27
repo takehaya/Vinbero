@@ -16,6 +16,9 @@ type hostCall struct {
 
 type recordingHost struct {
 	calls []hostCall
+	// waiting: an advertisement set is accepted with its route waiting
+	// (StatusWaiting), as one whose VRF has no binding yet is.
+	waiting bool
 }
 
 func (h *recordingHost) Begin(kind cplane.Kind) uint64 {
@@ -26,8 +29,13 @@ func (h *recordingHost) Put(id uint64, data []byte) cplane.Status {
 	h.calls[id-1].data = append(h.calls[id-1].data, data...)
 	return cplane.StatusOK
 }
-func (*recordingHost) Commit(uint64) cplane.Status { return cplane.StatusOK }
-func (*recordingHost) Abort(uint64)                {}
+func (h *recordingHost) Commit(id uint64) cplane.Status {
+	if h.waiting && h.calls[id-1].kind == cplane.Advertise {
+		return cplane.StatusWaiting
+	}
+	return cplane.StatusOK
+}
+func (*recordingHost) Abort(uint64) {}
 
 func TestJSONConfigurationMatchesTypedDeclarations(t *testing.T) {
 	data := []byte(`{"schema_version":1,"routing":{"behavior":32770,"locator":"main","prefix":"10.7.0.1/24",
@@ -54,6 +62,30 @@ func TestJSONConfigurationMatchesTypedDeclarations(t *testing.T) {
 	}
 	if !reflect.DeepEqual(hosts[0].calls, hosts[1].calls) {
 		t.Fatalf("JSON and typed declarations differ: %+v / %+v", hosts[0].calls, hosts[1].calls)
+	}
+}
+
+// An advertisement the host accepted with its route waiting stands, so the
+// controller does not declare it again on every tick.
+func TestAnAcceptedAdvertisementWithItsRouteWaitingIsNotRepeated(t *testing.T) {
+	config := Config{Behavior: 0x8002, Locator: "main", Prefix: "10.7.0.0/24",
+		VRF: "blue", Slot: 33, NextHop: "2001:db8::1"}
+	host := &recordingHost{waiting: true}
+	controller, err := NewWithConfig(config, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.Update([]cplane.Event{{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "self", SID: "fd00::1"}}})
+	controller.Tick(1)
+	controller.Tick(2)
+	n := 0
+	for _, call := range host.calls {
+		if call.kind == cplane.Advertise && len(call.data) > 0 {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("declared the accepted advertisement %d times, want once", n)
 	}
 }
 

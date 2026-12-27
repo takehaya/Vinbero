@@ -288,13 +288,20 @@ func TestPluginDiffApplyLeavesOtherProducersAlone(t *testing.T) {
 	if owner := maps.v4Owners()["10.9.0.0/16"]; owner != bpf.OwnerRPC {
 		t.Errorf("operator entry owner = %q", owner)
 	}
-	// The operator's key is still refused, whole, before anything is written.
+	// The operator's key is refused, and with it the declaration's changes:
+	// neither the operator's 10.9 nor 10.1's new value is written. 10.2,
+	// which the declaration no longer names, is removed all the same,
+	// because nothing declares it any more.
 	err = declareV4(p, headendIn("", "10.1.0.0/16", "fd00:a::9"), headendIn("", "10.9.0.0/16", "fd00:a::9"))
 	if !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 		t.Fatalf("declaring the operator's key = %v", err)
 	}
-	if got := maps.takeWrites(); len(got) != 0 {
-		t.Errorf("a refused declaration wrote %v", got)
+	if got := maps.takeWrites(); fmt.Sprint(got) != "[delete v4 10.2.0.0/16]" {
+		t.Errorf("a refused declaration wrote %v, want only the removal of 10.2", got)
+	}
+	owners := maps.v4Owners()
+	if owners["10.9.0.0/16"] != bpf.OwnerRPC || owners["10.1.0.0/16"] != ownerA {
+		t.Errorf("after the refusal: owners %v", owners)
 	}
 }
 

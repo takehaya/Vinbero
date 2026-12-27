@@ -63,6 +63,14 @@ func TestRawAdvertisementProfile(t *testing.T) {
 	if _, e = decodeRawAdvertisement(a); e == nil {
 		t.Fatal("guest route target accepted")
 	}
+	// The SID Flags cannot be reproduced: AdvertisedRoute has no field for
+	// them (RFC 9252 Sec. 3.1 has the originator send 0).
+	flagged := gp.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1::100"), gp.END_DT4, gp.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 0, 0))
+	flagged.Flags = 0x80
+	a = rawAdvertisement(t, gp.RF_IPv4_VPN, n, gp.NewPathAttributeOrigin(0), mp, gp.NewPathAttributePrefixSID(gp.NewSRv6ServiceTLV(gp.TLVTypeSRv6L3Service, flagged)))
+	if _, e = decodeRawAdvertisement(a); e == nil {
+		t.Fatal("SID flags silently dropped")
+	}
 }
 func TestCompositionAdvertisementDependsOnForwarding(t *testing.T) {
 	p, f := compositionOps(t)
@@ -71,7 +79,7 @@ func TestCompositionAdvertisementDependsOnForwarding(t *testing.T) {
 	p.guard.scope.HeadendPrefixes = append(p.guard.scope.HeadendPrefixes, netip.MustParsePrefix("192.0.2.0/24"))
 	p.policy.contexts[0].families = append(p.policy.contexts[0].families, "ipv6_unicast")
 	adv := &fakeAdvertiser{}
-	p.advertise = NewAdvertiseSet(adv, p.leases)
+	useAdvertiseSet(p, NewAdvertiseSet(adv, p.leases))
 	m := desiredComposition(1)
 	m.BgpAdvertisements = []*v1.PluginBgpAdvertisement{unicastAdvertisement(t)}
 	f.failOn = "10.0.0.1/32"

@@ -14,7 +14,24 @@ const (
 	StatusInvalid
 	StatusDenied
 	StatusInternal
+	// StatusWaiting is a commit the host accepted, which replaced the
+	// previous declaration of its kind, with part of it not applied yet:
+	// routes of an advertisement set that wait for a VRF binding, a local
+	// SID, a lease or BGP, and that the host advertises on its own once
+	// they can go out, or the withdrawal of a route the set leaves out,
+	// which the host retries. Commit returns it as an *ApplyError; Accepted tells
+	// it apart from a refusal.
+	StatusWaiting
 )
+
+// Accepted reports whether err, from an Apply method, is nil or a commit the
+// host accepted with part of it waiting (StatusWaiting): the declaration
+// stands and need not be repeated. A host older than StatusWaiting refuses
+// what it cannot apply instead, which Accepted reports as not accepted.
+func Accepted(err error) bool {
+	var apply *ApplyError
+	return err == nil || (errors.As(err, &apply) && apply.Stage == "commit" && apply.Status == StatusWaiting)
+}
 
 // Host is the declaration transport. guest.Host implements it in a WASM module;
 // native tests can supply a recorder. Commit consumes its transaction on failure

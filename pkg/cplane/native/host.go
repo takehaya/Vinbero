@@ -77,6 +77,11 @@ func (h *host) Commit(generation uint64) cplane.Status {
 		return cplane.StatusInternal
 	}
 	if err := wasm.ApplyCommit(h.active, h.ops, generation); err != nil {
+		var accepted interface{ Accepted() bool }
+		if errors.As(err, &accepted) && accepted.Accepted() {
+			h.applyLog.Warn(h.logger, "plugin apply_commit accepted with routes waiting", err.Error())
+			return cplane.StatusWaiting
+		}
 		h.applyLog.Warn(h.logger, "plugin apply_commit failed", err.Error())
 		var denied interface{ Denied() bool }
 		if errors.As(err, &denied) && denied.Denied() {

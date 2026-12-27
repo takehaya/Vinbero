@@ -381,6 +381,10 @@ type evaluatedRoute struct {
 	source  uint64
 	agreed  uint8
 	matched bool
+	// noEntry is a matched route whose SID, with the argument written
+	// in, cannot name a node: it counts for the agreed version, but its
+	// entry would make the host refuse the whole headend set.
+	noEntry bool
 }
 
 // Controller drives bidirectional cooperative negotiation over a custom opaque
@@ -759,7 +763,9 @@ func (c *Controller) reconcileAdvertise() {
 			OpaqueNLRI:       nlri,
 		})
 	}
-	if err := c.client.ApplyAdvertise(routes); err != nil {
+	// Accepted with routes waiting, the declaration stands: the host
+	// advertises them once they can go out.
+	if err := c.client.ApplyAdvertise(routes); !cplane.Accepted(err) {
 		c.advDirty = !errors.Is(err, cplane.ErrBeginRefused)
 		c.failed(declAdvertise, "opaque-session advertise: "+err.Error())
 		return
@@ -821,7 +827,7 @@ func (c *Controller) collectEvaluated() (map[string]evaluatedRoute, uint8) {
 		if !ev.matched {
 			continue
 		}
-		if c.cfg.receives {
+		if c.cfg.receives && !ev.noEntry {
 			byPrefix[ev.entry.TriggerPrefix] = ev
 		}
 		if ev.agreed > bestAgreed {
@@ -917,6 +923,12 @@ func (c *Controller) applyGroupBatch(batch []cplane.GroupReplace, complete bool)
 		c.log(cplane.LogInfo, "opaque-session input not ready; waiting for replay")
 		return false
 	}
+	// commitGroups stops at a refused batch. The host replays the input
+	// after a commit it failed, and the replay declares every group again.
+	// The only GroupError this controller can get names a headend_vrf on a
+	// host without FeatureHeadendVRF (the text of ErrNoHeadendVRF); every
+	// group with an entry carries that VRF, so no such group can be
+	// declared there.
 	c.log(cplane.LogWarn, "opaque-session groups: "+err.Error())
 	return false
 }
@@ -944,6 +956,9 @@ func (c *Controller) evaluatePeerRoute(r cplane.Route) evaluatedRoute {
 	if err != nil {
 		c.log(cplane.LogWarn, "opaque-session WithSIDArgument: "+err.Error())
 		return evaluatedRoute{}
+	}
+	if !cplane.IsSRv6NodeAddr(targetSID) {
+		return evaluatedRoute{agreed: agreed, matched: true, noEntry: true}
 	}
 	return evaluatedRoute{
 		entry: cplane.HeadendEntry{

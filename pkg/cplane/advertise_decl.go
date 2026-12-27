@@ -1,40 +1,214 @@
 package cplane
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
 
 	"go.uber.org/zap"
 
-	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
-// holdAdvertiseDeclLocked records routes, resolved by the scope check, as the
+// RoutesWaitingError is what the commit of an ADVERTISE declaration returns
+// when the host accepted the declaration but some of its routes are not on
+// the wire: their VRF has no binding, they name a SID the plugin does not
+// hold, another owner leases their key, BGP refused them. The declaration
+// replaced the previous one all the same, its other routes are advertised,
+// and the routes left out follow on their own as what they wait for changes
+// (Err says what). A declaration the host refused returns any other error and
+// changes nothing.
+type RoutesWaitingError struct {
+	Declared, Waiting int
+	Err               error
+}
+
+func (e *RoutesWaitingError) Error() string {
+	msg := fmt.Sprintf("advertise: the declaration of %d routes was accepted, and %d of them wait to be advertised", e.Declared, e.Waiting)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *RoutesWaitingError) Unwrap() error { return e.Err }
+
+// Accepted reports that the declaration was taken, which a host function
+// tells the plugin apart from a refusal.
+func (e *RoutesWaitingError) Accepted() bool { return true }
+
+// acceptedWaiting reports whether err is a declaration accepted with routes
+// waiting rather than a failure.
+func acceptedWaiting(err error) bool {
+	var waiting *RoutesWaitingError
+	return errors.As(err, &waiting)
+}
+
+// checkAdvertiseDeclLocked checks a whole ADVERTISE or COMPOSITION route
+// set under applyMu. A malformed route, an ungranted value, a duplicate
+// or a quota violation refuses the set. A missing binding, locator or SID
+// can leave a route waiting, but a known SID layout must match at commit.
+func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute, rawPacket bool) error {
+	if len(routes) == 0 {
+		return nil
+	}
+	if p.advertise == nil || p.advertise.adv == nil {
+		return errors.New("advertise: this daemon has no BGP session to originate through")
+	}
+	if cap, bounded := limitOf(p.quotas.MaxAdvertisedRoutes); bounded && len(routes) > cap {
+		return &QuotaError{What: "advertised routes", Declared: len(routes), Quota: cap}
+	}
+	if p.guard == nil {
+		return errors.New("advertise: this plugin has no scope, so it may not originate routes")
+	}
+	owned := p.sidSnapshot()
+	seen := make(map[string]struct{}, len(routes))
+	for i, r := range routes {
+		if err := checkDeclaredRD(r); err != nil {
+			return err
+		}
+		checked, state, err := p.routeEligibilityLocked(r, owned, nil, rawPacket)
+		if state == routeDenied {
+			return err
+		}
+		routes[i].locatorGrant = checked.locatorGrant
+		id := r.id()
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("advertise: %s %s declared twice in VRF %q", r.Family, r.Prefix, r.VRF)
+		}
+		seen[id] = struct{}{}
+	}
+	return p.guard.checkAdvertiseSet(routes)
+}
+
+func checkDeclaredRD(r AdvertisedRoute) error {
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD {
+		if spec.RDOffset+8 > len(r.OpaqueNLRI) {
+			return fmt.Errorf("advertise: %s opaque NLRI length %d too short for RD at offset %d", r.Family, len(r.OpaqueNLRI), spec.RDOffset)
+		}
+		if !bytes.Equal(r.OpaqueNLRI[spec.RDOffset:spec.RDOffset+8], make([]byte, 8)) {
+			return fmt.Errorf("advertise: %s opaque NLRI must leave RD bytes [%d:%d) zeroed; RD is derived from VRF %q",
+				r.Family, spec.RDOffset, spec.RDOffset+8, r.VRF)
+		}
+	}
+	return nil
+}
+
+type routeEligibility int
+
+const (
+	routeReady routeEligibility = iota
+	routeWaiting
+	routeDenied
+)
+
+// Decide whether this route may be live. Check every grant even when a
+// binding or SID is missing. A new statement has no previous registration.
+// A wait explains an accepted commit but never fails a scope prune.
+func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, previous *Guard, rawPacket bool) (AdvertisedRoute, routeEligibility, error) {
+	if !p.caps.Has(wasm.CapAdvertise) {
+		return r, routeDenied, errors.New("advertise: missing advertise capability")
+	}
+	if err := CheckAdvertisedBehavior(r, p.behaviors); err != nil {
+		return r, routeDenied, err
+	}
+	var sidErr error
+	if r.SRv6SID != "" {
+		if !p.caps.Has(wasm.CapLocalSID) {
+			return r, routeDenied, errors.New("advertise: a route with a SID requires the local_sid capability")
+		}
+		if !p.localSIDs.canAllocate() {
+			return r, routeDenied, errors.New("advertise: this daemon cannot allocate SIDs")
+		}
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		if err != nil {
+			return r, routeDenied, err
+		}
+		layout, allocated := owned[sid]
+		if layout != nil && layout.flavor == CSIDFlavorNext {
+			if err := CheckNextSIDBehavior(r, p.behaviors); err != nil {
+				return r, routeDenied, err
+			}
+		}
+		if previous != nil && !allocated && p.advertisedSIDOnce(r) {
+			return r, routeDenied, fmt.Errorf("advertise: SID %s is no longer owned", sid)
+		}
+		// An installed layout constrains a new statement even if the VRF
+		// is unbound. A later layout change can only defer an accepted route.
+		r, sidErr = layout.bind(r, rawPacket)
+		if sidErr != nil && layout != nil && previous == nil {
+			return r, routeDenied, sidErr
+		}
+	}
+	if err := p.guard.checkRouteGrant(&r, previous); err != nil {
+		if _, wait := err.(locatorWait); wait {
+			return r, routeWaiting, err
+		}
+		return r, routeDenied, err
+	}
+	// The live ledger can carry an RD stamped by the previous binding.
+	// The plugin's original bytes have already passed checkDeclaredRD.
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD && r.RD != "" && spec.RDOffset+8 <= len(r.OpaqueNLRI) {
+		r.OpaqueNLRI = bytes.Clone(r.OpaqueNLRI)
+		clear(r.OpaqueNLRI[spec.RDOffset : spec.RDOffset+8])
+	}
+	resolved, err := p.guard.bindAdvertisement(r)
+	if err != nil {
+		return r, routeWaiting, err
+	}
+	if sidErr != nil {
+		return r, routeWaiting, sidErr
+	}
+	return resolved, routeReady, nil
+}
+
+// holdAdvertiseDeclLocked records routes, as the plugin wrote them, as the
 // declaration the owner's routes come from (advertiseDecl), committed as seq.
 // Re-deriving it with the bindings of the time is what a binding edit and its
 // retry do, so a newer declaration also ends a retry still owed for an older
 // one. Called with applyMu held.
 func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64) {
+	if seq != p.advertiseDeclSeq || !p.advertiseDeclHeld.Load() {
+		p.advertiseSIDBound = nil
+		// A new accepted statement starts its own attempts. A refusal
+		// never reaches here and cannot shorten the old statement's delay.
+		p.delays = nil
+		p.backoff = 0
+	}
+	p.stopWatchingLocked()
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
-	p.advertiseDeclHeld = true
+	p.advertiseGuard = p.guard
+	p.advertiseDeclHeld.Store(true)
 	p.advertiseDeclSeq = seq
-	p.mu.Lock()
-	p.advertiseReconcileOwed = false
-	p.mu.Unlock()
+	p.edits.retry(0)
 }
 
-// forgetAdvertiseDeclLocked records that the owner's routes no longer come
-// from an ADVERTISE declaration: they were withdrawn, or a composition took
-// them over. Called with applyMu held.
+// Clearing the owner invalidates even work already taken for retry.
+// Called with applyMu held before the first withdrawal.
 func (p *PluginOps) forgetAdvertiseDeclLocked() {
-	p.advertisedIndependently = false
+	p.advertiseSIDBound = nil
+	p.stopWatchingLocked()
+	p.delays = nil
 	p.advertiseDecl = nil
-	p.advertiseDeclHeld = false
-	p.advertiseDeclSeq = 0
+	p.advertiseGuard = nil
+	p.advertiseDeclHeld.Store(false)
 	p.mu.Lock()
-	p.advertiseReconcileOwed = false
+	clearAt := p.order.Add(1)
+	p.clearOrder.Store(clearAt)
+	p.pending = nil
 	p.mu.Unlock()
+	p.forward = nil
+	p.forwardPending.Store(false)
+	p.advertiseDeclSeq = clearAt
+	p.composed = false
+	p.advertiseWaitReason = nil
+	p.edits.retry(0)
+	p.waiting.Store(0)
+	p.suppressed.Store(0)
 }
 
 // withdrawAllLocked withdraws every route of the owner, which no longer
@@ -44,6 +218,9 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 // with applyMu held.
 func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	p.forgetAdvertiseDeclLocked()
+	if p.advertise == nil {
+		return nil
+	}
 	if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
 		return err
 	}
@@ -51,269 +228,100 @@ func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	return nil
 }
 
-// unownedKey names a route whose SID is not the plugin's any more, by its
-// family, prefix and SID and not its RD, so a live route and the declared one
-// it came from agree.
+// unownedKey names a route whose SID is not the plugin's any more, by the
+// route it is (id, which leaves the RD out) and its SID, so a live route and
+// the declared one it came from agree, and two opaque routes on one SID are
+// told apart by their NLRIs.
 func unownedKey(r AdvertisedRoute) string {
-	return r.Family.String() + "\x1f" + r.Prefix + "\x1f" + r.SRv6SID
+	return r.id() + "\x1f" + r.SRv6SID
 }
 
-// keepDeclaredLocked drops from advertiseDecl the routes keep refuses, so a
+// filterRoutesLocked drops from advertiseDecl the routes keep refuses, so a
 // route withdrawn for its SID is not put back by a later binding edit.
 // Called with applyMu held.
-func (p *PluginOps) keepDeclaredLocked(keep func(AdvertisedRoute) bool) {
+func (p *PluginOps) filterRoutesLocked(keep func(AdvertisedRoute) bool) {
 	if len(p.keptRoutes) > 0 {
 		defer p.trimRouteHoldsLocked()
 	}
-	if !p.advertiseDeclHeld {
+	if !p.advertiseDeclHeld.Load() {
 		return
 	}
-	kept := p.advertiseDecl[:0:0]
+	kept := p.advertiseDecl[:0]
 	for _, r := range p.advertiseDecl {
 		if keep(r) {
 			kept = append(kept, r)
 		}
 	}
+	if len(kept) != len(p.advertiseDecl) {
+		p.edits.retry(1)
+	}
+	clear(p.advertiseDecl[len(kept):])
 	p.advertiseDecl = kept
 }
 
-// reconcileBindingAdvertisedLocked is reconcileAdvertisedLocked for a
-// binding edit: a failure leaves the re-derivation owed to RetryPending, as
-// the routes a failed RD move withdrew would otherwise stay off the wire
-// until the plugin declared again. Routes still live and not declared in
-// this instance (one inherited from the generation it replaced) are taken as
-// the declaration, so they are re-derived the same way. Called with applyMu
-// held.
 func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, error) {
-	if p.advertise == nil {
-		return 0, nil
-	}
-	if p.declSupersededLocked() {
-		// A composition committed since is the newer statement of the
-		// routes; its own apply, or its retry, decides them. Until then
-		// the edit only takes away what the bindings refuse or moved: it
-		// originates nothing the composition may have dropped.
-		n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{withdrawOnly: true})
-		// Until a composition that replaced the declaration is applied,
-		// the edit stays owed: a replay can discard the composition
-		// (beginInputReplay), and the declaration then decides the routes
-		// again. Applying the composition forgets the declaration.
-		p.setAdvertiseReconcileOwed(err != nil || !p.declAppliedOverLocked())
-		return n, err
-	}
-	// Routes a rebuild still owes withdrawing are not the plugin's to keep,
-	// nor to take for a declaration: they go first.
-	if err := p.payRebuildWithdrawLocked(); err != nil {
-		p.setAdvertiseReconcileOwed(p.advertiseDeclHeld)
-		return 0, err
-	}
-	if !p.advertiseDeclHeld {
-		if live := p.advertise.LiveRoutes(p.owner); len(live) > 0 {
-			p.holdAdvertiseDeclLocked(live, 0)
-			p.advertisedIndependently = true
-		}
-	}
-	n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{fromDecl: true})
-	p.setAdvertiseReconcileOwed(err != nil && p.advertiseDeclHeld)
-	return n, err
+	return p.reconcileAdvertisedLocked(ctx, retryOwner)
 }
 
-// setAdvertiseReconcileOwed sets advertiseReconcileOwed. It takes p.mu.
-func (p *PluginOps) setAdvertiseReconcileOwed(owed bool) {
-	p.mu.Lock()
-	p.advertiseReconcileOwed = owed
-	p.mu.Unlock()
-}
-
-// declSupersededLocked reports whether the kept declaration was declared
-// before a composition that was applied or committed since. Called with
-// applyMu held; it takes p.mu.
-func (p *PluginOps) declSupersededLocked() bool {
-	if !p.advertiseDeclHeld {
-		return false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.advertiseDeclSeq < p.newestCompositionLocked()
-}
-
-// declAppliedOverLocked reports whether a composition applied since replaced
-// the kept declaration. Called with applyMu held; it takes p.mu.
-func (p *PluginOps) declAppliedOverLocked() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.advertiseDeclSeq < p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION]
-}
-
-// retryAdvertiseReconcile runs a binding edit's re-derivation that failed
-// (reconcileBindingAdvertisedLocked), once the generation follows bindings
-// and the edit would not wait for a replay (bindingEditWaitsLocked).
-func (p *PluginOps) retryAdvertiseReconcile() {
-	p.mu.Lock()
-	owed := p.advertiseReconcileOwed
-	p.mu.Unlock()
-	if !owed {
+// The worker checks one deadline before taking the shared lock. A lease
+// release can wake the owner earlier, without changing any BGP deadline.
+func (p *PluginOps) retryOwnerRoutes() {
+	released := p.releases.Take()
+	if !released && !p.retryDue() {
 		return
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	due := p.advertiseReconcileOwed && p.gen.followsBindings() && !p.bindingEditWaitsLocked()
+	follows := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
-	if !due {
+	if !follows || (!released && !p.retryDue()) {
 		return
 	}
-	if _, err := p.reconcileBindingAdvertisedLocked(context.Background()); err != nil {
-		p.logger.Debug("re-deriving a plugin's advertisements after a VRF binding change still fails",
-			zap.Error(err))
+	mode := retryOwner
+	if p.edits.pending() && p.edits.next.Swap(0) == -2 {
+		mode = refreshHost
+	}
+	if _, err := p.reconcileAdvertisedLocked(context.Background(), mode); err != nil {
+		p.logger.Debug("plugin outputs still waiting", zap.Error(err))
+	}
+}
+
+func (p *PluginOps) retryDue() bool {
+	n := p.edits.next.Load()
+	return n != 0 && (p.routeWake == nil || n <= time.Now().UnixNano()) || p.withdrawalOwed()
+}
+
+// A change of scope permanently drops ineligible routes. A missing
+// binding or a SID the owner never held can still become available.
+func (p *PluginOps) restrictOwnerRoutesLocked() {
+	if !p.strictInputs {
+		p.discardForwardingLocked()
+	}
+	p.countOwnerWaitsLocked()
+	p.advertiseGuard = p.guard
+	p.prepareOwnerRoutes()
+}
+
+// Recount after pruning. Takeover cannot advertise until it holds the
+// owner. Only the holder will run the pass and subscribe to lease wakeups.
+func (p *PluginOps) countOwnerWaitsLocked() {
+	if !p.advertiseDeclHeld.Load() || p.advertise == nil {
 		return
 	}
-	p.logger.Info("re-derived a plugin's advertisements after a VRF binding change that had failed")
+	live := p.advertise.routes(p.owner)
+	keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, p.sidSnapshot(), live, retryOwner)
+	winners := onePerKey(keep, live)
+	p.recordRoutesLocked(winners, len(capped)+len(keep)-len(winners))
+	// The scope change can remove the last waiting path. Equal counts
+	// alone would miss an obsolete live value or an outstanding move.
+	if len(live) == len(winners) && p.waiting.Load() == 0 && !p.forwardPending.Load() {
+		p.scheduleLocked(false)
+	}
 }
 
-// retryRebuildWithdraw repeats a rebuild's withdrawal that failed when no
-// composition was there to apply again -- the replay restated none, or a newer
-// declaration made it stale -- so nothing else would.
-func (p *PluginOps) retryRebuildWithdraw() {
-	// Looked at before applyMu first: the worker runs this before each
-	// batch, and must not wait on applyMu for nothing (a takeover holds it).
-	if !p.withdrawalOwed() {
-		return
+func (p *PluginOps) prepareOwnerRoutes() {
+	if p.edits.scheduled() || p.waiting.Load() > 0 || p.forwardPending.Load() || p.withdrawalOwed() {
+		p.edits.mark(nil)
 	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	// The withdrawal is the owner's, so only a generation that holds it
-	// does it: not one still taking it over, whose registration can fail.
-	p.mu.Lock()
-	holds := p.gen.followsBindings()
-	p.mu.Unlock()
-	if !holds {
-		return
-	}
-	if err := p.payRebuildWithdrawLocked(); err != nil {
-		p.logger.Debug("withdrawing a plugin's routes for a VRF binding change still fails", zap.Error(err))
-		return
-	}
-	p.logger.Info("withdrew a plugin's routes for a VRF binding change that had failed")
-}
-
-// advertiseDeclState is what advertiseDeclStateLocked saves of the kept
-// ADVERTISE declaration.
-type advertiseDeclState struct {
-	routes []AdvertisedRoute
-	seq    uint64
-	held   bool
-}
-
-// advertiseDeclStateLocked saves the kept ADVERTISE declaration before a
-// composition withdraws the owner's routes. Called with applyMu held.
-func (p *PluginOps) advertiseDeclStateLocked() advertiseDeclState {
-	return advertiseDeclState{routes: p.advertiseDecl, seq: p.advertiseDeclSeq, held: p.advertiseDeclHeld}
-}
-
-// newerThan reports whether the saved declaration was declared after the
-// composition committed as compositionSeq. With no composition (0) a held
-// declaration is the newer, though it was taken over with no sequence.
-func (s advertiseDeclState) newerThan(compositionSeq uint64) bool {
-	return s.held && (s.seq > compositionSeq || compositionSeq == 0)
-}
-
-// restoreNewerAdvertiseLocked puts back the ADVERTISE declaration saved, and
-// re-derives it, when a composition committed as compositionSeq was rebuilt
-// or retried, which withdraws every route, although the plugin declared the
-// ADVERTISE set after it. A failed re-derivation is retried
-// (reconcileBindingAdvertisedLocked). It reports whether it put the
-// declaration back, and the re-derivation's failure. Called with applyMu
-// held.
-func (p *PluginOps) restoreNewerAdvertiseLocked(saved advertiseDeclState, compositionSeq uint64) (bool, error) {
-	if !saved.newerThan(compositionSeq) {
-		return false, nil
-	}
-	p.holdAdvertiseDeclLocked(saved.routes, saved.seq)
-	p.advertisedIndependently = len(saved.routes) > 0
-	_, err := p.reconcileBindingAdvertisedLocked(context.Background())
-	if err != nil {
-		p.logger.Warn("could not advertise again what a plugin declared after its composition",
-			zap.Error(err))
-	}
-	return true, err
-}
-
-// inheritAdvertiseDecl takes over old's ADVERTISE declaration when p took
-// over the routes old held, so a binding edit re-derives what old declared,
-// including a route an unbind or a failed RD move had withdrawn. Without a
-// declaration the live routes of a plugin with an input policy came from old's
-// composition, which p's replay restates (usesCompositionLocked). A
-// binding edit old left owed -- its replay had not been published, or its
-// re-derivation or a rebuild's withdrawal was still failing -- is p's to
-// apply. The declaration counts as older than any p commits. Both share
-// applyMu (one manager).
-func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.inheritAdvertiseDeclLocked(old)
-}
-
-// inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a takeover that
-// removes what p's capabilities or scope no longer cover: that of a plugin
-// without an input policy, or of one with a policy whose registration
-// changed. A route p may not advertise -- without the
-// capability, outside its scope, or naming a SID or a behavior that is not
-// p's -- is left out, so a later re-registration that allows it again does
-// not put it back without a declaration. What only a binding refuses stays:
-// a binding edit decides that.
-func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.inheritAdvertiseDeclInScopeLocked(old)
-}
-
-// inheritAdvertiseDeclInScopeLocked is inheritAdvertiseDeclInScope for a
-// caller holding applyMu.
-func (p *PluginOps) inheritAdvertiseDeclInScopeLocked(old *PluginOps) {
-	p.inheritAdvertiseDeclLocked(old)
-	if !p.advertiseDeclHeld {
-		return
-	}
-	p.keepDeclaredLocked(p.mayAdvertise)
-	p.advertisedIndependently = p.advertisedIndependently && len(p.advertiseDecl) > 0
-}
-
-// mayAdvertise reports whether p's registration allows a route an earlier
-// instance advertised or declared: with the capability, inside its scope and
-// naming a SID and a behavior that are p's. What only a binding refuses is
-// allowed: a binding edit decides that. Called with applyMu held.
-func (p *PluginOps) mayAdvertise(r AdvertisedRoute) bool {
-	if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
-		return false
-	}
-	// A unicast route names no VRF, so all of its check is p's: the
-	// prefix must lie in a locator p was granted.
-	if r.Family == bgp.FamilyIPv6Unicast {
-		if _, err := p.guard.resolveAdvertised(r); err != nil {
-			return false
-		}
-	}
-	_, err := p.bindOwnedAdvertisementSID(r, false)
-	return err == nil
-}
-
-// inheritAdvertiseDeclLocked is inheritAdvertiseDecl for a caller holding
-// applyMu.
-func (p *PluginOps) inheritAdvertiseDeclLocked(old *PluginOps) {
-	if old.advertiseDeclHeld && !p.advertiseDeclHeld {
-		p.holdAdvertiseDeclLocked(old.advertiseDecl, 0)
-		p.advertisedIndependently = old.advertisedIndependently
-	}
-	old.mu.Lock()
-	owed := old.bindingReconcileOwed || old.advertiseReconcileOwed
-	old.mu.Unlock()
-	// A withdrawal still owed is the owner's, so p owes it already
-	// (withdrawalOwed), and the binding edit behind it too.
-	if !owed && !p.withdrawalOwed() {
-		return
-	}
-	p.mu.Lock()
-	p.bindingReconcileOwed = true
-	p.mu.Unlock()
 }

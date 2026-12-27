@@ -34,7 +34,7 @@ func newSIDDependencyFixture(t *testing.T) *sidDependencyFixture {
 	}
 	f.oldSID = allocated[0].SID
 	f.advertisements = NewAdvertiseSet(f.advertiser, NewLeases())
-	if _, err := f.advertisements.Apply(context.Background(), ownerA, []AdvertisedRoute{
+	if _, err := putRoutes(context.Background(), f.advertisements, ownerA, []AdvertisedRoute{
 		vpnRoute("10.7.0.0/24", f.oldSID.String()),
 	}, unlimited); err != nil {
 		t.Fatal(err)
@@ -98,8 +98,14 @@ func TestExampleReplacementKeepsReferencedSIDsWhenPublicationFails(t *testing.T)
 				t.Fatal("a refused withdrawal did not retain the original SID and advertisement")
 			}
 
+			// The tick declared the SID set again and that commit failed
+			// too, which drops the one held for retry: the plugin keeps
+			// declaring it on each tick until the allocation is notified.
 			f.advertiser.failWithdraw = ""
 			f.ops.RetryPending()
+			if err := inst.Tick(context.Background(), int64(2*time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			f.assertReferencesOwned(t)
 			if tt.wantSIDs > 0 {
 				if len(f.notifications) != 1 {

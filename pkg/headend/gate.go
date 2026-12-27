@@ -5,6 +5,7 @@ import (
 	"fmt"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/ownership"
 	"strings"
 )
 
@@ -165,4 +166,35 @@ func (r *Reconciler) PruneUnreferencedMUPGates() error {
 		}
 	}
 	return nil
+}
+
+// CheckReplacement checks a composition's headend or shared gate before
+// withdrawing dependent routes. The write checks ownership again. A gate
+// released by this same owner may become a regular headend only when no
+// other owner still references it.
+func (r *Reconciler) CheckReplacement(owner bpf.OwnerTag, af Family, key ID, gate, release bool) error {
+	r.gateMu.Lock()
+	defer r.gateMu.Unlock()
+	holder, found, err := getOwner(r.maps, af, key)
+	if err != nil {
+		return err
+	}
+	if r.leases != nil {
+		if h, ok := r.leases.HolderOf(af.leaseKind(), leaseKey(key)); ok && h != owner && h != MUPGateOwner {
+			return &ownership.LeaseError{Kind: af.leaseKind(), Key: leaseKey(key), Holder: h}
+		}
+	}
+	if !found || holder == owner {
+		return nil
+	}
+	if gate && (holder == MUPGateOwner || isLegacyMUPGateOwner(holder)) {
+		return nil
+	}
+	if release && holder == MUPGateOwner {
+		refs := r.gateRefs[gateID(af, key.VRF, key.Prefix)]
+		if len(refs) == 1 && refs[owner] > 0 {
+			return nil
+		}
+	}
+	return ownerConflict(af, key, holder, owner)
 }

@@ -48,64 +48,40 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 		return p.localSIDs.RetryRemovals(p.owner, now)
 	}
 	named := p.routeSIDs()
+	checked := map[netip.Addr]struct{}{}
 	reresolve, err := p.localSIDs.drainWithHeadends(p.owner, now, func(sid netip.Addr) bool {
+		checked[sid] = struct{}{}
+
 		_, ok := named[sid]
 		return ok
 	}, func(sid netip.Addr) error {
 		return p.removeSIDHeadendsLocked(func(got AllocatedSID) bool { return got.SID == sid })
 	})
-	if !reresolve {
-		p.applyMu.Unlock()
-		return err
+	// A route waiting for a lease can name a SID with no live route.
+	// The allocator may finish that drain without requesting a withdrawal.
+	owned := p.sidSnapshot()
+	for sid := range checked {
+		if _, ok := owned[sid]; ok {
+			delete(checked, sid)
+		}
 	}
 	defer p.applyMu.Unlock()
-	p.mu.Lock()
-	usesComposition := p.strictInputs && (p.latestComposition != nil || p.compositionValid)
-	waits := p.bindingEditWaitsLocked()
-	// Asked without bindingsFollowedLocked, which owes a binding edit to a
-	// generation still handing over: a drain is not one.
-	follows := p.gen.followsBindings()
-	p.mu.Unlock()
-	if waits || p.advertisedIndependently || !usesComposition {
-		// Only what names the SID goes. The drain re-derives nothing from
-		// the bindings: a binding edit is applied, or waits for a replay,
-		// on its own path, and a declaration a newer composition replaced
-		// is not the drain's to advertise again. Nor is a composition
-		// rebuilt during a replay; its publication applies it in full.
-		return errors.Join(err, p.withdrawDrainedLocked(ctx, usesComposition))
-	}
-	if !follows {
+	if !reresolve && len(checked) == 0 {
 		return err
 	}
-	// A composition is re-derived as a whole, under the same hold of
-	// applyMu as the decision; one naming a SID past its deadline fails as
-	// it does for a released SID. A replay that began since the decision
-	// (holdInputReplay takes only p.mu) leaves the composition as it is,
-	// and only what names the SID goes, as during any replay.
-	_, rerr := p.reconcileCompositionLocked(ctx, unreadySkips)
-	if errors.Is(rerr, errInputNotReady) {
-		rerr = p.withdrawDrainedLocked(ctx, true)
+	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
+		sid, _ := netip.ParseAddr(r.SRv6SID)
+		_, expired := checked[sid]
+		return !expired
+	})
+	p.mu.Lock()
+	follows := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
+	p.mu.Unlock()
+	if !follows {
+		return errors.Join(err, p.withdrawAddressesLocked(ctx, checked))
 	}
-	return errors.Join(err, rerr)
-}
-
-// withdrawDrainedLocked withdraws only the routes naming a SID the drain
-// expired, re-deriving nothing. A composition's route it withdraws leaves the
-// composition no longer applied as a whole, so declaring it again, even
-// unchanged, applies it in full (applyComposition) rather than take the
-// shortcut that would leave the route off the wire. Called with applyMu held.
-func (p *PluginOps) withdrawDrainedLocked(ctx context.Context, usesComposition bool) error {
-	if p.advertise == nil {
-		return nil
-	}
-	before := p.advertise.LiveCount(p.owner)
-	_, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{keepBindings: true, withdrawOnly: true})
-	// Counted by key, not by prefix (withdrawnPrefixes): the route of one
-	// VRF goes while another VRF's route of the prefix stays.
-	if usesComposition && !p.advertisedIndependently && (p.advertise.LiveCount(p.owner) < before || err != nil) {
-		p.compositionHash = [32]byte{}
-	}
-	return err
+	_, withdrawErr := p.reconcileAdvertisedLocked(ctx, sidChange)
+	return errors.Join(err, withdrawErr)
 }
 
 // routeSIDs is the set of SIDs this owner's live routes name. Called with
@@ -115,7 +91,7 @@ func (p *PluginOps) routeSIDs() map[netip.Addr]struct{} {
 	if p.advertise == nil {
 		return named
 	}
-	for _, r := range p.advertise.LiveRoutes(p.owner) {
+	for _, r := range p.advertise.routes(p.owner) {
 		if sid, err := netip.ParseAddr(r.SRv6SID); err == nil {
 			named[sid] = struct{}{}
 		}

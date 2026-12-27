@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"net/netip"
-	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -42,7 +41,7 @@ import (
 // entries. Until then the host holds each headend in its own group, as
 // for restored entries (groups_restored.go). keptGroup distinguishes the
 // two. Advertisements and local SIDs can be confirmed individually
-// (confirmRoutesLocked, ConfirmDeclared).
+// (routeHoldsForLocked, ConfirmDeclared).
 //
 // The deadline is restoredHold after the registration that first kept
 // the output. Registering again does not extend it. What the instance
@@ -92,7 +91,7 @@ func (p *PluginOps) holdsLeft() bool {
 // keepsReplaced reports whether p holds anything kept from the instance it
 // replaced that p has not declared. The caller holds applyMu.
 func (p *PluginOps) keepsReplaced() bool {
-	return len(p.keptRoutes)+len(p.keptServices) > 0 || p.groups.keepsAny() || len(p.undeclaredSIDs(true)) > 0
+	return p.inheritedGoal() || len(p.keptRoutes)+len(p.keptServices) > 0 || p.groups.keepsAny() || len(p.undeclaredSIDs(true)) > 0
 }
 
 // keepOutputs takes over what the retired generation old installed under the
@@ -106,7 +105,7 @@ func (p *PluginOps) keepOutputs(ctx context.Context, old *PluginOps, now time.Ti
 	if p.groups.sources == nil {
 		return 0, errors.New("no source tracker, so nothing would bound what is kept")
 	}
-	p.compositionValid = false
+	p.serviceEntries = -1
 	p.mu.Lock()
 	p.clearGroupsLocked()
 	p.mu.Unlock()
@@ -118,6 +117,7 @@ func (p *PluginOps) keepOutputs(ctx context.Context, old *PluginOps, now time.Ti
 	if err := p.startKeptLocked(old, now); err != nil {
 		return removed, err
 	}
+	p.inheritWorkLocked(old, now)
 	p.groups.sources.wake()
 	return removed, nil
 }
@@ -153,7 +153,7 @@ func (p *PluginOps) removeForbiddenLocked(ctx context.Context, old *PluginOps, n
 	}
 	// Adopt before pruning SIDs so their dependent headends go first.
 	p.groups.reset()
-	if err := p.holdHeadendsLocked(old.groups.keptBy(old.unrecordedEndedBy(), now), &held); err != nil {
+	if err := p.holdHeadendsLocked(old.groupDeadlinesLocked(now), &held); err != nil {
 		return removed, err
 	}
 	n, _, err = p.pruneOutOfScopeLocalSIDsLocked(ctx)
@@ -245,14 +245,17 @@ func (p *PluginOps) takeOverRoutesLocked(ctx context.Context, old *PluginOps) (i
 	if err := p.payRebuildWithdrawLocked(); err != nil {
 		return 0, err
 	}
-	p.inheritAdvertiseDeclInScopeLocked(old)
+	p.restrictOwnerRoutesLocked()
+	owned := p.sidSnapshot()
 	keep := map[string]struct{}{}
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
-		if p.mayAdvertise(r) {
+		if _, state, _ := p.routeEligibilityLocked(r, owned, p.advertiseGuard, p.composed); state == routeReady {
 			keep[r.key()] = struct{}{}
 		}
 	}
-	return p.advertise.WithdrawExcept(ctx, p.owner, keep)
+	n, _, err := p.advertise.WithdrawExcept(ctx, p.owner, keep)
+	p.countOwnerWaitsLocked()
+	return n, err
 }
 
 // mayKeepUplink reports whether p's registration allows a MUP uplink an
@@ -359,35 +362,17 @@ func (p *PluginOps) startKeptLocked(old *PluginOps, now time.Time) error {
 	}
 	p.keptServices = outputHolds[serviceOutput]{}
 	return p.services.selectServices(p.owner, compositionDesired{}, func(key serviceOutput, _ bool) bool {
-		p.keptServices.carry(key, old.keptServices, now)
+		p.keptServices.carry(key, old.keptServices, old.forwardSince(now))
 		return true
 	}, false)
 }
 
-// confirmRoutesLocked takes over only advertisements that match the new
-// set. A live route left out or still carrying the old attributes stays
-// subject to expiry. In particular a binding edit must never put an omitted
-// route back. An old declaration off the wire is superseded too.
-func (p *PluginOps) confirmRoutesLocked(live []AdvertisedRoute, desired map[string]AdvertisedRoute) []AdvertisedRoute {
-	left := outputHolds[string]{}
-	confirmed := live[:0]
-	for _, r := range live {
-		key := r.holdKey()
-		since, kept := p.keptRoutes[key]
-		want, named := desired[r.key()]
-		if kept && (!named || !reflect.DeepEqual(want, r)) {
-			left[key] = since
-			continue
-		}
-		confirmed = append(confirmed, r)
-	}
-	p.keptRoutes = left
-	return confirmed
-}
-
 func (p *PluginOps) expireRoutesLocked(due map[string]bool) error {
 	keep := func(r AdvertisedRoute) bool { return !due[r.holdKey()] }
-	p.keepDeclaredLocked(keep)
+	p.filterRoutesLocked(keep)
+
+	defer p.countOwnerWaitsLocked()
+
 	return p.advertise.withdrawMatching(context.Background(), p.owner, func(r AdvertisedRoute) bool { return !keep(r) })
 }
 
@@ -400,16 +385,28 @@ func (p *PluginOps) expireRoutesLocked(due map[string]bool) error {
 func (p *PluginOps) expireKept() time.Duration {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	if !p.keepsReplaced() {
-		return 0
-	}
+	b := keptBounds{now: time.Now(), hold: p.restoredHold()}
 	p.mu.Lock()
 	st, removes := p.restoredState, p.gen.removesOwnerState()
+	// A held set may precede the first output. Check it even when
+	// nothing reached the maps. At most one set per apply kind waits.
+	for k, t := range p.pending {
+		if !t.inherited.IsZero() && b.passed(t.inherited) {
+			if removes {
+				delete(p.pending, k)
+				p.edits.retry(1)
+			} else {
+				b.retry()
+			}
+		}
+	}
 	p.mu.Unlock()
+	if !p.keepsReplaced() {
+		return b.next
+	}
 	if !removes {
 		return restoredRetryEvery
 	}
-	b := keptBounds{now: time.Now(), hold: p.restoredHold()}
 	removed := func(what string, err error) {
 		if err == nil {
 			return
@@ -419,6 +416,7 @@ func (p *PluginOps) expireKept() time.Duration {
 		b.retry()
 	}
 	removed("routes", p.keptRoutes.expire(&b, p.expireRoutesLocked))
+	removed("inherited forwarding", p.expireWorkLocked(&b))
 	// Normalize only when a hold is due, outside mu. Both normalization
 	// paths resolve VRF names, and a failed resolution supplies no values.
 	// Read both kinds at once: the worker can move an entry from a pending
@@ -427,7 +425,7 @@ func (p *PluginOps) expireKept() time.Duration {
 		p.mu.Lock()
 		txn, groups := p.waitingCompositionLocked(), slices.Collect(maps.Values(p.groupDecl))
 		p.mu.Unlock()
-		if txn != nil {
+		if txn != nil && txn.inherited.IsZero() {
 			if d, err := p.normalizeComposition(txn.composition); err == nil {
 				return d, groups
 			}
@@ -435,6 +433,7 @@ func (p *PluginOps) expireKept() time.Duration {
 		return compositionDesired{}, groups
 	})
 	removed("service entries", p.keptServices.expire(&b, func(due map[serviceOutput]bool) error {
+		p.serviceEntries = -1
 		d, _ := pending()
 		return p.services.selectServices(p.owner, d, func(key serviceOutput, match bool) bool {
 			if due[key] && match {

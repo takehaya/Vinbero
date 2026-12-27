@@ -399,8 +399,8 @@ entry を書き直します。成功したら記録を作り直します。
 差分でも検査は省きません。宣言の全 entry について scope、prefix の正規化と
 重複、VRF、quota (宣言の件数と、宣言しなかった family で持っている件数の
 合計) を検査し、全 key の lease を取ります。他 owner が lease を持つ key は、
-値が変わっていなくても宣言ごと拒否します。書く key は書く前に BPF の owner
-map でも owner を確かめ、1 つでも他 owner なら何も書かずに拒否します。書き
+値が変わっていなくても追加と更新を拒否します。書く key は書く前に BPF の owner
+map でも owner を確かめ、1 つでも他 owner なら単独の集合からの撤去だけを適用します。書き
 込みと削除そのものも BPF 側で owner を検査します。同じ entry について省く
 のは、owner の lookup と書き直しだけです。
 
@@ -420,10 +420,11 @@ BPF の owner map で owner を確かめるのは書く key だけです。書�
 
 途中で失敗したときの記録は次のとおりです。
 
-- 検査、quota、所有権、lease での拒否は map に触る前なので、記録を残します。
+- map に触れずに拒否した場合は、記録を残します。
   plugin の次の宣言は、上の条件 (記録の期限切れなど) で全量 apply になる場合を除き、
   これまでどおり差分で適用します。
 - map を変え始めた後の失敗では、その apply の family の記録を捨てます。
+  追加を拒否して、宣言から外れた key を撤去した場合も同じです。
   どこまで書けたかは map を読み直さないと分からないためです。次の宣言は
   全量 apply になり、map から差分を求め直して収束します。
 
@@ -460,7 +461,7 @@ snapshot での回復は plugin の入力を作り直すもので、記録とは
 記録を持たない `headend.ApplySet` と `cplane.ApplyHeadendSet` は、常に全量
 apply です。
 
-同一 key を 2 owner が書く状況は宣言時に fail-closed で弾きます。desired
+headend では書き込みの前に key ごとに所有権を確かめます。desired
 set は owner ごとに差分を取るので、2 owner が同じ key を宣言すると互いに
 自分の集合としては一貫した view を持ったまま 1 つの map entry を奪い合い
 ます。BPF map については per-entry owner map が最終的な enforcement で、
@@ -937,6 +938,7 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
   map の値を比べます。期限が来ると、値が一致する出力だけを残し、1 秒後に再び確かめます。
   宣言から値を決められない場合は削除します。1 つの group だけで `max_headend_entries` を超える
   場合も、その宣言が適用されることはないので削除します。
+  BGP の withdraw に失敗しても期限は延びないため、引き継いだ転送を削除した後も経路の広告が残ることがあります。
 - withdraw に失敗した場合、replay で適用待ちの宣言が入れ替わっても、host は withdraw を再試行します。
   新しい宣言にない経路は binding を変更しても戻りません。
 - local SID の設定変更や同じ集合の別の SID の適用を再試行する間も、割り当てた SID は使えます。
@@ -953,9 +955,13 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
 - 同じ内容で宣言された出力は map に残ります。全体の適用
   ([headend の差分適用](#headend-の差分適用)) などで host が書き直すときも、書く値は同じです。
   広告の集合で、SID と属性が同じまま宣言された広告は送り直さないので、peer からは何も変わりません。
-- 広告を含む composition は異なります。新しい instance の最初の composition を適用するとき、
-  plugin の経路をすべて withdraw してから、宣言された経路を広告します。peer からは withdraw
-  が見えます。
+- composition でも内容が変わらない経路は広告したままにします。新しい instance の経路の宣言を
+  host が受け付けると、戻り値が 4 でも、その経路には再登録時の期限が適用されなくなります。
+  失敗した更新や withdraw は key ごとに再試行します。
+  元の転送を維持できる場合は、更新が成功するまで元の経路を広告し続けられます。
+- 期限付きで出力を引き継ぐ場合、host は書きかけの転送と、前の instance から最後に受け取って
+  保留した ADVERTISE や COMPOSITION の宣言を再試行します。再試行しても元の期限は延びません。
+  新しい instance が何も宣言しなければ、再試行で追加した出力も期限が来ると消します。
 - `max_headend_entries` などの quota を下げても、超えた分の出力を登録の時点では消しません。
   新しい quota は、新しい instance の宣言に適用します。
 - 新しい instance が出力を宣言する前に入力を失ったときは、`on_input_loss` に従います。`KEEP`
@@ -1114,6 +1120,15 @@ host が提供するもの。すべて `vinbero` module から import します�
 | `apply_commit(gen) -> i32` | 差分を適用する |
 | `apply_abort(gen)` | transaction を捨てる |
 
+`apply_commit` は成功すると 0 を返します。公開まで宣言を保留するときも同じです。
+GROUPS では、一部の group が適用待ちになったり、上限を超えた group を除いたりしても、
+commit を受け付ければ 0 を返します。その場合は出力状態で失敗の理由を確認できます。
+commit を拒否したときは 1 から 3 のいずれかを返します。所有権や quota による拒否は 2 です。
+ADVERTISE または COMPOSITION の宣言を
+受け付け、転送の書き込み、経路の広告、withdraw のいずれかが残るときは 4 を返します
+([ADVERTISE の宣言を受け付ける単位](#advertise-の宣言を受け付ける単位))。4 を知らない
+SDK はこれを失敗と見なして宣言し直しますが、同じ宣言を適用し直しても wire は変わりません。
+
 `log` と `now_monotonic` は determinism をあえて壊す穴です。sandbox には
 stdout も filesystem も無いので log が無いと plugin 作者に調査手段があり
 ません。clock が無いと liveness 系のロジックが書けません。それ以外の
@@ -1215,10 +1230,9 @@ plugin は VRF 名だけを宣言し、RD と RT は host が binding から埋�
 構造として消え、RD の表記揺れを scope 側で正規化する必要も無くなります。
 宣言に RD や RT が入っていたら、黙って無視せず拒否します。
 
-binding が受信専用で RD を持たない場合は、その VRF への広告を拒否します。
-operator が選んでいない RD で経路を出すことになるためです。同じく、binding が
-その family の export RT を 1 つも持たない場合も拒否します。RT が空だと誰も
-import しない経路になり、成功したように見えて誰にも届かないためです。
+ADVERTISE では、binding が受信専用で RD を持たない場合や、その family の export RT が
+ない場合は、その経路の広告を保留します。host が operator に代わって RD を選ぶことは
+できず、RT が空ではどの peer も経路を import しないためです。
 
 RT の導出が決めるのは経路を誰が import するかで、経路が実際にどこへ向かうかは
 prefix-SID TLV の SRv6 SID が決めます。導出だけでは、VRF blue に scope された
@@ -1229,8 +1243,58 @@ auto-exporter や operator の service SID も同一 locator 内に確保され�
 配下という照合だけでは他人の SID を裏に広告できてしまい、locator 名の plugin 間排他
 だけでは built-in や operator の確保を止められないためです。確保した SID の address を
 持つのは host なので、この照合は owner の live SID 集合を知る apply 経路で行います。
-まだ確保していない SID は失敗し、local SID の宣言が適用された後の reconcile が
-やり直します。next hop や grant 内の segment を縛らない理由は、次の節でまとめます。
+plugin が `local_sid` capability を持たないか、daemon が SID を確保できない構成なら、
+host は SID を指定した宣言を拒否します。daemon に VRF の binding の参照先がない場合も、
+VRF を指定した宣言を拒否します。SID を確保できる構成と権限があれば、まだ確保していない SID については、
+plugin が次に local SID の宣言を適用した時点で照合し直します。next hop や grant 内の segment を縛らない理由は、次の節でまとめます。
+
+### ADVERTISE の宣言を受け付ける単位
+
+host は ADVERTISE の宣言を plugin が書いたままの形で保持し、経路を 1 つずつ wire の経路と
+照合します。宣言全体を拒否して前の宣言を残すのは、宣言そのものが誤っているときです。
+解釈できない経路、同じ key の経路が 2 つあるとき (family の key の byte より後だけが違う
+opaque の NLRI は同じ key です)、scope の外 (family、VRF)、claim していない endpoint
+behavior、quota、宣言の時点で binding の上限を超えるとき、opaque の NLRI に RD を書いた
+ときがこれに当たります。経路を出せない理由が plugin の外の状態にあるときは、宣言を
+受け付け、その経路だけを待たせます。VRF の binding がない、locator が登録されていない、
+SID を plugin が持っていない、key を別の producer が持っている、binding の値を入れた経路を
+BGP か encoder が拒む、などです。公開前に staged になった宣言は commit で 0 を返している
+ので、公開の時点で拒否したときは host が保持し、worker の timer で再試行して、適用できるか
+新しい宣言に置き換わるまで `pending_declarations` に数えます。
+拒否した ADVERTISE を保留している間に binding を変更すると、host は古い経路を withdraw するだけで、新しい経路は広告しません。
+COMPOSITION を拒否した場合は、保留中も受け付け済みの経路に binding の変更を反映します。
+たとえば RD を変更すると、古い RD の経路を withdraw し、新しい RD で広告できます。
+
+公開後の ADVERTISE や COMPOSITION の commit で、host が宣言を受け付けても未完了の処理があれば 4 を返します。
+宣言した経路がすべて広告済みでも、古い経路の withdraw や転送の書き込みが失敗した場合は 4 になります。
+Go では、宣言を送り直す前に `cplane.Accepted(err)` で受け付け済みかどうかを確かめます。
+host は失敗の理由を log に残し、残った処理を再試行します。
+
+host は受け付けた宣言を、その時点の binding、locator、local SID と照合します。
+replay の開始時に拒否した ADVERTISE の保留を解くと、受け付け済みの宣言のうち、広告できる経路を再び広告します。
+たとえば、2 つの VRF が同じ key を使い、広告中の経路が指す SID を手放したときは、もう一方の経路を広告できます。
+その間に別の VRF の binding を編集しても、この経路は戻ります。
+割り当てを待っている SID を次に local SID の宣言を適用した後も plugin が持っていなければ、その SID を指す経路を宣言から除きます。
+
+内容が変わらない経路は広告を続けます。
+SID を解放する前に、その SID を指す広告中の経路をすべて withdraw します。
+LOCAL_SID の再試行を待つ間、解放予定の SID を指す経路は、すでに withdraw したものも含めて新たに広告しません。
+replay で解放を取り消すか、新しい宣言で集合を置き換えると、次の照合で広告できる経路を戻します。
+BGP で失敗した処理は最初に 1 秒以上待ってから再試行し、失敗が続くと待ち時間を 1 分まで倍に延ばします。
+無関係な SID を変更しても、この待ち時間は変わりません。
+新しい経路の宣言を受け付けたときは、前の宣言の待ち時間を引き継ぎません。
+再登録のときは新しい scope から外れた経路をすぐに withdraw します。
+lease を解放すると、その key を待つ worker が起きます。
+1 経路の処理が失敗しても、無関係な経路の処理は続けます。
+受け付けた宣言に未完了の処理があれば、経路の数によらず owner ごとに 1 つとして stats の `pending_declarations` に数えます。
+binding、locator、local SID を待つ経路も対象です。host はそれらに変更があったときに経路を照合し直します。
+
+新しい宣言で経路を別の VRF に移しても、wire 上の key が変わらず、元の binding と転送が有効なら、その場で経路を更新できます。
+複数の VRF が wire 上の同じ key を使う場合、host は 1 経路だけを選びます。選ばれなかった経路と、
+VRF の prefix 数の上限を下げたために外れた経路は、宣言に残して `suppressed_routes`
+(`vinbero plugin cplane stats` の `SUPPRESSED` 列) に数えます。これらの経路だけで戻り値が
+4 になることはなく、適用待ちにも数えません。再起動時の復元も待たせません。
+binding の変更で再び広告できるようになることがあります。
 
 ### scope が縛る軸と grant 内の自由
 
@@ -1259,37 +1323,29 @@ state の layout を跨いで別 VRF の decap を起こせるのは data plane 
 binding の `MaxPrefixes` は plugin の広告にも適用します。VRF を渡すことが
 無制限の VRF を渡すことにならないようにするためです。
 
-binding は plugin が動いている間に operator が編集するものなので、導出した値は
-binding が変わった時点で再導出します。unbind も同じで、binding が消えた VRF の
-経路は wire から降ろします。RD と RT と上限は宣言を適用した時点で
-刻まれるため、これが無いと export RT を変えても plugin が次に宣言し直すまで
-古い RT を載せた path が wire に残ります。event 駆動の plugin は長く宣言し直さ
-ないことがあります。宣言経路では範囲外を集合ごと拒否しますが、この再導出では
-上限を超えた分を withdraw します。operator が上限を下げたときに拒否すると経路が
-全部残り、頼んだことと逆になるためです。
-
-再導出の元は、plugin が最後に適用した ADVERTISE の宣言で、wire に残っている経路
-ではありません。unbind で wire から降ろした経路は、その VRF を bind し直した時点で
+binding を編集すると、host は最後に受け付けた ADVERTISE または COMPOSITION の
+宣言から、その VRF の経路を再導出します。operator が上限を下げたときは、上限を
+超えた分を withdraw します。unbind で wire から降ろした経路は、その VRF を bind し直した時点で
 戻ります。同じ RD を持つ 2 つの VRF が同じ prefix を宣言したときは、その key で広告する経路は 1 つで、
-wire にある経路を残します。どれも wire にないとき (composition を組み立て直すために経路を
-すべて withdraw した後や、wire にあった経路が経路を失った 3 つ目の VRF のものだったときなど) は、
+wire にある経路を残します。どれも wire にないときは、
 名前が先に並ぶ VRF の経路を広告します。RD の変更で経路の key が移り、移った先の key を別の plugin が持っている
-ときや BGP への広告が失敗したときは、再導出を worker の timer で再試行し、成功する
+ときや BGP への広告が失敗したときは、その key を worker が再試行し、成功する
 まで stats の `pending_declarations` に数えます。他の経路はその間も再導出します。経路を 1 つずつ
 広告するので、別の plugin が持つ key や、built-in exporter など別の producer が同じ NLRI を
 広告していて BGP が拒む経路があっても、残りの経路は止まりません。plugin が local SID を手放したために
 降ろした経路は、宣言に残っていても戻しません。その withdraw が失敗したときは SID も
-残るので、宣言からも外しません。適用が途中で失敗した宣言は元にせず、
-そのとき wire に残った経路を元にします。plugin には失敗を返しているためです。
+残るので、宣言からも外しません。一部の経路を広告できなかった宣言も、受け付けた宣言として
+再導出の元にします。
 input policy を持たない plugin を登録し直したときと、input policy を持つ plugin を登録し直して
 host が状態を消さないとき ([動いている plugin の再登録](#動いている-plugin-の再登録)) は、新しい instance が前の instance の
-ADVERTISE の宣言を引き継ぐので、登録し直す前に unbind で降ろした経路も、bind し直した
+受け付けた経路の宣言を引き継ぐので、登録し直す前に unbind で降ろした経路も、bind し直した
 時点で戻ります。
-新しい instance が広告できない経路 (capability がない、scope の外にある、SID を持って
-いない、endpoint behavior を claim していない) は登録し直した時点で withdraw し、引き継ぐ
-宣言からも外します。後でそれを許す形で登録し直しても、plugin が宣言し直すまで戻しません。
-binding がないためだけに wire から降りている経路は引き継ぎます。
-composition の組み立て直しなどで plugin の経路すべての withdraw に失敗したときは、
+capability がない、scope の外にある、SID を手放した、endpoint behavior を claim していないなどの
+理由で広告できなくなった経路は、登録し直した時点で withdraw し、宣言からも外します。後で
+scope を広げても、plugin が宣言し直すまで戻しません。binding や locator の登録、または
+まだ取得していない SID の割り当てを待つだけの経路は引き継ぎます。
+scope を狭めて、その経路を含む登録済みの locator がなくなると、ほかに未登録の locator があっても、その経路は宣言から除きます。
+plugin の経路すべての withdraw に失敗したときは、
 instance ではなく plugin がその withdraw を負います。input policy を持たない plugin を
 登録し直したときは、新しい instance が引き継いだ経路を再導出する前にその withdraw を行う
 ので、その経路が新しい RD に移ることはありません。失敗したときは、新しい権限の外にある他の
@@ -1298,51 +1354,43 @@ instance ではなく plugin がその withdraw を負います。input policy �
 ADVERTISE の経路の再導出が失敗していたときは、これとは異なり、新しい instance がその経路を
 binding の今の値で再導出します。
 
-input policy を持つ plugin が ADVERTISE で広告した経路も、同じように再導出します。
-composition を使う plugin では、composition と ADVERTISE のうち後に宣言した方が経路を
-決めます。composition を後から宣言し直すと、内容が同じでも ADVERTISE の経路を withdraw
-して composition の経路を広告します。それより前に宣言して再試行を待っている ADVERTISE は
-適用しません。composition をまだ適用できないときも同じです。その ADVERTISE の再導出が
-残っていても、binding がなくなった VRF の経路と、RD か route target が変わった経路を
-withdraw するだけで、何も広告しません。この再導出は composition を適用するまで再試行します。
-replay が composition を捨てると、その宣言がまた経路を決めるためです。その間に binding が変わると
-composition を組み立て直すので plugin の経路はすべて withdraw され、composition を適用
-できるようになった時点で、その再試行が composition の経路を広告します。ADVERTISE の宣言を
-再導出している途中で composition が commit されると、次の経路を広告する前に再導出を止め、
-その再試行も同じように扱います。逆は成り立ちません。再試行を待っている composition は、
-その後に commit した ADVERTISE の宣言が同じく再試行を待っていても、適用できるようになった
-時点で経路も含めて適用します。経路は、その宣言を適用した時点で置き換えます。先に宣言した
-composition の経路を引き取るのは、全部または途中まで wire の経路を変えた ADVERTISE の宣言
-だけです。replay を公開するときは
-宣言をした順に適用するので、composition の経路が、その後に宣言した ADVERTISE に置き
-換わるまでの短い間 wire に載ることがあります。binding の変更や再試行で composition を組み立て直すときは経路をいったん
-全部 withdraw します。その composition より後に ADVERTISE を宣言していれば、composition
-の経路は広告せず、組み立て直した後に ADVERTISE の宣言から広告し直します。withdraw に
-失敗したときは composition の再試行で withdraw からやり直します。適用し直す composition
-がないとき (replay が composition を宣言し直さなかったときなど) は withdraw だけを再試行
-し、`pending_declarations` に数えます。
+host は登録をまたいで owner ごとに commit に番号を付けます。前の instance が動いている間に
+新しい instance が用意した宣言には、公開時にまとめて commit 順に番号を付けます。このため、
+公開後の commit が公開前の宣言に優先します。引継ぎ中の binding の編集は、新しい instance が
+引継ぎを終えてから反映します。入力の状態を保つときは、途中で止まった転送の適用も再試行します。
+owner の状態を消すと、それより古い宣言は、再試行のために queue から取り出したものも無効になります。
 
-composition を使う plugin では、replay の間に binding が変わったときは経路をそのまま
-残し、replay を公開した時点で反映します。replay の間の宣言は公開まで保持されるので、
-その場で withdraw すると replay の間 wire に何も残らないためです。input policy を持つ
-plugin で、wire にある経路が ADVERTISE の宣言から来たものでなければ、composition を使う
-plugin として扱います。composition の適用が途中で失敗したときや、置き換えた instance から
-引き継いだときも同じです。local SID の drain は、期限を迎えた SID を指す ADVERTISE の経路を withdraw するだけで、
-何も再導出しません。replay の間は composition の経路にも同じようにします。replay が失敗し続けると、unbind した VRF の経路も公開まで残ります。入力の失敗で cleanup を待つ plugin でも、
-cleanup の後の replay を公開した時点で反映します。composition を使わない plugin は
-replay の間も ADVERTISE の経路をその場で再導出し、失敗した再導出も replay の間に再試行
-します。公開の前に plugin を置き換えて経路を引き継いだときは、新しい instance で反映し、
-前の instance が再試行していた withdraw も新しい instance が引き継ぎます。前の instance の
-composition から引き継いだ経路も、新しい instance の replay を公開するまで待ちます。ADVERTISE の
-宣言から引き継いだ経路は、composition を使わない plugin と同じくその場で再導出します。
-ただし、それまでに新しい instance の replay が composition を commit していれば待ちます。経路を
-引き継いだ instance は ADVERTISE の宣言も引き継ぐので、置き換えの前に unbind で降ろした
-経路も、bind し直した時点で戻ります。binding の変更を各 plugin に反映している間に登録し
-直された plugin にも、同じ変更を反映します。そうした plugin に届けるため、host は plugin
-の一覧を最大 4 回たどります。変更が届く前に毎回置き換えられた plugin には、次の binding の
-変更で反映します。
+ADVERTISE と COMPOSITION のうち、host が受け付けた最新の宣言が経路を決めます。
+composition を受け付ける前に、host は権限、key の重複、headend の所有者と lease、
+MUP gate、quota を検査します。quota には key 付き group の headend、uplink、peer、
+MAC entry も数えます。拒否したときは前の宣言が有効なままです。拒否した composition は、
+同じ種類の次の commit が届くか replay が始まるまで host が再試行します。
+
+host は composition の転送を書き込む前に、宣言から外れた経路を withdraw します。
+既存の転送を削除したり上書きしたりする可能性がある場合は、値が変わる経路の古い広告も withdraw します。
+たとえば、経路が別の SID に移り、元の headend を削除する場合は、先に古い経路を withdraw します。
+withdraw に失敗したら、成功するまでその composition の転送は一切書き換えません。
+新しい経路と値が変わる経路は転送を書き込んでから広告し、内容が変わらない経路は広告を続けます。
+書き込みの再試行は replay 中も続きます。
+後から ADVERTISE で宣言すると経路だけが入れ替わります。
+先の composition の転送を再試行しても、元の経路は戻りません。
+
+replay 中も、受け付けた経路には binding の変更がすぐに反映されます。前の instance から
+引き継いだ経路も同じです。unbind で対象の経路を withdraw し、bind し直すと戻します。
+入力を失うと宣言を捨て、転送の再試行を取り消します。SID の drain が期限を迎えると、
+その SID を使う経路を withdraw します。
+
+manager は binding の変更を owner ごとに記録します。引継ぎの後、まだ反映していない変更は
+新しい instance が処理します。
 
 ### headend の VRF と prefix
+
+正しい形式の HEADEND_V4、HEADEND_V6 の宣言では、所有者や lease の衝突、quota、map の
+容量のために追加できなくても、宣言から外れた owner の entry は削除します。host は拒否を
+通知し、追加も値の変更も行いません。quota を引き下げた後も、削除だけなら残る数が上限を
+超えていても適用します。形式に誤りがある宣言では何も変えません。group や composition を
+拒否したときは従来の転送を残します。ただし MUP の controller が
+`prune_mup_on_refusal` で別途求めた撤去は適用します。
 
 `headend_v4_map` の key は `{vrf_id, prefix}` です。plugin は entry ごとに
 VRF を名前で宣言でき (`PluginHeadendEntry.vrf`、SDK の `HeadendEntry.VRF`)、
@@ -1573,7 +1621,9 @@ host が `FeatureLocalSIDCSID`（`input_features` の mask 64）に対応して�
 SID の広告には、`0x8001` など、plugin 自身が claim した codepoint を使います。
 `ADVERTISE` の宣言には host が locator の SID Structure（AL=0）を付けます。
 composition で生の Prefix-SID を送るときは、plugin が同じ SID Structure を明記します。
-host はこの SID に標準の NEXT-C-SID の codepoint を指定すると拒否します。
+設定済みの NEXT SID に family の既定値、標準の NEXT-C-SID の codepoint、または plugin が
+claim していない behavior を指定すると、host は宣言を拒否します。SID の割り当てを待っていた
+経路は、広告する前にもう一度 behavior を検査します。
 [RFC 9800 §6.2 の S12](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.2) に従う対向装置は、block が一致し、残りの領域に収まれば、この SID を container の末尾に追加できます。
 列の途中に置くときは、plugin の動作を知る運用者が明示的に container を組み立てます。
 
@@ -1664,6 +1714,12 @@ grants には含まれない値です。host は grants かこの scope の外�
 全体で拒否するので、MUP の composition の controller はそうした entry を除き、最初に除いたときに
 log に出して (1 つの revision で 8 個を超える分は数だけ)、残りを適用します。envelope がこの field を入れると `max_buffer_bytes` を超えるときは、
 host は call timeout より先にこの field を外し、guest は ST2 の委譲、endpoint、TEID の検査を host に任せます。
+
+MUP の controller は `prune_mup_on_refusal` を指定して、差し替えとは別に撤去を求めます。
+受け入れ済みの composition と新しい composition がともにこの指定を持ち、headend と MUP uplink
+だけを含む場合、host は quota や所有権の検査で差し替えを拒否しても、宣言から消えた session を
+撤去します。残す session には前の値を使い、revision 全体の適用を再試行します。古い host は
+この指定を無視します。経路の広告や EVPN には適用しません。
 
 context の grant の `route_targets` は、binding の RT と[同じ形](srv6_bgp.md#rd-と-rt-の書き方)で
 書きます。host は、経路の extended communities 属性にある 8 byte の値と比べます。IPv6 address を
@@ -2151,9 +2207,9 @@ built-in に届きません。
   も同じで、交代中の宣言は保留し、instantiate が失敗したら適用しません。
   これが無いと、起動に失敗した instance の空宣言が前の instance の state を
   prune したまま残ります。
-- 宣言には commit 順の番号を振り、同じ kind でより新しい宣言が適用済みなら
-  古い方は適用しません。宣言は集合そのものの宣言なので、retry や staged の
-  drain で古い集合が新しい集合を上書きするのを防ぎます。
+- 集合全体を宣言する場合、同じ kind の新しい commit が届いたら、適用に失敗しても
+  再試行を待っていた古い宣言を捨てます。GROUPS では group の key ごとに保留中の宣言を
+  置き換えます。他の key の宣言は、適用または撤去するまで残します。
 - publication は worker が end of replay と保留した live event を処理し終えた
   後の host 側 barrier で行います。EOR の成功だけでは公開しません。
   snapshot 対応の source では登録時の replay の有無によらず manager 自身の
@@ -2166,10 +2222,25 @@ built-in に届きません。
   最初に適用される宣言は queue にたまたま入っていた event ではなく network
   全体を述べたものになります。desired set を宣言する plugin にとって、この
   違いは収束するか自分の持ち物を全部 prune するかの違いです。
-- publication 前に同じ kind を何度 commit しても、保持するのは最新の集合
-  だけです。open transaction と各集合の entry 数と byte 数の制限に加えて、
-  staged の保持数も kind 数に制限されます。instance が替わると以前の pending
-  宣言も破棄し、replay 前に旧 instance の宣言を retry することはありません。
+- 公開前に保留する集合は kind ごとに最大 1 つです。GROUPS では key ごとに最新の宣言を
+  残します。open transaction の数、entry 数、byte 数の上限も適用します。期限付きで出力を
+  引き継ぐ場合は、前の instance で保留した宣言も期限まで replay をまたいで保持できます。
+  公開のときは保留した集合を commit した順に適用します。host は後で適用する local SID の集合を
+  検査してから、その集合が手放す SID を指す経路の新しい広告を待たせます。集合を拒否した場合は、
+  広告中の経路とその宣言を残します。
+  元の転送を維持できれば、解放しない SID に経路を移すときも、その場で更新できます。
+  ADVERTISE と COMPOSITION はどちらも経路を宣言するので、保留した 2 つのうち後に
+  commit したほうを先に適用します。それを適用したあとは、先に commit したほうから見て経路は
+  決まっています。先の ADVERTISE は適用せず、先の composition は転送だけを書き込みます。
+  そのため、外れる経路は、その composition がその経路の行き先の転送を消す前に withdraw します。
+  後の宣言を拒否した場合、host は先の宣言を元の commit 順に適用します。その後に
+  SID の解放を宣言していれば、経路を更新してから SID を解放します。
+  同じ replay で composition、ADVERTISE の順に宣言した場合は、withdraw や転送の書き込みを
+  再試行して成功すると、先の composition で宣言した経路を広告できます。
+  replay で composition を宣言し直さなかった場合は、拒否した ADVERTISE の保留が終わるまで、
+  その composition でまだ広告できていない経路は広告しません。
+  後の宣言は再試行に成功したときにその経路を置き換えます。
+  保留した宣言の再試行でも適用順は同じです。
 - local SID の変更・削除は、参照する広告の withdraw が成功してから行います。
   通常の commit、publication、retry、認可の縮小で同じ処理を使います。
   withdraw の失敗時は SID を維持します。変更後に広告するかどうかは plugin が

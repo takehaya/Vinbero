@@ -73,6 +73,7 @@ func (d delivery) claim() {
 // anyway: a WebAssembly instance has a single linear memory and a single
 // allocator behind it.
 type worker struct {
+	routeWake    chan struct{}
 	prepare      func(*v1.PluginEventBatch) (*v1.PluginEventBatch, error)
 	onInputError func(error)
 	name         string
@@ -187,6 +188,7 @@ func newWorker(
 	beforeBatch func(),
 ) *worker {
 	w := &worker{
+		routeWake:   make(chan struct{}, 1),
 		name:        name,
 		logger:      logger,
 		queue:       make(chan delivery, deliveryQueueDepth),
@@ -454,6 +456,8 @@ func (w *worker) run() {
 			w.mu.Lock()
 			w.processed += uint64(count)
 			w.mu.Unlock()
+		case <-w.routeWake:
+			w.beforeBatch()
 		case <-retries:
 			// Nothing to do in the ordinary case; this exists for the
 			// plugin that is owed work and has no traffic to carry it.

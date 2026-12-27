@@ -98,11 +98,11 @@ func TestHeadendBothFamilyReservationRollback(t *testing.T) {
 	if _, held := p.leases.HolderOf(LeaseHeadendV4, "10.0.0.2/32"); held {
 		t.Fatal("first-family new lease leaked")
 	}
-	if f.v4["10.0.0.1/32"] == nil {
-		t.Fatal("reservation failure pruned working key")
+	if f.v4["10.0.0.1/32"] != nil {
+		t.Fatal("reservation failure kept an omitted key")
 	}
-	if holder, held := p.leases.HolderOf(LeaseHeadendV4, "10.0.0.1/32"); !held || holder != p.owner {
-		t.Fatal("rollback released existing lease")
+	if _, held := p.leases.HolderOf(LeaseHeadendV4, "10.0.0.1/32"); held {
+		t.Fatal("removed key still leased")
 	}
 }
 

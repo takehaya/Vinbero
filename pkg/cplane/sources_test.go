@@ -407,7 +407,13 @@ func TestSourcesTrapWaitsForTheSweeperRemoval(t *testing.T) {
 	}
 }
 
+// setStale changes the stale bound of a built plugin. Production sets it
+// once, before the sweeper starts, so restoredHold reads it under applyMu
+// alone; a test changing it later takes applyMu too, before the tracker's
+// mu as the lock order says.
 func setStale(p *plugin, d time.Duration) {
+	p.ops.applyMu.Lock()
+	defer p.ops.applyMu.Unlock()
 	p.input.sources.mu.Lock()
 	defer p.input.sources.mu.Unlock()
 	p.input.sources.stale = d
@@ -871,19 +877,22 @@ func TestSourceTrackerOverBoundLosesInput(t *testing.T) {
 	}
 	src.emit("custom-behavior", inGrant(0))
 	waitEntered(t, entered)
-	for i := 1; i <= sourcePathsPerMaxPath; i++ {
+	// Paths 0 to sourcePathsPerMaxPath-1 fill the bound exactly. The
+	// sweeper reports a loss, so it has to be idle before each check.
+	for i := 1; i < sourcePathsPerMaxPath; i++ {
 		src.emit("custom-behavior", inGrant(i))
+		p.input.sweeper.waitIdle()
 		if _, fault, _ := p.ops.InputState(); fault != "" {
-			t.Fatalf("input lost at %d paths", i)
+			t.Fatalf("input lost at %d paths", i+1)
 		}
 	}
-	// The BGP watch goroutine does not wait for the plugin's ops: the loss
-	// is reported by the sweeper.
+	// The path over the bound: the BGP watch goroutine does not wait for
+	// the plugin's ops, and the loss is reported by the sweeper.
 	p.ops.mu.Lock()
 	emitted := make(chan struct{})
 	go func() {
 		defer close(emitted)
-		src.emit("custom-behavior", inGrant(sourcePathsPerMaxPath+1))
+		src.emit("custom-behavior", inGrant(sourcePathsPerMaxPath))
 	}()
 	select {
 	case <-emitted:

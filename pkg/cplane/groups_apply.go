@@ -224,6 +224,7 @@ func (p *PluginOps) startGroupEpochLocked() {
 func (p *PluginOps) inheritGroups(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	p.serviceEntries = old.serviceEntries
 	p.groups.groups, p.groups.byOutput, p.groups.stamp, p.groups.condemned = old.groups.groups, old.groups.byOutput, 0, nil
 	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
 	// The doubt about the maps goes with the groups, and the next successful
@@ -823,13 +824,23 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 	if err != nil {
 		return err
 	}
-	quota := p.quotas.MaxHeadendEntries
+	var quota int
 	if !slices.ContainsFunc(replaces, func(r groupReplace) bool { return len(r.v4)+len(r.v6) > 0 }) {
 		// A lower limit must never prevent a removal, even when
 		// the remaining entries alone still exceed the limit.
 		quota, named = -1, nil
+	} else if _, composition := txn.next[""]; composition && p.forward != nil {
+		quota = p.remainingQuota(p.forward.desired.serviceCount)
+	} else {
+		if err := p.checkReservedLocked(txn); err != nil {
+			return err
+		}
+		if err := p.countServicesLocked(); err != nil {
+			return err
+		}
+		quota = p.headendQuota()
 	}
-	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, quota, txn.full)
+	result, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, quota, txn.full)
 	if err != nil {
 		// The stamp survives a refusal that wrote nothing, so the next
 		// apply is still the store's difference: a retry of many
@@ -838,7 +849,13 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 		p.groups.stamp = stamp
 		if headend.ChangedMaps(err) {
 			p.groups.unsure, p.groups.settleAfter, p.groups.settleErr = true, time.Time{}, nil
-			p.groups.unsureCompositionSeq = 0
+			// Even the first failed map operation invalidates the stamp.
+			// Only a successful write can leave a partial composition.
+			if _, ok := txn.next[""]; !ok || p.forward == nil {
+				p.groups.unsureCompositionSeq = 0
+			} else if result.Created+result.Updated+result.Pruned > 0 {
+				p.groups.unsureCompositionSeq = p.forward.txn.seq
+			}
 			// Before recheckRemovedLocked: it takes the removed outputs out of
 			// the record forgetLeft reads.
 			txn.forgetLeft()

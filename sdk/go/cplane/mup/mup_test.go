@@ -399,3 +399,26 @@ func TestDirectRuleReadsEveryDirectSegmentForm(t *testing.T) {
 		}
 	}
 }
+
+// RFC 9252 Sec. 3.1: a receiver ignores the SID Flags and uses the first SID
+// Information Sub-TLV, so an ISD that sets a flag or carries a second
+// Sub-TLV, which the built-in MUP applier installs, still builds the
+// downlink from the first SID.
+func TestDownlinkUsesTheFirstSIDAndIgnoresItsFlags(t *testing.T) {
+	a := ST1Selector().Project(entry(bgp.NewMUPType1SessionTransformedRoute(rd(), prefix("10.0.0.1/32"), teid(256), 9, addr("172.16.0.1"), nil))).Value
+	first := bgp.NewSRv6InformationSubTLV(addr("fd00:a:0:100::"), bgp.ENDM_GTP4E, bgp.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 72, 0, 0))
+	first.Flags = 0x80
+	second := bgp.NewSRv6InformationSubTLV(addr("fd00:b:0:100::"), bgp.ENDM_GTP4E, bgp.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 72, 0, 0))
+	attr := bgp.NewPathAttributePrefixSID(bgp.NewSRv6ServiceTLV(bgp.TLVTypeSRv6L3Service, first, second))
+	b := ISDSelector().Project(entry(bgp.NewMUPInterworkSegmentDiscoveryRoute(rd(), prefix("172.16.0.0/24")), attr))
+	if b.State != resolve.Present {
+		t.Fatalf("projection %v", b)
+	}
+	out, err := BuildDownlink(resolve.Pair[ST1, ISD]{Left: a, Right: b.Value, Context: "mobile"}, DownlinkContext{Source: addr("fd00:feed::1"), ArgsOffset: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Entry.Segments) != 1 || !strings.HasPrefix(out.Entry.Segments[0], "fd00:a:") {
+		t.Fatalf("unexpected output %+v", out)
+	}
+}
