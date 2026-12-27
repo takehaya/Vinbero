@@ -1193,8 +1193,8 @@ plugin sees, and each one carries input grants with its route targets, peers and
 | `max_batch_events` | 0 (the default) or 1, each event in a batch of its own; 2 to 16 group that many |
 | `stale_seconds` | 0 (5 seconds) or 1 to 30; only 0 under `STRICT` |
 
-Which lists a grant needs follows its family. An RT-based family (vpnv4, vpnv6, evpn or an opaque
-family with an RD) needs route targets. A unicast family needs peers and prefixes and no route
+Which lists a grant needs follows its family. An RT-based family (vpnv4, vpnv6, evpn, mup_ipv4,
+mup_ipv6 or an opaque family with an RD) needs route targets. A unicast family needs peers and prefixes and no route
 targets. `ls` and a
 non-RD opaque family need peers and neither route targets nor prefixes.
 
@@ -1664,7 +1664,7 @@ The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for each outstand
 
 A recoverable trap keeps the declaration.
 A replacement controller must restate each inherited map before the takeover deadline.
-On strict input loss or unregister, the host removes declared and held rows after dispatch entries and local SIDs.
+On input loss or unregister, the host removes declared and held rows after dispatch entries and local SIDs.
 If a plugin with an input policy stops during trap recovery, the host also discards its pending writes.
 If removal fails, the host remembers what it must remove even if the next registration fails to read a map.
 A later registration must finish that removal before it can apply new declarations.
@@ -2474,13 +2474,13 @@ name no sources, except map declarations and SR Policies, and keeps the groups f
 
 | output | trap | input loss | re-registration | unregister | daemon restart |
 |---|---|---|---|---|---|
-| headend entry of a full set | kept; the new instance declares it again | none: a plugin without an input policy has no input loss, and a queue overflow is repaired by a snapshot replay | kept until the new declaration leaves it out, at most 5 seconds or T_stale | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold ends at settlement |
+| headend entry of a full set | kept; the new instance declares it again | none: a plugin without an input policy has no input loss, and a queue overflow is repaired by a snapshot replay | kept until the new instance's first full declaration leaves it out; there is no timer | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold after settlement is 5 seconds or T_stale, or ends at the first complete declaration |
 | group with a key | kept; a group the replay has not reached goes after T_stale under `KEEP`, at once under `REMOVE` and `STRICT` | `KEEP`: affected groups forward for T_stale, then go; `REMOVE`: affected groups go at once; `STRICT`: every group goes at once | inherited with its sources if the registration is unchanged; otherwise kept until `groups_complete` or the deadline | deleted | kept as a restored group only for a plugin the store marks as having declared keyed groups |
 | composition: headend, MUP uplink, EVPN FDB entry and peer | deleted with the other outputs that name no sources, and declared again in the replay | deleted under all three modes; an EVPN entry kept from before a restart waits for its deadline under `KEEP` | kept until a composition declares it or the deadline | deleted | EVPN entries kept with graceful restart; the headend only as restored groups; MUP uplinks not restored |
 | advertisement | deleted | withdrawn under `KEEP`, deleted at once under `REMOVE` and `STRICT` | kept until a set or a composition declares it or the deadline; withdrawn at registration if the new scope or claim does not allow it | withdrawn first | not restored; the declarations advertise again |
-| SR Policy candidate | kept until the replacement declares its set or the deadline | removed by the input cleanup | kept until an accepted set or the deadline | removed | not restored |
-| local SID | deleted after the groups | released after every other deletion | kept in scope and taken over in place; removed if not declared within the hold | deleted last | restored from the inventory and taken over in place |
-| private map declaration | kept; a replacement must restate it before the deadline | on strict input loss, declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | not restored; when the plugin declares again, the host reads the map and writes only the difference |
+| SR Policy candidate | kept until the replacement declares its set or the deadline | removed by the input cleanup | kept until an accepted set or the deadline | removed | not restored on a cold start; with graceful restart the valid candidates are put back before the sweep |
+| local SID | deleted after the groups | released after every other deletion | kept in scope and taken over in place; removed if not declared within the hold | released after the headend, before the map rows | restored from the inventory and taken over in place |
+| private map declaration | kept; a replacement must restate it before the deadline | declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | not restored; when the plugin declares again, the host reads the map and writes only the difference |
 | published set | `stale` until the next declaration | `pending`: the cleanup clears the set | kept for at most 5 seconds or T_stale, then `pending` | `absent` | `pending`; only the registration survives |
 
 ### Registering a running plugin again
@@ -2889,8 +2889,8 @@ daemon run. With or without persistence, the data plane half's program has to be
 ## Quotas and limits
 
 A quota bounds the state one plugin may hold and a limit bounds the resources it may use. Both are
-per plugin, a zero field takes the default, a negative quota means no bound, and a negative limit
-takes the default. The host refuses a declaration that would exceed a quota and reports the refusal;
+per plugin, a zero field takes the default, a negative quota means no bound (except
+`max_observed_keys`, which stays at 1,024), and a negative limit takes the default. The host refuses a declaration that would exceed a quota and reports the refusal;
 it does not evict what is already there.
 
 | setting | default | bounds |

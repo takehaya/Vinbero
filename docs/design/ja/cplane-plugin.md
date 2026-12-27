@@ -1163,8 +1163,8 @@ peer、prefix の input grant を 1 つ以上持ちます。
 | `max_batch_events` | 0 (既定) か 1。どちらも 1 件ずつ batch にする。2 から 16 でその件数ずつまとめる |
 | `stale_seconds` | 0 (5 秒) または 1 から 30。`STRICT` では 0 のみ |
 
-grant に必要な list は family で決まります。RT を使う family (vpnv4、vpnv6、evpn、RD を持つ
-opaque family) には route target が要ります。unicast の family には peer と prefix が要り、route target は指定できません。
+grant に必要な list は family で決まります。RT を使う family (vpnv4、vpnv6、evpn、mup_ipv4、
+mup_ipv6、RD を持つ opaque family) には route target が要ります。unicast の family には peer と prefix が要り、route target は指定できません。
 `ls` と RD を持たない opaque family には peer が要り、route target と prefix は指定できません。
 
 ### source の取り下げ
@@ -1637,7 +1637,7 @@ host は map が初めて現れた順に entry を追加、更新し、逆順に
 
 復旧できる trap では宣言が残ります。
 controller を差し替えたら、引き継いだ map ごとに引継ぎの期限までに宣言し直してください。
-`STRICT` で入力を失ったときと登録を解除するときは、dispatch の entry と local SID を撤去してから、宣言した行と保留中の行を消します。
+入力を失ったときと登録を解除するときは、dispatch の entry と local SID を撤去してから、宣言した行と保留中の行を消します。
 input policy を持つ plugin が trap からの復旧中に停止した場合も、書き込み待ちの行を破棄します。
 撤去が途中で失敗すると、次の登録で map を読み出せなくても、host は撤去が済んでいないことを覚えています。
 その後の登録では、撤去を終えてから新しい宣言を反映します。
@@ -2440,13 +2440,13 @@ input policy を持つ plugin では、復旧できる trap は map の宣言と
 
 | 出力 | trap | 入力の喪失 | 再登録 | 登録の解除 | daemon の再起動 |
 |---|---|---|---|---|---|
-| 全量宣言の headend entry | 残る。新しい instance が宣言し直す | 無い。input policy を持たない plugin なので入力の喪失がなく、queue の溢れは snapshot replay で直す | 新しい宣言が外すまで残る。最長 5 秒か T_stale | 広告の後、local SID の前に消える | `pin_maps` と graceful restart で残る。保留は同期が決まると終わる |
+| 全量宣言の headend entry | 残る。新しい instance が宣言し直す | 無い。input policy を持たない plugin なので入力の喪失がなく、queue の溢れは snapshot replay で直す | 新しい instance の最初の全量宣言が外すまで残る。期限は無い | 広告の後、local SID の前に消える | `pin_maps` と graceful restart で残る。同期が決まってからの保留は 5 秒か T_stale で、最初の完全な宣言で終わる |
 | key を持つ group | 残る。replay が届いていない group は `KEEP` なら T_stale の後に、`REMOVE` と `STRICT` ならすぐに消える | `KEEP`: 影響を受けた group は T_stale の間転送し、その後消える。`REMOVE`: すぐ消える。`STRICT`: すべての group がすぐ消える | 登録が変わっていなければ source ごと引き継ぐ。それ以外は `groups_complete` か期限まで残る | 消える | 前回の run で key を持つ group を宣言した印がある plugin だけ、復元した group として残る |
 | composition: headend、MUP の uplink、EVPN の FDB entry と peer | source を挙げないほかの出力と一緒に消え、replay で宣言し直す | 3 つのどれでも消える。再起動の前から残した EVPN の entry は `KEEP` なら期限まで待つ | composition が宣言するか期限が来るまで残る | 消える | EVPN の entry は graceful restart で残る。headend は復元した group としてだけ残る。MUP の uplink は戻らない |
 | 広告 | 消える | `KEEP` なら withdraw、`REMOVE` と `STRICT` ならすぐ消える | 集合か composition が宣言するか期限が来るまで残る。新しい scope か claim が許さない経路は登録時に withdraw する | 最初に withdraw する | 戻らない。宣言で広告し直す |
-| SR Policy の candidate | 差し替えの instance が集合を宣言するか期限が来るまで残る | 入力の cleanup で消える | 受け付けた集合か期限まで残る | 消える | 戻らない |
-| local SID | group の後に消える | ほかのすべてを消した後に解放する | scope の中なら残し、その場で引き継ぐ。保留の間に宣言しなければ消える | 最後に消える | inventory から戻し、その場で引き継ぐ |
-| XDP map の宣言 | 残る。差し替えの controller は期限までに宣言し直す | `STRICT` で入力を失うと、宣言した行と保留した行を dispatch の entry と local SID の後に消す | 差し替えの instance は引き継いだ map を期限までに宣言し直す | dispatch の entry と local SID の後に消える | 戻らない。plugin が宣言し直すと、host は map を読み、差分だけを書く |
+| SR Policy の candidate | 差し替えの instance が集合を宣言するか期限が来るまで残る | 入力の cleanup で消える | 受け付けた集合か期限まで残る | 消える | 通常の起動では戻らない。graceful restart では有効な candidate を掃除の前に戻す |
+| local SID | group の後に消える | ほかのすべてを消した後に解放する | scope の中なら残し、その場で引き継ぐ。保留の間に宣言しなければ消える | headend の後に解放し、map の行はその後に消える | inventory から戻し、その場で引き継ぐ |
+| XDP map の宣言 | 残る。差し替えの controller は期限までに宣言し直す | 入力を失うと、宣言した行と保留した行を dispatch の entry と local SID の後に消す | 差し替えの instance は引き継いだ map を期限までに宣言し直す | dispatch の entry と local SID の後に消える | 戻らない。plugin が宣言し直すと、host は map を読み、差分だけを書く |
 | 公開値 | 次の宣言まで `stale` | `pending`。cleanup で集合が消える | 最長 5 秒か T_stale 残り、`pending` になる | `absent` になる | `pending`。残るのは登録だけ |
 
 ### 動いている plugin の再登録
@@ -2828,7 +2828,7 @@ store 無効時の SID 名は memory のみで保持し、address の安定性�
 ## quota と制限
 
 quota は 1 つの plugin が持てる状態を、制限は plugin が使える資源を縛ります。どちらも plugin ごとで、
-0 の項目は既定値をとり、負の quota は上限なし、負の制限は既定値を意味します。host は quota を超える
+0 の項目は既定値をとります。負の quota は上限なし (`max_observed_keys` だけは 1,024 のまま)、負の制限は既定値を意味します。host は quota を超える
 宣言を拒否して理由を返し、すでにある状態を追い出しはしません。
 
 | 設定 | 既定値 | 縛るもの |
