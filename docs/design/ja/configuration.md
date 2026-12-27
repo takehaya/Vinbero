@@ -116,7 +116,9 @@ internal:
 
 ### `settings.enable_stats`
 
-`true` で per-action global stats (`stats_map`) と per-slot invocation stats (`slot_stats_*`) を有効化します。BPF 側は `const volatile enable_stats` としてコンパイル時置換され、`false` 時は stats 書き込み経路自体が dead code 化 (hot path コスト 0)。
+`true` で action ごとの統計 (`stats_map`) と slot ごとの呼び出し統計 (`slot_stats_*`) を有効にします。
+vinberod は BPF のロード時に `const volatile enable_stats` を設定します。
+既定の `false` では verifier が統計の書き込み処理を除くため、パケット処理に負荷がかかりません。
 
 ```yaml
 settings:
@@ -150,10 +152,10 @@ vinberod を再起動しても (計画した停止でも crash でも)、転送�
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
 | `enabled` | bool | `false` | graceful restart を有効にする |
-| `restart_time_sec` | uint | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
+| `restart_time_sec` | uint32 | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
 | `families` | 文字列の list | すべて | Graceful Restart を negotiate する family。`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast` と `bgp.global.opaque_families` の名前を書けます。キーがなければ、そのすべてです。`enabled` のとき、知らない名前があると設定の読み込みで失敗します |
 | `long_lived.enabled` | bool | `false` | Long-Lived Graceful Restart (RFC 9494) も negotiate する。`enabled` が必要です |
-| `long_lived.restart_time_sec` | uint | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
+| `long_lived.restart_time_sec` | uint32 | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
 | `long_lived.families` | 文字列の list | Graceful Restart の family | Long-Lived Graceful Restart を negotiate する family。`families` を書いたときは、そのどれかでなければなりません |
 
 ```yaml
@@ -186,7 +188,10 @@ settings:
 
 ### `settings.fdb_aging_seconds`
 
-End.DT2 の FDB エントリを aging で削除する秒数。`0` で aging 無効 (静的 FDB のみ)。ただし `settings.l2.bum_mode: xdp` の BD のローカルの MAC は、`0` のときも bridge の既定と同じ 300 秒で消します ([bum_mode.md](bum_mode.md) 参照)。tc モードの BD で bridge が持っているローカルの MAC には効きません。その寿命は bridge の `ageing_time` で決まります。bridge が持っていないローカルの MAC は `0` のときも 300 秒で消します ([bridge_domain.md](bridge_domain.md) 参照)。
+End.DT2 が学習したリモート MAC など、動的な FDB entry を削除するまでの秒数です。
+`0` 以下でも学習は続きますが、リモート MAC は時間が経っても削除されません。
+tc モードで bridge が保持するローカル MAC の寿命は bridge の `ageing_time` で決まります。
+それ以外のローカル MAC は、`0` 以下でも [XDP モードの BD](bum_mode.md) や [監視中の bridge](bridge_domain.md) では 300 秒で削除されます。
 
 | 型 | デフォルト |
 |---|---|
@@ -239,9 +244,9 @@ Bridge Domain の BUM 複製モード。詳細は [bum_mode.md](bum_mode.md) を
 | フィールド | 型 | デフォルト | 説明 |
 |---|---|---|---|
 | `bum_mode` | string | `tc` | 全 BD の既定。`tc` か `xdp`。`xdp` は `internal.bpf.device_mode` が `generic` か `driver` のときに使え、PREEMPT_RT のカーネルでは使えない。generic XDP の broadcast のコピーがバッファを共有するカーネルでは、起動時に検出して tc で動く |
-| `bridge_domains[].bd_id` | int | - | 上書きする BD |
+| `bridge_domains[].bd_id` | uint16 | - | 設定を上書きする BD (1〜65535、重複不可) |
 | `bridge_domains[].bum_mode` | string | 既定に従う | その BD のモード |
-| `bridge_domains[].max_learned_macs` | int | `0` (上限なし) | その BD が `fdb_map` に持てる動的なエントリーの数の上限。data plane が circuit や core から学習した MAC と、kernel の bridge が通知した MAC を数えます (bridge 自身の FDB には上限を設けません)。上限を超えると、新しい MAC からのフレームは転送しますが MAC は `fdb_map` に書かず、その MAC 宛てのフレームは flood します。tc モードの BD では、bridge が学習した port にそのフレームを届けます。route や RPC が書いたエントリーは数えません |
+| `bridge_domains[].max_learned_macs` | uint32 | `0` (上限なし) | その BD が `fdb_map` に持てる動的なエントリーの数の上限。data plane が circuit や core から学習した MAC と、kernel の bridge が通知した MAC を数えます (bridge 自身の FDB には上限を設けません)。上限を超えると、新しい MAC からのフレームは転送しますが MAC は `fdb_map` に書かず、その MAC 宛てのフレームは flood します。tc モードの BD では、bridge が学習した port にそのフレームを届けます。route や RPC が書いたエントリーは数えません |
 
 ```yaml
 settings:
@@ -262,17 +267,20 @@ ageing で古い entry を削除したあとも `fdb_map` が満杯なら、vinb
 
 ### `settings.entries.*.capacity`
 
+`capacity` は 0〜4294967295 の整数で指定します。
+`ecmp_group.capacity` は 1 group に 8 path 分の領域が必要なため、上限は 536870911 です。
+
 各 BPF map の `max_entries` で、ロード時に決まります。キーがなければ下の表のデフォルトになり、ELF にコンパイルした値より小さいことがあります。ELF では `fdb_map` が 8192、ECMP group の table が 4096 (`ecmp_path_map` は 32768) ですが、ロード時は 1024 (`ecmp_path_map` は 8192) です。`capacity: 0` と書くと ELF の値のままです。pin した map は作ったときの大きさのままなので、capacity を変えると pin と合わなくなります ([persistence.md](persistence.md#pin-の互換条件))。
 
 | キー | デフォルト | 対応 map |
 |---|---|---|
-| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE) |
+| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
 | `local_prefix.capacity` | `16384` | pin しない `local_prefix_v4_map` と `local_prefix_v6_map` それぞれの上限。[長い prefix](vrf.md#connected-prefix-と自分のアドレス) を優先します。同じ長さなら operator や plugin の entry と MUP の gate、local prefix、BGP 経路の順です。 |
-| `headend_l2.capacity` | `1024` | `headend_l2_map` |
+| `headend_l2.capacity` | `1024` | `headend_l2_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `bd_es_port_map` |
 | `fdb.capacity` | `1024` | `fdb_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
-| `bd_peer.capacity` | `1024` | `bd_peer_map` |
+| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` はこの 8 倍) |
@@ -499,7 +507,7 @@ neighbor 1 つにつき 1 つの entry です。`neighbor` と `neighbor_interfa
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
-| `neighbor` | string | — | 相手の IP address |
+| `neighbor` | string | - | 相手の unicast IP address |
 | `neighbor_interface` | string | — | この interface の link-local の neighbor と組む unnumbered peer (下記)。15 文字以下の表示可能な ASCII で、空白、`/`、`%` は使えません |
 | `peer_group` | string | — | 設定を引き継ぐ `bgp.peer_groups[]` の entry |
 | `peer_asn` | uint32 | — | 相手の AS |
@@ -766,7 +774,7 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 
 | キー | 型 | 説明 |
 |---|---|---|
-| `vrfs.default_deny` | bool | どの VRF にも分類されない ingress AC のパケットを drop する (global default-deny) |
+| `vrfs.default_deny` | bool | 未分類の ingress AC に `deny_action` を適用する (既定は `false`) |
 | `vrfs.deny_action` | string | default-deny 時の動作。`drop` (デフォルト) か `pass` |
 | `vrfs.entries[].name` | string | VRF 名。予約名 `global` は vrf_id 0 (underlay) に対応し、AC は持てるが kernel device は持てない |
 | `vrfs.entries[].table_id` | uint32 | 0 以外で kernel VRF device を作成 (既存 device は adopt)。End.DT4/DT6/DT46 の FIB lookup 先。kernel が予約する 253 (default)、254 (main)、255 (local) は使えず、指定すると起動を止める ([vrf.md](vrf.md#kernel-device-facet)) |
@@ -774,9 +782,9 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 | `vrfs.entries[].enable_l3mdev_rule` | bool | 省略: AC を持つ間、l3mdev ip rule が無ければ prio 1000 に足す。`true`: device の作成と adopt でも足す。`false`: 足さず、AC を持つ間は warning を出す。`table_id` が必要 ([vrf.md](vrf.md#l3mdev-rule)) |
 | `vrfs.entries[].no_unreachable_default` | bool | device の table に IPv4 / IPv6 の `unreachable default` を足さない。既定 (false) では足すので、table に無い宛先は main table へ進まずに止まる。値は起動時に state の記録より優先して当てはめ、変えた値は次の起動で効く (opt-out にすると Vinbero が足した経路を外す)。`table_id` が必要 |
 | `vrfs.entries[].acs[].interface` | string | この VRF に分類する ingress interface |
-| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0 = untagged) |
+| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
 | `vrfs.entries[].bridge.name` | string | L2 facet の bridge device 名。End.DT2/DT2M の配送先 |
-| `vrfs.entries[].bridge.bd_id` | uint16 | Bridge Domain ID (1..65535)。EVPN の bridge domain はこの facet が唯一の出所で、同じ VRF の binding が受信した EVPN route はこの bd に install される |
+| `vrfs.entries[].bridge.bd_id` | uint32 | Bridge Domain ID (1..65535)。EVPN の bridge domain はこの facet が唯一の出所で、同じ VRF の binding が受信した EVPN route はこの bd に install される |
 | `vrfs.entries[].bridge.members` | []string | bridge に enslave する interface |
 | `vrfs.entries[].irb.l3_vrf` | string | gateway の経路を入れる VRF の kernel device。既定は同じ entry の VRF で、`table_id` を持つ VRF が必要です。`global` は使えません |
 | `vrfs.entries[].irb.anycast_mac` | string | 必須の gateway の MAC。48 bit で、unicast かつ 0 以外です |
@@ -799,7 +807,12 @@ vrfs:
         - interface: eth2
 ```
 
-default_deny を有効にする場合、underlay や control plane が使う interface も必ずどこかの VRF (通常は `global`) に map してください。未分類 AC が drop されるため、忘れると host 宛の BGP/NDP が通らなくなります。
+`default_deny: true` で既定の `drop` を使うときは、underlay と control plane の interface も VRF (通常は `global`) に割り当てます。
+未分類のままでは host 宛の BGP や NDP も届きません。
+`pass` なら未分類のパケットを Linux に渡します。
+
+`default_deny` と `deny_action` を両方省略すると、保存済みの API の設定があれば復元します。
+片方でも指定するとファイルの設定を使い、API の設定を state file から削除します。
 
 `irb` には同じ entry の `bridge` facet と、1..65535 の `bd_id` が要ります。`bd_id` と `anycast_mac` が同じ entry が 2 つあると拒否します。gateway は、すべての VRF device と bridge ができた後の起動時に attach するので、entry の順番は問いません。entry を消しても detach しません (`vinbero vrf irb-detach`)。gateway を持てない bridge (CNI の L2 の network が使っている、gateway が `anycast_ipv6` を持つのに IPv6 が切ってある、など) は log に出し、node の残りは起動します。IPv4 の address だけを持つ gateway は、IPv6 を切った bridge にも attach します。IRB の gateway を持つ bridge domain は、xdp を設定していても BUM を tc モードで複製します ([bum_mode.md](bum_mode.md#xdp-モードで失う-bridge-の機能))。
 

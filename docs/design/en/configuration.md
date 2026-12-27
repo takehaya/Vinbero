@@ -116,7 +116,9 @@ internal:
 
 ### `settings.enable_stats`
 
-`true` enables per-action global stats (`stats_map`) and per-slot invocation stats (`slot_stats_*`). On the BPF side it is substituted at compile time as `const volatile enable_stats`, and when it is `false` the whole stats write path becomes dead code, so the hot path pays nothing for it.
+Set `enable_stats: true` to count actions (`stats_map`) and slot invocations (`slot_stats_*`).
+Vinberod sets `const volatile enable_stats` at BPF load time.
+With the default `false`, the verifier eliminates the counter writes, so they cost nothing per packet.
 
 ```yaml
 settings:
@@ -150,10 +152,10 @@ This option keeps forwarding while vinberod restarts, whether the stop is planne
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | Enable graceful restart |
-| `restart_time_sec` | uint | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
+| `restart_time_sec` | uint32 | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
 | `families` | list of strings | all | Families that negotiate Graceful Restart: `vpnv4`, `vpnv6`, `evpn`, `sr_policy_ipv6`, `mup_ipv4`, `mup_ipv6`, `ipv4_unicast`, `ipv6_unicast` and the names of `bgp.global.opaque_families`. Without the key, all of them do. With `enabled`, an unknown name fails loading the configuration |
 | `long_lived.enabled` | bool | `false` | Negotiate Long-Lived Graceful Restart (RFC 9494) as well. Needs `enabled` |
-| `long_lived.restart_time_sec` | uint | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds): how long the peer keeps this node's routes, marked LLGR_STALE, after the Restart Time has run out |
+| `long_lived.restart_time_sec` | uint32 | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds): how long the peer keeps this node's routes, marked LLGR_STALE, after the Restart Time has run out |
 | `long_lived.families` | list of strings | the Graceful Restart families | Families that negotiate Long-Lived Graceful Restart. When `families` is set, each must be in it |
 
 ```yaml
@@ -186,7 +188,10 @@ settings:
 
 ### `settings.fdb_aging_seconds`
 
-The number of seconds after which End.DT2 FDB entries are removed by aging. `0` disables aging (static FDB only). Local MACs in a BD with `settings.l2.bum_mode: xdp`, however, are removed after 300 seconds even at `0`, the same as the bridge default (see [bum_mode.md](bum_mode.md)). The setting has no effect on local MACs that the bridge holds in a BD in tc mode; their lifetime is set by the bridge's `ageing_time`. Local MACs that the bridge does not hold are removed after 300 seconds even at `0` (see [bridge_domain.md](bridge_domain.md)).
+Set the lifetime in seconds of dynamic FDB entries, including remote MACs learned by End.DT2.
+At zero or below, learning continues but remote MACs do not age out.
+In tc mode, the bridge’s `ageing_time` controls the lifetime of local MACs it holds.
+At zero or below, other local MACs in [XDP-mode BDs](bum_mode.md) or on [monitored bridges](bridge_domain.md) still age out after 300 seconds.
 
 | Type | Default |
 |---|---|
@@ -241,9 +246,9 @@ BUM replication mode of Bridge Domains. See [bum_mode.md](bum_mode.md) for detai
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `bum_mode` | string | `tc` | Default for all BDs: `tc` or `xdp`. `xdp` is available when `internal.bpf.device_mode` is `generic` or `driver`, and not on PREEMPT_RT kernels. On kernels where the broadcast copies of generic XDP share a buffer, this is detected at startup and the BD runs in tc mode |
-| `bridge_domains[].bd_id` | int | - | BD to override |
+| `bridge_domains[].bd_id` | uint16 | - | BD to override (1..65535, unique in the list) |
 | `bridge_domains[].bum_mode` | string | follows the default | Mode for that BD |
-| `bridge_domains[].max_learned_macs` | int | `0` (no cap) | Most dynamic entries the BD may have in `fdb_map`: the MACs the data plane learns on its circuits or from the core, and those the kernel bridge reports (the bridge's own FDB is not capped). Beyond it a frame from a new MAC is still forwarded, but the MAC is not written to `fdb_map` and frames to it are flooded; in a tc mode BD the bridge still delivers them to the port it learned. Entries a route or an RPC writes are not counted |
+| `bridge_domains[].max_learned_macs` | uint32 | `0` (no cap) | Most dynamic entries the BD may have in `fdb_map`: the MACs the data plane learns on its circuits or from the core, and those the kernel bridge reports (the bridge's own FDB is not capped). Beyond it a frame from a new MAC is still forwarded, but the MAC is not written to `fdb_map` and frames to it are flooded; in a tc mode BD the bridge still delivers them to the port it learned. Entries a route or an RPC writes are not counted |
 
 ```yaml
 settings:
@@ -264,17 +269,20 @@ Free unused FDB entries to make room now. To increase `settings.entries.fdb.capa
 
 ### `settings.entries.*.capacity`
 
+Specify `capacity` as an integer from 0 to 4,294,967,295.
+For `ecmp_group.capacity` the maximum is 536,870,911 because each group needs eight path entries.
+
 `max_entries` of each BPF map, set at load time. Without the key a map gets the default below, which can be smaller than the size compiled into the ELF: `fdb_map` is 8192 there, and the ECMP group tables 4096 (`ecmp_path_map` 32768), but they are loaded with 1024 (`ecmp_path_map` 8192). `capacity: 0` keeps the ELF size. A pinned map keeps the size it was created with, so a changed capacity makes the pin incompatible ([persistence.md](persistence.md#pin-compatibility-conditions)).
 
 | Key | Default | Map |
 |---|---|---|
-| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE) |
+| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
 | `local_prefix.capacity` | `16384` | Limit per family for the unpinned `local_prefix_v4_map` and `local_prefix_v6_map`. The [longest prefix](vrf.md#connected-prefixes-and-own-addresses) wins. Equal prefixes rank operator, plugin or MUP gate first, then local, then BGP. |
-| `headend_l2.capacity` | `1024` | `headend_l2_map` |
+| `headend_l2.capacity` | `1024` | `headend_l2_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `bd_es_port_map` |
 | `fdb.capacity` | `1024` | `fdb_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
-| `bd_peer.capacity` | `1024` | `bd_peer_map` |
+| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` is 8 times this) |
@@ -499,7 +507,7 @@ One entry per neighbor. Exactly one of `neighbor` and `neighbor_interface` is se
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `neighbor` | string | — | The neighbor's IP address |
+| `neighbor` | string | - | The neighbor's unicast IP address |
 | `neighbor_interface` | string | — | Unnumbered peering with the link-local neighbor on this interface (below). At most 15 printable ASCII characters, without space, `/` or `%` |
 | `peer_group` | string | — | A `bgp.peer_groups[]` entry this peer takes settings from |
 | `peer_asn` | uint32 | — | The neighbor's AS |
@@ -762,7 +770,7 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 
 | Key | Type | Description |
 |---|---|---|
-| `vrfs.default_deny` | bool | Drop packets from ingress ACs that are not classified into any VRF (global default-deny) |
+| `vrfs.default_deny` | bool | Apply `deny_action` to unclassified ingress ACs (default `false`) |
 | `vrfs.deny_action` | string | Action under default-deny: `drop` (default) or `pass` |
 | `vrfs.entries[].name` | string | VRF name. The reserved name `global` maps to vrf_id 0 (underlay); it can have ACs but not a kernel device |
 | `vrfs.entries[].table_id` | uint32 | A non-zero value creates a kernel VRF device (an existing device is adopted). The FIB lookup target of End.DT4/DT6/DT46. The kernel-reserved 253 (default), 254 (main) and 255 (local) cannot be used; specifying one stops startup ([vrf.md](vrf.md#kernel-device-facet)) |
@@ -770,9 +778,9 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 | `vrfs.entries[].enable_l3mdev_rule` | bool | Omitted: while the VRF has ACs, add the l3mdev ip rule at prio 1000 if it is missing. `true`: also add it when the device is created or adopted. `false`: do not add it, and log a warning while the VRF has ACs. Requires `table_id` ([vrf.md](vrf.md#l3mdev-rule)) |
 | `vrfs.entries[].no_unreachable_default` | bool | Do not add the IPv4 / IPv6 `unreachable default` to the device's table. By default (false) it is added, so destinations not in the table stop there instead of going on to the main table. The value is applied at startup, taking precedence over the recorded state, and a changed value takes effect at the next startup (opting out removes the routes Vinbero added). Requires `table_id` |
 | `vrfs.entries[].acs[].interface` | string | Ingress interface to classify into this VRF |
-| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0 = untagged) |
+| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
 | `vrfs.entries[].bridge.name` | string | Name of the L2 facet's bridge device. Delivery target of End.DT2/DT2M |
-| `vrfs.entries[].bridge.bd_id` | uint16 | Bridge Domain ID (1..65535). This facet is the only source of the EVPN bridge domain; EVPN routes received by the same VRF's binding are installed into this bd |
+| `vrfs.entries[].bridge.bd_id` | uint32 | Bridge Domain ID (1..65535). This facet is the only source of the EVPN bridge domain; EVPN routes received by the same VRF's binding are installed into this bd |
 | `vrfs.entries[].bridge.members` | []string | Interfaces to enslave to the bridge |
 | `vrfs.entries[].irb.l3_vrf` | string | VRF whose kernel device the gateway routes into. The entry's own VRF by default; it must exist with a `table_id`, and cannot be `global` |
 | `vrfs.entries[].irb.anycast_mac` | string | Required gateway MAC: 48 bits, unicast, non-zero |
@@ -795,7 +803,11 @@ vrfs:
         - interface: eth2
 ```
 
-If you enable default_deny, be sure to map the interfaces that the underlay and the control plane use to some VRF as well, usually `global`. Unclassified ACs are dropped, so if you forget, BGP/NDP traffic to the host stops getting through.
+With `default_deny: true` and the default `drop`, assign underlay and control-plane interfaces to a VRF (usually `global`) so BGP and NDP can reach the host.
+With `pass`, unclassified packets go to Linux.
+
+Omit both `default_deny` and `deny_action` to restore any policy saved through the API.
+Setting either key selects the file’s policy and removes the saved API policy from the state file.
 
 An `irb` needs a `bridge` facet on the same entry with a `bd_id` of 1..65535, and two entries with the same `bd_id` and `anycast_mac` are refused. The gateway is attached at start after every VRF device and bridge exists, so the order of the entries does not matter, and removing the entry does not detach it (`vinbero vrf irb-detach`). A bridge that cannot carry a gateway, such as a CNI L2 network's or one with IPv6 off when the gateway has an `anycast_ipv6`, is logged and the rest of the node still starts; a gateway with only an IPv4 address attaches to a bridge with IPv6 off. A bridge domain with an IRB gateway runs its BUM in tc mode even when it is set to xdp ([bum_mode.md](bum_mode.md#bridge-features-lost-in-xdp-mode)).
 
