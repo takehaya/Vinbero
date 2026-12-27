@@ -294,6 +294,7 @@ func (p *PluginOps) unrecordedEndedBy() v1.PluginApplyKind {
 // waiting for the restart's decision (Manager.settleRestartDecision). A
 // decision already made for p stays. The caller holds applyMu.
 func (p *PluginOps) carryRestoredLocked(old *PluginOps) {
+	p.rebuildGroupPaths()
 	p.groups.left, old.groups.left = old.groups.left, nil
 	old.mu.Lock()
 	st := old.restoredState
@@ -439,7 +440,10 @@ func (p *PluginOps) expireKept() time.Duration {
 		txn, groups := p.waitingCompositionLocked(), slices.Collect(maps.Values(p.groupDecl))
 		p.mu.Unlock()
 		if txn != nil && txn.inherited.IsZero() {
-			if d, err := p.normalizeComposition(txn.composition); err == nil && p.checkPathLimits(declaredPathSets([][]declaredHeadend{d.v4, d.v6})) == nil {
+			if p.forward != nil && txn == p.forward.txn {
+				return p.forward.desired, groups
+			}
+			if d, err := p.normalizeComposition(txn.composition); err == nil && p.possiblePaths(d.v4, d.v6) {
 				return d, groups
 			}
 		}
@@ -490,9 +494,6 @@ func (p *PluginOps) pendingGroupsLocked() []*pendingGroup {
 func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendingGroup) map[string]bool {
 	matches := map[string]bool{}
 	check := func(v4, v6 []declaredHeadend) {
-		if p.checkPathLimits(declaredPathSets([][]declaredHeadend{v4, v6})) != nil {
-			return
-		}
 		for af, set := range [][]declaredHeadend{v4, v6} {
 			for _, h := range set {
 				o := headendOutput{af: AddressFamily(af), id: h.ID()}
@@ -511,7 +512,7 @@ func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendi
 		if ok, _ := p.groups.sources.declarable(pg.g); !ok {
 			continue
 		}
-		if g, err := p.normalizeGroup(pg.g); err == nil {
+		if g, err := p.normalizeGroup(pg.g); err == nil && p.possiblePaths(g.v4, g.v6) {
 			check(g.v4, g.v6)
 		}
 	}

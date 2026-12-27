@@ -28,9 +28,6 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 		return errors.New("service output unavailable")
 	}
 	named := p.pendingClaimsLocked()
-	if err := p.pathQuota([][]declaredHeadend{d.v4, d.v6}, nil, p.compositionGroups(d, named)); err != nil {
-		return err
-	}
 	resolved, release, err := holdDeclared(p.vrfs, d.v4, d.v6)
 	if err != nil {
 		return err
@@ -104,6 +101,11 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	goal := &forwardingGoal{txn: txn, desired: d}
 	if err == nil {
 		err = p.checkForwardingLocked(goal)
+		if err == nil {
+			var next pathView
+			next.include(d.v4, d.v6)
+			err = p.checkPathQuota(p.usage.composition, next)
+		}
 		if d.pruneMUP && refusedForwardingAddition(err) && !p.isStale(txn) {
 			if pruneErr := p.pruneMUPOmissionsLocked(txn.composition); pruneErr != nil {
 				err = fmt.Errorf("%w (MUP removal: %v)", err, pruneErr)
@@ -118,6 +120,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 			// Keep the route barrier until a replacement supplies forwarding.
 			if p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
 				p.forward.abandoned = true
+				p.setForwardLocked(p.forward)
 				p.forwardPending.Store(false)
 				p.observeForwardingLocked()
 			}
@@ -130,7 +133,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 		return nil
 	}
 	goal.skipWarning = p.forward != nil && !p.forwardPending.Load() && !p.forward.abandoned && reflect.DeepEqual(p.forward.desired.peers, d.peers)
-	p.forward = goal
+	p.setForwardLocked(goal)
 	p.forwardPending.Store(true)
 	if !p.advertiseDeclHeld.Load() || p.advertiseDeclSeq < txn.seq {
 		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
@@ -328,7 +331,7 @@ func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
 	return p.checkForwardingQuotaLocked(g, n)
 }
 func (p *PluginOps) discardForwardingLocked() {
-	p.forward = nil
+	p.setForwardLocked(nil)
 	p.serviceEntries = 0
 	p.forwardPending.Store(false)
 	p.observeForwardingLocked()
@@ -360,7 +363,7 @@ func (p *PluginOps) refreshForwardingLocked() error {
 		p.forwardPending.Store(true)
 		return err
 	}
-	p.forward = next
+	p.setForwardLocked(next)
 	p.forwardPending.Store(true)
 	return nil
 }

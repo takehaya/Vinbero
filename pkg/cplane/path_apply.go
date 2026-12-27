@@ -3,7 +3,6 @@ package cplane
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -11,144 +10,169 @@ import (
 	"github.com/takehaya/vinbero/pkg/headend"
 )
 
-// A full family replaces all its references. A group edit only replaces
-// outputs of the named groups. Check the projected set before any map put.
-func (p *PluginOps) pathQuota(sets [][]declaredHeadend, family *AddressFamily, groups []groupDeclared) error {
-	want := declaredPathSets(sets)
-	if len(want) == 0 {
+// pathUsage counts declarations under applyMu. A trigger kept only for
+// restart or awaiting deletion occupies a pool slot but spends no quota.
+// A set shared across declarations contributes its probe targets once.
+type pathView map[headend.ID]*pathSet
+
+type pathUsage struct {
+	family        [2]pathView
+	composition   pathView
+	sets, targets map[string]int
+}
+
+func (v *pathView) put(id headend.ID, s *pathSet) {
+	if s == nil {
+		return
+	}
+	if *v == nil {
+		*v = pathView{}
+	}
+	(*v)[id] = s
+}
+
+func (u *pathUsage) add(s *pathSet, n int) {
+	if s == nil {
+		return
+	}
+	if u.sets == nil {
+		u.sets, u.targets = map[string]int{}, map[string]int{}
+	}
+	u.sets[s.key] += n
+	if u.sets[s.key] == 0 {
+		delete(u.sets, s.key)
+	} else if n < 0 || u.sets[s.key] > 1 {
+		return
+	}
+	for _, m := range s.Members {
+		if m.Dst.IsValid() {
+			k := fmt.Sprint(m.Dst, m.Transit)
+			u.targets[k] += n
+			if u.targets[k] == 0 {
+				delete(u.targets, k)
+			}
+		}
+	}
+}
+
+func (u *pathUsage) replace(old *pathView, next pathView) {
+	for _, s := range next {
+		u.add(s, 1)
+	}
+	for _, s := range *old {
+		u.add(s, -1)
+	}
+	*old = next
+}
+
+// Try just the changed references. No other code observes the tentative
+// counts. Publish them with the accepted view, never with a map write.
+func (p *PluginOps) checkPathQuota(old, next pathView) error {
+	if len(next) == 0 {
 		return nil
 	}
 	if p.paths == nil {
 		return fmt.Errorf("headend path maps unavailable")
 	}
-	if err := p.paths.seed(); err != nil {
-		return err
-	}
-	if err := p.refreshPathRefs(p.paths.owner(p.owner)); err != nil {
-		return err
-	}
-	// Check both the write about to happen and the state after an
-	// accepted composition finishes. Its missing outputs reserve quota.
-	if err := p.checkPathQuota(want, family, groups); err != nil {
-		return err
-	}
-	if family != nil || !p.forwardPending.Load() || slices.ContainsFunc(groups, func(g groupDeclared) bool { return g.key == "" }) {
-		return nil
-	}
-	d := p.forward.desired
-	next := p.compositionGroups(d, p.pendingClaimsLocked())
-	projected := declaredPathSets(slices.Concat(sets, [][]declaredHeadend{d.v4, d.v6}))
-	return p.checkPathQuota(projected, nil, slices.Concat(groups, next))
+	previous := old
+	p.usage.replace(&old, next)
+	defer p.usage.replace(&old, previous)
+	return p.usage.check(p.quotas)
 }
 
-func (p *PluginOps) checkPathQuota(want map[string]*pathSet, family *AddressFamily, groups []groupDeclared) error {
-	o := p.paths.owner(p.owner)
-	replaced := p.replacedPaths(groups)
-	if family == nil {
-		if !p.groups.unsure {
-			return p.checkPathEdit(o, want, replaced)
-		}
-		// After a partial write the reconciler replays the whole store.
-		// Charge the entries that replay restores, even if a trigger
-		// already points to the replacement in the map.
-		for key := range p.groups.byOutput {
-			e, _ := p.groups.value(key)
-			if s := p.setFor(&e); s != nil && !replaced[key] {
-				want[s.key] = s
-			}
-		}
-		return p.checkPathLimits(want)
-	}
-	p.chargeHeldView(family, replaced, want)
-	other := 1 - *family
-	for key, id := range o.refs[other] {
-		if s := o.groups[id].set; s != nil && !replaced[headendOutput{af: other, id: key}] {
-			want[s.key] = s
+// An unaccepted declaration that could never fit by itself cannot
+// extend takeover. This does not change the owner's counts.
+func (p *PluginOps) possiblePaths(v4, v6 []declaredHeadend) bool {
+	var u pathUsage
+	for _, set := range [][]declaredHeadend{v4, v6} {
+		for _, h := range set {
+			u.add(h.paths, 1)
 		}
 	}
-	return p.checkPathLimits(want)
+	return u.check(p.quotas) == nil
 }
 
-type targetCounts map[string]int
-
-func (t targetCounts) add(s *pathSet, n int) {
-	for _, m := range s.Members {
-		if m.Dst.IsValid() {
-			key := fmt.Sprint(m.Dst, m.Transit)
-			t[key] += n
-			if t[key] == 0 {
-				delete(t, key)
-			}
-		}
-	}
-}
-
-// Count only sets gaining their first or losing their last reference.
-// Two different sets may share a target, even across address families.
-func (p *PluginOps) checkPathEdit(o *pathOwner, want map[string]*pathSet, replaced map[headendOutput]bool) error {
-	removed := map[uint32]int{}
-	for key := range replaced {
-		if id := o.refs[key.af][key.id]; id != 0 {
-			removed[id]++
-		}
-	}
-	n, targets := len(o.ids), len(o.targets)
-	diff := targetCounts{}
-	for id, refs := range removed {
-		g := o.groups[id]
-		if g.refs == refs && g.set != nil && o.ids[g.set.key] == id && want[g.set.key] == nil {
-			n--
-			diff.add(g.set, -1)
-		}
-	}
-	for key, s := range want {
-		if o.ids[key] == 0 {
-			n++
-			diff.add(s, 1)
-		}
-	}
-	for k, delta := range diff {
-		if o.targets[k] == 0 {
-			targets++
-		} else if o.targets[k]+delta == 0 {
-			targets--
-		}
-	}
-	return p.checkPathCounts(n, targets)
-}
-
-func (p *PluginOps) checkPathLimits(want map[string]*pathSet) error {
-	targets := targetCounts{}
-	for _, s := range want {
-		targets.add(s, 1)
-	}
-	return p.checkPathCounts(len(want), len(targets))
-}
-
-func (p *PluginOps) checkPathCounts(groups, targets int) error {
-	if q := p.quotas.MaxECMPGroups; q >= 0 && groups > q {
+func (u *pathUsage) check(quotas Quotas) error {
+	groups, targets := len(u.sets), len(u.targets)
+	if q := quotas.MaxECMPGroups; q >= 0 && groups > q {
 		return &QuotaError{What: "ECMP groups", Declared: groups, Quota: q}
 	}
-	if q := p.quotas.MaxProbeTargets; q >= 0 && targets > q {
+	if q := quotas.MaxProbeTargets; q >= 0 && targets > q {
 		return &QuotaError{What: "probe targets", Declared: targets, Quota: q}
 	}
 	return nil
 }
 
+func (v *pathView) include(v4, v6 []declaredHeadend) {
+	for _, set := range [][]declaredHeadend{v4, v6} {
+		for _, h := range set {
+			v.put(h.ID(), h.paths)
+		}
+	}
+}
+
+func (p *PluginOps) setForwardLocked(goal *forwardingGoal) {
+	var next pathView
+	if goal != nil && !goal.abandoned {
+		next.include(goal.desired.v4, goal.desired.v6)
+	}
+	p.usage.replace(&p.usage.composition, next)
+	p.forward = goal
+}
+
+// The unnamed group is the installed copy of the composition. Synthetic
+// groups only hold old outputs until replay or takeover ends.
+func keyedPaths(key string) bool { return key != "" && !isRestoredKey(key) }
+
+func (p *PluginOps) checkGroupPaths(groups []groupDeclared) error {
+	var old, next pathView
+	for _, g := range groups {
+		if !keyedPaths(g.key) {
+			continue
+		}
+		next.include(g.v4, g.v6)
+		if group := p.groups.groups[g.key]; group != nil {
+			for o, e := range group.headends {
+				if !g.keep[o] {
+					old.put(o.id, p.setFor(&e))
+				}
+			}
+		}
+	}
+	return p.checkPathQuota(old, next)
+}
+
+func (p *PluginOps) countGroupPaths(key string, g *outputGroup, n int) {
+	if g != nil && keyedPaths(key) {
+		for _, e := range g.headends {
+			p.usage.add(p.setFor(&e), n)
+		}
+	}
+}
+
+// Only whole-store transitions (takeover and input cleanup) need a recount.
+func (p *PluginOps) rebuildGroupPaths() {
+	p.usage = pathUsage{}
+	p.setForwardLocked(p.forward)
+	for key, g := range p.groups.groups {
+		p.countGroupPaths(key, g, 1)
+	}
+}
+
 // Resolve into fresh entries. A held view, retry or forwarding goal may
 // still be using the decoded declaration.
-func (p *PluginOps) preparePathsLocked(sets [][]declaredHeadend, resolved [][]HeadendDesired, family *AddressFamily, groups []groupDeclared) error {
-	if err := p.pathQuota(sets, family, groups); err != nil {
-		return err
-	}
-	o := p.pathOwner()
-	if o == nil {
-		return nil
-	}
+func (p *PluginOps) preparePathsLocked(sets [][]declaredHeadend, resolved [][]HeadendDesired) error {
+	var o *pathOwner
 	for i, set := range sets {
 		for j, d := range set {
 			if d.paths == nil {
 				continue
+			}
+			if o == nil {
+				if err := p.recoverPathsLocked(); err != nil {
+					return err
+				}
+				o = p.paths.owner(p.owner)
 			}
 			id := o.ids[d.paths.key]
 			if id == 0 {
@@ -361,54 +385,21 @@ func (p *PluginOps) pathStatus(kind v1.PluginApplyKind, err error) {
 	}
 }
 
-func (p *PluginOps) replacedPaths(groups []groupDeclared) map[headendOutput]bool {
-	replaced := map[headendOutput]bool{}
-	for _, g := range groups {
-		if old := p.groups.groups[g.key]; old != nil {
-			for key := range old.headends {
-				if !g.keep[key] {
-					replaced[key] = true
-				}
-			}
+// A refusal can still remove omissions. Keep the old accepted values
+// for named survivors, excluding the keys held solely for restart.
+func (p *PluginOps) retainFamilyPaths(h *headendHold, af AddressFamily, keep []HeadendDesired) {
+	old := p.usage.family[af]
+	if len(old) == 0 {
+		return
+	}
+	var retained pathView
+	for _, d := range keep {
+		id := d.ID()
+		if h == nil || h.held[af][id].Entry == nil || h.view[af][id].Entry != nil {
+			retained.put(id, old[id])
 		}
 	}
-
-	for _, g := range groups {
-		for i, set := range [][]declaredHeadend{g.v4, g.v6} {
-			for _, h := range set {
-				replaced[headendOutput{af: AddressFamily(i), id: h.ID()}] = true
-			}
-		}
-	}
-	return replaced
-}
-
-func (p *PluginOps) chargeHeldView(family *AddressFamily, replaced map[headendOutput]bool, want map[string]*pathSet) {
-	if h := p.headendHolds[p.owner]; family != nil && h != nil {
-		// Charge the other family's accepted view, exempting entries
-		// kept solely for restart, as headendHold.quota does for keys.
-		other := 1 - *family
-		for id := range h.held[other] {
-			replaced[headendOutput{af: other, id: id}] = true
-		}
-		for _, d := range h.view[other] {
-			if s := p.setFor(d.Entry); s != nil {
-				want[s.key] = s
-			}
-		}
-	}
-}
-
-func declaredPathSets(sets [][]declaredHeadend) map[string]*pathSet {
-	want := map[string]*pathSet{}
-	for _, set := range sets {
-		for _, d := range set {
-			if d.paths != nil {
-				want[d.paths.key] = d.paths
-			}
-		}
-	}
-	return want
+	p.usage.replace(&p.usage.family[af], retained)
 }
 
 // A valid standalone declaration can still remove omissions when the

@@ -36,6 +36,7 @@ type notifiedSID struct {
 // one plugin from writing as another.
 type PluginOps struct {
 	paths              *pathPool
+	usage              pathUsage // applyMu
 	unprobed           [2]bool
 	capacity           map[v1.PluginApplyKind]bool
 	groupCapacity      bool // mu
@@ -277,6 +278,7 @@ type applyTxn struct {
 	// when the set is applied, as locators are.
 	entries              []declaredHeadend
 	releasing            bool // retry a failed release even across a guest restart
+	pathsAccepted        bool // retains the path reservation while waiting for a pool slot or release
 	accepted             bool // passed the quota when the plugin declared it, before the restart deadline
 	routes               []AdvertisedRoute
 	sids                 []LocalSID
@@ -1537,11 +1539,28 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	}
 	defer release()
 	var res ApplyResult
-	err = p.preparePathsLocked([][]declaredHeadend{txn.entries}, resolved, &af, nil)
+	var next pathView
+	for i, d := range txn.entries {
+		next.put(resolved[0][i].ID(), d.paths)
+	}
+	if !txn.accepted && !txn.pathsAccepted {
+		err = p.checkPathQuota(p.usage.family[af], next)
+	}
+	if err == nil {
+		err = p.preparePathsLocked([][]declaredHeadend{txn.entries}, resolved)
+	}
 	if err == nil {
 		res, err = p.applyHeadendSetLocked(h, af, txn, resolved[0])
 	} else if errors.Is(err, errPathCapacity) || errors.As(err, new(*QuotaError)) {
 		res, err = p.prunePathRefusalLocked(h, af, txn, resolved[0], err)
+	}
+	// A failed retirement cannot undo a successful declaration. A
+	// replacement awaiting pool space also owns its quota until superseded.
+	if err == nil || errors.Is(err, errPathCapacity) || txn.releasing {
+		p.usage.replace(&p.usage.family[af], next)
+		txn.pathsAccepted = true
+	} else if refusedForwardingAddition(err) {
+		p.retainFamilyPaths(h, af, resolved[0])
 	}
 	err = errors.Join(err, p.sweepPathsLocked())
 	p.pathStatus(txn.kind, err)
@@ -1932,7 +1951,7 @@ func (p *PluginOps) BeginInstance() {
 			p.edits.retry(1)
 		}
 		for kind, txn := range p.pending {
-			if !txn.releasing {
+			if !txn.releasing && !txn.pathsAccepted {
 				delete(p.pending, kind)
 			}
 		}
@@ -2398,6 +2417,7 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	// A failed edit may have kept old groups for replay. No replay
 	// follows a flush, so release that protection before the sweeps.
 	p.groups.reset()
+	p.usage = pathUsage{}
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		n, err := p.pruneFamilyLocked(af)
 		removed += n
@@ -2802,6 +2822,7 @@ func (p *PluginOps) flush(policies bool) error {
 	// A failed edit may have kept old groups for replay. No replay
 	// follows a flush, so release that protection before the sweeps.
 	p.groups.reset()
+	p.usage = pathUsage{}
 
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		if _, err := p.pruneFamilyLocked(af); err != nil && firstErr == nil {

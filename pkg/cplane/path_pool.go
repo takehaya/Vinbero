@@ -53,13 +53,12 @@ type pathPool struct {
 }
 
 type pathOwner struct {
-	groups  map[uint32]*installedPath
-	ids     map[string]uint32
-	targets targetCounts
-	refs    [2]map[headend.ID]uint32
-	probed  [2]int
-	dirty   map[uint32]*installedPath
-	repair  bool // a partial write needs a fresh inventory before any group can go
+	groups map[uint32]*installedPath
+	ids    map[string]uint32
+	refs   [2]map[headend.ID]uint32
+	probed [2]int
+	dirty  map[uint32]*installedPath
+	repair bool // a partial write needs a fresh inventory before any group can go
 }
 
 type installedPath struct {
@@ -77,9 +76,6 @@ func (o *pathOwner) track(id uint32, set *pathSet) *installedPath {
 	o.groups[id], o.dirty[id] = g, g
 	if set != nil {
 		g.hasProbe = slices.ContainsFunc(set.Members, func(m pathMember) bool { return m.Dst.IsValid() })
-		if o.ids[set.key] == 0 {
-			o.targets.add(set, 1)
-		}
 		o.ids[set.key] = id
 	}
 	return g
@@ -227,7 +223,7 @@ func (pool *pathPool) restore(id uint32, owner bpf.OwnerTag) *pathSet {
 func (pool *pathPool) owner(owner bpf.OwnerTag) *pathOwner {
 	if pool.owners[owner] == nil {
 		pool.owners[owner] = &pathOwner{
-			groups: map[uint32]*installedPath{}, ids: map[string]uint32{}, targets: targetCounts{},
+			groups: map[uint32]*installedPath{}, ids: map[string]uint32{},
 			refs: [2]map[headend.ID]uint32{{}, {}}, dirty: map[uint32]*installedPath{},
 		}
 	}
@@ -356,7 +352,6 @@ func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) er
 	o := pool.owners[owner]
 	if g.set != nil && o.ids[g.set.key] == id {
 		delete(o.ids, g.set.key)
-		o.targets.add(g.set, -1)
 	}
 	g.retiring = true
 	pool.stop(id, g)

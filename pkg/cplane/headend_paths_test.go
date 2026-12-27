@@ -1209,8 +1209,8 @@ func TestHeadendPathsReindexAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.paths.seedTrigger(AFv4, d.ID(), live, p.owner)
-	if err := p.sweepPathsLocked(); err != nil || o.groups[orphan] != nil || o.ids[d.paths.key] != live || len(o.targets) != 1 {
-		t.Fatalf("live path set lost its quota or group ID: %v, %v", o.ids, err)
+	if err := p.sweepPathsLocked(); err != nil || o.groups[orphan] != nil || o.ids[d.paths.key] != live || len(p.usage.targets) != 0 {
+		t.Fatalf("restored path spent quota or lost its group ID: %v, %v", o.ids, err)
 	}
 }
 

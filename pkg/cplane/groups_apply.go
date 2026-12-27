@@ -755,7 +755,10 @@ func (p *PluginOps) applyProtectingLocked(groups []groupDeclared, named map[stri
 	}
 	defer release()
 	defer func() { err = errors.Join(err, p.sweepPathsLocked()) }()
-	if err = p.preparePathsLocked(sets, resolved, nil, groups); err != nil {
+	if err = p.checkGroupPaths(groups); err != nil {
+		return err
+	}
+	if err = p.preparePathsLocked(sets, resolved); err != nil {
 		return err
 	}
 	replaces := make([]groupReplace, len(groups))
@@ -877,6 +880,10 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 		}
 		return err
 	}
+	for key, next := range txn.next {
+		p.countGroupPaths(key, next, 1)
+		p.countGroupPaths(key, p.groups.groups[key], -1)
+	}
 	txn.commit(stamp)
 	if p.groups.unsure {
 		// Any successful full apply, including a composition, also
@@ -909,7 +916,12 @@ func (p *PluginOps) recheckRemovedLocked() error {
 		}
 		gone := make(map[headendOutput]bool, len(removed))
 		for id := range removed {
-			gone[headendOutput{af: af, id: id}] = true
+			o := headendOutput{af: af, id: id}
+			if keyedPaths(s.byOutput[o]) {
+				e, _ := s.value(o)
+				p.usage.add(p.setFor(&e), -1)
+			}
+			gone[o] = true
 		}
 		s.dropGone(gone)
 		delete(s.unchecked, af)

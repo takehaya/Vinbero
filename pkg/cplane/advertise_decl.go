@@ -203,7 +203,7 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.clearOrder.Store(clearAt)
 	p.pending = nil
 	p.mu.Unlock()
-	p.forward = nil
+	p.setForwardLocked(nil)
 	p.forwardPending.Store(false)
 	p.observeForwardingLocked()
 	p.advertiseDeclSeq = clearAt

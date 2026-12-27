@@ -145,7 +145,7 @@ func (p *PluginOps) expireWorkLocked(b *keptBounds) error {
 		}
 		p.serviceEntries = -1
 	}
-	p.forward = nil
+	p.setForwardLocked(nil)
 	return nil
 }
 

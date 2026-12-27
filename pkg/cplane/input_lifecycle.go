@@ -342,6 +342,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 		return nil
 	}
 	delete(p.headendHolds, p.owner)
+	defer p.rebuildGroupPaths()
 	var errs []error
 	// Forgotten even if the withdrawal fails part way: what it left is
 	// withdrawn by the retry, and nothing may advertise from the
