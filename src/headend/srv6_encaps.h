@@ -353,6 +353,10 @@ static __always_inline int do_h_encaps_impl(
     };
     int ret = srv6_fib_lookup_v6_params(ctx, &params, &outer_ip6h->saddr, &outer_ip6h->daddr,
                                         ctx->ingress_ifindex, vrf_id);
+    // The kernel would retry the outer lookup in the tenant table,
+    // which can have a route covering the underlay SID.
+    if (ret == BPF_FIB_LKUP_RET_FRAG_NEEDED && vrf_id && fib_lookup_tbid)
+        return xdp_drop_ctx(ctx, STATS_ENCAP_FIB_DROP);
     int fib_result = srv6_fib_v6_result(ret, &params, new_eth, &ifindex);
     return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, allow_pass);
 }
