@@ -930,6 +930,8 @@ groups.
 
 When you register a running plugin with an input policy again under the same name, the host
 can keep its outputs in place during replay. Which outputs it keeps depends on what changed.
+The host compares route targets in input grants by their wire value. For example, `1.0:7`
+and `65536:7` are equivalent, while `0.65000:7` and `65000:7` encode different AS types.
 
 - If the configuration (byte for byte), input policy, families, behaviors, capabilities, scope
   and limits are the same and the previous instance has applied its declarations and kept up

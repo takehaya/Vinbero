@@ -909,6 +909,8 @@ keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ご
 
 input policy を持つ plugin を、動いている間に同じ名前で登録し直すと、host は
 replay の間も出力を残せます。どの出力を残すかは、何が変わったかで決まります。
+host は input grant の route target を wire 上の値で比べます。たとえば `1.0:7` と
+`65536:7` は同じ値ですが、`0.65000:7` と `65000:7` は AS の型が違うので別の値です。
 
 - 設定 (byte 単位)、input policy、family、behavior、capability、scope、制限がすべて同じで、
   前の instance が入力の処理と宣言の適用を終えていれば、新しい instance は group とその

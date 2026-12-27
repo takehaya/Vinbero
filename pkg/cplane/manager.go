@@ -923,7 +923,7 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 	if old == nil || old.isDead() || old.reg.Input == nil || reg.Input == nil {
 		return false
 	}
-	return proto.Equal(old.reg.Input, reg.Input) &&
+	return sameInputPolicy(old.reg.Input, reg.Input) &&
 		reflect.DeepEqual(old.reg.Families, reg.Families) &&
 		reflect.DeepEqual(old.reg.Behaviors, reg.Behaviors) &&
 		reflect.DeepEqual(old.reg.Capabilities, reg.Capabilities) &&
