@@ -1632,11 +1632,12 @@ func checkOrder(calls []modelCall, before, s *modelState, prevWire map[string]st
 	}
 	// Only a composition carries an explicit endpoint behavior. A failed
 	// update can leave the earlier behavior live across several steps.
-	replaces := slices.ContainsFunc(calls, func(c modelCall) bool {
-		return c.op == "update" || c.op == "delete"
-	})
+	var behavior uint16
+	if s.fromComp {
+		behavior = uint16(gp.END_DT4)
+	}
 	for _, c := range calls {
-		if c.op != "withdraw" || c.fail || (replaces && (c.behavior != 0) != s.fromComp) {
+		if c.op != "withdraw" || c.fail || c.behavior != behavior {
 			continue
 		}
 		if sid := prevWire[c.key]; sid != "" && before.wire[c.key] == sid && s.wire[c.key] == sid && !s.partialRelease(sid, calls) {
@@ -1925,6 +1926,8 @@ var modelSequences = []struct {
 	strict bool
 	events string
 }{
+	{"a retry after a failed creation can replace a path with a different endpoint behavior", true,
+		"forwarding fails -> compose C2 -> advertise A1 -> compose C1 forwarding only -> advertise A2 -> compose C1"},
 	{"a failed behavior update leaves the previous value until a forwarding replacement", true,
 		"advertise A1 -> advertise of 10.1 fails -> advertise out of scope -> compose C1 forwarding only -> compose out of scope -> drain deadline -> vpn-a old RD -> compose via a"},
 	{"takeover cannot move an old value to the new RD after a failed SID update", false,
