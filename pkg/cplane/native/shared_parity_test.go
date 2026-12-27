@@ -66,6 +66,8 @@ func sharedModule(t *testing.T, id string) []byte {
 	t.Helper()
 	path := filepath.Join("..", "..", "..", "out", "cplane-bgp-observer.wasm")
 	switch id {
+	case ColorSteer:
+		path = filepath.Join("..", "..", "..", "out", "cplane-color-steer.wasm")
 	case CustomBehavior:
 		path = filepath.Join("..", "..", "..", "sdk", "examples", "cplane-custom-behavior", "plugin.wasm")
 	case CustomCDplaneBehavior:
@@ -104,6 +106,9 @@ func sharedInstancesWithGrants(t *testing.T, id string, config, grants []byte) (
 	ops := []*sharedOps{{}, {}}
 	for index := range instances {
 		cfg := wasm.Config{Name: id, Ops: ops[index], ConfigBlob: config, Grants: grants}
+		if id == ColorSteer {
+			cfg.Capabilities = wasm.Capabilities{wasm.CapSRPolicy: {}}
+		}
 		if id == CustomBehavior || id == CustomCDplaneBehavior {
 			cfg.Capabilities = wasm.Capabilities{wasm.CapHeadend: {}}
 		}
@@ -369,5 +374,40 @@ func TestNewControllersAdmissionBeforeWrites(t *testing.T) {
 				t.Fatal("rejected configure wrote declarations")
 			}
 		}
+	}
+}
+
+func TestColorSteerParity(t *testing.T) {
+	grants := sharedGrants(t, &v1.PluginGrants{Capabilities: []string{"sr_policy"}, SrPolicyColors: []string{"120-130"}, SrPolicyEndpoints: []string{"2001:db8::/64"}, SrPolicyMaxPreference: 100})
+	instances, ops := sharedInstancesWithGrants(t, ColorSteer, nil, grants)
+	marker := func(kind v1.PluginEventKind) *v1.PluginEvent {
+		return &v1.PluginEvent{Kind: kind, ReplaySource: cplane.BGPSource}
+	}
+	r := &v1.PluginRoute{Family: "ipv6_unicast", Peer: "2001:db8::9", NextHop: "2001:db8::1", Prefix: "2001:db8:a::/64", LargeCommunities: []*v1.PluginLargeCommunity{{GlobalAdmin: 65000, LocalData1: 128, LocalData2: 1}}}
+	route := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Route: r}
+	sharedDeliver(t, instances, marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY), route)
+	sharedTick(t, instances, ops)
+	if len(ops[0].Calls) != 0 {
+		t.Fatal("partial replay declared a set")
+	}
+	sharedDeliver(t, instances, marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY))
+	sharedCompare(t, ops)
+	calls := ops[0].Calls
+	var out v1.PluginApplyChunk
+	if len(calls) != 3 || calls[0].Value != 7 || proto.Unmarshal(calls[1].Data, &out) != nil || len(out.SrPolicies) != 1 {
+		t.Fatalf("calls %v", calls)
+	}
+	c := out.SrPolicies[0]
+	if c.Endpoint != r.NextHop || c.Color != 128 || c.Preference != 100 || c.Lists[0].Segments[0] != "2001:db8:a::1" {
+		t.Fatal(c)
+	}
+	outside := proto.Clone(route).(*v1.PluginEvent)
+	outside.Route.NextHop = "2001:db8:1::2"
+	outside.Route.Prefix = "2001:db8:b::/64"
+	r.LargeCommunities = nil
+	sharedDeliver(t, instances, route, outside)
+	sharedCompare(t, ops)
+	if calls := ops[0].Calls; len(calls) != 5 || calls[3].Value != 7 || calls[4].Method != "commit" {
+		t.Fatalf("lost algorithm did not withdraw: %v", calls)
 	}
 }

@@ -35,6 +35,7 @@ enum SrPolicyOrigin {
   SR_POLICY_ORIGIN_UNSPECIFIED = 0;
   SR_POLICY_ORIGIN_LOCAL = 1;
   SR_POLICY_ORIGIN_BGP = 2;
+  SR_POLICY_ORIGIN_PLUGIN = 3;
 }
 
 // SrPolicySegmentMeta carries optional RFC 9830 SRv6 Endpoint Behavior and
