@@ -817,7 +817,7 @@ func run(cliCtx *cli.Context) error {
 	}
 	// Register configured opaque families before loading saved or config VRF
 	// bindings so vrfbgp.ValidateFamily recognizes RD-bearing opaque families.
-	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies); err != nil {
+	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies, bgpEnabled, lg); err != nil {
 		return fmt.Errorf("bgp.global.opaque_families: %w", err)
 	}
 	vrfBgpMgr := vrfbgp.NewManager()
@@ -1100,7 +1100,7 @@ func startBGPRuntime(
 		}
 	}()
 
-	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies); err != nil {
+	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies, true, lg); err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
 	policyPlan, err := prepareBootBGPPolicies(cfg, vin.GetResourceManager(), lg)
@@ -1707,8 +1707,18 @@ func opaqueFamilySpecs(in []config.BGPOpaqueFamilyConfig) []bgp.OpaqueFamilySpec
 	return out
 }
 
-func registerConfigOpaqueFamilies(in []config.BGPOpaqueFamilyConfig) error {
+func registerConfigOpaqueFamilies(in []config.BGPOpaqueFamilyConfig, bgpEnabled bool, lg *zap.Logger) error {
+	warned := false
 	for _, spec := range opaqueFamilySpecs(in) {
+		// Before BGP-LS support a daemon without a speaker accepted this
+		// name. Keep the declaration inactive across upgrades.
+		if !bgpEnabled && spec.Name == bgp.FamilyLS {
+			if !warned {
+				lg.Warn("ignoring opaque family ls while BGP is disabled. Rename it before enabling BGP because ls names BGP-LS")
+				warned = true
+			}
+			continue
+		}
 		if err := bgp.RegisterOpaqueFamily(spec); err != nil {
 			return err
 		}

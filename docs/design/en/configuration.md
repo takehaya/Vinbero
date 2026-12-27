@@ -450,6 +450,8 @@ With `auto_advertise`, a binding without `redistribute` is receive-only for the 
 
 A family whose NLRI a control-plane plugin defines. It is registered with GoBGP before the session starts, so `families` lists, a policy statement's `conditions.families` and the graceful restart keys can name it, and a `vrf_bindings` entry can when the family carries an RD.
 
+The name `ls` is reserved for BGP-LS. If an older configuration uses it for an opaque family, `vinberod` with BGP disabled skips that declaration and logs one warning. Rename the family and update its references before enabling BGP, or the daemon will refuse to start.
+
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `name` | string | — | The name used in `families` and in status. Required, and not one of the built-in family names |

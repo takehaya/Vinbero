@@ -452,6 +452,8 @@ bgp:
 
 NLRI を control-plane plugin が定義する family です。session の開始前に GoBGP へ登録するので、`families` の list、policy の statement の `conditions.families`、graceful restart のキーから名前で指定でき、RD を持つ family は `vrf_bindings` からも指定できます。
 
+`ls` は BGP-LS のために予約しています。以前の設定で opaque family に `ls` と名付けていた場合、BGP が無効なら `vinberod` はその宣言を読み飛ばし、警告を 1 回出します。BGP を有効にする前に family の名前と参照先を変更してください。名前が重複したままでは起動できません。
+
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
 | `name` | string | — | `families` と status で使う名前。必須で、組み込みの family の名前は使えません |
