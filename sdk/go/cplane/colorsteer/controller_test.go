@@ -8,12 +8,15 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
-type policyHost struct{ begins, commits int }
+type policyHost struct {
+	begins, commits int
+	status          cplane.Status
+}
 
 func (*policyHost) Features() uint64                 { return cplane.FeatureSRPolicy }
 func (h *policyHost) Begin(cplane.Kind) uint64       { h.begins++; return 1 }
 func (*policyHost) Put(uint64, []byte) cplane.Status { return cplane.StatusOK }
-func (h *policyHost) Commit(uint64) cplane.Status    { h.commits++; return cplane.StatusOK }
+func (h *policyHost) Commit(uint64) cplane.Status    { h.commits++; return h.status }
 func (*policyHost) Abort(uint64)                     {}
 
 func TestColorSteerEndpointWinners(t *testing.T) {
@@ -72,4 +75,14 @@ func TestColorSteerEndpointWinners(t *testing.T) {
 	if got := c.best[second].String(); got != "fd00:7d0::1" {
 		t.Fatal(got)
 	}
+
+	// A refusal should be retried on a tick, not on each losing path.
+	h.status = cplane.StatusDenied
+	c.Update([]cplane.Event{route(1, first)})
+	check(5, "fd00:1::1")
+	c.Update([]cplane.Event{route(1012, first)})
+	check(5, "fd00:1::1")
+	h.status = cplane.StatusOK
+	c.Tick(0)
+	check(6, "fd00:1::1")
 }

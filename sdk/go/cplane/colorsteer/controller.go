@@ -98,6 +98,7 @@ func (c *Controller) reset() {
 }
 
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
+	complete := false
 	for _, ev := range events {
 		switch ev.Kind {
 		case cplane.EventStartOfReplay:
@@ -108,13 +109,13 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		case cplane.EventEndOfReplay:
 			if ev.ReplaySource == cplane.BGPSource {
 				// An empty or identical replay must also release a restart hold.
-				c.replaying, c.pending = false, true
+				c.replaying, complete = false, true
 			}
 		case cplane.EventRoute:
 			c.route(ev.Route)
 		}
 	}
-	c.Tick(0)
+	c.apply(complete)
 	return nil
 }
 
@@ -158,6 +159,11 @@ func (c *Controller) route(r cplane.Route) {
 }
 
 func (c *Controller) Tick(_ int64) {
+	// Retry a refused set on a tick, never just because a losing path arrived.
+	c.apply(c.pending)
+}
+
+func (c *Controller) apply(send bool) {
 	if c.replaying {
 		return
 	}
@@ -166,17 +172,17 @@ func (c *Controller) Tick(_ int64) {
 		if h := c.byEndpoint[ep]; h == nil {
 			if _, ok := c.best[key]; ok {
 				delete(c.best, key)
-				c.pending = true
+				send = true
 			}
 		} else if sid := (*h)[0].sid; sid != c.best[key] {
 			c.best[key] = sid
-			c.pending = true
+			send = true
 		}
 	}
 	if len(c.touched) != 0 {
 		c.touched = make(map[netip.Addr]struct{})
 	}
-	if !c.pending {
+	if !send {
 		return
 	}
 	var entries []cplane.SRPolicyCandidate
@@ -184,6 +190,7 @@ func (c *Controller) Tick(_ int64) {
 		entries = append(entries, cplane.SRPolicyCandidate{Color: 128, Endpoint: ep, Preference: 100, Segments: []string{c.best[ep].String()}})
 	}
 	if err := c.client.ApplySRPolicies(entries); !cplane.Accepted(err) {
+		c.pending = true
 		if c.log != nil {
 			c.log(cplane.LogWarn, err.Error())
 		}
