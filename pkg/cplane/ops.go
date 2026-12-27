@@ -2354,7 +2354,7 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 		if !p.pruneFlushesOwner() {
 			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
 		}
-		if err := p.flush(false, false); err != nil {
+		if err := p.flush(false); err != nil {
 			return 0, err
 		}
 		return 0, nil
@@ -2796,8 +2796,8 @@ func prefersRoute(r, cur AdvertisedRoute, live string, isLive bool) bool {
 // is what unregistering runs, and it is deliberately not what a trap runs:
 // a plugin that dies is restarted and re-declares, so flushing there would
 // blackhole traffic for the length of a restart.
-func (p *PluginOps) Flush() error { return p.flush(true, true) }
-func (p *PluginOps) flush(policies, clearMaps bool) error {
+func (p *PluginOps) Flush() error { return p.flush(true) }
+func (p *PluginOps) flush(policies bool) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	delete(p.headendHolds, p.owner)
@@ -2842,7 +2842,7 @@ func (p *PluginOps) flush(policies, clearMaps bool) error {
 			firstErr = err
 		}
 	}
-	if firstErr == nil && clearMaps {
+	if firstErr == nil && policies {
 		firstErr = p.flushMapsLocked()
 	}
 	p.groups.reset()

@@ -512,8 +512,10 @@ func TestMapAddingInputPreservesHold(t *testing.T) {
 	m, f, r := mapManager(t, true)
 	a := f.tables[backends]
 	a.owner, a.live["a"] = r.Name, "1"
-	policyRegister(t, m, r)
-	p := policyRegister(t, m, strictMapRegistration(r))
+	p := policyRegister(t, m, r)
+	if err := m.Register(context.Background(), strictMapRegistration(r)); !errors.Is(err, ErrInputPolicyHeld) {
+		t.Fatalf("changed a held input policy: %v", err)
+	}
 	if err := declareMaps(p, entry(backends, "a", "2")); err != nil || a.live["a"] != "1" {
 		t.Fatalf("adding input dropped the restart hold: %v %v", err, f.log)
 	}
