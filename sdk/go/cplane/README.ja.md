@@ -330,6 +330,7 @@ topic が `self` で削除の通知でないことを確かめれば、`observe.
 
 topic の配信を待つ前に `Grants.Observe` を確認します。
 値があるときは `ev.Observation.Topic` に応じて、`ev.Observation.Value` を `observe.DecodeLink`、`observe.DecodeRoute`、`observe.DecodePeer` のいずれかに渡します。
+`observe.DecodePeer` は BGP session の状態を `PeerState.State` に入れて返します。
 削除の通知では `Removed` が立ち、値はありません。
 replay が始まったらその topic の表だけを消し、key がないことに基づく判断は終了まで待ちます。
 [anycast の例](../../examples/cplane-anycast/README.ja.md) は許可された /128 を `Grants.AdvertisePrefixes` から読み、撤回時に `ApplyAdvertise(nil)` を呼びます。

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -78,7 +77,7 @@ func (f *HostFeed) read(ctx context.Context, dirty map[*hostEntry]bool, now time
 			f.readPrefix(e, values, pending)
 		}
 	}
-	if len(peers) > 0 && f.ReadPeers(ctx, peers) == nil {
+	if len(peers) > 0 && f.readPeers(ctx, peers, now) {
 		for e := range dirty {
 			if e.topic == "peer" {
 				values[e] = observedPeer(peers[e.key])
@@ -93,6 +92,17 @@ func (f *HostFeed) read(ctx context.Context, dirty map[*hostEntry]bool, now time
 		}
 	}
 	return values
+}
+
+// An omitted result stays dirty, just as it does after a failed read.
+func (f *HostFeed) readPeers(ctx context.Context, peers map[string]*bgp.PeerStatus, now time.Time) bool {
+	if len(peers) > bgp.PeerFilterLimit {
+		if now.Before(f.nextPeerList) {
+			return false
+		}
+		f.nextPeerList = time.Now().Add(time.Second)
+	}
+	return f.ReadPeers(ctx, peers) == nil
 }
 
 func (f *HostFeed) deliver(dirty map[*hostEntry]bool, values hostValues, seq uint64) {
@@ -155,10 +165,5 @@ func observedPeer(p *bgp.PeerStatus) proto.Message {
 	if p == nil || p.SessionState == "" {
 		return nil
 	}
-	state := &v1.PluginPeerState{State: p.SessionState}
-	for _, family := range p.Families {
-		state.Families = append(state.Families, string(family))
-	}
-	slices.Sort(state.Families)
-	return state
+	return &v1.PluginPeerState{State: p.SessionState}
 }

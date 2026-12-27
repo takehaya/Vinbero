@@ -13,26 +13,25 @@ type KernelRoute struct {
 }
 
 type PeerState struct {
-	State    string
-	Families []string
+	State string
 }
 
 func DecodeLink(value []byte) (s LinkState, err error) {
-	err = decodeHost(value, &s.Oper, nil, &s.Ifindex, nil)
+	err = decodeHost(value, &s.Oper, &s.Ifindex, nil)
 	return
 }
 
 func DecodeRoute(value []byte) (s KernelRoute, err error) {
-	err = decodeHost(value, &s.Nexthop, nil, &s.Protocol, &s.Metric)
+	err = decodeHost(value, &s.Nexthop, &s.Protocol, &s.Metric)
 	return
 }
 
 func DecodePeer(value []byte) (s PeerState, err error) {
-	err = decodeHost(value, &s.State, &s.Families, nil, nil)
+	err = decodeHost(value, &s.State, nil, nil)
 	return
 }
 
-func decodeHost(value []byte, text *string, families *[]string, number, metric *uint32) error {
+func decodeHost(value []byte, text *string, number, metric *uint32) error {
 	d := wire.NewDecoder(value)
 	for d.Next() {
 		switch {
@@ -41,12 +40,7 @@ func decodeHost(value []byte, text *string, families *[]string, number, metric *
 				return wire.ErrMalformed
 			}
 			*text = string(d.Bytes)
-		case d.Field == 2 && families != nil:
-			if d.Type != wire.Bytes {
-				return wire.ErrMalformed
-			}
-			*families = append(*families, string(d.Bytes))
-		case d.Field == 2 || d.Field == 3 && metric != nil:
+		case d.Field == 2 && number != nil || d.Field == 3 && metric != nil:
 			if d.Type != wire.Varint || d.Uint > 1<<32-1 {
 				return wire.ErrMalformed
 			}

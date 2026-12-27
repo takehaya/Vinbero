@@ -1274,7 +1274,7 @@ plugin は topic ごとに表を持ち、key に対応する 1 件を更新ま�
 |---|---|---|
 | `link:svc[0-9]` | `svc3` などの interface 名 | `PluginLinkState` に Linux の稼働状態と ifindex が入る。down でも値がある |
 | `route:blue:192.0.2.0/24` | `blue:192.0.2.0/24` | `PluginKernelRoute` に、prefix が完全一致する unicast 経路のうち metric が最小の経路の gateway、protocol 番号、metric が入る。main table には `global` を指定する |
-| `peer:2001:db8::2` | neighbor のアドレス | `PluginPeerState` に `established` などの session の状態と自ノード側の address family が入る |
+| `peer:2001:db8::2` | neighbor のアドレス | `PluginPeerState` に `established` などの session の状態が入る |
 
 interface 名はそのまま指定するか、数字 1 桁ごとに `[0-9]` を使います。
 prefix と neighbor のアドレスは正規形で書きます。
@@ -1288,6 +1288,8 @@ Linux は経路の通知を出さずに経路を削除したり、next hop を�
 link、IPv4 アドレス、next hop object のいずれかが変わると、daemon が観測中の経路をすべて調べ、変更が落ち着いてからもう一度調べます。
 daemon は key を順に読み、guest の batch に収まる範囲で変化をまとめて渡します。
 次に読み取るまでに元に戻った変化は届かないことがあります。
+読み直す peer が 8 件以下なら、daemon はアドレスごとに GoBGP に問い合わせます。IPv4 アドレスが見つからないときは IPv4 射影アドレスでも調べます。
+9 件以上なら、1 秒に 1 回まで peer の一覧を取得します。それまでの変化は次の読み取りでまとめて確認します。
 
 kernel は宛先だけで経路を検索し、dead 状態の next hop を飛ばします。特定の IPv4 TOS や IPv6 送信元 prefix に限って使う経路は対象外です。
 `net.ipv4.nexthop_compat_mode=0` のとき、Linux は next hop object を使う経路の情報に gateway を含めません。IPv6 でも gateway の欄は空になります。

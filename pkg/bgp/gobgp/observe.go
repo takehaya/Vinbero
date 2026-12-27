@@ -37,17 +37,11 @@ func (s *Session) notePeer(addr string) {
 
 // ObservedPeers fills just the requested addresses, leaving a missing
 // peer nil. GoBGP walks its neighbor map even with an address filter.
-// Share that walk across a batch and skip advertised route counts.
+// Filtering avoids building unrelated statuses for small batches.
 func (s *Session) ObservedPeers(ctx context.Context, peers map[string]*bgp.PeerStatus) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
-	}
-	req := &gobgpapi.ListPeerRequest{}
-	if len(peers) == 1 {
-		for addr := range peers {
-			req.Address = addr
-		}
 	}
 	visit := func(p *gobgpapi.Peer) {
 		addr := canonicalPeerAddr(p.GetState().GetNeighborAddress())
@@ -56,14 +50,22 @@ func (s *Session) ObservedPeers(ctx context.Context, peers map[string]*bgp.PeerS
 			peers[addr] = &status
 		}
 	}
-	if err := srv.ListPeer(ctx, req, visit); err != nil {
-		return err
+	if len(peers) > bgp.PeerFilterLimit {
+		return srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, visit)
 	}
-	// The GoBGP filter compares the original spelling. Grants use the
-	// unmapped address even if the peer was added in mapped form.
-	if ip, err := netip.ParseAddr(req.Address); err == nil && ip.Is4() && peers[req.Address] == nil {
-		req.Address = netip.AddrFrom16(ip.As16()).String()
-		return srv.ListPeer(ctx, req, visit)
+	for addr := range peers {
+		req := &gobgpapi.ListPeerRequest{Address: addr}
+		if err := srv.ListPeer(ctx, req, visit); err != nil {
+			return err
+		}
+		// GoBGP compares the original spelling. A mapped IPv4 peer
+		// has a different filter even though it shares the grant.
+		if ip, err := netip.ParseAddr(addr); err == nil && ip.Is4() && peers[addr] == nil {
+			req.Address = netip.AddrFrom16(ip.As16()).String()
+			if err := srv.ListPeer(ctx, req, visit); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

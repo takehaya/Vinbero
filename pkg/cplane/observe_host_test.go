@@ -24,6 +24,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
+	hostview "github.com/takehaya/vinbero/sdk/go/cplane/observe"
 )
 
 const anycastPrefix = "2001:db8:10::1/128"
@@ -399,4 +400,70 @@ func TestObservedLargeFirstRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(false)
+}
+
+func TestHostFeedPeerBuffer(t *testing.T) {
+	f := NewHostFeed(nil)
+	const addr = "192.0.2.14"
+	peer := &bgp.PeerStatus{SessionState: "idle"}
+	for i := range 20 {
+		peer.Families = append(peer.Families, bgp.Family(fmt.Sprintf("site_west_coast_vpn_service_with_opaque_address_family_%02d", i)))
+	}
+	f.ReadPeers = func(_ context.Context, peers map[string]*bgp.PeerStatus) error {
+		peers[addr] = peer
+		return nil
+	}
+	o := watchHost(t, f, "peer:"+addr)
+	o.limit, o.worker.logger = 1024, zap.NewNop()
+	for _, state := range []string{"idle", "established"} {
+		peer.SessionState = state
+		f.Peer(addr)
+		f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+		var got []string
+		for !o.worker.caughtUp() {
+			for _, e := range selfBatch(t, o) {
+				if e.Kind == sdk.EventObservation {
+					p, err := hostview.DecodePeer(e.Observation.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, p.State)
+				}
+			}
+		}
+		if !slices.Equal(got, []string{state}) {
+			t.Fatalf("want %s, got %v", state, got)
+		}
+	}
+}
+
+func TestHostFeedPeerReadLimit(t *testing.T) {
+	f := NewHostFeed(nil)
+	var reads []int
+	f.ReadPeers = func(_ context.Context, peers map[string]*bgp.PeerStatus) error {
+		reads = append(reads, len(peers))
+		return nil
+	}
+	keys := make([]string, 9)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("peer:192.0.2.%d", i+1)
+	}
+	watchHost(t, f, keys...)
+	now := time.Now()
+	pass := func(n int, when time.Time) {
+		for _, key := range keys[:n] {
+			f.Peer(strings.TrimPrefix(key, "peer:"))
+		}
+		f.refresh(t.Context(), when, map[uint32]time.Time{})
+	}
+	pass(9, now)
+	pass(8, now.Add(100*time.Millisecond))
+	pass(9, now.Add(200*time.Millisecond))
+	if !slices.Equal(reads, []int{9, 8}) || len(f.dirty) != 9 {
+		t.Fatalf("reads %v, dirty %d", reads, len(f.dirty))
+	}
+	pass(0, now.Add(2*time.Second))
+	if !slices.Equal(reads, []int{9, 8, 9}) || len(f.dirty) != 0 {
+		t.Fatalf("reads %v, dirty %d", reads, len(f.dirty))
+	}
 }

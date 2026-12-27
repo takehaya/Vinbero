@@ -100,7 +100,7 @@ func cplaneSubcommand() *cli.Command {
 						Name: "advertise-prefix", Usage: "Exact IPv6 prefix outside locator space (repeatable)",
 					},
 					&cli.StringSliceFlag{
-						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix> or peer:<address> (repeatable)",
+						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix> or peer:<address> for BGP session state (repeatable)",
 					},
 					&cli.StringSliceFlag{Name: "sr-policy-color", Usage: "Node-wide color or inclusive range, e.g. 100-199 (repeatable)"},
 					&cli.StringSliceFlag{Name: "sr-policy-endpoint", Usage: "IPv6 endpoint prefix (repeatable)"},

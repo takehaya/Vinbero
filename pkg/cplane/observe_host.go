@@ -64,6 +64,7 @@ type HostFeed struct {
 	peers            int
 	cancel           context.CancelFunc
 	running          bool
+	nextPeerList     time.Time // only the reader accesses this deadline
 }
 
 func NewHostFeed(v *vrf.Manager) *HostFeed {

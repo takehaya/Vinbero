@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,7 +99,7 @@ func TestHostObservationDeltas(t *testing.T) {
 		switch o := e.Observation; o.Topic {
 		case "peer":
 			s, err := hostview.DecodePeer(o.Value)
-			if err != nil || s.State != "active" || !slices.Equal(s.Families, []string{"ipv6_unicast"}) {
+			if err != nil || s.State != "active" {
 				t.Fatal(s, err)
 			}
 		case "route":

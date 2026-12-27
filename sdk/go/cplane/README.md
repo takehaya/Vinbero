@@ -342,6 +342,7 @@ Use `Harness.Observe` to inject a `PluginObservation` in a test.
 
 Check `Grants.Observe` before waiting for a topic.
 For a present key, pass `ev.Observation.Value` to `observe.DecodeLink`, `observe.DecodeRoute` or `observe.DecodePeer` according to `ev.Observation.Topic`.
+`observe.DecodePeer` returns the BGP session state in `PeerState.State`.
 A removal has `Removed` set and no value.
 At a replay start clear only that topic and defer decisions about missing keys until its end.
 The [anycast example](../../examples/cplane-anycast/README.md) reads the exact /128 from `Grants.AdvertisePrefixes` and calls `ApplyAdvertise(nil)` to withdraw it.

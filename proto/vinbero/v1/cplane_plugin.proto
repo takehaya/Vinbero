@@ -251,8 +251,8 @@ message PluginKernelRoute {
 
 // The key is the neighbor address.
 message PluginPeerState {
+  reserved 2;
   string state = 1;
-  repeated string families = 2;
 }
 
 // Only outstanding items have a status. Retry times and attempt counts

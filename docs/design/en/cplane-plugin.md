@@ -1307,7 +1307,7 @@ Use the key to replace or remove one entry in the table for that topic.
 |---|---|---|
 | `link:svc[0-9]` | Interface name such as `svc3` | `PluginLinkState` with Linux operational state and interface index. A down link still has a value. |
 | `route:blue:192.0.2.0/24` | `blue:192.0.2.0/24` | `PluginKernelRoute` with gateway, protocol number and metric of the lowest-metric unicast route for the exact prefix. Use `global` for the main table. |
-| `peer:2001:db8::2` | Neighbor address | `PluginPeerState` with the session state, such as `established`, and local address families. |
+| `peer:2001:db8::2` | Neighbor address | `PluginPeerState` with the session state, such as `established`. |
 
 Use a literal interface name or one `[0-9]` per decimal digit.
 Give prefixes and neighbor addresses in canonical form.
@@ -1320,6 +1320,8 @@ Linux can remove a route or revive a next hop without sending a route notificati
 After a change to a link, IPv4 address or next hop object, the daemon checks all observed routes and checks again once the changes have settled.
 It reads the keys in sequence and delivers changes together within the guest's batch limits.
 A brief change between reads can go unnoticed.
+For up to eight changed peers, the daemon asks GoBGP for each address. If an IPv4 address is missing, it also checks its IPv4-mapped form.
+For more than eight, it reads the peer list once per second at most. Changes wait for the next read.
 
 The lookup uses only the destination and skips dead next hops. Routes that require a particular IPv4 TOS or IPv6 source prefix do not count.
 If the route uses a next hop object and `net.ipv4.nexthop_compat_mode=0`, Linux omits the gateway from the route. The gateway field then stays empty even for IPv6.
