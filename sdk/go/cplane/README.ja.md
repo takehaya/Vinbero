@@ -336,6 +336,9 @@ for err == nil {
 key を指定して読む場合は、どのページでも第 2 引数に同じ key の列を渡します。
 per-CPU map の `row.Values` は CPU 番号順です。
 slot の合計は `client.SlotStats("headend_v4", 16)` で、scope 内の使用中の candidate は `client.ActiveSRPolicy(10, "2001:db8::1")` で読みます。
+`QueryResult.Lists` には、採用した segment list が candidate 内の順に並び、各 list の `Weight` で適用した重みを確認できます。
+`Segments` には従来どおり、採用した最初の list が入ります。
+古い host が `Segments` だけを返すときは、SDK が weight 1 の list 1 本として返します。
 エラーは `ErrQueryInvalid`、`ErrQueryDenied`、`ErrQueryRetry`、`ErrQueryAbsent` を区別して処理します。
 テストでは `cplaneharness.Options.Query` に関数を渡して、権限の確認を通った要求に応答します。
 

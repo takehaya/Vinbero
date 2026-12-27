@@ -83,6 +83,25 @@ func (t *srPolicyTable) validateLists(color uint32, endpoint netip.Addr, c bgp.C
 	return err
 }
 
+// installedCandidate returns the original SIDs in candidate order, before
+// packing and sorting. The caller has checked that this candidate is written.
+func installedCandidate(cp bgp.CandidatePath) bgp.CandidatePath {
+	out := bgp.CandidatePath{Origin: cp.Origin, Distinguisher: cp.Distinguisher, Preference: cp.Preference}
+	_, _ = packLists(cp, func(l bgp.WeightedSegmentList, reason string) {
+		if reason != "" {
+			return
+		}
+		l.Segments = slices.Clone(l.Segments)
+		l.SegmentMeta = slices.Clone(l.SegmentMeta)
+		out.SegmentLists = append(out.SegmentLists, l)
+	})
+	if len(out.SegmentLists) > 0 {
+		out.SegmentList = out.SegmentLists[0].Segments
+		out.SegmentMeta = out.SegmentLists[0].SegmentMeta
+	}
+	return out
+}
+
 func snapshotLists(c bgp.CandidatePath, active bool) []SegmentListSnapshot {
 	var lists []SegmentListSnapshot
 	_, _ = packLists(c, func(l bgp.WeightedSegmentList, reason string) {

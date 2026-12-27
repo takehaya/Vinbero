@@ -510,3 +510,67 @@ func TestQueryL4LBParity(t *testing.T) {
 		t.Fatalf("busy backend got %d buckets", count)
 	}
 }
+
+type policyQueryOps struct {
+	sharedOps
+	result *v1.PluginQueryResult
+}
+
+func (o *policyQueryOps) Query(_ context.Context, req []byte, _ int) ([]byte, int64) {
+	var q v1.PluginQuery
+	if proto.Unmarshal(req, &q) != nil || q.GetSrPolicy().GetColor() != 10 || q.GetSrPolicy().GetEndpoint() != "2001:db8::1" {
+		return nil, -1
+	}
+	raw, _ := proto.Marshal(o.result)
+	return raw, 0
+}
+
+// The guest passes request and reply through vinbero.query. Use the SDK
+// codec on both sides of that round trip and the native host's Query.
+type queryGuest struct {
+	cplane.Host
+	ctx  context.Context
+	inst *wasm.Instance
+}
+
+func (g queryGuest) Query(req []byte) ([]byte, int64) {
+	data, err := g.inst.HandleEvents(g.ctx, req)
+	if err != nil {
+		return nil, -1
+	}
+	return data, 0
+}
+
+func TestQueryPolicyParity(t *testing.T) {
+	raw, err := os.ReadFile("../wasm/testdata/query_echo.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := []string{"fd00::3"}
+	ops := &policyQueryOps{result: &v1.PluginQueryResult{Origin: "local", Segments: first, Lists: []*v1.PluginSegmentList{
+		{Segments: first, Weight: 7}, {Segments: []string{"fd00::1", "fd00::2"}, Weight: 3},
+	}}}
+	ctx := t.Context()
+	inst, err := wasm.Instantiate(ctx, wasm.Config{Name: "policy-query", Module: raw, Ops: ops})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close(ctx)
+	native := (&host{ops: ops, active: ctx, limit: 4096}).client()
+	guest := &cplane.Client{Host: queryGuest{ctx: ctx, inst: inst}}
+	want := cplane.QueryResult{Origin: "local", Segments: first, Lists: []cplane.SegmentList{
+		{Segments: first, Weight: 7}, {Segments: []string{"fd00::1", "fd00::2"}, Weight: 3},
+	}}
+	for _, legacy := range []bool{false, true} {
+		if legacy {
+			ops.result.Lists = nil
+			want.Lists = []cplane.SegmentList{{Segments: first, Weight: 1}}
+		}
+		for name, c := range map[string]*cplane.Client{"native": native, "wasm": guest} {
+			r, err := c.ActiveSRPolicy(10, "2001:db8::1")
+			if err != nil || !reflect.DeepEqual(r, want) {
+				t.Fatalf("%s legacy=%t: %+v, %v", name, legacy, r, err)
+			}
+		}
+	}
+}

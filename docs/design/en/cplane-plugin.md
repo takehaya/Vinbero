@@ -1556,7 +1556,9 @@ Existing guests need no changes.
   Each row contains the raw key and value, or one unpadded value per possible CPU in CPU order.
 - `slot_stats` returns the packet and byte totals for one granted slot of the specified type.
 - `sr_policy` takes a color and IPv6 endpoint within the granted ranges and prefixes.
-  It returns the installed candidate's origin, distinguisher, preference and segments.
+  It returns the active candidate's origin, distinguisher and preference.
+  `lists` contains the installed segment lists and their effective weights in candidate order.
+  For older guests, `segments` contains the first installed list.
   The preference ceiling applies to declarations.
 
 To look up specific keys, concatenate them in `keys` and set `key_size`.

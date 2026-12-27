@@ -773,7 +773,8 @@ message PluginQueryResult {
   string origin = 5;
   uint32 distinguisher = 6;
   uint32 preference = 7;
-  repeated string segments = 8;
+  repeated string segments = 8; // First installed list for older guests.
+  repeated PluginSegmentList lists = 9; // Installed lists in candidate order.
 }
 
 message PluginMapRow {

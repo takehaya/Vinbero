@@ -42,7 +42,10 @@ func (querySource) ActiveSRPolicy(color uint32, ep netip.Addr) (bgp.CandidatePat
 	if color != 10 {
 		return bgp.CandidatePath{}, nil
 	}
-	return bgp.CandidatePath{Origin: bgp.OriginLocal, Preference: 300, Distinguisher: 7, SegmentList: []netip.Addr{ep}}, nil
+	return bgp.CandidatePath{Origin: bgp.OriginLocal, Preference: 300, Distinguisher: 7, SegmentLists: []bgp.WeightedSegmentList{
+		{Segments: []netip.Addr{ep}, Weight: 3},
+		{Segments: []netip.Addr{ep.Next(), ep}, Weight: 1},
+	}}, nil
 }
 
 func TestQueryScope(t *testing.T) {
@@ -97,7 +100,8 @@ func TestQueryScope(t *testing.T) {
 	if _, err := c.ActiveSRPolicy(11, "2001:db8::1"); !errors.Is(err, sdk.ErrQueryAbsent) {
 		t.Fatal(err)
 	}
-	if r, err := c.ActiveSRPolicy(10, "2001:db8::1"); err != nil || r.Origin != "local" || r.Preference != 300 || r.Distinguisher != 7 || len(r.Segments) != 1 || r.Segments[0] != "2001:db8::1" {
+	if r, err := c.ActiveSRPolicy(10, "2001:db8::1"); err != nil || r.Origin != "local" || r.Preference != 300 || r.Distinguisher != 7 || len(r.Segments) != 1 || r.Segments[0] != "2001:db8::1" ||
+		len(r.Lists) != 2 || r.Lists[0].Weight != 3 || r.Lists[1].Weight != 1 || len(r.Lists[1].Segments) != 2 || r.Lists[1].Segments[0] != "2001:db8::2" {
 		t.Fatal(r, err)
 	}
 	for _, topic := range []string{"map:", "map:headend_v4:0/test", "map:headend_v4:16/../foo"} {

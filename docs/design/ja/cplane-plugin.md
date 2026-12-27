@@ -1522,7 +1522,9 @@ ABI 1 の任意の import `vinbero.query` は `PluginQuery` を受け取り、`P
   各行には key と値がそのまま入ります。per-CPU map では、取り得る CPU 番号の順に padding を除いた値が一つずつ入ります。
 - `slot_stats` は、指定した種類と番号の slot が許可されていれば、packet 数と byte 数の合計を返します。
 - `sr_policy` には、許可された範囲の color と、許可された prefix に含まれる IPv6 endpoint を渡します。
-  転送に使っている candidate の origin、distinguisher、preference と segment の列が返ります。
+  転送に使っている candidate の origin、distinguisher、preference が返ります。
+  `lists` には、採用した segment list と適用した weight が candidate 内の順に並びます。
+  古い guest のために、`segments` にも採用した最初の list を入れます。
   preference の上限は宣言に適用します。
 
 特定の key を調べるには、`keys` に key を連結し、`key_size` に一つの長さを指定します。

@@ -152,8 +152,15 @@ func (p *PluginOps) readPolicy(ctx context.Context, r *v1.PluginPolicyQuery) (*v
 		return nil, QueryAbsent
 	}
 	out := &v1.PluginQueryResult{Origin: cp.Origin.String(), Distinguisher: cp.Distinguisher, Preference: cp.Preference}
-	for _, addr := range cp.SegmentList {
-		out.Segments = append(out.Segments, addr.String())
+	for _, l := range cp.Lists() {
+		list := &v1.PluginSegmentList{Weight: l.Weight}
+		for _, addr := range l.Segments {
+			list.Segments = append(list.Segments, addr.String())
+		}
+		out.Lists = append(out.Lists, list)
+	}
+	if len(out.Lists) > 0 {
+		out.Segments = out.Lists[0].Segments
 	}
 	return out, 0
 }

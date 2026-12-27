@@ -951,7 +951,7 @@ func (a *Applier) ActiveSRPolicy(color uint32, endpoint netip.Addr) (bgp.Candida
 	if st := t.byKey[policyKey{color, endpoint}]; st != nil {
 		if id, ok := st.written(); ok {
 			cp := st.candidates[id].selected()
-			return bgp.CandidatePath{Origin: cp.Origin, Distinguisher: cp.Distinguisher, Preference: cp.Preference, SegmentList: slices.Clone(cp.SegmentList)}, nil
+			return installedCandidate(cp), nil
 		}
 	}
 	return bgp.CandidatePath{}, nil

@@ -346,6 +346,9 @@ Grant the map with `--observe map:headend_v4:16/maglev`.
 For a lookup, replace the second argument with the same list of raw keys on each page.
 Read `row.Values` in CPU order on per-CPU maps.
 Use `client.SlotStats("headend_v4", 16)` for the slot totals and `client.ActiveSRPolicy(10, "2001:db8::1")` for the installed candidate within scope.
+`QueryResult.Lists` gives the installed segment lists in candidate order, each with its effective `Weight`.
+`Segments` still holds the first installed list.
+When an older host returns only `Segments`, the SDK reports one list with weight 1.
 Handle `ErrQueryInvalid`, `ErrQueryDenied`, `ErrQueryRetry` and `ErrQueryAbsent` separately.
 In tests supply `cplaneharness.Options.Query` to answer authorized requests.
 
