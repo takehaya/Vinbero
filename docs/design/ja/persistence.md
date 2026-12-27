@@ -377,6 +377,7 @@ API から登録した BGP の peer と policy の状態、および IRB も、`
 1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外し (`graceful_restart` が無効のとき)、そこに pin された制御 map を消すためです ([`pin_maps.enabled: false`](#pin_mapsenabled-false-default))。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。plugin の記録も別にします。XDP / TC plugin の記録は state file と同じ directory の `xdp-plugins/` に置くので、plugin を登録する daemon では `settings.state_path` を directory から分けます。control-plane plugin の記録は `settings.cplane_plugins.path` で分けます。この 2 つの directory には lock を取りません。
 
 control plane plugin の store は登録時の scope に `observe` と `advertise_prefixes` を保存します。
+どちらか一方でも指定すると manifest version 7 が必要です。この version を読めない古い daemon は登録を復元せず、ディスク上の grant をそのまま残します。
 再起動時に vinberod はその時点の quota、locator、ほかの owner の grant と照合します。
 競合した plugin は復元せず、`vinbero plugin cplane stats` に理由を表示します。
 graceful restart の有無にかかわらず、新しい instance には host がその時点の観測値を渡します。
@@ -578,7 +579,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 ## plugin の SR Policy candidate
 
-SR Policy の権限を与えた登録には manifest version 5 を使います。
+SR Policy の権限を与えた登録には manifest version 5 以上が必要です。store は登録内容に応じて、必要な version のうち最も新しいものを使います。
 host は設定済みの candidate が変わるたびに保存します。
 graceful restart で書き込みに失敗しても、保留が解けるか権限を取り消すまで、有効な candidate は保存したままにします。
 quota を引き下げて保存した集合が収まらなくなった場合、形式が不正な場合、または scope の外にある場合、host はその集合の復元を見送り、plugin を起動します。
