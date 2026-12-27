@@ -325,5 +325,13 @@ func (p *PluginOps) countOwnerWaitsLocked(expired map[string]bool) {
 func (p *PluginOps) prepareOwnerRoutes() {
 	if p.edits.scheduled() || p.waiting.Load() > 0 || p.forwardPending.Load() || p.withdrawalOwed() {
 		p.edits.mark(nil)
+		return
+	}
+	// Suppression alone needs no retry, but a new observer needs the keys
+	// for its first replay. Check after the predecessor's last write.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.observations != nil && p.suppressed.Load() > 0 {
+		p.edits.markRoutes()
 	}
 }

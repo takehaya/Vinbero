@@ -503,3 +503,51 @@ func TestObservationOptInBeforeWithdrawalRetry(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+// A cap alone schedules no retry. The first self replay must still describe
+// the inherited declaration, even when the new guest never restates it.
+func TestObservationInheritedSuppression(t *testing.T) {
+	old, _, _, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
+	old.groups.sources = newSourceTracker(old.policy, old.logger)
+	b := old.guard.bindings.(*fakeBindingSource)
+	blue, _ := b.Get(testVRF)
+	blue.MaxPrefixes = 1
+	b.set(testVRF, blue)
+	if _, err := old.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if old.suppressed.Load() != 1 || old.waiting.Load() != 0 || old.edits.scheduled() {
+		t.Fatal("expected only a suppressed route")
+	}
+	next, err := NewPluginOps(PluginOpsConfig{
+		Owner: old.owner, Advertise: old.advertise, HeadendReconciler: old.headend,
+		Services: old.services, LocalSIDs: old.localSIDs, Policy: old.policy, StrictInputs: true,
+		Capabilities: old.caps, Guard: old.guard, ApplyMutex: old.applyMu, takingOver: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.groups.sources = newSourceTracker(next.policy, next.logger)
+	m := &Manager{logger: old.logger, ownerFlushes: map[string]uint64{}}
+	pl := &plugin{name: "p", ops: next, worker: observeForTest(nil).worker}
+	m.observeInstance(pl, observingInstance{})
+	old.retire()
+	if err := m.handOver(t.Context(), Registration{Name: "p"}, pl, &plugin{name: "p", ops: old}, true); err != nil {
+		t.Fatal(err)
+	}
+	if !old.handoffKept {
+		t.Fatal("expected the declaration to be inherited")
+	}
+	next.beginInputReplay()
+	publishComposition(t, next)
+	m.reconcileOwedBindings(t.Context(), pl)
+	next.observeKinds(true)
+	o := next.observations
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventStartOfReplay {
+		t.Fatal(e)
+	}
+	expectItem(t, o, "composition/vpnv4/vpn-a/10.8.0.0/24", selfview.Suppressed, selfview.VRFCap)
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventEndOfReplay || next.edits.scheduled() {
+		t.Fatalf("expected a complete replay with no retry, got %v", e)
+	}
+}
