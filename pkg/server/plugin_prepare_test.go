@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -131,5 +134,51 @@ func TestPrepareRefusesAConstantOfAnotherSizeAsInvalid(t *testing.T) {
 	_, err = s.prepare(req)
 	if connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "enable_stats") {
 		t.Fatalf("a constant of another size: %v", err)
+	}
+}
+
+// plugin-end includes the SDK's map declarations, but only uses a subset.
+// Give it the policy map ABI from before weighted segment lists.
+func TestRegisterPluginWithOldPolicyMap(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF_PROG_LOAD")
+	}
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := bpf.LoadPluginCollectionSpec(elf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "sr_policy_map"
+	spec.Maps[name] = &ebpf.MapSpec{Name: name, Type: ebpf.Hash, KeySize: 4, ValueSize: 164, MaxEntries: 1024,
+		Key: &btf.Typedef{Name: "__u32", Type: &btf.Int{Size: 4}}, Value: &btf.Struct{Name: "sr_policy_value", Size: 164}}
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 33, Program: "plugin_end", BpfElf: elf}
+
+	used := spec.Copy()
+	used.Programs["other"] = &ebpf.ProgramSpec{Instructions: asm.Instructions{asm.LoadMapPtr(asm.R1, 0).WithReference(name)}}
+	if _, err := bpf.ValidatePluginWithMaps(used, req.Program, req.MapType); err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "rebuild") {
+		t.Fatalf("old policy map in use: %v", err)
+	}
+
+	layouts, err := bpf.ValidatePluginWithMaps(spec, req.Program, req.MapType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer objs.Close()
+	s := NewPluginServer(bpf.NewMapOperations(objs), nil, bpf.ROEnforceEnforce, zap.NewNop())
+	if err := s.load(req, &preparedPlugin{spec, layouts}); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := slotProgram(objs, req.Index); err != nil || id == 0 {
+		t.Fatal(id, err)
 	}
 }

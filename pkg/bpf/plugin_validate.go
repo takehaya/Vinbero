@@ -305,9 +305,9 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 // Check order is intentional. Before the steps, mapType must be "" or a
 // registrable map type and the ELF must have the program. Then:
 //  1. resolveProgramType     — the ELF declares a plain XDP program
-//  2. validatePluginMapKinds — the ELF's maps are of types plugins may use
-//  3. validatePluginMapContents — no `.values` for a shared map, and none
+//  2. validatePluginMapContents — no `.values` for a shared map, and none
 //     that refer to an unregistered program or a shared map
+//  3. Drop unused shared declarations from spec.Maps, then check map kinds
 //  4. validatePluginMapTypes — BTF map types match shared-map declarations
 //  5. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax and
 //     its layout is sound
@@ -348,10 +348,6 @@ func validatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, c
 	if err := resolveProgramType(target); err != nil {
 		return nil, err
 	}
-	if err := validatePluginMapKinds(spec); err != nil {
-		return nil, err
-	}
-
 	// Run mandatory (always-fatal) checks first so the warn-eligible
 	// RO-write check below runs LAST. Otherwise a caller that swallows
 	// ErrPluginROWrite in warn mode would also be implicitly swallowing
@@ -359,6 +355,10 @@ func validatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, c
 	// because the early return from ValidatePluginProgram would short-
 	// circuit the rest of the pipeline.
 	if err := validatePluginMapContents(spec, program); err != nil {
+		return nil, err
+	}
+	dropUnusedSharedMaps(spec)
+	if err := validatePluginMapKinds(spec); err != nil {
 		return nil, err
 	}
 	if err := validatePluginMapTypes(spec); err != nil {

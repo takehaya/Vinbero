@@ -151,7 +151,7 @@ func TestValidatePluginCollection_DiagnosticsInNameOrder(t *testing.T) {
 		}
 	}
 
-	stale := dispatchTo(MapNameSidEndpointProgs)
+	stale := dispatchTo(MapNameSidEndpointProgs, "headend_v4_map", "headend_v6_map")
 	for name, key := range map[string]string{"headend_v4_map": "lpm_key_v4", "headend_v6_map": "lpm_key_v6"} {
 		stale.Maps[name] = &ebpf.MapSpec{Name: name, Type: ebpf.LPMTrie, Key: &btf.Struct{Name: key}}
 	}

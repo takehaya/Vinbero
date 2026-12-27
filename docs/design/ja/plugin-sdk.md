@@ -213,7 +213,13 @@ ELF の parse が通った後、制御フローと pointer の dataflow 解析 (
 
 ### 利用可能な共有 map
 
-plugin が同名で宣言するとロード時に vinbero の実 map に差し替えられます。map は **アクセス意図** で 2 カテゴリに分かれ、`vinbero plugin list -v` に分類が表示されます:
+vinberod は plugin の登録時と登録の復元時に、ELF 内のどの program も参照しない共有 map の宣言を無視します。
+そのため、`<vinbero/maps.h>` を include しただけで `sr_policy_map` を使わない plugin は、map の型が変わってもそのまま読み込めます。
+古い整数の key でこの map を引く program があると、登録時に map 名を示して拒否します。
+現在の SDK の header を使い、key を prefix 長 32 の `struct sr_policy_key` に変えてビルドし直してください。
+
+loader は program が参照する共有 map を vinbero の同名の map に差し替えます。
+`vinbero plugin list -v` は、差し替えた map ごとにアクセスの区分を表示します。
 
 | カテゴリ | map 例 | 用途 | plugin の扱い |
 |---|---|---|---|
@@ -306,7 +312,7 @@ RO の 28 本のうち 25 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 - 25 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (controller に割り当てなければ登録時に新規作成されます) に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
-- 古い SDK の header で build した plugin も、そのまま登録できます。loader が共有 map の宣言の flag と容量を実 map に合わせてから差し替えるためです。書き込みを含む plugin だけが拒否されます。verifier は、こうした map の値の pointer を global 関数 (static でない `__noinline` 関数) に渡すことも書き込みとみなすことがあるので、そうした plugin も拒否されることがあります。
+- 変更が flag と容量だけなら、古い SDK の header で build した plugin も、そのまま登録できます。loader が共有 map の宣言の flag と容量を実 map に合わせてから差し替えるためです。この map に書き込む plugin は拒否されることがあります。verifier は、こうした map の値の pointer を global 関数 (static でない `__noinline` 関数) に渡すことも書き込みとみなすことがあるので、そうした plugin も拒否されることがあります。
 
 **起動時の load**: 登録の記録から load し直すときにも、この節と「戻りの契約」の規則 (RO map への書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) を検査します。更新の前に、記録してある plugin を `vinbero plugin validate --type <種類>` で確かめてください。
 
@@ -340,7 +346,7 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 `bpftool map dump` で見える raw key もこの形です。little-endian のホストで vrf_id 0 の `10.1.2.0/24` は `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56)、`2001:db8::/64` は prefixlen 96 です。`vinbero headend-v4 list` などの API は prefix 長をそのまま (`/24`、`/64`) 表示し、VRF は別の列 (`vrf_name` と `vrf_id`) に出します。
 
-この key は `VINBERO_SDK_VERSION` 5 以降の header で定義されています。登録時の検証は、plugin が宣言した `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。`<vinbero/maps.h>` は共有 map をすべて宣言するので、これを include する plugin は v5 以降の header でビルドし直してください。
+この key は `VINBERO_SDK_VERSION` 5 以降の header で定義されています。登録時の検証は、plugin が参照する `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。これらの map を使う plugin は現在の SDK の header でビルドし直してください。
 
 SDK v8 では、`struct headend_entry` を作るときに padding を含めて全体を 0 で初期化してください。
 組み込みの headend に tail call で渡す場合も同じです。

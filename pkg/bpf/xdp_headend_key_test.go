@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
@@ -493,7 +494,7 @@ func keysOf[V any](m map[string]V) []string {
 // by size at load when it does not.
 func TestPluginHeadendKeyABI(t *testing.T) {
 	h := newXDPTestHelper(t)
-	spec := customCDPlaneSpec(t)
+	spec := rawCustomCDPlaneSpec(t)
 	for name, want := range map[string]struct {
 		size uint32
 		key  string
@@ -524,6 +525,9 @@ func TestPluginHeadendKeyABI(t *testing.T) {
 		return out
 	}
 
+	// The example includes the header but does not use this map. Model
+	// an object with another program that does reference it.
+	spec.Programs["flow"] = plugin(asm.Instructions{asm.LoadMapPtr(asm.R1, 0).WithReference("headend_v4_map")})
 	old := spec.Copy()
 	old.Maps["headend_v4_map"].KeySize = 8
 	old.Maps["headend_v4_map"].Key = &btf.Struct{Name: "lpm_key_v4"}

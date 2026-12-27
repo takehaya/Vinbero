@@ -48,7 +48,7 @@ var expectedMapKeyTypes = map[string]string{
 	"sr_policy_map":  "sr_policy_key",
 }
 
-// validatePluginMapTypes checks that every shared map declared by the plugin
+// validatePluginMapTypes checks that every shared map referenced by the plugin
 // ELF carries BTF key and value types whose names match the vinbero-side
 // structs. Stripped ELFs (no BTF) are allowed through — validation falls
 // back to the asm-level checks in ValidatePluginProgram, and the
@@ -85,15 +85,14 @@ func checkMapTypeName(mapName, what string, t btf.Type, expected string) error {
 	}
 	return fmt.Errorf(
 		"plugin map %q declares %s type %q but vinbero expects %q; "+
-			"update your SDK headers (sdk/c/include/vinbero/) or remove "+
-			"the map declaration to use the vinbero-provided map",
+			"rebuild with the current SDK headers (sdk/c/include/vinbero/)",
 		mapName, what, got, expected,
 	)
 }
 
 // mapValueTypeName returns the struct/union name of a BTF type, unwrapping
-// typedefs. Returns "" for anonymous or non-composite types (which we
-// cannot meaningfully compare against a name-based expectation).
+// typedefs. Anonymous structs and unions have no name. A scalar is
+// incompatible with a required struct even when hidden behind a typedef.
 //
 // The depth bound guards against malformed BTF with a cyclic typedef chain;
 // real type chains are a handful of layers deep at most.
@@ -111,7 +110,7 @@ func mapValueTypeName(t btf.Type) string {
 		case *btf.Union:
 			return v.Name
 		default:
-			return ""
+			return fmt.Sprintf("%T", v)
 		}
 	}
 	return ""

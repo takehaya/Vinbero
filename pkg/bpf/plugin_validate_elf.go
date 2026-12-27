@@ -57,7 +57,7 @@ var pluginMapKinds = []ebpf.MapType{
 	ebpf.TaskStorage, ebpf.CgroupStorage, ebpf.Arena,
 }
 
-// validatePluginMapKinds refuses an ELF that declares a map of another type,
+// validatePluginMapKinds checks every map left after pruning,
 // whether the program uses it or not: the loader creates them all.
 func validatePluginMapKinds(spec *ebpf.CollectionSpec) error {
 	for _, name := range slices.Sorted(maps.Keys(spec.Maps)) {

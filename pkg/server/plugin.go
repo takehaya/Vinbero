@@ -312,7 +312,10 @@ func (s *PluginServer) buildPluginMapReplacements(
 // failures, such as missing privileges or memory, stay internal.
 func pluginLoadError(err error) *connect.Error {
 	code := connect.CodeInternal
-	if isVerifierRefusal(err) || errors.Is(err, ebpf.ErrMapIncompatible) {
+	if errors.Is(err, ebpf.ErrMapIncompatible) {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to load BPF program: %w; rebuild with the current SDK headers", err))
+	}
+	if isVerifierRefusal(err) {
 		code = connect.CodeInvalidArgument
 	}
 	return connect.NewError(code, fmt.Errorf("failed to load BPF program: %w", err))

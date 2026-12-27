@@ -39,6 +39,10 @@ func TestValidatePluginCollection_RefusesSharedMapContents(t *testing.T) {
 			if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); err != nil {
 				t.Fatalf("a declaration without contents is refused: %v", err)
 			}
+			if _, kept := spec.Maps[name]; kept {
+				t.Fatalf("unused shared map %s kept for replacement", name)
+			}
+			spec.Maps[name] = ms
 			ms.Contents = []ebpf.MapKV{{Key: uint32(1), Value: "other"}}
 			for _, ro := range []map[string]struct{}{roSet(), nil} {
 				_, err := ValidatePluginCollection(spec, "xdp_entry", ro)
