@@ -318,6 +318,8 @@ Omit a quota or limit or set it to `0` to use its default.
 | `quotas.max_probe_targets` | `256` | Distinct combinations of probe destination and ordered transit segments per plugin, even with the prober off. A negative value disables either per-plugin limit |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
+| `quotas.max_sr_policy_candidates` | `256` | Maximum (color, endpoint) pairs per plugin. A negative value removes this quota. A transaction still has a limit of 131072 items. |
+| `sr_policy_pool` | `256` | Maximum distinct keys with plugin candidates across the node (1–1024). Several plugins sharing a key count once. The 1024 map entries also serve LOCAL and BGP. The pool reserves no space. |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
 | `limits.max_memory_pages` | `1024` (64 MiB) | Limit on WASM linear memory, in 64 KiB pages. The maximum is 65536 (4 GiB); larger values are rejected at startup |
 | `limits.call_timeout_ms` | `2000` | Time limit for one call into the guest: the guest's code and the host's work for it, not the time a commit waits for another plugin's reconcile. When it is exceeded, the instance is recreated |

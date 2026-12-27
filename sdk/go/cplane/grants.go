@@ -20,19 +20,22 @@ import (
 // An empty slice means nothing was granted on that axis, except Families,
 // where empty means every family.
 type Grants struct {
-	Capabilities         []string
-	Families             []string
-	Behaviors            []uint32
-	Locators             []string
-	VRFs                 []string
-	HeadendPrefixes      []netip.Prefix
-	ProbeDestinations    []string
-	HeadendV4Slots       []uint32
-	HeadendV6Slots       []uint32
-	EndpointSlots        []uint32
-	PrefixSIDSubSubTLVs  []uint32
-	LargeCommunityAdmins []uint32
-	OpaqueFamilies       []string
+	SRPolicyColors        []string
+	SRPolicyEndpoints     []string
+	SRPolicyMaxPreference uint32
+	Capabilities          []string
+	Families              []string
+	Behaviors             []uint32
+	Locators              []string
+	VRFs                  []string
+	HeadendPrefixes       []netip.Prefix
+	ProbeDestinations     []string
+	HeadendV4Slots        []uint32
+	HeadendV6Slots        []uint32
+	EndpointSlots         []uint32
+	PrefixSIDSubSubTLVs   []uint32
+	LargeCommunityAdmins  []uint32
+	OpaqueFamilies        []string
 }
 
 // Capability names as the registration grants them.
@@ -42,6 +45,7 @@ const (
 	CapabilityLocalSID  = "local_sid"
 	CapabilityMUP       = "mup"
 	CapabilityEVPN      = "evpn"
+	CapabilitySRPolicy  = "sr_policy"
 )
 
 // GrantsVersion is the PluginGrants layout DecodeGrants understands.
@@ -65,7 +69,12 @@ func DecodeGrants(data []byte) (Grants, error) {
 				return false
 			}
 			version = d.Uint
-		case 2, 3, 5, 6, 7, 13, 24:
+		case 16:
+			if d.Type != wire.Varint || d.Uint > 1<<32-1 {
+				return false
+			}
+			g.SRPolicyMaxPreference = uint32(d.Uint)
+		case 2, 3, 5, 6, 7, 13, 14, 15, 24:
 			if d.Type != wire.Bytes {
 				return false
 			}
@@ -81,6 +90,10 @@ func DecodeGrants(data []byte) (Grants, error) {
 				g.VRFs = append(g.VRFs, value)
 			case 7:
 				prefixes = append(prefixes, value)
+			case 14:
+				g.SRPolicyColors = append(g.SRPolicyColors, value)
+			case 15:
+				g.SRPolicyEndpoints = append(g.SRPolicyEndpoints, value)
 			case 24:
 				g.ProbeDestinations = append(g.ProbeDestinations, value)
 			case 13:

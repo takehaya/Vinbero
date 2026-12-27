@@ -688,6 +688,7 @@ const MaxSidHoldTimeSec = 86400
 // Set enabled to false to keep the other model, where something outside
 // re-registers every plugin after a restart.
 type CplanePluginsConfig struct {
+	SRPolicyPool int `yaml:"sr_policy_pool,omitempty"`
 	// NativeEnabled permits trusted statically linked controllers without WASM
 	// isolation; false disables them.
 	NativeEnabled bool   `yaml:"native_enabled,omitempty" default:"true"`
@@ -704,6 +705,7 @@ type CplanePluginsConfig struct {
 
 // CplanePluginQuotas is how much state one plugin may hold.
 type CplanePluginQuotas struct {
+	MaxSRPolicyCandidates int `yaml:"max_sr_policy_candidates,omitempty"`
 	// MaxHeadendEntries counts v4 and v6 together. Negative means
 	// unbounded, which is a deliberate escape hatch rather than a value
 	// anyone should reach for.
@@ -902,6 +904,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Setting.SidHoldTimeSec > MaxSidHoldTimeSec {
 		return fmt.Errorf("settings.sid_hold_time_sec %d out of range (0..%d)", c.Setting.SidHoldTimeSec, MaxSidHoldTimeSec)
+	}
+	if n := c.Setting.CplanePlugins.SRPolicyPool; n < 0 || n > 1024 {
+		return fmt.Errorf("settings.cplane_plugins.sr_policy_pool must be in 0..1024")
 	}
 	if err := c.Setting.CplanePlugins.Limits.Validate(); err != nil {
 		return err

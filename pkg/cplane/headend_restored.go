@@ -167,7 +167,9 @@ func (p *PluginOps) endHoldLocked(h *headendHold, af AddressFamily) {
 		delete(p.headendHolds, p.owner)
 		p.mu.Lock()
 		if p.headendReplay != nil {
-			p.headendReplay.trackLive.Store(false)
+			if p.policyReplay == nil {
+				p.headendReplay.trackLive.Store(false)
+			}
 			p.headendReplay = nil
 		}
 		p.mu.Unlock()

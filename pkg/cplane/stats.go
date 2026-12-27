@@ -25,6 +25,7 @@ import (
 // Zero means the default; a negative value means unbounded, which is a
 // deliberate escape hatch rather than a value anyone should reach for.
 type Quotas struct {
+	MaxSRPolicyCandidates int
 	// MaxHeadendEntries caps owned forwarding keys: v4/v6 headends, MUP
 	// uplinks, EVPN peers and EVPN MACs. Equivalent service declarations
 	// share one key; shared MUP gates and reverse entries are not charged.
@@ -45,16 +46,20 @@ type Quotas struct {
 // plane is still usable.
 func DefaultQuotas() Quotas {
 	return Quotas{
-		MaxHeadendEntries:   4096,
-		MaxAdvertisedRoutes: 4096,
-		MaxLocalSIDs:        256,
-		MaxECMPGroups:       256, MaxProbeTargets: 256,
+		MaxSRPolicyCandidates: 256,
+		MaxHeadendEntries:     4096,
+		MaxAdvertisedRoutes:   4096,
+		MaxLocalSIDs:          256,
+		MaxECMPGroups:         256, MaxProbeTargets: 256,
 	}
 }
 
 // withDefaults fills zero fields from DefaultQuotas.
 func (q Quotas) withDefaults() Quotas {
 	d := DefaultQuotas()
+	if q.MaxSRPolicyCandidates == 0 {
+		q.MaxSRPolicyCandidates = d.MaxSRPolicyCandidates
+	}
 	if q.MaxHeadendEntries == 0 {
 		q.MaxHeadendEntries = d.MaxHeadendEntries
 	}

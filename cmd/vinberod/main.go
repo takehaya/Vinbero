@@ -574,6 +574,7 @@ func buildDaemonCplaneManager(
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
 	managerConfig := cplane.ManagerConfig{
+		SRPolicies: bc.applier, SRPolicyPool: cfg.Setting.CplanePlugins.SRPolicyPool,
 		AllowNative:          cfg.Setting.CplanePlugins.NativeEnabled,
 		EVPNEntriesRemoved:   evpnEntriesRemoved,
 		PeerRoutesHeldUntil:  peerRoutesUntil,
@@ -684,11 +685,12 @@ func buildDaemonCplaneManager(
 		// defaults whatever the file said, and reported the configured value
 		// back as though it were in force.
 		Quotas: cplane.Quotas{
-			MaxHeadendEntries:   cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
-			MaxECMPGroups:       cfg.Setting.CplanePlugins.Quotas.MaxECMPGroups,
-			MaxProbeTargets:     cfg.Setting.CplanePlugins.Quotas.MaxProbeTargets,
-			MaxAdvertisedRoutes: cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,
-			MaxLocalSIDs:        cfg.Setting.CplanePlugins.Quotas.MaxLocalSIDs,
+			MaxSRPolicyCandidates: cfg.Setting.CplanePlugins.Quotas.MaxSRPolicyCandidates,
+			MaxHeadendEntries:     cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
+			MaxAdvertisedRoutes:   cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,
+			MaxLocalSIDs:          cfg.Setting.CplanePlugins.Quotas.MaxLocalSIDs,
+			MaxECMPGroups:         cfg.Setting.CplanePlugins.Quotas.MaxECMPGroups,
+			MaxProbeTargets:       cfg.Setting.CplanePlugins.Quotas.MaxProbeTargets,
 		},
 		DefaultLimits: wasm.Limits{
 			MaxModuleBytes: cfg.Setting.CplanePlugins.Limits.MaxModuleBytes,

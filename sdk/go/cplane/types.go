@@ -145,6 +145,9 @@ const FeatureOpaqueFamilies uint64 = 32
 // locator's function prefix and retains the plugin's behavior codepoint.
 const FeatureLocalSIDCSID uint64 = 64
 
+// FeatureSRPolicy allows a guest to declare SR Policy candidates.
+const FeatureSRPolicy uint64 = 2048
+
 // BGPPath owns its buffers. Attributes include their flags/type/length headers.
 // An encoding failure is explicit and may still leave a usable NLRI identity.
 type BGPPath struct {
@@ -214,7 +217,8 @@ const (
 	LocalSIDs      Kind = 4
 	CompositionSet Kind = 5
 	// Groups declares headends per group: see Client.ApplyGroups.
-	Groups Kind = 6
+	Groups     Kind = 6
+	SRPolicies Kind = 7
 )
 
 // HeadendEntry is one headend declaration. VRF names the VRF the entry

@@ -66,6 +66,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	}
 	ops.headendHolds = m.headendHolds
 	ops.paths = m.paths
+	ops.policies, ops.policyName = &m.policies, name
 	// The flush removes the name's outputs, so it ends what the name
 	// shows about them, as a running instance's flush does.
 	m.mu.Lock()
@@ -77,6 +78,9 @@ func (m *Manager) unregisterUnrestored(name string) error {
 		return fmt.Errorf("cplane: flush unrestored plugin %q: %w", name, err)
 	}
 	m.ownerFlushed(name)
+	m.applyMu.Lock()
+	m.policies.forget(name)
+	m.applyMu.Unlock()
 	if err := m.store.Remove(name); err != nil {
 		return err
 	}

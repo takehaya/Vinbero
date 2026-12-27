@@ -352,7 +352,14 @@ cplane-service-chain: ## Build the primary and backup service chain example
 # Every wasm module the controller and native parity tests of pkg/cplane/...
 # load; with VINBERO_CPLANE_PARITY=1 a missing one fails the test.
 .PHONY: cplane-parity-wasm
-cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior cplane-opaque-session cplane-service-chain ## build every wasm module the cplane parity tests load
+cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior cplane-opaque-session cplane-color-steer cplane-service-chain ## build every wasm module the cplane parity tests load
+
+.PHONY: cplane-color-steer
+cplane-color-steer: ## Build the locator-based SR Policy example
+	mkdir -p out
+	cd sdk/examples/cplane-color-steer && \
+		GOTOOLCHAIN=go$(CPLANE_ARTIFACT_GO) GOOS=wasip1 GOARCH=wasm $(GOCMD) build -mod=readonly -buildmode=c-shared -trimpath \
+			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-color-steer.wasm .
 
 .PHONY: cplane-opaque-session
 cplane-opaque-session: ## Build the bidirectional custom opaque BGP session WASM controller

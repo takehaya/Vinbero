@@ -152,6 +152,7 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.inputCleanupStrict = p.inputCleanupStrict || strict || !p.perGroup()
 	p.inputReady = false
 	p.inputReplaying = false
+	p.keepPoliciesOnTrap = false
 	p.inputFault = "delivery queue lost input"
 	p.askRecoveryNowLocked()
 	p.endRecoveredRunLocked()
@@ -194,7 +195,8 @@ func (p *PluginOps) failInput(reason string) error {
 // failInputSparing fails the input for a trap: under keep or remove the
 // outputs that name no source are removed, and the groups naming one are
 // affected from now (sourceTracker.affectAll) and restated by the restart's
-// replay. Under strict, every output is removed.
+// replay. Strict also removes those groups. A recoverable trap alone
+// leaves the registration's SR Policy set in place in all three modes.
 func (p *PluginOps) failInputSparing(reason string) error {
 	p.mu.Lock()
 	p.trapPending = p.strictInputs
@@ -236,6 +238,9 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	p.inputReady = false
 	p.inputReplaying = false
 
+	// A trap restarts the guest with its standing policy declaration.
+	// A concurrent loss, or a loss whose cleanup is owed, takes precedence.
+	p.keepPoliciesOnTrap = p.policySweeper != nil && ask != recoverAfterWait && !p.inputCleanupPending
 	p.inputFault = reason
 	switch ask {
 	case recoverNow:
@@ -325,6 +330,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	removes := p.gen.removesOwnerState()
 	// A dead plugin's cleanup removes everything (cleanupDead).
 	strict := p.inputCleanupStrict || p.gen.fenced()
+	keepPolicies := p.keepPoliciesOnTrap && !p.gen.fenced()
 	// What an earlier run or the replaced instance left goes at the bounds
 	// of its own instead (groups_restored.go, outputs_kept.go).
 	left := p.keepsOnCleanupLocked(strict, time.Now())
@@ -343,6 +349,11 @@ func (p *PluginOps) cleanupInputLocked() error {
 	if err := p.withdrawAllLocked(context.Background()); err != nil {
 		errs = append(errs, err)
 	}
+	if !keepPolicies {
+		if err := p.flushPoliciesLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if err := p.flushServicesNotLeftLocked(left); err != nil {
 		errs = append(errs, err)
 	}
@@ -357,11 +368,11 @@ func (p *PluginOps) cleanupInputLocked() error {
 	p.mu.Lock()
 	// A strict loss that arrived while a sparing cleanup ran is still
 	// owed: this cleanup kept the groups naming a source.
-	again := p.inputCleanupStrict && !strict
+	again := p.inputCleanupStrict && !strict || keepPolicies && !p.keepPoliciesOnTrap
 	p.inputCleanupPending = err != nil || again
 	if err == nil && strict {
 		p.inputCleanupStrict = false
-		p.inputCleanedStrictly = true
+		p.inputCleanedStrictly = !keepPolicies
 	}
 	p.mu.Unlock()
 	owed := err
