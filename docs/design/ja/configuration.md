@@ -314,6 +314,8 @@ BGP を無効にしても、`enabled: true` なら保存済みの local SID は�
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_observed_keys` | `1024` | 1 回の登録で許可する `link`、`route`、`peer` の key 数の合計の上限。`self` は対象外。1〜1024 の範囲外は既定値を使う。まだ存在しない key も数えるので、登録を拒否されたら link のパターン、prefix、peer を絞る。この 3 つの topic には 1024 byte 以上の buffer が必要 |
+| `quotas.max_sr_policy_candidates` | `256` | plugin ごとの (color, endpoint) の組数の上限。負の値で quota を外しても、1 回の宣言は 131072 件まで |
+| `sr_policy_pool` | `256` | node 全体で plugin の candidate がある key の数の上限 (1〜1024)。複数の plugin が同じ key を使っても 1 件と数える。map の 1024 件を LOCAL と BGP とで共有し、plugin 用の枠は予約しない |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
 | `limits.max_memory_pages` | `1024` (64 MiB) | WASM の linear memory の上限。単位は 64 KiB の page。最大 65536 (4 GiB) で、それを超える値は起動時に拒否する |
 | `limits.call_timeout_ms` | `2000` | guest を 1 回呼ぶときの時間の上限。guest の code とそのための host の処理を数え、commit がほかの plugin の reconcile を待つ時間は数えない。超えると instance を作り直す |

@@ -59,21 +59,25 @@ const contextManifestVersion = 3
 
 // Native implementations persist an exact linked source/dependency identity.
 const nativeManifestVersion = 4
+const srPolicyManifestVersion = 5
 
 // manifestScope is the persisted form of a Scope: the five lists nested so
 // they travel as a unit.
 type manifestScope struct {
-	Locators             []string `json:"locators,omitempty"`
-	VRFs                 []string `json:"vrfs,omitempty"`
-	HeadendPrefixes      []string `json:"headend_prefixes,omitempty"`
-	HeadendV4Slots       []uint32 `json:"headend_v4_slots,omitempty"`
-	HeadendV6Slots       []uint32 `json:"headend_v6_slots,omitempty"`
-	EndpointSlots        []uint32 `json:"endpoint_slots,omitempty"`
-	PrefixSIDSubSubTLVs  []uint32 `json:"prefix_sid_sub_sub_tlvs,omitempty"`
-	LargeCommunityAdmins []uint32 `json:"large_community_admins,omitempty"`
-	OpaqueFamilies       []string `json:"opaque_families,omitempty"`
-	AdvertisePrefixes    []string `json:"advertise_prefixes,omitempty"`
-	Observe              []string `json:"observe,omitempty"`
+	SRPolicyColors        []string `json:"sr_policy_colors,omitempty"`
+	SRPolicyEndpoints     []string `json:"sr_policy_endpoints,omitempty"`
+	SRPolicyMaxPreference uint32   `json:"sr_policy_max_preference,omitempty"`
+	Locators              []string `json:"locators,omitempty"`
+	VRFs                  []string `json:"vrfs,omitempty"`
+	HeadendPrefixes       []string `json:"headend_prefixes,omitempty"`
+	HeadendV4Slots        []uint32 `json:"headend_v4_slots,omitempty"`
+	HeadendV6Slots        []uint32 `json:"headend_v6_slots,omitempty"`
+	EndpointSlots         []uint32 `json:"endpoint_slots,omitempty"`
+	PrefixSIDSubSubTLVs   []uint32 `json:"prefix_sid_sub_sub_tlvs,omitempty"`
+	LargeCommunityAdmins  []uint32 `json:"large_community_admins,omitempty"`
+	OpaqueFamilies        []string `json:"opaque_families,omitempty"`
+	AdvertisePrefixes     []string `json:"advertise_prefixes,omitempty"`
+	Observe               []string `json:"observe,omitempty"`
 }
 
 // manifest is what is written beside a plugin's module.
@@ -294,6 +298,9 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if reg.Backend == BackendNative {
 		version = nativeManifestVersion
 	}
+	if reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
+		version = srPolicyManifestVersion
+	}
 	m := manifest{
 		Backend: reg.Backend, NativeID: reg.NativeID, NativeVersion: reg.NativeVersion, NativeIdentity: reg.NativeIdentity,
 		Version:      version,
@@ -303,17 +310,20 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 		Behaviors:    reg.Behaviors,
 		Capabilities: reg.Capabilities.Names(),
 		Scope: &manifestScope{
-			Locators:             reg.Scope.Locators,
-			VRFs:                 reg.Scope.VRFs,
-			HeadendPrefixes:      reg.Scope.HeadendPrefixStrings(),
-			HeadendV4Slots:       reg.Scope.HeadendV4Slots,
-			HeadendV6Slots:       reg.Scope.HeadendV6Slots,
-			EndpointSlots:        reg.Scope.EndpointSlots,
-			PrefixSIDSubSubTLVs:  reg.Scope.PrefixSIDSubSubTLVs,
-			LargeCommunityAdmins: reg.Scope.LargeCommunityAdmins,
-			OpaqueFamilies:       reg.Scope.OpaqueFamilies,
-			AdvertisePrefixes:    reg.Scope.AdvertisePrefixes,
-			Observe:              reg.Scope.Observe,
+			Locators:              reg.Scope.Locators,
+			VRFs:                  reg.Scope.VRFs,
+			HeadendPrefixes:       reg.Scope.HeadendPrefixStrings(),
+			HeadendV4Slots:        reg.Scope.HeadendV4Slots,
+			HeadendV6Slots:        reg.Scope.HeadendV6Slots,
+			EndpointSlots:         reg.Scope.EndpointSlots,
+			PrefixSIDSubSubTLVs:   reg.Scope.PrefixSIDSubSubTLVs,
+			LargeCommunityAdmins:  reg.Scope.LargeCommunityAdmins,
+			OpaqueFamilies:        reg.Scope.OpaqueFamilies,
+			SRPolicyColors:        reg.Scope.SRPolicyColors,
+			SRPolicyEndpoints:     reg.Scope.SRPolicyEndpoints,
+			SRPolicyMaxPreference: reg.Scope.SRPolicyMaxPreference,
+			AdvertisePrefixes:     reg.Scope.AdvertisePrefixes,
+			Observe:               reg.Scope.Observe,
 		},
 		TickMillis:     reg.TickInterval.Milliseconds(),
 		MaxModuleBytes: reg.Limits.MaxModuleBytes,
@@ -336,6 +346,15 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 // can leave the rename durable and the bytes it points at not, which is
 // exactly the inconsistency the rename is there to prevent.
 func writeFileAtomic(path string, body []byte) error {
+	if err := replaceFile(path, body); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// replaceFile makes the replacement visible. The caller must sync the
+// directory to make the rename durable across a crash.
+func replaceFile(path string, body []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err
@@ -360,14 +379,7 @@ func writeFileAtomic(path string, body []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	// The directory entry the rename created is itself buffered. Without
-	// this the rename can be lost on a crash even though the bytes it
-	// points at are safely on disk, which is the half of the guarantee
-	// that matters here: the manifest is what says the plugin exists.
-	return syncDir(filepath.Dir(path))
+	return os.Rename(name, path)
 }
 
 // modulePathFor resolves the module a manifest names, refusing anything
@@ -437,6 +449,9 @@ func (s *Store) Remove(name string) error {
 	}
 	if err := os.Remove(module); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("cplane store: remove module for %q: %w", name, err)
+	}
+	if err := os.Remove(s.policyPath(name)); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	if err := s.removeGroupsMark(name); err != nil {
 		return err
@@ -551,19 +566,22 @@ func (s *Store) Unloadable() []UnloadableManifest {
 				// be reserved. A version too old to have a scope leaves it
 				// zero. A malformed scope is left zero rather than failing the
 				// whole listing -- the plugin is unrestored either way.
-				if (m.Version == storeManifestVersion || m.Version == contextManifestVersion || m.Version == nativeManifestVersion) && m.Scope != nil {
+				if (m.Version == storeManifestVersion || m.Version == contextManifestVersion || m.Version == nativeManifestVersion || m.Version == srPolicyManifestVersion) && m.Scope != nil {
 					if sc, sErr := ParseScope(ScopeSpec{
-						Locators:             m.Scope.Locators,
-						VRFs:                 m.Scope.VRFs,
-						HeadendPrefixes:      m.Scope.HeadendPrefixes,
-						HeadendV4Slots:       m.Scope.HeadendV4Slots,
-						HeadendV6Slots:       m.Scope.HeadendV6Slots,
-						EndpointSlots:        m.Scope.EndpointSlots,
-						PrefixSIDSubSubTLVs:  m.Scope.PrefixSIDSubSubTLVs,
-						LargeCommunityAdmins: m.Scope.LargeCommunityAdmins,
-						OpaqueFamilies:       m.Scope.OpaqueFamilies,
-						AdvertisePrefixes:    m.Scope.AdvertisePrefixes,
-						Observe:              m.Scope.Observe,
+						Locators:              m.Scope.Locators,
+						VRFs:                  m.Scope.VRFs,
+						HeadendPrefixes:       m.Scope.HeadendPrefixes,
+						HeadendV4Slots:        m.Scope.HeadendV4Slots,
+						HeadendV6Slots:        m.Scope.HeadendV6Slots,
+						EndpointSlots:         m.Scope.EndpointSlots,
+						PrefixSIDSubSubTLVs:   m.Scope.PrefixSIDSubSubTLVs,
+						LargeCommunityAdmins:  m.Scope.LargeCommunityAdmins,
+						OpaqueFamilies:        m.Scope.OpaqueFamilies,
+						SRPolicyColors:        m.Scope.SRPolicyColors,
+						SRPolicyEndpoints:     m.Scope.SRPolicyEndpoints,
+						SRPolicyMaxPreference: m.Scope.SRPolicyMaxPreference,
+						AdvertisePrefixes:     m.Scope.AdvertisePrefixes,
+						Observe:               m.Scope.Observe,
 					}); sErr == nil {
 						scope = sc
 					}
@@ -700,7 +718,7 @@ func (s *Store) load(name string) (Registration, error) {
 // store-version manifest carrying an input policy, before the rest of the
 // manifest is trusted.
 func validateManifestVersion(name string, m manifest) error {
-	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
+	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion && m.Version != srPolicyManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
 		// A version this daemon does not write is refused rather than
 		// coerced. For a version-1 manifest (pre-scope) that is deliberate:
 		// it has no scope, and restoring it under an empty one would prune
@@ -736,7 +754,7 @@ func (s *Store) resolveBackendModule(name string, m *manifest) ([]byte, error) {
 		}
 		return module, nil
 	case BackendNative:
-		if m.Version != nativeManifestVersion || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
+		if (m.Version != nativeManifestVersion && m.Version != srPolicyManifestVersion) || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
 			return nil, fmt.Errorf("cplane store: invalid native manifest")
 		}
 		return nil, nil
@@ -775,17 +793,20 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		sc = &manifestScope{}
 	}
 	scope, err := ParseScope(ScopeSpec{
-		Locators:             sc.Locators,
-		VRFs:                 sc.VRFs,
-		HeadendPrefixes:      sc.HeadendPrefixes,
-		HeadendV4Slots:       sc.HeadendV4Slots,
-		HeadendV6Slots:       sc.HeadendV6Slots,
-		EndpointSlots:        sc.EndpointSlots,
-		PrefixSIDSubSubTLVs:  sc.PrefixSIDSubSubTLVs,
-		LargeCommunityAdmins: sc.LargeCommunityAdmins,
-		OpaqueFamilies:       sc.OpaqueFamilies,
-		AdvertisePrefixes:    sc.AdvertisePrefixes,
-		Observe:              sc.Observe,
+		Locators:              sc.Locators,
+		VRFs:                  sc.VRFs,
+		HeadendPrefixes:       sc.HeadendPrefixes,
+		HeadendV4Slots:        sc.HeadendV4Slots,
+		HeadendV6Slots:        sc.HeadendV6Slots,
+		EndpointSlots:         sc.EndpointSlots,
+		PrefixSIDSubSubTLVs:   sc.PrefixSIDSubSubTLVs,
+		LargeCommunityAdmins:  sc.LargeCommunityAdmins,
+		OpaqueFamilies:        sc.OpaqueFamilies,
+		SRPolicyColors:        sc.SRPolicyColors,
+		SRPolicyEndpoints:     sc.SRPolicyEndpoints,
+		SRPolicyMaxPreference: sc.SRPolicyMaxPreference,
+		AdvertisePrefixes:     sc.AdvertisePrefixes,
+		Observe:               sc.Observe,
 	})
 	if err != nil {
 		return Scope{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)

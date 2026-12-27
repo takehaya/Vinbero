@@ -52,9 +52,9 @@ type delivery struct {
 	// drains it from the queue, so sentToQueue only reports deliveries that
 	// landed in the queue after abandon() already ran.
 	claimed *atomic.Bool
-	// Only needed while the plugin holds restored headends.
+	// Only needed while the plugin holds restored headends or SR Policies.
 	replayEnd uint64 // snapshot epoch at the start of this replay
-	counted   bool   // queued live route
+	counted   int64  // queued live routes represented by the batch
 }
 
 func (d delivery) claim() {
@@ -251,7 +251,7 @@ func (w *worker) submitDelivery(next delivery) bool {
 		return false
 	}
 	if next.live && w.trackLive.Load() {
-		next.counted = true
+		next.counted = 1
 		w.liveQueued.Add(1)
 	}
 	if w.holding {
@@ -547,6 +547,7 @@ func (w *worker) coalesce(first delivery) (delivery, int, *delivery) {
 				out.batch = &v1.PluginEventBatch{Events: make([]*v1.PluginEvent, 0, w.maxBatchEvents)}
 				out.batch.Events = append(out.batch.Events, first.batch.Events...)
 			}
+			out.counted += next.counted
 			out.batch.Events = append(out.batch.Events, next.batch.Events...)
 			size += n
 			count++
@@ -834,11 +835,10 @@ func (w *worker) dropLocked(d delivery) bool {
 	return true
 }
 
-// Only standalone headends use this count. Their worker delivers live
-// events one at a time (only an input policy enables coalescing).
+// Batches can include several live routes while a policy hold is active.
 func (w *worker) uncount(d delivery) {
-	if d.counted {
-		w.liveQueued.Add(-1)
+	if d.counted != 0 {
+		w.liveQueued.Add(-d.counted)
 	}
 }
 

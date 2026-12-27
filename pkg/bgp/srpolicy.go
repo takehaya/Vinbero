@@ -3,22 +3,28 @@ package bgp
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 )
 
+var ErrSRPolicyCapacity = errors.New("SR Policy capacity exhausted")
+
 // Origin identifies what signaled a candidate path (RFC 9256 §2.4).
 type Origin uint8
 
 const (
-	OriginPCEP  Origin = 10
-	OriginBGP   Origin = 20
-	OriginLocal Origin = 30
+	OriginPlugin Origin = 5
+	OriginPCEP   Origin = 10
+	OriginBGP    Origin = 20
+	OriginLocal  Origin = 30
 )
 
 func (o Origin) String() string {
 	switch o {
+	case OriginPlugin:
+		return "plugin"
 	case OriginPCEP:
 		return "pcep"
 	case OriginBGP:

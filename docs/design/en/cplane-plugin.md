@@ -371,6 +371,34 @@ exists twice at any instant. The "transaction" that the ABI's `apply_begin` open
 staging unit for stacking declaration chunks: nothing is applied until commit. It does
 not mean the map update is atomic.
 
+### Select a transport path by color
+
+Use `SR_POLICY` to choose the transport SIDs for a VPN route while the built-in applier continues to handle the VPN.
+For example, [color-steer](../../../sdk/examples/cplane-color-steer/README.md) turns an IPv6 locator into a candidate for color 128.
+The route's next hop must match the candidate's endpoint.
+Reserve the granted colors across the node because the lookup spans all VRFs.
+
+Grant `sr_policy`, one or more `--sr-policy-color` values (a nonzero number or an inclusive range such as `100-199`) and `--sr-policy-endpoint` IPv6 prefixes.
+The default preference and the default ceiling are both 100.
+Set `--sr-policy-max-preference` above 100 only if the plugin may override a default LOCAL candidate.
+Before comparing preference, Vinbero favors a fresh candidate over a BGP candidate marked `LLGR_STALE`.
+Among fresh candidates at equal preference, LOCAL and BGP win over the plugin.
+
+Apply kind 7 replaces this plugin's complete set.
+Each `PluginSrPolicyCandidate` has one nonzero color, one global-scope IPv6 endpoint and exactly one list of 1–9 global-scope IPv6 SIDs.
+A duplicate key, invalid list, scope violation or excess over the per-plugin quota rejects the whole set.
+An empty set withdraws all its candidates.
+After a recoverable trap, the same registration keeps its last accepted set through replay.
+If you register a replacement, the host keeps the candidates still in scope until it accepts the replacement's first set or the takeover deadline expires, whichever comes first.
+An identical set needs no map write. A rejected set leaves the deadline in force.
+An input cleanup removes the candidates, as does unregistering the plugin.
+See [persistence](persistence.md) for the restart hold.
+
+The host reports pending changes on `self` under keys such as `sr_policy/128/2001:db8:ffff::2`, including a failed withdrawal.
+It retries after one second, doubling the delay up to 60 seconds.
+A candidate that loses selection is still installed in the candidate table and has no pending status.
+
+
 ### Incremental headend apply
 
 A headend declaration is applied as the difference from "the set from the last successful
@@ -814,13 +842,15 @@ Even if the replay keeps failing, they disappear after T_stale under `KEEP` and 
 `REMOVE`. Even if deleting the outputs that name no sources fails temporarily, the instance
 restarts and retries the deletion before publication. When the restart count exceeds the limit
 and the plugin stops, all outputs are deleted as a strict loss, and the failure that caused the
-stop is recorded as an input fault. Under `STRICT`, the first trap deletes all outputs.
+stop is recorded as an input fault. Under `STRICT`, the first trap removes all groups and other outputs.
+A recoverable trap spares SR Policies in all three modes because the accepted set belongs to the registration and survives an instance restart.
 
 On a registration update, under any of `KEEP`, `REMOVE` and `STRICT`, the new instance takes
 over the previous instance's outputs, or the host keeps them until the new instance has declared
 its own ([registering a running plugin again](#registering-a-running-plugin-again)). If, at the
 time of the decision, the previous instance has an input loss that is not repaired, a trap, or a
-deletion that is still pending, the new instance deletes all outputs instead.
+deletion that is still pending, the new instance deletes the previous outputs.
+If only a recoverable trap intervened, the host keeps the SR Policies until the new set or the takeover deadline because the trap did not invalidate the registration's declaration.
 When the new instance took the outputs over with their groups, a drop, trap or unexecuted
 delivery that reaches the previous instance after the decision is treated as a strict input loss
 of the generation running at that time, and deletes all outputs.
@@ -932,7 +962,7 @@ can keep its outputs in place during replay. Which outputs it keeps depends on w
 
 - If the configuration (byte for byte), input policy, families, behaviors, capabilities, scope
   and limits are the same and the previous instance has applied its declarations and kept up
-  with its input, the new instance inherits the groups and their sources. This starts no timer.
+  with its input, the new instance inherits the groups and their sources. These groups have no deadline.
 - Otherwise, the host keeps the outputs that the new registration allows, and the new instance's
   declarations decide which of them remain. This covers a change of the configuration, the scope,
   a capability, a behavior or a limit. Without a change it covers a previous instance that was not
@@ -951,6 +981,7 @@ instance is applied that leaves it out:
 | Headend of a group with a key | The statement that the declaration of all groups is complete (`groups_complete`) |
 | Headend, MUP uplink and EVPN entry of a composition | A composition |
 | Advertisement | A set of advertisements, or a composition |
+| SR Policy candidate | An accepted SR Policy set, even when the new instance inherits the groups |
 | Local SID | A set of local SIDs |
 
 - What the new instance does not declare is deleted at a limit after the registration that first
@@ -996,11 +1027,12 @@ instance is applied that leaves it out:
   registration. It applies to what the new instance declares.
 - An input loss before the new instance has declared its outputs follows `on_input_loss`. Under
   `KEEP`, the advertisements are withdrawn, and the other outputs still wait for the declaration or
-  the limit. Under `REMOVE` and `STRICT`, they are deleted at once.
-- The host keeps nothing if the previous instance had an input fault, an input loss that was not
-  repaired, a trap whose replay had not finished, or a deletion that was still pending, or if it
-  had stopped. It then deletes all of the owner's outputs at the registration, and the replay of
-  the new instance writes them again.
+  the limit. Under `REMOVE` and `STRICT`, they are deleted at once. Input cleanup withdraws
+  SR Policies in all three modes.
+- If the previous instance stopped, had an input fault, lost input without recovering or still owed a deletion,
+  the host deletes the owner's outputs at registration and the new instance writes them again during replay.
+  The same applies during recovery from a trap, except that SR Policies keep their takeover deadline
+  because they belong to the registration.
 - If the new instance stops before it has taken over, the host also keeps nothing: it deletes all of
   the owner's outputs before the registration returns its error, and retries a deletion that fails.
 
@@ -1240,6 +1272,8 @@ The table omits the enum prefixes `STATE_` and `REASON_`.
 | WAITING | LEASE | Another owner holds the route key. |
 | WAITING | FORWARDING | The composition needs its forwarding entries in place first. |
 | WAITING | HOLD | Another transaction delays the update. |
+| WAITING | CAPACITY | The SR Policy pool or map is full. |
+| FAILED | NOT_INSTALLABLE | The SR Policy write or removal failed. |
 | FAILED | ENCODING | The host cannot encode the resolved route. |
 | FAILED | ADVERTISE | BGP refused the advertisement. |
 | FAILED | WITHDRAW | BGP refused the withdrawal, possibly under the previous RD. |
@@ -1326,6 +1360,7 @@ opened.
 |---|---|
 | `headend` | Declaring headend encap entries |
 | `advertise` | Originating BGP routes |
+| `sr_policy` | Declare a candidate for each (color, endpoint) |
 | `local_sid` | Allocating SIDs from a locator and pointing them at its own slot |
 | `mup` | Declaring MUP uplinks (also needs headend) |
 | `evpn` | Declaring EVPN bridge-domain forwarding |
@@ -2153,8 +2188,8 @@ wall time than `call_timeout_ms`. The budget still counts the guest's own code a
 work on the plugin's own declaration, including its own full apply, so with large maps raise the
 call budget to a value matching the map's scale. Without the pause, a plugin whose budget a
 host wait used up lost its instance, and an instance lost this way does not preserve forwarding
-under an input policy: as after a trap (above), the outputs that name no sources, under `STRICT`
-all outputs, are deleted until the restart's replay publishes. The budget counts only the wait
+under an input policy. As after a recoverable trap, the host deletes outputs that name no sources
+and, under `STRICT`, groups too. SR Policies survive because the registration retains its declaration. The budget counts only the wait
 for applyMu: a reconcile that waits on another lock inside it, such as the headend writer the
 built-in appliers share, still counts that wait. A commit whose budget had ended by the time
 applyMu was free (its time ran out just as the wait began) applies nothing itself and is not held
@@ -2337,9 +2372,9 @@ Refresh, for example from another plugin's `unregister`.
 - Re-registration under the same name is an in-place upgrade.
   The new instance starts with the same owner tag and converges its declarations onto the existing state it can keep.
   Narrowing permissions removes the state that falls outside them. With an input policy,
-  an unchanged registration that inherits the groups and their sources starts no timer.
-  Otherwise, eligible outputs stay until the new declarations take effect, for up to 5 seconds
-  or T_stale if longer. An unrecovered input failure forces removal before replay.
+  groups inherited with their sources under an unchanged registration have no deadline.
+  Other eligible outputs, including SR Policies, stay until the new declarations take effect,
+  for up to 5 seconds or T_stale if longer. An unrecovered input failure forces removal before replay.
   [Registering a running plugin again](#registering-a-running-plugin-again) gives the conditions and what goes when.
 - Re-registering a WASM plugin of the same name with a byte-identical module and the same input policy, families, behaviors, capabilities, scope and limits reuses the compilation result.
   A configuration-only change also reuses it, but the guest instance, memory and host ops are rebuilt every time, and the admission, ABI and configure checks run.

@@ -166,4 +166,6 @@ func ownRegistrationAuthority(reg *Registration) {
 	reg.Scope.OpaqueFamilies = slices.Clone(reg.Scope.OpaqueFamilies)
 	reg.Scope.AdvertisePrefixes = slices.Clone(reg.Scope.AdvertisePrefixes)
 	reg.Scope.Observe = slices.Clone(reg.Scope.Observe)
+	reg.Scope.SRPolicyColors = slices.Clone(reg.Scope.SRPolicyColors)
+	reg.Scope.SRPolicyEndpoints = slices.Clone(reg.Scope.SRPolicyEndpoints)
 }

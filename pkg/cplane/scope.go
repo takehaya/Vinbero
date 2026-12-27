@@ -32,6 +32,9 @@ import (
 // safe default for a plugin whose operator said nothing about where it may
 // write.
 type Scope struct {
+	SRPolicyColors        []string
+	SRPolicyEndpoints     []string
+	SRPolicyMaxPreference uint32
 	// Locators allow local SID allocation and IPv6 advertisements
 	// within their prefixes. AdvertisePrefixes grants exact routes separately.
 	Locators []string
@@ -104,6 +107,9 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 	if scope.Empty() {
 		return nil
 	}
+	if caps.Has(wasm.CapSRPolicy) && (len(scope.SRPolicyColors) == 0 || len(scope.SRPolicyEndpoints) == 0) {
+		return fmt.Errorf("%w: sr_policy requires colors and endpoint prefixes", ErrScopeDoesNotCoverCapabilities)
+	}
 	if caps.Has(wasm.CapHeadend) && len(scope.HeadendPrefixes) == 0 {
 		return fmt.Errorf("%w: capability %q was granted but the scope names no headend prefixes, "+
 			"so every headend declaration would be refused", ErrScopeDoesNotCoverCapabilities, wasm.CapHeadend)
@@ -133,33 +139,39 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 // transposition of locators and VRFs would otherwise compile and scope a
 // plugin to a VRF named after a locator.
 type ScopeSpec struct {
-	Locators             []string
-	VRFs                 []string
-	HeadendPrefixes      []string
-	HeadendV4Slots       []uint32
-	HeadendV6Slots       []uint32
-	EndpointSlots        []uint32
-	PrefixSIDSubSubTLVs  []uint32
-	LargeCommunityAdmins []uint32
-	OpaqueFamilies       []string
-	AdvertisePrefixes    []string
-	Observe              []string
+	SRPolicyColors        []string
+	SRPolicyEndpoints     []string
+	SRPolicyMaxPreference uint32
+	Locators              []string
+	VRFs                  []string
+	HeadendPrefixes       []string
+	HeadendV4Slots        []uint32
+	HeadendV6Slots        []uint32
+	EndpointSlots         []uint32
+	PrefixSIDSubSubTLVs   []uint32
+	LargeCommunityAdmins  []uint32
+	OpaqueFamilies        []string
+	AdvertisePrefixes     []string
+	Observe               []string
 }
 
 // ParseScope turns the operator-facing form into a Scope, in the canonical
 // shape the checks compare against.
 func ParseScope(spec ScopeSpec) (Scope, error) {
 	s := Scope{
-		Locators:             dedupeStrings(spec.Locators),
-		VRFs:                 dedupeStrings(spec.VRFs),
-		HeadendV4Slots:       dedupeUint32(spec.HeadendV4Slots),
-		HeadendV6Slots:       dedupeUint32(spec.HeadendV6Slots),
-		EndpointSlots:        dedupeUint32(spec.EndpointSlots),
-		PrefixSIDSubSubTLVs:  dedupeUint32(spec.PrefixSIDSubSubTLVs),
-		LargeCommunityAdmins: dedupeUint32(spec.LargeCommunityAdmins),
-		OpaqueFamilies:       dedupeStrings(spec.OpaqueFamilies),
-		AdvertisePrefixes:    dedupeStrings(spec.AdvertisePrefixes),
-		Observe:              dedupeStrings(spec.Observe),
+		SRPolicyColors:        dedupeStrings(spec.SRPolicyColors),
+		SRPolicyEndpoints:     dedupeStrings(spec.SRPolicyEndpoints),
+		SRPolicyMaxPreference: spec.SRPolicyMaxPreference,
+		Locators:              dedupeStrings(spec.Locators),
+		VRFs:                  dedupeStrings(spec.VRFs),
+		HeadendV4Slots:        dedupeUint32(spec.HeadendV4Slots),
+		HeadendV6Slots:        dedupeUint32(spec.HeadendV6Slots),
+		EndpointSlots:         dedupeUint32(spec.EndpointSlots),
+		PrefixSIDSubSubTLVs:   dedupeUint32(spec.PrefixSIDSubSubTLVs),
+		LargeCommunityAdmins:  dedupeUint32(spec.LargeCommunityAdmins),
+		OpaqueFamilies:        dedupeStrings(spec.OpaqueFamilies),
+		AdvertisePrefixes:     dedupeStrings(spec.AdvertisePrefixes),
+		Observe:               dedupeStrings(spec.Observe),
 	}
 	if err := validateAdvertisements(spec.AdvertisePrefixes); err != nil {
 		return Scope{}, err
@@ -197,6 +209,9 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 		if err := bpf.ValidatePluginSlot(bpf.MapTypeEndpoint, slot); err != nil {
 			return Scope{}, fmt.Errorf("cplane scope: endpoint slot: %w", err)
 		}
+	}
+	if err := s.validateSRPolicyScope(); err != nil {
+		return Scope{}, err
 	}
 	if err := validateMetadataScope(s); err != nil {
 		return Scope{}, err
@@ -241,7 +256,7 @@ func (s Scope) HeadendPrefixStrings() []string {
 func (s Scope) Empty() bool {
 	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
 		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
-		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && len(s.AdvertisePrefixes) == 0 && len(s.Observe) == 0
+		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && len(s.AdvertisePrefixes) == 0 && len(s.Observe) == 0 && !s.hasSRPolicyScope()
 }
 
 // allowsLocator reports whether the plugin may name this locator.

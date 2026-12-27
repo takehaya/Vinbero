@@ -20,19 +20,25 @@ import (
 // grants can only have declarations refused.
 func EncodeGrants(caps wasm.Capabilities, families []bgp.Family, behaviors []uint16, scope Scope) ([]byte, error) {
 	msg := &v1.PluginGrants{
-		Version:              1,
-		Capabilities:         caps.Names(),
-		Locators:             append([]string(nil), scope.Locators...),
-		Vrfs:                 append([]string(nil), scope.VRFs...),
-		HeadendPrefixes:      scope.HeadendPrefixStrings(),
-		HeadendV4Slots:       append([]uint32(nil), scope.HeadendV4Slots...),
-		HeadendV6Slots:       append([]uint32(nil), scope.HeadendV6Slots...),
-		EndpointSlots:        append([]uint32(nil), scope.EndpointSlots...),
-		PrefixSidSubSubTlvs:  append([]uint32(nil), scope.PrefixSIDSubSubTLVs...),
-		LargeCommunityAdmins: append([]uint32(nil), scope.LargeCommunityAdmins...),
-		OpaqueFamilies:       append([]string(nil), scope.OpaqueFamilies...),
-		AdvertisePrefixes:    append([]string(nil), scope.AdvertisePrefixes...),
-		Observe:              append([]string(nil), scope.Observe...),
+		SrPolicyColors:        scope.SRPolicyColors,
+		SrPolicyEndpoints:     scope.SRPolicyEndpoints,
+		SrPolicyMaxPreference: scope.SRPolicyMaxPreference,
+		Version:               1,
+		Capabilities:          caps.Names(),
+		Locators:              append([]string(nil), scope.Locators...),
+		Vrfs:                  append([]string(nil), scope.VRFs...),
+		HeadendPrefixes:       scope.HeadendPrefixStrings(),
+		HeadendV4Slots:        append([]uint32(nil), scope.HeadendV4Slots...),
+		HeadendV6Slots:        append([]uint32(nil), scope.HeadendV6Slots...),
+		EndpointSlots:         append([]uint32(nil), scope.EndpointSlots...),
+		PrefixSidSubSubTlvs:   append([]uint32(nil), scope.PrefixSIDSubSubTLVs...),
+		LargeCommunityAdmins:  append([]uint32(nil), scope.LargeCommunityAdmins...),
+		OpaqueFamilies:        append([]string(nil), scope.OpaqueFamilies...),
+		AdvertisePrefixes:     append([]string(nil), scope.AdvertisePrefixes...),
+		Observe:               append([]string(nil), scope.Observe...),
+	}
+	if caps.Has(wasm.CapSRPolicy) {
+		msg.SrPolicyMaxPreference = scope.maxPreference()
 	}
 	// A registration may repeat a family or behavior; the plugin sees each
 	// once, so a repeated claim still counts as a single claimed behavior.

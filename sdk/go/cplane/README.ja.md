@@ -183,7 +183,7 @@ TinyGo の標準 library と scheduler の制約は、引き続き当てはま�
 
 ## 状態の宣言
 
-`cplane.Client{Host: guest.Host{}}` を作り、`ApplyHeadendV4`、`ApplyHeadendV6`、`ApplyAdvertise`、`ApplyLocalSIDs` のいずれかを呼びます。
+`cplane.Client{Host: guest.Host{}}` を作り、`ApplyHeadendV4`、`ApplyHeadendV6`、`ApplyAdvertise`、`ApplySRPolicies`、`ApplyLocalSIDs` のいずれかを呼びます。
 各 slice は、**その種類の desired set の全体**です。
 空の slice を渡すと、この plugin が持つその種類の entry を消します。
 client は既定で最大 32 KiB の chunk を積み、chunk が失敗すると staging を abort し、commit は 1 回だけ行います。
@@ -284,6 +284,29 @@ host は VPN の RD/RT を、宣言された VRF から導きます。
 1 つの daemon run の中で同じ locator を使う限り、安定した SID の名前は guest を置き換えても address を保ちます。
 locator を変えると SID を割り当て直します。
 daemon の再起動では、名前と address の対応は保証されません。
+
+### SR Policy の candidate を宣言する
+
+`ApplySRPolicies` に color と endpoint の組ごとに 1 つの candidate を渡します。
+[color steering の例](../../examples/cplane-color-steer/README.ja.md) は BGP で受け取った locator 経路からこの集合を作ります。
+
+```go
+err := client.ApplySRPolicies([]cplane.SRPolicyCandidate{{
+    Color: 128, Endpoint: "2001:db8:ffff::2", Preference: 100,
+    Segments: []string{"2001:db8:80::1"},
+}})
+if !cplane.Accepted(err) {
+    return err
+}
+```
+
+`Grants` から `SRPolicyColors`、`SRPolicyEndpoints`、`SRPolicyMaxPreference` を読み取れます。
+preference に 0 を指定すると 100 になります。
+candidate には重みを付けず、1〜9 個の SID からなる list を 1 本だけ指定します。
+host が `FeatureSRPolicy` (2048) に対応していなければ、client は transaction を開く前に `ErrNoSRPolicy` を返します。
+`ApplySRPolicies(nil)` で全件を撤去できます。
+`cplaneharness` でテストするには、`Options.Capabilities` に `sr_policy` を加え、`Options.Scope` に許可する color と endpoint を指定します。
+
 
 ## commit 後の宣言を追う
 

@@ -50,7 +50,7 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringSliceFlag{
 						Name: "capability",
 						Usage: "What the plugin may do (repeatable): headend (declare headend encap entries), " +
-							"advertise (originate BGP routes), local_sid (allocate SIDs from a locator), " +
+							"sr_policy (declare SR Policy candidates), advertise (originate BGP routes), local_sid (allocate SIDs from a locator), " +
 							"mup (declare MUP uplinks, also needs headend), evpn (declare EVPN bridge-domain forwards). " +
 							"Omit to run it able only to observe and to log",
 					},
@@ -102,6 +102,9 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringSliceFlag{
 						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix> or peer:<address> (repeatable)",
 					},
+					&cli.StringSliceFlag{Name: "sr-policy-color", Usage: "Node-wide color or inclusive range, e.g. 100-199 (repeatable)"},
+					&cli.StringSliceFlag{Name: "sr-policy-endpoint", Usage: "IPv6 endpoint prefix (repeatable)"},
+					&cli.UintFlag{Name: "sr-policy-max-preference", Usage: "Maximum candidate preference (default 100)"},
 					&cli.UintFlag{
 						Name: "tick-ms",
 						Usage: "Drive the plugin's periodic callback every N milliseconds; " +
@@ -280,7 +283,7 @@ func hasCplaneScope(s *v1.CplanePluginScope) bool {
 	return len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
 		len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 ||
 		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0 ||
-		len(s.GetOpaqueFamilies()) > 0 || len(s.GetAdvertisePrefixes()) > 0 || len(s.GetObserve()) > 0
+		len(s.GetOpaqueFamilies()) > 0 || len(s.GetAdvertisePrefixes()) > 0 || len(s.GetObserve()) > 0 || len(s.GetSrPolicyColors()) > 0 || len(s.GetSrPolicyEndpoints()) > 0 || s.GetSrPolicyMaxPreference() != 0
 }
 
 func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
@@ -304,18 +307,25 @@ func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
 	if err != nil {
 		return nil, err
 	}
+	pref := c.Uint("sr-policy-max-preference")
+	if pref > math.MaxUint32 {
+		return nil, fmt.Errorf("sr-policy-max-preference exceeds uint32")
+	}
 	return &v1.CplanePluginScope{
-		Locators:             c.StringSlice("locator"),
-		Vrfs:                 c.StringSlice("vrf"),
-		HeadendPrefixes:      c.StringSlice("headend-prefix"),
-		HeadendV4Slots:       headendV4Slots,
-		HeadendV6Slots:       headendV6Slots,
-		EndpointSlots:        endpointSlots,
-		PrefixSidSubSubTlvs:  subSubTLVs,
-		LargeCommunityAdmins: lcAdmins,
-		OpaqueFamilies:       c.StringSlice("opaque-family"),
-		AdvertisePrefixes:    c.StringSlice("advertise-prefix"),
-		Observe:              c.StringSlice("observe"),
+		SrPolicyColors:        c.StringSlice("sr-policy-color"),
+		SrPolicyEndpoints:     c.StringSlice("sr-policy-endpoint"),
+		SrPolicyMaxPreference: uint32(pref),
+		Locators:              c.StringSlice("locator"),
+		Vrfs:                  c.StringSlice("vrf"),
+		HeadendPrefixes:       c.StringSlice("headend-prefix"),
+		HeadendV4Slots:        headendV4Slots,
+		HeadendV6Slots:        headendV6Slots,
+		EndpointSlots:         endpointSlots,
+		PrefixSidSubSubTlvs:   subSubTLVs,
+		LargeCommunityAdmins:  lcAdmins,
+		OpaqueFamilies:        c.StringSlice("opaque-family"),
+		AdvertisePrefixes:     c.StringSlice("advertise-prefix"),
+		Observe:               c.StringSlice("observe"),
 	}, nil
 }
 
@@ -334,12 +344,12 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	fmt.Println()
 	fmt.Println("Scopes:")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tADVERTISE PREFIXES\tOBSERVE"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tADVERTISE PREFIXES\tOBSERVE\tSR COLORS\tSR ENDPOINTS\tSR MAX PREF"); err != nil {
 		return err
 	}
 	for _, p := range scoped {
 		s := p.GetScope()
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
 			p.GetName(),
 			joinOrDash(s.GetLocators()),
 			joinOrDash(s.GetVrfs()),
@@ -349,7 +359,7 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 			joinOrDash(formatSlots(s.GetEndpointSlots())),
 			joinOrDash(formatSlots(s.GetPrefixSidSubSubTlvs())),
 			joinOrDash(formatSlots(s.GetLargeCommunityAdmins())),
-			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetAdvertisePrefixes()), joinOrDash(s.GetObserve())); err != nil {
+			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetAdvertisePrefixes()), joinOrDash(s.GetObserve()), joinOrDash(s.GetSrPolicyColors()), joinOrDash(s.GetSrPolicyEndpoints()), s.GetSrPolicyMaxPreference()); err != nil {
 			return err
 		}
 	}

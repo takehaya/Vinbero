@@ -279,6 +279,8 @@ message PluginItemStatus {
     REASON_SHARED_KEY = 11;
     REASON_APPLY = 12;
     REASON_GROUP_SIZE = 13;
+    REASON_CAPACITY = 14;
+    REASON_NOT_INSTALLABLE = 15;
   }
   State state = 1;
   Reason reason = 2;
@@ -342,6 +344,8 @@ message PluginEventStatus {
 enum PluginApplyKind {
   PLUGIN_APPLY_KIND_UNSPECIFIED = 0;
   PLUGIN_APPLY_KIND_COMPOSITION = 5;
+  // One candidate per (color, endpoint) for this registration.
+  PLUGIN_APPLY_KIND_SR_POLICY = 7;
   // The plugin's headend_v4_map entries.
   PLUGIN_APPLY_KIND_HEADEND_V4 = 1;
   // The plugin's headend_v6_map entries.
@@ -525,6 +529,18 @@ enum PluginCSIDFlavor {
   PLUGIN_CSID_FLAVOR_NEXT = 1;
 }
 
+message PluginSegmentList {
+  repeated string segments = 1;
+}
+
+message PluginSrPolicyCandidate {
+  uint32 color = 1;
+  string endpoint = 2;
+  uint32 preference = 3;
+  // Exactly one list of 1..9 IPv6 SIDs.
+  repeated PluginSegmentList lists = 4;
+}
+
 // PluginApplyChunk is one instalment of a declared set.
 //
 // A set is chunked because it may not fit in one call, and because a
@@ -551,6 +567,7 @@ message PluginApplyChunk {
   // For a forwarding-only MUP replacement, also request removal of omitted
   // sessions if the host refuses the additions for quota or ownership.
   bool prune_mup_on_refusal = 11;
+  repeated PluginSrPolicyCandidate sr_policies = 12;
 }
 
 // PluginConfig is the operator's configuration for a plugin instance,
@@ -634,6 +651,9 @@ message PluginGrants {
   repeated uint32 prefix_sid_sub_sub_tlvs = 11;
   repeated uint32 large_community_admins = 12;
   repeated string opaque_families = 13;
+  repeated string sr_policy_colors = 14;
+  repeated string sr_policy_endpoints = 15;
+  uint32 sr_policy_max_preference = 16;
   // Exact IPv6 unicast prefixes outside locator space.
   repeated string advertise_prefixes = 34;
   // link:<pattern>, route:<vrf>:<prefix> or peer:<address>.

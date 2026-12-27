@@ -31,6 +31,8 @@ var selfValues = func() map[reason][]byte {
 		fail = v1.PluginItemStatus_STATE_FAILED
 		hide = v1.PluginItemStatus_STATE_SUPPRESSED
 	)
+	add(wait, v1.PluginItemStatus_REASON_CAPACITY, "SR Policy capacity exhausted")
+	add(fail, v1.PluginItemStatus_REASON_NOT_INSTALLABLE, "cannot install SR Policy candidate")
 	add(wait, v1.PluginItemStatus_REASON_BINDING, "VRF binding unavailable")
 	add(wait, v1.PluginItemStatus_REASON_LOCATOR, "locator unavailable")
 	add(wait, v1.PluginItemStatus_REASON_SID, "local SID or layout unavailable")
@@ -70,18 +72,18 @@ func FitSelfEvent(ev *v1.PluginEvent, limit int) int {
 	return 0
 }
 
-// The two parts of the self topic change independently. Only route
+// The parts of the self topic change independently. Only route
 // reconciliation compares the route part, never a tick or a group edit.
 type observations struct {
-	mu               sync.Mutex
-	worker           *worker
-	seq              *atomic.Uint64
-	limit            int
-	routes, kinds    issues
-	observationTopic // self
-	external         []*observationTopic
-	cursor           int
-	publish          func()
+	mu                      sync.Mutex
+	worker                  *worker
+	seq                     *atomic.Uint64
+	limit                   int
+	routes, kinds, policies issues
+	observationTopic        // self
+	external                []*observationTopic
+	cursor                  int
+	publish                 func()
 
 	// The worker can hold a refused composition while a route pass is
 	// retrying an earlier one. Each reports only its own completed work.
@@ -193,8 +195,8 @@ func (o *observations) snapshotLocked(t *observationTopic) map[string][]byte {
 	if t != &o.observationTopic {
 		return maps.Clone(t.current)
 	}
-	snapshot := make(map[string][]byte, len(o.routes)+len(o.kinds))
-	for _, part := range []issues{o.routes, o.kinds} {
+	snapshot := make(map[string][]byte, len(o.routes)+len(o.kinds)+len(o.policies))
+	for _, part := range []issues{o.routes, o.kinds, o.policies} {
 		for k, r := range part {
 			snapshot[k] = selfValues[r]
 		}
@@ -338,6 +340,9 @@ func (m *Manager) observeRestart(p *plugin, inst pluginInstance) {
 	}
 	if ops.observations == nil {
 		ops.observations = next
+		if s := ops.policyState(); s != nil {
+			next.policies = s.issues
+		}
 		// An omitted route awaiting withdrawal has no declaration to
 		// count. Rebuild before replay, still honoring each BGP deadline.
 		if ops.gen == genHolds && (ops.edits.scheduled() || ops.waiting.Load()+ops.suppressed.Load() != 0 || ops.withdrawalOwed()) {

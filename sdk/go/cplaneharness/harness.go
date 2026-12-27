@@ -39,7 +39,8 @@ type Declaration struct {
 	Kind v1.PluginApplyKind
 	// Entries are the headend entries the plugin asked for, in the order
 	// it declared them.
-	Entries []*v1.PluginHeadendEntry
+	Entries    []*v1.PluginHeadendEntry
+	SRPolicies []*v1.PluginSrPolicyCandidate
 	// Routes are the routes it asked to have originated.
 	Routes []*v1.PluginAdvertisedRoute
 	// LocalSIDs are the SIDs it asked the host to allocate.
@@ -75,10 +76,9 @@ type Options struct {
 	// declared key, so a test can check what the plugin does when the host
 	// refuses it.
 	DenyCommits bool
-	// Capabilities are what the plugin is granted. Empty grants everything
-	// the host defines, which is what a plugin author testing their own
-	// module wants by default; narrow it to check that a plugin degrades
-	// the way it should when an operator grants it less.
+	// Capabilities defaults to headend, advertise and local_sid. Name
+	// sr_policy explicitly to test SR Policy declarations. Use the same
+	// capability list and scope that the operator will grant.
 	Capabilities []string
 	// Scope is where those capabilities may be exercised, as the
 	// registration will state it. It is given in the operator-facing form
@@ -427,8 +427,7 @@ func (h *Harness) Logs() []string { return h.ops.logLines() }
 // that leaves transactions open is leaking them.
 func (h *Harness) Aborted() int { return h.ops.abortCount() }
 
-// capabilitiesFor turns the option into a granted set, defaulting to
-// everything the host defines.
+// Keep the original defaults so existing scopes still cover them.
 func capabilitiesFor(names []string) (wasm.Capabilities, error) {
 	if len(names) == 0 {
 		return wasm.ParseCapabilities([]string{
@@ -497,6 +496,10 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	// declaring something it was not granted passes conformance and is
 	// refused in production.
 	switch applyKind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY:
+		if !r.caps.Has(wasm.CapSRPolicy) {
+			return 0, fmt.Errorf("apply begin: missing sr_policy capability")
+		}
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
 		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
 		if !r.caps.Has(wasm.CapHeadend) {
@@ -525,7 +528,22 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	return r.nextGen, nil
 }
 
-func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
+// A refused chunk must not turn an SR Policy replacement into a partial set.
+func (r *recorder) RefusePut(generation uint64, _ string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.openKinds[generation] == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+		delete(r.open, generation)
+		delete(r.openKinds, generation)
+	}
+}
+
+func (r *recorder) ApplyPut(generation uint64, chunk []byte) (err error) {
+	defer func() {
+		if err != nil {
+			r.RefusePut(generation, err.Error())
+		}
+	}()
 	var msg v1.PluginApplyChunk
 	if err := proto.Unmarshal(chunk, &msg); err != nil {
 		return fmt.Errorf("undecodable chunk: %w", err)
@@ -555,6 +573,7 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
 	if err := validate(kind, &msg); err != nil {
 		return err
 	}
+	acc.SrPolicies = append(acc.SrPolicies, msg.SrPolicies...)
 	acc.HeadendEntries = append(acc.HeadendEntries, msg.GetHeadendEntries()...)
 	acc.AdvertisedRoutes = append(acc.AdvertisedRoutes, msg.GetAdvertisedRoutes()...)
 	acc.LocalSids = append(acc.LocalSids, msg.GetLocalSids()...)
@@ -590,6 +609,11 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	delete(r.open, generation)
 	kind := r.openKinds[generation]
 	delete(r.openKinds, generation)
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+		if err := cplane.ValidateChunk(kind, acc); err != nil {
+			return err
+		}
+	}
 	if r.denyCommits {
 		return deniedError{}
 	}
@@ -599,10 +623,11 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 		}
 	}
 	decl := Declaration{
-		Kind:      kind,
-		Entries:   acc.GetHeadendEntries(),
-		Routes:    acc.GetAdvertisedRoutes(),
-		LocalSIDs: acc.GetLocalSids(),
+		Kind:       kind,
+		SRPolicies: acc.SrPolicies,
+		Entries:    acc.GetHeadendEntries(),
+		Routes:     acc.GetAdvertisedRoutes(),
+		LocalSIDs:  acc.GetLocalSids(),
 	}
 	r.committed = append(r.committed, decl)
 

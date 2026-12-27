@@ -14,6 +14,7 @@ import (
 
 const (
 	Anycast                = "anycast"
+	ColorSteer             = "color-steer"
 	EVPNIMET               = "evpn-imet"
 	CustomBehavior         = "custom-behavior"
 	CustomCDplaneBehavior  = "custom-cdplane-behavior"
@@ -35,7 +36,7 @@ type Descriptor struct {
 func Lookup(id string) (Descriptor, bool) {
 	identity := fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00"+ImplementationVersion+"\x00"+buildidentity.Source)))
 	switch id {
-	case Anycast, MUPComposition, CustomBehavior, CustomCDplaneBehavior, EVPNIMET:
+	case Anycast, ColorSteer, MUPComposition, CustomBehavior, CustomCDplaneBehavior, EVPNIMET:
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity, Write: true}, true
 	case MUPCompositionObserver, BGPObserver:
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity}, true

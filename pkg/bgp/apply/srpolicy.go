@@ -181,12 +181,13 @@ func (st *policyState) dropPath(cid candidateID, src bgp.PathSource) {
 // garbage-collected and its id returned to freeIDs for reuse, so churn does
 // not leak ids.
 type srPolicyTable struct {
-	mu      sync.Mutex
-	mapOps  policyMapOps
-	nextID  uint32
-	freeIDs []uint32 // ids freed by gc, handed out before nextID grows
-	byKey   map[policyKey]*policyState
-	logger  *zap.Logger
+	pluginKeys map[policyKey]int // number of plugin owners per policy, under mu
+	mu         sync.Mutex
+	mapOps     policyMapOps
+	nextID     uint32
+	freeIDs    []uint32 // ids freed by gc, handed out before nextID grows
+	byKey      map[policyKey]*policyState
+	logger     *zap.Logger
 	// Graceful restart state (see restart_srpolicy.go): while retaining is true,
 	// gc does not delete or recycle retained policy IDs, and ensureState adopts
 	// saved IDs from retainedIDs before allocating fresh ones.
@@ -545,6 +546,13 @@ func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	if st := t.byKey[key]; st != nil {
 		return st
 	}
+	st := t.newStateLocked(key)
+	t.markDirty()
+	return st
+}
+
+// The caller queues persistence once the new state is accepted.
+func (t *srPolicyTable) newStateLocked(key policyKey) *policyState {
 	var id uint32
 	if savedID, ok := t.retainedIDs[key]; ok {
 		delete(t.retainedIDs, key)
@@ -560,7 +568,6 @@ func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	if id != 0 {
 		t.byID[id] = &st.probe
 	}
-	t.markDirty()
 	return st
 }
 
@@ -586,11 +593,12 @@ func (t *srPolicyTable) allocID(key policyKey) uint32 {
 
 // gc drops a policy that has no steering references and no candidate paths,
 // returning its id to freeIDs for reuse. While graceful-restart retention is
-// active (t.retaining), gc waits for the first sweep. After that, only ids
-// still protected by the sweep (t.kept) stay out of reuse.
+// active (t.retaining), an id the earlier run may have used waits for the
+// first sweep. After that, only ids still protected by the sweep (t.kept)
+// stay out of reuse.
 // Caller holds t.mu.
 func (t *srPolicyTable) gc(key policyKey, st *policyState) {
-	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {
+	if st.refs > 0 || len(st.candidates) > 0 || t.retaining && st.id <= t.earlierMaxID {
 		return
 	}
 	if _, kept := t.kept[st.id]; kept {
@@ -615,13 +623,18 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 		delete(t.retainedMapIDs, st.id)
 		t.freed = true
 	}
+	t.releaseStateLocked(key, st)
+	t.markDirty()
+}
+
+// The ID has no references, installed entry or restart protection.
+func (t *srPolicyTable) releaseStateLocked(key policyKey, st *policyState) {
 	t.settledLocked(key, st)
 	delete(t.byKey, key)
 	delete(t.byID, st.id)
 	if st.id != 0 {
 		t.freeIDs = append(t.freeIDs, st.id)
 	}
-	t.markDirty()
 }
 
 // reconcile publishes the probe path only after the traffic path is in
@@ -791,7 +804,7 @@ func usable(c bgp.CandidatePath) bool {
 
 // betterCandidate reports whether a should win over b: non-stale before
 // LLGR_STALE (RFC 9494 §4.4; local operator candidates are never stale), then
-// higher Preference, then higher Origin (local > BGP > PCEP, RFC 9256 §2.3
+// higher Preference, then higher Origin (local > BGP > PCEP > plugin, RFC 9256 §2.3
 // protocol-origin), then lower Originator, then higher Distinguisher (RFC 9256
 // §2.9, whose optional rule to keep the installed path is not offered).
 // Candidate identity ({origin, distinguisher}) is unique within a policy, so

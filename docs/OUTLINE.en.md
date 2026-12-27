@@ -57,6 +57,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 
 - [BGP observer](sdk/examples/cplane-bgp-observer/README.md) | A read-only plugin that decodes received routes with GoBGP types and logs them
 - [Custom endpoint behavior (control plane)](sdk/examples/cplane-custom-behavior/README.md) | Drive an operator's own SRv6 endpoint behavior from the control plane
+- [Color steering](sdk/examples/cplane-color-steer/README.md) | Declare SR Policy candidates from locator routes
 - [Cplane and Dplane behavior configured in JSON](sdk/examples/cplane-custom-cdplane-behavior/README.md) | Advertise a service SID and filter outer IPv6 sources
 - [EVPN static MAC gated by IMET](sdk/examples/cplane-evpn-imet/README.md) | Permit an RT2 static MAC only while an RT3 IMET route is present
 - [MUP route composition](sdk/examples/cplane-route-composition/README.md) | The mupcontroller shared by the native and WASM backends

@@ -12,6 +12,7 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane/anycast"
 	"github.com/takehaya/vinbero/sdk/go/cplane/bgpobserver"
 	"github.com/takehaya/vinbero/sdk/go/cplane/cdplanecontroller"
+	"github.com/takehaya/vinbero/sdk/go/cplane/colorsteer"
 	"github.com/takehaya/vinbero/sdk/go/cplane/customcontroller"
 	"github.com/takehaya/vinbero/sdk/go/cplane/evpncontroller"
 	"github.com/takehaya/vinbero/sdk/go/cplane/mupcontroller"
@@ -108,6 +109,8 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			i.controller, err = evpncontroller.New(input, h.client(), h.log)
 		case Anycast:
 			i.controller, err = anycast.New(cfg.ConfigBlob, grants, h.client(), h.log)
+		case ColorSteer:
+			i.controller, err = colorsteer.New(grants, h.client(), h.log)
 		case CustomBehavior:
 			i.controller, err = customcontroller.NewFromConfigure(cfg.ConfigBlob, inputFeatures, grants, h.client(), h.log)
 		case CustomCDplaneBehavior:
@@ -237,5 +240,5 @@ func (i *Instance) call(ctx context.Context, fn func() error) (err error) {
 }
 
 func grantsWrite(caps wasm.Capabilities) bool {
-	return caps.Has(wasm.CapHeadend) || caps.Has(wasm.CapMUP) || caps.Has(wasm.CapEVPN) || caps.Has(wasm.CapAdvertise) || caps.Has(wasm.CapLocalSID)
+	return caps.Has(wasm.CapHeadend) || caps.Has(wasm.CapMUP) || caps.Has(wasm.CapEVPN) || caps.Has(wasm.CapSRPolicy) || caps.Has(wasm.CapAdvertise) || caps.Has(wasm.CapLocalSID)
 }
