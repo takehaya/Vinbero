@@ -852,3 +852,36 @@ func TestHeadendPathsServiceChainBPF(t *testing.T) {
 		t.Fatal("group survived unregister", err, groups)
 	}
 }
+
+func TestHeadendPathsAcceptedShrinkAtExpiry(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: f}, "chain")
+	a := pathDeclaration("10.0.0.1/32", "fd00:1::1")
+	b := pathDeclaration("10.0.0.2/32", "fd00:2::1")
+	c := pathDeclaration("10.0.0.3/32", "fd00:3::1")
+	if err := commitPaths(p, AFv4, a, b); err != nil {
+		t.Fatal(err)
+	}
+	p.quotas.MaxECMPGroups = 1
+	var held [2][]HeadendDesired
+	if _, err := p.pruneOutOfScopeHeadendsLocked(&held); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.restoreHeadendsLocked(held, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitPaths(p, AFv4, c); err != nil {
+		t.Fatal(err)
+	}
+	h := p.headendHolds[p.owner]
+	seq := h.seq[AFv4]
+	if err := commitPaths(p, AFv4, a, b); err != nil {
+		t.Fatal(err)
+	}
+	if h.seq[AFv4] <= seq || len(h.view[AFv4]) != 2 || f.v4[c.TriggerPrefix] != nil {
+		t.Fatalf("shrink did not replace the accepted view: %+v", h)
+	}
+	if retry := p.expireHeadendsLocked(h); retry != 0 || len(f.groups) != 2 || f.v4[a.TriggerPrefix] == nil || f.v4[b.TriggerPrefix] == nil {
+		t.Fatalf("accepted routes lost at expiry: %v, retry %v", f.v4, retry)
+	}
+}

@@ -380,11 +380,11 @@ func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn
 		}
 	}
 	keep := make([]HeadendDesired, 0, len(installed))
-	matched := 0
+	matched := make(map[headend.ID]HeadendDesired, len(want))
 	for _, d := range installed {
 		declared, ok := want[d.ID()]
 		if ok && p.matchesHeadend(*d.Entry, declared) {
-			matched++
+			matched[d.ID()] = d
 		}
 		if ok || (h != nil && h.held[af][d.ID()].Entry != nil) {
 			keep = append(keep, d)
@@ -394,8 +394,13 @@ func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn
 		return ApplyResult{}, refusal
 	}
 	res, err := p.writeFamilyLocked(af, keep, -1)
-	if matched == len(want) {
-		return res, err
+	if len(matched) != len(want) {
+		return res, errors.Join(refusal, err)
 	}
-	return res, errors.Join(refusal, err)
+	// A shrink that succeeds above quota is an accepted declaration.
+	// The installed entries carry the resolved group IDs for replay.
+	if err == nil && h != nil && len(h.held[af]) != 0 {
+		h.view[af], h.seq[af] = matched, txn.seq
+	}
+	return res, err
 }
