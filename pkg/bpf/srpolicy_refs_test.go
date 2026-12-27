@@ -70,3 +70,31 @@ func TestHighestSRPolicyIDInUseCountsECMPPaths(t *testing.T) {
 		t.Fatalf("got %d, want 44 from the ECMP path", got)
 	}
 }
+
+func TestHighestSRPolicyIDInUseAfterTrieError(t *testing.T) {
+	h := newXDPTestHelper(t)
+	if err := h.mapOps.UpsertSRPolicyLists(5, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
+	path := ecmpPutPath(1, 1)
+	path.Entry.PolicyId = 44
+	if err := h.mapOps.PutEcmpGroup(5, []EcmpPath{path}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	o := *h.objs
+	bad, err := o.SrPolicyListsMap.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bad.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o.SrPolicyListsMap = bad
+	ops := &MapOperations{objs: &o}
+	if id, err := ops.HighestSRPolicyIDInUse(); err == nil || id != 44 {
+		t.Errorf("want live reference 44 and trie error, got %d, %v", id, err)
+	}
+	if ids, err := ops.ListSRPolicyIDs(); err == nil || !slices.Equal(ids, []uint32{5}) {
+		t.Errorf("want hash ID 5 and trie error, got %v, %v", ids, err)
+	}
+}

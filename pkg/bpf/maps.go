@@ -3364,23 +3364,22 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 		}
 	}
 
-	if err := m.eachPolicyID(raise); err != nil {
-		return highest, err
-	}
+	// Even a partial maximum must account for live references when a
+	// policy map cannot be read.
+	policyErr := m.eachPolicyID(raise)
 
 	// Iterate the maps directly rather than through ListHeadendV*: this
 	// runs at startup against maps that may be large and pinned, and only
 	// one number is wanted, so materializing every entry into a
 	// string-keyed map would be pure waste. Every VRF's entries count.
-	if err := m.eachSRPolicyRef(raise); err != nil {
-		return highest, err
-	}
-	return highest, nil
+	refErr := m.eachSRPolicyRef(raise)
+	return highest, errors.Join(policyErr, refErr)
 }
 
 // eachSRPolicyRef calls f with the policy_id of every entry of headend_v4/v6_map
 // (every VRF) and ecmp_path_map, 0 included.
 func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
+	var errs []error
 	var entry HeadendEntry
 	var k4 HeadendV4Key
 	iter := m.objs.HeadendV4Map.Iterate()
@@ -3388,7 +3387,7 @@ func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate headend v4 map: %w", err)
+		errs = append(errs, fmt.Errorf("iterate headend v4 map: %w", err))
 	}
 	var k6 HeadendV6Key
 	iter = m.objs.HeadendV6Map.Iterate()
@@ -3396,7 +3395,7 @@ func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate headend v6 map: %w", err)
+		errs = append(errs, fmt.Errorf("iterate headend v6 map: %w", err))
 	}
 	var pk EcmpPathKey
 	iter = m.objs.EcmpPathMap.Iterate()
@@ -3404,21 +3403,21 @@ func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate ecmp path map: %w", err)
+		errs = append(errs, fmt.Errorf("iterate ecmp path map: %w", err))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // ListSRPolicyIDs includes orphan trie rows so the restart sweep removes them.
+// On error it returns all IDs collected from either map.
 func (m *MapOperations) ListSRPolicyIDs() ([]uint32, error) {
 	ids := map[uint32]struct{}{}
-	if err := m.eachPolicyID(func(id uint32) { ids[id] = struct{}{} }); err != nil {
-		return nil, err
-	}
-	return slices.Collect(maps.Keys(ids)), nil
+	err := m.eachPolicyID(func(id uint32) { ids[id] = struct{}{} })
+	return slices.Collect(maps.Keys(ids)), err
 }
 
 func (m *MapOperations) eachPolicyID(f func(uint32)) error {
+	var errs []error
 	var id uint32
 	var row BpfSrPolicyValue
 	it := m.objs.SrPolicyMap.Iterate()
@@ -3426,7 +3425,7 @@ func (m *MapOperations) eachPolicyID(f func(uint32)) error {
 		f(id)
 	}
 	if err := it.Err(); err != nil {
-		return fmt.Errorf("iterate sr_policy_map: %w", err)
+		errs = append(errs, fmt.Errorf("iterate sr_policy_map: %w", err))
 	}
 	var key BpfSrPolicyKey
 	var set BpfSrPolicyLists
@@ -3434,7 +3433,10 @@ func (m *MapOperations) eachPolicyID(f func(uint32)) error {
 	for it.Next(&key, &set) {
 		f(key.Id)
 	}
-	return it.Err()
+	if err := it.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("iterate sr_policy_lists_map: %w", err))
+	}
+	return errors.Join(errs...)
 }
 
 // ReferencedSRPolicyIDs returns every non-zero policy_id a headend entry
