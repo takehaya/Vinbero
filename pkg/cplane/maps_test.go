@@ -586,3 +586,21 @@ func TestMapRetryReducedQuota(t *testing.T) {
 		t.Fatalf("restart protected an over-quota set: %v %v", a.live, a2.live)
 	}
 }
+
+func TestMapReplacementAfterFailedRollback(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	old := r
+	old.Scope = testScope()
+	old.Capabilities = wasm.Capabilities{wasm.CapHeadend: {}}
+	policyRegister(t, m, old)
+	r.Scope.Maps = []string{backends, "headend_v4:16/missing"}
+	f.failRelease = backends
+	if m.Register(context.Background(), r) == nil || f.tables[backends].owner != r.Name {
+		t.Fatal("expected failed acquisition and rollback")
+	}
+	f.failRelease = ""
+	policyRegister(t, m, old)
+	if f.tables[backends].owner != "" {
+		t.Fatal("replacement left an unused reservation")
+	}
+}

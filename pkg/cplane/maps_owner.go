@@ -129,7 +129,9 @@ func (b *mapBook) release(name string, keep map[string]PluginMap) error {
 
 func (m *Manager) takeMaps(p *plugin) error {
 	b, ops := &m.mapBook, p.ops
-	if b.registry == nil || len(ops.mapHandles) == 0 && b.owners[p.name] == nil && !m.isUnrestored(p.name) {
+	// The registry also holds pins left by an upgrade whose rollback
+	// failed, even when neither running registration has a map grant.
+	if b.registry == nil {
 		return nil
 	}
 	ids := b.registry.OwnerMaps(p.name)
