@@ -170,7 +170,7 @@ vinberod を再起動しても (計画した停止でも crash でも)、転送�
 | `families` | 文字列の list | すべて | Graceful Restart を negotiate する family。`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast` と `bgp.global.opaque_families` の名前を書けます。キーがなければ、そのすべてです。BGP-LS も含めるには `ls` を明示します。`enabled` のとき、知らない名前があると設定の読み込みで失敗します |
 | `long_lived.enabled` | bool | `false` | Long-Lived Graceful Restart (RFC 9494) も negotiate する。`enabled` が必要です |
 | `long_lived.restart_time_sec` | uint | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
-| `long_lived.families` | 文字列の list | Graceful Restart の family | Long-Lived Graceful Restart を negotiate する family。`families` を書いたときは、そのどれかでなければなりません |
+| `long_lived.families` | 文字列の list | Graceful Restart の family | Long-Lived Graceful Restart を negotiate する family。Graceful Restart が有効な family から選びます。ここで `ls` を指定するときは `graceful_restart.families` にも `ls` を入れます |
 
 ```yaml
 settings:

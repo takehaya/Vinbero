@@ -51,6 +51,33 @@ func TestLSDestinationKey(t *testing.T) {
 // A plain GoBGP speaker originates two nodes with the same router ID.
 // An explicit withdrawal and loss of the peer must each remove just one.
 func TestLSWire(t *testing.T) {
+	testLSWire(t, lsNode)
+}
+
+// Run the same lifecycle with identical known descriptors when the
+// packet decoder can carry the distinguishing bytes into the RIB.
+func TestLSWireUnknownDescriptor(t *testing.T) {
+	node := func(value byte) []byte {
+		b := lsNode(1)
+		b[3] += 5
+		return append(b, 0xee, 0xff, 0, 1, value)
+	}
+	n, err := gp.NLRIFromSlice(gp.RF_LS, node(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := n.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(raw, lsNode(1)) {
+		t.Skip("the pinned GoBGP decoder drops unknown NLRI descriptors before RIB insertion")
+	}
+	testLSWire(t, node)
+}
+
+func testLSWire(t *testing.T, node func(byte) []byte) {
+	t.Helper()
 	port := freePort(t)
 	s := startWithdrawSpeaker(t, port, []bgp.Family{bgp.FamilyLS})
 	events := make(chan bgp.RouteEvent, 16)
@@ -79,7 +106,7 @@ func TestLSWire(t *testing.T) {
 				hasLS := slices.ContainsFunc(e.BGPPath.Attributes, func(raw []byte) bool {
 					return len(raw) >= 2 && raw[1] == byte(gp.BGP_ATTR_TYPE_LS)
 				})
-				if hasLS != bytes.Equal(e.BGPPath.NLRI, lsNode(2)) {
+				if hasLS != bytes.Equal(e.BGPPath.NLRI, node(2)) {
 					t.Fatalf("expected only the second node to carry attribute 29: %x", e.BGPPath.Attributes)
 				}
 			}
@@ -91,7 +118,7 @@ func TestLSWire(t *testing.T) {
 	}
 	var paths []*apiutil.Path
 	for _, area := range []byte{1, 2} {
-		n, err := gp.NLRIFromSlice(gp.RF_LS, lsNode(area))
+		n, err := gp.NLRIFromSlice(gp.RF_LS, node(area))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +138,7 @@ func TestLSWire(t *testing.T) {
 		if _, err := peer.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{p}}); err != nil {
 			t.Fatal(err)
 		}
-		if got := receive(false); !bytes.Equal(got, lsNode(area)) {
+		if got := receive(false); !bytes.Equal(got, node(area)) {
 			t.Fatalf("node %d: %x", area, got)
 		}
 	}
@@ -120,21 +147,21 @@ func TestLSWire(t *testing.T) {
 		waitUntil(t, "LS snapshot", func() bool {
 			keys := map[string]bool{}
 			err := s.ListRoutes(bgp.FamilyLS, func(e bgp.RouteEvent) { keys[string(e.BGPPath.RouteKey)] = true })
-			return err == nil && len(keys) == want && (want == 0 || keys[string(lsNode(2))])
+			return err == nil && len(keys) == want && (want == 0 || keys[string(node(2))])
 		})
 	}
 	snapshot(2)
 	if err := peer.DeletePath(apiutil.DeletePathRequest{Paths: paths[:1]}); err != nil {
 		t.Fatal(err)
 	}
-	if got := receive(true); !bytes.Equal(got, lsNode(1)) {
+	if got := receive(true); !bytes.Equal(got, node(1)) {
 		t.Fatalf("explicit withdraw: %x", got)
 	}
 	snapshot(1)
 	if err := peer.StopBgp(context.Background(), &api.StopBgpRequest{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := receive(true); !bytes.Equal(got, lsNode(2)) {
+	if got := receive(true); !bytes.Equal(got, node(2)) {
 		t.Fatalf("peer down: %x", got)
 	}
 	snapshot(0)
@@ -142,4 +169,57 @@ func TestLSWire(t *testing.T) {
 
 func lsNode(area byte) []byte {
 	return []byte{0, 1, 0, 29, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 16, 2, 2, 0, 4, 0, 0, 0, area, 2, 3, 0, 4, 10, 0, 0, 1}
+}
+
+// The packet decoder can skip bytes without adjusting its length fields.
+// Keep the NLRI and other attributes when discarding an invalid attribute 29.
+func TestLSAttributeEncoding(t *testing.T) {
+	n, err := gp.NLRIFromSlice(gp.RF_LS, lsNode(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	metric := []byte{4, 71, 0, 2, 0, 7}
+	endX := []byte{4, 82, 0, 27, 0, 5, 0, 128, 1, 0}
+	endX = append(endX, netip.MustParseAddr("2001:db8::1").AsSlice()...)
+	endX = append(endX, 0xee, 0xff, 0, 1, 42)
+	truncated := bytes.Clone(endX[:27])
+	truncated[3] = 23 // just one byte after the SID
+	attr := func(t *testing.T, tlvs []byte) *gp.PathAttributeLs {
+		t.Helper()
+		a := new(gp.PathAttributeLs)
+		if err := a.DecodeFromBytes(append([]byte{0x80, 29, byte(len(tlvs))}, tlvs...)); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	for _, tc := range []struct {
+		name    string
+		tail    []byte
+		discard bool
+	}{
+		{"unknown End.X sub-TLV", endX, false},
+		{"trailing octet", []byte{9}, true},
+		{"truncated sub-TLV header", truncated, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := attr(t, append(bytes.Clone(metric), tc.tail...))
+			got := encodeBGPPath(&apiutil.Path{Family: gp.RF_LS, Nlri: n, Attrs: []gp.PathAttributeInterface{gp.NewPathAttributeOrigin(0), a}}, false)
+			if got.EncodingError != "" || !bytes.Equal(got.NLRI, lsNode(1)) || len(got.Attributes) == 0 || got.Attributes[0][1] != 1 {
+				t.Fatalf("lost path or origin: %+v", got)
+			}
+			if tc.discard {
+				if len(got.Attributes) != 1 {
+					t.Fatalf("partial LS attribute %x", got.Attributes)
+				}
+				return
+			}
+			if len(got.Attributes) != 2 || !bytes.HasPrefix(got.Attributes[1][3:], metric) || a.TLVs[1].GetLsTLV().Length != 27 {
+				t.Fatalf("metric lost or shared path mutated: %+v", got)
+			}
+			decoded := new(gp.PathAttributeLs)
+			if err := decoded.DecodeFromBytes(got.Attributes[1]); err != nil || len(decoded.TLVs) != 2 {
+				t.Fatalf("End.X lost: %x %v", got.Attributes, err)
+			}
+		})
+	}
 }

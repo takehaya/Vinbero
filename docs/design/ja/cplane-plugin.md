@@ -263,6 +263,7 @@ host は `input_features` の `FeatureLS` (8192) で対応を示し、`bgp_path`
 [srpce の例](../../../sdk/examples/cplane-srpce/README.ja.md) は Node と Link の広告を読み、書き込み権限なしで最短経路木を求めます。
 live の更新でも snapshot でも destination の key は GoBGP が serialize した NLRI 全体です。
 現在使っている GoBGP は未知の NLRI descriptor の一部を RIB に入れる前に落とすため、その部分だけが違う経路を 1 つにまとめることがあります。
+Node descriptor の中に未知の sub-TLV があると、GoBGP が NLRI をシリアライズできず、plugin に key が届かないこともあります。
 SDK は受け取った key の全 byte を保ちます。
 
 ## behavior の claim

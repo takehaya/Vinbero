@@ -84,11 +84,14 @@ func (g GracefulRestartConfig) ValidateWithOpaque(pin PinMapsConfig, opaqueNames
 	if err := validateGRFamilyList("settings.graceful_restart.long_lived.families", g.LongLived.Families, opaqueNames); err != nil {
 		return err
 	}
-	if len(g.Families) > 0 {
-		for _, fam := range g.LongLived.Families {
-			if !slices.Contains(g.Families, fam) {
-				return fmt.Errorf("settings.graceful_restart.long_lived.families: family %q is not in settings.graceful_restart.families", fam)
-			}
+	for _, fam := range g.LongLived.Families {
+		// LS is opt-in even when GR uses its default family list. An
+		// empty LLGR intersection would enable LLGR for every GR family.
+		if len(g.Families) == 0 && fam != string(bgp.FamilyLS) {
+			continue
+		}
+		if !slices.Contains(g.Families, fam) {
+			return fmt.Errorf("settings.graceful_restart.long_lived.families: family %q is not in settings.graceful_restart.families", fam)
 		}
 	}
 	return nil

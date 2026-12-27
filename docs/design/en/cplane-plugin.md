@@ -272,6 +272,7 @@ The host reports `FeatureLS` (8192) in `input_features` and delivers the topolog
 The [srpce example](../../../sdk/examples/cplane-srpce/README.md) reads Node and Link advertisements and computes a shortest-path tree without write capabilities.
 The live stream and snapshots use the same destination key, the complete NLRI serialized by GoBGP.
 The pinned GoBGP decoder drops some unknown NLRI descriptors before they reach its RIB, so paths distinguished only by such a descriptor can collapse.
+An unknown sub-TLV inside a node descriptor can also prevent GoBGP from serializing the NLRI, leaving the plugin without a key.
 The SDK preserves every byte of the key it receives.
 
 ## Behavior claims
