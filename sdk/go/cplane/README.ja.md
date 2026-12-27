@@ -51,6 +51,8 @@ func main() {}
 戻った後も保持する bytes はコピーします。
 `Events` は event のデータを所有権ごと受け取り、event ごとに理由を付けた `Quarantine` の結果を返せます。
 結果が nil なら、すべての event を処理したという意味です。
+`Events` に届くのは `EventRoute`、`EventMAC`、`EventLocalSID` と、経路の replay の `EventStartOfReplay` / `EventEndOfReplay` の marker です。
+`EventObservation` の batch は、topic の replay の marker も含めて `Observe` に届きます。
 `Tick func(int64)` は単調増加の時刻をナノ秒で受け取ります。
 `guest.NowMonotonic` も同じ clock を使います。
 callback は直列に実行されます。
@@ -144,16 +146,15 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
     -buildvcs=false -ldflags="-s -w" -o plugin.wasm .
 ```
 
-host は WASI preview 1 をリンクし、ABI の callback より前に `_initialize` を呼びます。
-Go の runtime、garbage collector、reflection、WASI と互換の標準 library の package を使えます。
-WASI は実際の時計と乱数を提供しますが、host の環境変数、引数、filesystem の mount、socket は引き継ぎません。
-使える資源は、引き続き既存の memory の hard cap と call timeout で制限します。
-stdin は EOF で、stdout は捨てられます。
-host は export の呼び出しごとに stderr の先頭 4 KiB までを保持し、trap や timeout のように WASM の実行が失敗したときだけ添付します。
-通常の診断には `guest.Log` を使います。
-`time.Now` は実時間を使います。
-`guest.NowMonotonic` と `Tick` は host の plugin 用の clock を使い、テストの harness はこの clock を模擬できます。
-timer と sleep も call timeout の範囲内で動きます。
+host は WASI preview 1 をリンクし、ABI の callback より前に `_initialize` を呼びます。guest の環境は次のとおりです。
+
+- Go の runtime、garbage collector、reflection、WASI と互換の標準 library の package を使えます。
+- WASI は実際の時計と乱数を提供しますが、host の環境変数、引数、filesystem の mount、socket は引き継ぎません。
+- stdin は EOF で、stdout は捨てられます。
+- host は export の呼び出しごとに stderr の先頭 4 KiB までを保持し、trap や timeout のように WASM の実行が失敗したときだけ添付します。通常の診断には `guest.Log` を使います。
+- `time.Now` は実時間を使います。`guest.NowMonotonic` と `Tick` は host の plugin 用の clock を使い、テストの harness はこの clock を模擬できます。
+- 使える資源は、引き続き既存の memory の hard cap と call timeout で制限し、timer と sleep も call timeout の範囲内で動きます。
+
 guest の処理は host が module を呼んでいる間だけ動きます。
 定期的な処理には `Tick` を使い、callback のデータに触れる goroutine は戻る前に終わらせます。
 ほかの goroutine が CPU を得るのは、呼び出しを処理している goroutine が block するか CPU を譲る間だけです。
@@ -183,9 +184,10 @@ TinyGo の標準 library と scheduler の制約は、引き続き当てはま�
 
 ## 状態の宣言
 
-`cplane.Client{Host: guest.Host{}}` を作り、`ApplyHeadendV4`、`ApplyHeadendV6`、`ApplyAdvertise`、`ApplySRPolicies`、`Publish`、`ApplyLocalSIDs` のいずれかを呼びます。
+`cplane.Client{Host: guest.Host{}}` を作り、`ApplyHeadendV4`、`ApplyHeadendV6`、`ApplyAdvertise`、`ApplyLocalSIDs`、`ApplySRPolicies`、`Publish` のいずれかを呼びます。
 各 slice は、**その種類の desired set の全体**です。
 空の slice を渡すと、この plugin が持つその種類の entry を消します。
+`ApplyGroups` は input policy の下で headend を group ごとに宣言し、`ApplyMaps` は名指した map の行を置き換え、`ApplyComposition` は composition 全体を送ります。
 client は既定で最大 32 KiB の chunk を積み、chunk が失敗すると staging を abort し、commit は 1 回だけ行います。
 host の buffer の上限がそれより小さい場合は `MaxChunkBytes` を調整します。
 個々の entry は、その上限に収まらなければなりません。
@@ -202,8 +204,10 @@ ABI は、受理と適用を区別する世代も、種類をまたぐ依存の 
 
 同名で置き換えるとき、host は新しい capability か scope から外れた既存の状態を prune します。
 capability を取り消された後は、guest はその種類を消せません。
-1 つの daemon run の中では、これは headend の entry、local SID、広告を対象にします。
-daemon の restore で見つけられるのは、以前の headend の entry だけです。
+1 つの daemon run の中では、すべての種類の宣言が対象です。
+daemon の再起動の後に見つけられるのは、pin した map に残る headend の entry と XDP program の map の行、store が有効なら inventory にある local SID です。
+graceful restart では、store に保存した SR Policy の candidate も対象です。
+広告と公開値は復元しません。
 認可の prune の間は、消える SID を参照する広告を、その SID を解放する前に withdraw しなければなりません。
 withdraw に失敗すると、SID を残して置き換えを失敗させ、operator が再試行できるようにします。
 
@@ -223,7 +227,7 @@ input policy の下では、`Client.ApplyGroups` が headend を group ごとに
 headend を持たない group は削除されます。
 空の key は予約されています。
 key は NUL で始まらない UTF-8 の文字列です。
-IP、VPN、opaque の family の BGP の経路の key は生の byte 列 (VPN の family では RD から始まる) なので、RD と prefix や 16 進の文字列にしてから key に使います。
+IP、VPN、opaque の family の BGP の経路の key は生の byte 列 (VPN の family では RD から始まる) なので、RD と prefix の形か 16 進の文字列にしてから key に使います。
 `Sources` には、その group を作るのに使った各 path の `Route.SourceHandle` を挙げます。
 host は handle を path の識別子から導くので、更新とその withdraw は同じ handle を持ちます。
 
@@ -281,14 +285,15 @@ withdraw に失敗すると、公開と再試行の間も含めて、SID の変�
 SID の変更に成功した後、plugin は望む広告を宣言し直さなければなりません。
 SDK は宣言の順序を自動では決めず、それらの広告も復元しません。
 host は VPN の RD/RT を、宣言された VRF から導きます。
-1 つの daemon run の中で同じ locator を使う限り、安定した SID の名前は guest を置き換えても address を保ちます。
-locator を変えると SID を割り当て直します。
-daemon の再起動では、名前と address の対応は保証されません。
+同じ locator を使う限り、安定した SID の名前は guest を置き換えても address を保ちます。
+store (`settings.cplane_plugins.enabled`、既定で有効) が有効なら、同じ plugin 名、SID 名、locator、SID structure なら daemon の再起動の後も同じ address になります。store を無効にすると、名前と address の対応は 1 回の daemon run の間だけです。
+locator を変えると SID は新しい address に移り、store が有効なら古い SID は、それを名指す最後の経路が消えてから 30 秒、遅くとも 10 分まで、その経路のトラフィックを処理し続けます。
 
 ### XDP program の map に書き込む
 
 `make l4lb` で [BGP で転送先を受け取る負荷分散の例](../../examples/cplane-l4lb/README.ja.md) を試せます。
 controller は `Grants.Maps` で権限を確かめ、`ApplyMaps` で全 bucket を一度に宣言します。
+登録では `--capability map` に加えて、`--headend-v4-slot 16 --map headend_v4:16/maglev` のように slot と map の名前を指定します。
 次の例では bucket 1 だけを指定するので、ほかの bucket は 0 になります。
 
 ```go
@@ -312,6 +317,7 @@ host に `FeatureMap` (256) がなければ、client は transaction を開く�
 ### SR Policy の candidate を宣言する
 
 `ApplySRPolicies` に color と endpoint の組ごとに 1 つの candidate を渡します。
+登録では `--capability sr_policy`、`--sr-policy-color`、`--sr-policy-endpoint` を指定します。
 [color steering の例](../../examples/cplane-color-steer/README.ja.md) は BGP で受け取った locator 経路からこの集合を作ります。
 
 ```go
@@ -334,6 +340,7 @@ host が `FeatureSRPolicy` (2048) に対応していなければ、client は tr
 ## backup の path に切り替える
 
 `Paths` で 1 つの prefix に最大 8 本の path を指定します。
+登録では `--capability headend` と、prefix を `--headend-prefix` で指定します。
 host は tier 0 で生きている path を優先し、すべて停止すると tier 1 に切り替えます。
 同じ tier 内では `Weight` で通信を振り分ける割合を決めます (0 は 1 として扱います)。
 [service chain の例](../../examples/cplane-service-chain/README.ja.md) のように `--probe-dst 2001:db8:4::1/128` で echo の宛先を許可し、prober を有効にします。
@@ -357,6 +364,7 @@ return client.ApplyHeadendV4([]cplane.HeadendEntry{entry})
 
 `--capability publish` を許すと、plugin は自分の名前の下にある公開値をまとめて置き換えられます。
 たとえば `edge` が自身の view にある path の数を公開するには、次のように書きます。
+[custom-behavior の例](../../examples/cplane-custom-behavior/README.ja.md#別の-plugin-から-path-の数を読む) は、その数を公開し、別の plugin から読みます。
 
 ```go
 err := client.Publish([]cplane.Publication{
@@ -414,6 +422,7 @@ topic が `self` で削除の通知でないことを確かめれば、`observe.
 ## link、経路、peer の観測値を読む
 
 topic の配信を待つ前に `Grants.Observe` を確認します。
+plugin が読む topic は、`--observe link:<pattern>`、`--observe route:<vrf>:<prefix>`、`--observe peer:<address>` で登録します。
 値があるときは `ev.Observation.Topic` に応じて、`ev.Observation.Value` を `observe.DecodeLink`、`observe.DecodeRoute`、`observe.DecodePeer` のいずれかに渡します。
 `observe.DecodePeer` は BGP session の状態を `PeerState.State` に入れて返します。
 削除の通知では `Removed` が立ち、値はありません。
@@ -461,6 +470,7 @@ view は path を選ばず、その SID を組み合わせることもしませ�
 ## BGP-LS の入力
 
 `Configure` で `cplane.FeatureLS` (8192) を確認し、入力の envelope を読みます。
+登録では `--family ls` を指定し、peer と `ls` の family を名指す input policy を使います。
 `ls` の event が届いたら、withdraw のときも差し替えに失敗したときも、`Route.BGPKey()` で元の path を削除します。
 広告には `gobgppath.DecodeLS(route)` を使います。
 Node、Link、IPv4 Prefix、IPv6 Prefix、SRv6 SID の各 NLRI を読み、入力の buffer から独立した `LSPath` を返します。

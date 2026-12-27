@@ -45,3 +45,9 @@ Expect two paths in the probe status.
 Once the primary is down, the host uses the backup until the primary recovers.
 This example sets `FailClosed`, so the host drops packets while both paths are down.
 With probing disabled the host considers both paths up and keeps using the primary.
+
+## Clean up
+
+```sh
+vinbero plugin cplane unregister --name service-chain
+```

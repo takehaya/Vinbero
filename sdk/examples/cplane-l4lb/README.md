@@ -20,6 +20,8 @@ The backend replies directly to the client. The controller builds a 257-bucket M
 table from the distinct addresses at replay end and on ticks after changes.
 A withdrawal removes the backend once its last path disappears. With no backends the program drops packets.
 
+## Clean up
+
 ```sh
 vinbero headend-v4 delete --trigger-prefix 198.51.100.1/32
 vinbero plugin cplane unregister --name l4lb

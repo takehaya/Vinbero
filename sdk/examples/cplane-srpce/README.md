@@ -106,3 +106,9 @@ All intents shared one IGP tree because their exclusions matched no links.
 The metric change left the candidates unchanged.
 The timings exclude compilation, replay and event delivery.
 More waypoints require more shortest-path runs.
+
+## Clean up
+
+```sh
+vinbero plugin cplane unregister --name srpce
+```

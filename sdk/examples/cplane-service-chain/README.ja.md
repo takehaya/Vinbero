@@ -46,3 +46,9 @@ probe の状態に 2 本の path が表示されます。
 主系が down になると、復旧するまで host は予備を使います。
 この例では `FailClosed` を指定しているため、両方とも down の間は packet を破棄します。
 prober が無効なら host はどちらも up と見なし、主系を使い続けます。
+
+## 後片付け
+
+```sh
+vinbero plugin cplane unregister --name service-chain
+```

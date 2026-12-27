@@ -88,3 +88,9 @@ A positive capture must contain the expected IPv6/SRH headers and the complete o
 Routes, neighbours, forwarding settings, and interfaces are confined to the test namespaces.
 The tests do not send traffic during replacement or establish BGP sessions, and do not verify remote decapsulation, general EVPN interoperability, or loss-free handoff.
 The kernel 6.1 CI job runs the test-run variant separately from the existing BPF load checks.
+
+## Clean up
+
+```sh
+vinbero plugin cplane unregister --name evpn-imet
+```
