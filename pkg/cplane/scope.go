@@ -157,6 +157,9 @@ type ScopeSpec struct {
 // ParseScope turns the operator-facing form into a Scope, in the canonical
 // shape the checks compare against.
 func ParseScope(spec ScopeSpec) (Scope, error) {
+	if err := validateTopics(spec.Observe); err != nil {
+		return Scope{}, err
+	}
 	s := Scope{
 		Observe:               dedupeStrings(spec.Observe),
 		SRPolicyColors:        dedupeStrings(spec.SRPolicyColors),

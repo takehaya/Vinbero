@@ -34,16 +34,28 @@ func decodePublications(items []*v1.PluginPublication, limit int) (map[string]st
 	return values, nil
 }
 
-func validateTopics(reg *Registration) error {
-	for _, topic := range reg.Scope.Observe {
+func validateTopics(topics []string) error {
+	for _, topic := range topics {
 		name, ok := strings.CutPrefix(topic, "plugin:")
 		if !ok || bpf.ValidatePluginBundleName(name) != nil {
 			return fmt.Errorf("invalid observation topic %q", topic)
 		}
-		// Room for the largest key and value plus the event envelope.
-		if envelopeBufferLimit(*reg) < 4608 {
-			return fmt.Errorf("plugin observations require a buffer of at least 4608 bytes")
-		}
+	}
+	return nil
+}
+
+// CheckObservationGuest checks a reader's negotiated features and buffer
+// in both the daemon and the conformance harness.
+func (s Scope) CheckObservationGuest(limits wasm.Limits, features uint64) error {
+	if len(s.Observe) == 0 {
+		return nil
+	}
+	// Room for the largest key and value plus the event envelope.
+	if envelopeBufferLimit(Registration{Limits: limits}) < 4608 {
+		return fmt.Errorf("%w: plugin observations require a buffer of at least 4608 bytes", wasm.ErrAdmission)
+	}
+	if features&wasm.FeatureObservation == 0 {
+		return fmt.Errorf("%w: observation grant requires guest observation support", wasm.ErrAdmission)
 	}
 	return nil
 }

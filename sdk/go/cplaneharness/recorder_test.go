@@ -1,6 +1,7 @@
 package cplaneharness
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -180,5 +181,29 @@ func TestPublishRecorder(t *testing.T) {
 	}
 	if len(r.committed) != 1 || len(r.committed[0].Publications) != 1 {
 		t.Fatal(r.committed)
+	}
+}
+
+func TestPublishRecorderQuotaAcrossChunks(t *testing.T) {
+	r := &recorder{caps: wasm.Capabilities{wasm.CapPublish: {}}}
+	g, err := r.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := make([]*v1.PluginPublication, cplane.DefaultQuotas().MaxPublications+1)
+	for i := range items {
+		items[i] = &v1.PluginPublication{Key: []byte(strconv.Itoa(i))}
+	}
+	for _, part := range [][]*v1.PluginPublication{items[:1], items[1:]} {
+		raw, err := proto.Marshal(&v1.PluginApplyChunk{Publications: part})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.ApplyPut(g, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.ApplyCommit(g); err == nil || !strings.Contains(err.Error(), "publication quota") || len(r.committed) != 0 {
+		t.Fatalf("over-quota commit: %v, recorded %d", err, len(r.committed))
 	}
 }

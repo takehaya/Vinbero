@@ -1130,7 +1130,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		return err
 	}
 	reg.Limits = m.limits.Merge(reg.Limits)
-	if err := validateTopics(&reg); err != nil {
+	if err := validateTopics(reg.Scope.Observe); err != nil {
 		return &InvalidRegistrationError{err}
 	}
 	// The running generation must not borrow bytes an API caller can mutate

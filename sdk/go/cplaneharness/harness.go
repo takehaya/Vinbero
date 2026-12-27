@@ -78,7 +78,7 @@ type Options struct {
 	// refuses it.
 	DenyCommits bool
 	// Capabilities defaults to headend, advertise and local_sid. Name
-	// sr_policy explicitly to test SR Policy declarations. Use the same
+	// sr_policy or publish explicitly to test those declarations. Use the same
 	// capability list and scope that the operator will grant.
 	Capabilities []string
 	// Scope is where those capabilities may be exercised, as the
@@ -94,7 +94,7 @@ type Options struct {
 	// is the one place this harness is deliberately more forgiving than
 	// the daemon: the scope is the operator's decision and a plugin author
 	// writing a module does not always know it yet. A daemon registration
-	// with no scope refuses every declaration, so a plugin that is meant
+	// with no scope refuses shared writes, so a plugin that is meant
 	// to write anything should be exercised here with the scope it will be
 	// given.
 	//
@@ -157,26 +157,11 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	// be refused in production.
 	h.ops = &recorder{denyCommits: opts.DenyCommits, caps: caps, scope: scope,
 		behaviors: append([]uint16(nil), opts.Behaviors...)}
-	inst, err := wasm.Instantiate(context.Background(), wasm.Config{
-		NowMonotonic: h.now.Load,
-		Name:         "harness",
-		Module:       module,
-		ConfigBlob:   opts.Config,
-		Grants:       grants,
-		Limits:       opts.Limits,
-		Ops:          h.ops,
-		Capabilities: caps,
-		Logger:       zap.NewNop(),
-	})
-	if err != nil {
-		tb.Fatalf("plugin was refused: %v", err)
-	}
-	h.inst = inst
+	h.inst = h.instantiate()
 	h.self = make(map[string]*v1.PluginObservation)
 	if h.limits.MaxBufferBytes <= 0 {
 		h.limits.MaxBufferBytes = wasm.DefaultLimits().MaxBufferBytes
 	}
-	tb.Cleanup(func() { _ = inst.Close(context.Background()) })
 	// A plugin may declare local SIDs from configure. Answer those before
 	// the test does anything else, as the daemon does once the plugin is
 	// live.
@@ -185,6 +170,33 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	}
 	h.replaySelf()
 	return h
+}
+
+func (h *Harness) instantiate() *wasm.Instance {
+	h.tb.Helper()
+	inst, err := wasm.Instantiate(context.Background(), wasm.Config{
+		NowMonotonic: h.now.Load,
+		Name:         "harness",
+		Capabilities: h.caps,
+		Module:       h.module,
+		// The config goes back in: the daemon re-instantiates with it too,
+		// and a harness that dropped it would model a restart the daemon
+		// never performs -- a plugin coming back on defaults, or refusing
+		// an empty blob it never received the first time.
+		ConfigBlob: h.config,
+		Grants:     h.grants,
+		Limits:     h.limits,
+		Ops:        h.ops,
+		Logger:     zap.NewNop(),
+	})
+	if err != nil {
+		h.tb.Fatalf("plugin was refused: %v", err)
+	}
+	h.tb.Cleanup(func() { _ = inst.Close(context.Background()) })
+	if err := h.ops.scope.CheckObservationGuest(h.limits, inst.GuestFeatures()); err != nil {
+		h.tb.Fatalf("plugin was refused: %v", err)
+	}
+	return inst
 }
 
 // Observe injects a self update and retains the latest values for Restart.
@@ -356,30 +368,12 @@ func (h *Harness) Restart() {
 	// instance.
 	h.ops.beginInstance()
 
-	inst, err := wasm.Instantiate(context.Background(), wasm.Config{
-		NowMonotonic: h.now.Load,
-		Name:         "harness",
-		Capabilities: h.caps,
-		Module:       h.module,
-		// The config goes back in: the daemon re-instantiates with it too,
-		// and a harness that dropped it would model a restart the daemon
-		// never performs -- a plugin coming back on defaults, or refusing
-		// an empty blob it never received the first time.
-		ConfigBlob: h.config,
-		Grants:     h.grants,
-		Limits:     h.limits,
-		Ops:        h.ops,
-		Logger:     zap.NewNop(),
-	})
-	if err != nil {
-		h.tb.Fatalf("plugin could not be restarted: %v", err)
-	}
+	inst := h.instantiate()
 	_ = old.Close(context.Background())
 
 	h.mu.Lock()
 	h.inst = inst
 	h.mu.Unlock()
-	h.tb.Cleanup(func() { _ = inst.Close(context.Background()) })
 	if err := h.flushAllocated(); err != nil {
 		h.tb.Fatalf("plugin declared local SIDs during configure: %v", err)
 	}

@@ -133,10 +133,13 @@ func (m *Manager) instantiate(ctx context.Context, reg Registration, config []by
 		return nil, err
 	}
 	if len(reg.Scope.Observe) > 0 {
-		f, ok := inst.(interface{ GuestFeatures() uint64 })
-		if !ok || f.GuestFeatures()&wasm.FeatureObservation == 0 {
+		var features uint64
+		if f, ok := inst.(interface{ GuestFeatures() uint64 }); ok {
+			features = f.GuestFeatures()
+		}
+		if err := reg.Scope.CheckObservationGuest(reg.Limits, features); err != nil {
 			_ = inst.Close(ctx)
-			return nil, fmt.Errorf("%w: observation grant requires guest observation support", wasm.ErrAdmission)
+			return nil, err
 		}
 	}
 	return inst, nil

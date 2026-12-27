@@ -1716,7 +1716,7 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 		return err
 	}
 	if kind == publishKind {
-		_, err := decodePublications(msg.Publications, -1)
+		_, err := decodePublications(msg.Publications, DefaultQuotas().MaxPublications)
 		return err
 	}
 	if kind == policyKind {

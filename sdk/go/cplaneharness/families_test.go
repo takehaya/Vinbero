@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/cplane"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/sdk/go/cplaneharness"
 )
 
@@ -25,6 +27,11 @@ func (r *fatalRecorder) Fatalf(format string, args ...any) {
 // with, or "" when the plugin started.
 func startFailure(t *testing.T, families ...string) string {
 	t.Helper()
+	return harnessStartFailure(t, cplaneharness.Options{Families: families})
+}
+
+func harnessStartFailure(t *testing.T, opts cplaneharness.Options) string {
+	t.Helper()
 	module, err := os.ReadFile("../../../pkg/cplane/wasm/testdata/clock.wasm")
 	if err != nil {
 		t.Fatal(err)
@@ -33,10 +40,32 @@ func startFailure(t *testing.T, families ...string) string {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cplaneharness.New(rec, module, cplaneharness.Options{Families: families})
+		cplaneharness.New(rec, module, opts)
 	}()
 	<-done
 	return rec.fatal
+}
+
+func TestPublishReaderAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		topic string
+		limit int
+		want  string
+	}{
+		{"", 0, "invalid observation topic"},
+		{"plugin:*", 0, "invalid observation topic"},
+		{"plugin:edge", 4096, "buffer"},
+		{"plugin:edge", 0, "observation support"},
+	} {
+		opts := cplaneharness.Options{
+			Capabilities: []string{"publish"},
+			Scope:        cplane.ScopeSpec{Observe: []string{tc.topic}},
+			Limits:       wasm.Limits{MaxBufferBytes: tc.limit},
+		}
+		if got := harnessStartFailure(t, opts); !strings.Contains(got, tc.want) {
+			t.Errorf("topic %q, buffer %d: got %q, want %q", tc.topic, tc.limit, got, tc.want)
+		}
+	}
 }
 
 // A plugin that subscribes to a family the daemon never delivers must not pass
