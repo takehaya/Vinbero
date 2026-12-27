@@ -343,7 +343,8 @@ A candidate received over BGP may carry several Segment Lists. Vinbero uses a Se
 
 ### Selecting the active path
 
-When the same {color, endpoint} has several candidates, one is selected as active by highest preference first, then strongest origin, then lowest originator, and finally highest distinguisher (RFC 9256 §2.9). A candidate whose segment list is empty, or too long to fit in forwarding, is not selected, and neither is one meant for another headend ([Intended headends](#intended-headends-route-targets-and-no_advertise)).
+For the same {color, endpoint}, a fresh candidate wins over a BGP candidate marked `LLGR_STALE` before Vinbero compares preference (RFC 9494 §4.4).
+Among candidates of the same freshness, Vinbero selects the highest preference, then the strongest origin, the lowest originator and finally the highest distinguisher (RFC 9256 §2.9). A candidate whose segment list is empty, or too long to fit in forwarding, is not selected, and neither is one meant for another headend ([Intended headends](#intended-headends-route-targets-and-no_advertise)).
 
 The originator is the node that sent the candidate, a pair of an AS number and an address. The AS number is compared first, then the address. For a candidate learned over BGP, the AS number is the last AS in AS_PATH. If the last segment is an AS_SET, the lowest AS in it is used; if no AS remains once confederation segments are excluded, the peer's AS is used. For the address, the first one present among an IPv4-address-format Route Origin community, ORIGINATOR_ID and the peer's Router ID is used, in that order (RFC 9830 §2.1). With several Route Origin communities, the lowest address is used.
 

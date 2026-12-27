@@ -343,7 +343,8 @@ BGP で受けた candidate は複数の Segment List を持てます。Vinbero �
 
 ### active の選び方
 
-同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate と、別の headend に宛てた candidate は選びません ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。
+同じ {color, endpoint} では、preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よりも fresh な candidate を優先します (RFC 9494 §4.4)。
+どちらも fresh またはどちらも stale なら、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate と、別の headend に宛てた candidate は選びません ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。
 
 originator は candidate を出した node で、AS 番号とアドレスの組です。AS 番号、アドレスの順に比べます。BGP で学習した candidate では、AS 番号は AS_PATH の最後の AS です。最後が AS_SET ならその中の最小の AS、confederation の segment を除いて AS が無ければ peer の AS とします。アドレスは、IPv4 アドレス形式の Route Origin community、ORIGINATOR_ID、peer の Router ID の順に、最初にあるものを使います (RFC 9830 §2.1)。Route Origin community が複数あれば、最小のアドレスを使います。
 

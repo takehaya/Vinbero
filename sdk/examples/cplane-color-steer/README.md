@@ -23,7 +23,8 @@ If several matching locators share a next hop, the lowest SID wins.
 
 Check `vinbero sr-policy list` for the plugin candidate.
 With no stronger candidate, a VPN route with that color and next hop uses `2001:db8:80::1` before its service SID.
-A LOCAL or BGP candidate with the same preference wins the tie.
+Before comparing preference, Vinbero favors this fresh plugin candidate over a BGP candidate marked `LLGR_STALE`.
+At preference 100, a LOCAL candidate or a refreshed BGP candidate wins over the plugin.
 Withdrawing the locator or removing the community makes the plugin select again.
 Run `vinbero plugin cplane unregister --name color-steer` to withdraw the plugin's candidates.
 

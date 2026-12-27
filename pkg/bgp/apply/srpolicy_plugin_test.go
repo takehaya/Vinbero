@@ -137,3 +137,26 @@ func TestPluginSRPolicyFailedFirstWriteDuringRestart(t *testing.T) {
 		t.Fatal("failed first write left work or a pool charge")
 	}
 }
+
+func TestPluginSRPolicyBGPRefresh(t *testing.T) {
+	for _, pref := range []uint32{100, 200} {
+		table, dp := newTestTable()
+		a := &Applier{srPolicy: table}
+		key := bgp.SRPolicyKey{Color: 7, Endpoint: netip.MustParseAddr("2001:db8::1"), Distinguisher: 1}
+		path := policy(key.Color, key.Endpoint.String(), bgpCand(1, pref, "fd00::3"))
+		ev := bgp.RouteEvent{Family: bgp.FamilySRPolicyIPv6, LLGRStale: true, SRPolicy: &path}
+		a.Apply(ev)
+		if err := a.ApplyPluginSRPolicy(key, 100, segs("fd00::1"), 1); err != nil {
+			t.Fatal(err)
+		}
+		id := table.idOf(key.Color, key.Endpoint)
+		if !slices.Equal(dp.current[id], segs("fd00::1")) {
+			t.Fatalf("stale BGP preference %d: got %v, want plugin", pref, dp.current[id])
+		}
+		ev.LLGRStale = false
+		a.Apply(ev)
+		if !slices.Equal(dp.current[id], segs("fd00::3")) {
+			t.Fatalf("fresh BGP preference %d: got %v, want BGP", pref, dp.current[id])
+		}
+	}
+}

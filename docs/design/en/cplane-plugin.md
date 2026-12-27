@@ -381,7 +381,8 @@ Reserve the granted colors across the node because the lookup spans all VRFs.
 Grant `sr_policy`, one or more `--sr-policy-color` values (a nonzero number or an inclusive range such as `100-199`) and `--sr-policy-endpoint` IPv6 prefixes.
 The default preference and the default ceiling are both 100.
 Set `--sr-policy-max-preference` above 100 only if the plugin may override a default LOCAL candidate.
-At equal preference a LOCAL or BGP candidate wins over the plugin.
+Before comparing preference, Vinbero favors a fresh candidate over a BGP candidate marked `LLGR_STALE`.
+Among fresh candidates at equal preference, LOCAL and BGP win over the plugin.
 
 Apply kind 7 replaces this plugin's complete set.
 Each `PluginSrPolicyCandidate` has one nonzero color, one global-scope IPv6 endpoint and exactly one list of 1–9 global-scope IPv6 SIDs.

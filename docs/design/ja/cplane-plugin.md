@@ -370,7 +370,8 @@ map への適用が atomic だという意味ではありません。
 どちらも複数指定できます。
 preference とその上限の既定値はともに 100 です。
 plugin を既定の LOCAL candidate より優先してよい場合に限り、`--sr-policy-max-preference` を 100 より大きくします。
-preference が同じなら LOCAL や BGP の candidate を優先します。
+preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よりも fresh な candidate を優先します。
+fresh な candidate 同士で preference が同じなら、plugin よりも LOCAL や BGP を優先します。
 
 apply kind 7 は、この plugin の candidate を一括で置き換えます。
 `PluginSrPolicyCandidate` ごとに 0 以外の color、IPv6 の endpoint、1〜9 個の IPv6 SID からなる list を 1 本指定します。

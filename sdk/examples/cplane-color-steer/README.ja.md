@@ -23,7 +23,8 @@ next hop が許可された endpoint の prefix に含まれない場合、そ�
 
 `vinbero sr-policy list` で plugin の candidate を確認します。
 優先する candidate がなければ、この color と next hop を持つ VPN 経路は service SID の前に `2001:db8:80::1` を通ります。
-preference が同じなら LOCAL または BGP の candidate が優先されます。
+preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よりも、この plugin の fresh な candidate を優先します。
+preference が同じ 100 なら、LOCAL の candidate や再広告で fresh になった BGP の candidate が plugin に勝ちます。
 locator の広告を取り下げるか community を外すと、plugin が選び直します。
 `vinbero plugin cplane unregister --name color-steer` を実行すると、plugin の candidate をすべて取り下げます。
 

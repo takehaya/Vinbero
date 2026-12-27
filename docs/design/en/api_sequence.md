@@ -253,7 +253,7 @@ sequenceDiagram
     Note over VB: headend → policy_id → sr_policy_map<br/>→ H.Encaps with transport ++ service
 ```
 
-Best-path selection on receipt prefers non-stale candidates over `LLGR_STALE` ones first (RFC 9494 §4.4), and then follows RFC 9256 §2.9: highest Preference, preferred protocol-origin (local > BGP > PCEP), lowest originator (AS number and address), and highest distinguisher. Operator-defined policies (origin local) and BGP-learned ones (origin BGP) compete in the same {color, endpoint} table and are selected by the same rules.
+Best-path selection on receipt prefers non-stale candidates over `LLGR_STALE` ones first (RFC 9494 §4.4), and then follows RFC 9256 §2.9: highest Preference, preferred protocol-origin (local > BGP > PCEP > plugin), lowest originator (AS number and address), and highest distinguisher. Operator-defined policies (origin local) and BGP-learned ones (origin BGP) compete in the same {color, endpoint} table and are selected by the same rules.
 
 ---
 
