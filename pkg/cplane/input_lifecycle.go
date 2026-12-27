@@ -104,6 +104,9 @@ func (p *PluginOps) publishInputLocked(epoch uint64) (unshown []string, gen uint
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !p.inputReady || p.inputEpoch != epoch || t.overflowed || t.replayLost {
+		// The loss reaches markInputLost only later. Until then nothing
+		// may be applied from the replay that was not published.
+		p.inputReady = false
 		return nil, 0, false, errors.New("input replay invalidated before publication")
 	}
 	unshown, gen, open = t.publishLocked(p.groups.groups)

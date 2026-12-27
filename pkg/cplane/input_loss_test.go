@@ -2726,6 +2726,37 @@ func TestLossBeforePruningLeavesTheReplayUnpublished(t *testing.T) {
 	wantOwned(t, p, f, "10.1.0.0/24/1")
 }
 
+// A replay that a loss kept from being published leaves nothing to apply,
+// also before the loss itself is marked: it would remove the KEEP groups.
+func TestReplayNotPublishedIsNotApplied(t *testing.T) {
+	p, f, d := lossOps(t, lossKeep)
+	a := lossRoute(t, "fd00:2::1")
+	b := EncodeRouteEvent(vpnPath(t, "10.1.8.0/24", "fd00:2::2"))
+	tr := d.sources
+	tr.see(a, 1)
+	installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+	p.beginInputReplay()
+	tr.beginReplay(2)
+	hb := handVPNRoute(t, d, b, 3)
+	if err := completeGroups(p, vpnGroup("b", "vpn", "10.1.8.0/24", hb)); err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := p.markInputReady()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2 := lossRoute(t, "fd00:2::9")
+	tr.see(a2, 4)
+	tr.dropped(a2, 4)
+	if err := p.removeUnshownSources(epoch); err == nil || !tr.unpublished {
+		t.Fatalf("published the replay after a drop: err=%v unpublished=%v", err, tr.unpublished)
+	}
+	p.RetryPending()
+	p.noteInputLoss()
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+}
+
 func TestCleanupDoesNotExtendTStale(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, f, d := lossOps(t, lossKeep)
