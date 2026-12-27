@@ -48,9 +48,8 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 }
 
 func (c *Controller) Tick(_ int64) {
-	active, busy := c.active, c.busy
+	var active, busy [256]bool
 	if c.view.Pending() {
-		active, busy = [256]bool{}, [256]bool{}
 		c.view.Range(func(k cplane.PathKey, _ cplane.Route) {
 			active[netip.MustParsePrefix(k.Prefix).Addr().As16()[15]] = true
 		})
@@ -58,7 +57,7 @@ func (c *Controller) Tick(_ int64) {
 		if !c.feedback || c.view.Replaying() || c.view.Len() == 0 {
 			return
 		}
-		busy = c.sample()
+		active, busy = c.active, c.sample()
 		if busy == c.busy {
 			return
 		}
