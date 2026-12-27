@@ -1843,6 +1843,12 @@ func (p *PluginOps) BeginInstance() {
 	}
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
+	if w := p.headendReplay; w != nil {
+		// Even a replay end queued for the failed instance is now stale.
+		w.mu.Lock()
+		w.snapshotEpoch++
+		w.mu.Unlock()
+	}
 	if !p.strictInputs {
 		if p.advertiseDeclHeld.Load() && p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID] != nil {
 			p.edits.retry(1)
@@ -2144,9 +2150,9 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired)
 		reserved := len(held)
 		if snapshot != nil {
 			snapshot[af] = keep
-			if p.strictInputs || len(keep) > 0 {
-				reserved, err = p.headend.OwnedCount(p.owner, af)
-			}
+		}
+		if snapshot != nil && p.strictInputs {
+			reserved, err = p.headend.OwnedCount(p.owner, af)
 			if err != nil {
 				return removed, err
 			}

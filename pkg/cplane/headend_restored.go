@@ -50,6 +50,11 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 	// AdoptHeld verifies the snapshot against the owner records and
 	// reacquires leases without writing through the pinned entries.
 	stamp, err := p.headend.AdoptHeld(p.owner)
+	if errors.Is(err, headend.ErrUnsoundRecord) {
+		// A failed deletion left an owner record without an entry. Reconcile
+		// both families to clear it, even when one family has no live keys.
+		_, err = p.headend.ApplySets(p.owner, snapshot[AFv4], snapshot[AFv6], -1)
+	}
 	if err != nil {
 		return err
 	}
@@ -119,13 +124,19 @@ func (p *PluginOps) applyHeldHeadendsLocked(h *headendHold, af AddressFamily, tx
 		}
 	}
 	release := txn.complete && len(h.held[af]) > 0
-	if release {
-		p.endHoldLocked(h, af)
-	}
 	if n, q := len(next)+len(h.view[1-af]), p.headendQuota(); q >= 0 && n > q {
+		if release {
+			// The refusal leaves the installed set intact. If the other family
+			// still waits, the next delta must compare against that set.
+			for id, d := range h.held[af] {
+				h.view[af][id] = declaredHeadend{HeadendDesired: d}
+			}
+			p.endHoldLocked(h, af)
+		}
 		return ApplyResult{}, &ownership.QuotaError{What: "headend entries", Declared: n, Quota: q}
 	}
 	if release {
+		p.endHoldLocked(h, af)
 		h.view[af] = next
 		return p.releaseHeadendsLocked(af, txn, entries)
 	}

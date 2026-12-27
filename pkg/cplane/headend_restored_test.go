@@ -806,3 +806,77 @@ func TestRestoredHeadendsIndependentFamilies(t *testing.T) {
 		t.Fatalf("IPv6 release: %v, %v", entries, err)
 	}
 }
+
+func TestRestoredHeadendsBareReservationInOtherFamily(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	r := newCustomRestartRig(t)
+	r.firstRun(t)
+	const prefix = "fd00:10::/64"
+	r.ops.owner6[prefix] = bpf.OwnerPluginBundle("custom-behavior")
+	m, p := r.restore(t, true)
+	if p == nil {
+		t.Fatalf("bare IPv6 owner record blocked IPv4 restore: %v", m.Unrestored())
+	}
+	if _, reserved, err := r.ops.GetHeadendV6Owner(prefix); err != nil || reserved {
+		t.Fatalf("bare owner still reserved: %t, %v", reserved, err)
+	}
+}
+
+func TestRestoredHeadendsRefusedFamilyThenEmpty(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	r := newCustomRestartRig(t)
+	r.firstRun(t)
+	r.quota = 2
+	old := r.ops.v4Entry(t, "10.1.0.0/24")
+	if err := r.ops.CreateHeadendV6("fd00:10::/64", &old, bpf.OwnerPluginBundle("custom-behavior")); err != nil {
+		t.Fatal(err)
+	}
+	m, p := r.restore(t, true)
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+	m.RestartDecided()
+	waitFor(t, "post-decision replay", func() bool {
+		st, ok := m.StatsFor("custom-behavior")
+		return ok && st.Snapshots >= 2 && st.DeliveryIdle
+	})
+	var over *ownership.QuotaError
+	if err := declareV4(p.ops, headendIn("", "10.1.0.0/24", "fd00:2::100"), headendIn("", "10.1.1.0/24", "fd00:2::101"), headendIn("", "10.1.9.0/24", "fd00:2::109")); !errors.As(err, &over) {
+		t.Fatalf("want quota refusal, got %v", err)
+	}
+	if !installed(r.ops, "10.1.0.0/24") {
+		t.Fatal("quota refusal withdrew a declared route")
+	}
+	if err := declareV4(p.ops); err != nil {
+		t.Fatal(err)
+	}
+	if got := sortedV4(r.ops); len(got) != 0 {
+		t.Fatalf("empty set left routes after refused release: %v", got)
+	}
+}
+
+// A replacement can configure an empty family and wait for a later tick
+// to declare it again. Its configure did not see the failed guest's replay.
+func TestRestoredHeadendsConfigureAfterTrapCannotRelease(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	r := newCustomRestartRig(t)
+	r.firstRun(t)
+	m, p := r.restore(t, true)
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+	m.RestartDecided()
+	waitFor(t, "post-decision replay without a declaration", func() bool {
+		st, ok := m.StatsFor("custom-behavior")
+		return ok && st.Snapshots >= 2 && st.DeliveryIdle
+	})
+	p.ops.BeginInstance()
+	gen, err := p.ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ops.ApplyCommit(gen); err != nil {
+		t.Fatal(err)
+	}
+	m.snapshot(p)
+	waitDelivered(t, m, "custom-behavior")
+	if !installed(r.ops, "10.1.1.0/24") {
+		t.Fatal("replacement configure inherited the previous instance's complete replay")
+	}
+}
