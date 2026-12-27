@@ -262,6 +262,12 @@ func TestSRPolicyRestart(t *testing.T) {
 			waitDelivered(t, m, r.Name)
 			if tc == "cold" || tc == "quota" {
 				w.check(t, 0, "")
+				m.applyMu.Lock()
+				defer m.applyMu.Unlock()
+				var disk policyState
+				if err := m.plugins[r.Name].ops.loadPoliciesLocked(&disk, false); err != nil || len(disk.saved) != 0 {
+					t.Fatalf("discarded candidates persisted: %v, %v", disk.saved, err)
+				}
 				return
 			}
 			if got := w.check(t, 2, "fd00::1"); got != id {
@@ -588,5 +594,38 @@ func TestSRPolicyTakeoverDeadline(t *testing.T) {
 			p.retryPolicies()
 			w.check(t, 0, "")
 		})
+	}
+}
+
+func TestSRPolicyFailedRestoreSurvivesRestart(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	r := policyReg(t)
+	first, w := policyManager(t, store, false, 1)
+	if err := declarePolicies(policyRegister(t, first, r), candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	id := w.check(t, 1, "fd00::1")
+	first.Close(ctx)
+
+	second, w := policyManager(t, store, true, 1)
+	w.failure(errors.New("map unavailable"))
+	if err := second.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, second, r.Name)
+	w.check(t, 0, "")
+	second.Close(ctx)
+
+	third, w := policyManager(t, store, true, 1)
+	if err := third.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, third, r.Name)
+	if got := w.check(t, 1, "fd00::1"); got != id {
+		t.Fatalf("restored owner %d, want %d", got, id)
 	}
 }

@@ -41,13 +41,13 @@ type policySnapshot struct {
 
 func (s *Store) policyPath(name string) string { return filepath.Join(s.dir, name+".srpolicy") }
 
-func (p *PluginOps) savePoliciesLocked(s *policyState) error {
+func (p *PluginOps) savePoliciesLocked(s *policyState, snapshot srSet) error {
 	store := p.policies.store
-	if store == nil || (s.uncertain == nil && maps.EqualFunc(s.installed, s.saved, srCandidate.equal)) {
+	if store == nil || (s.uncertain == nil && maps.EqualFunc(snapshot, s.saved, srCandidate.equal)) {
 		return nil
 	}
-	snap := policySnapshot{Distinguisher: s.id, Candidates: s.installed}
-	if q := p.quotas.MaxSRPolicyCandidates; q > 0 && len(s.installed) > q {
+	snap := policySnapshot{Distinguisher: s.id, Candidates: snapshot}
+	if q := p.quotas.MaxSRPolicyCandidates; q > 0 && len(snapshot) > q {
 		snap.HoldQuota = q
 	}
 	body, err := json.Marshal(snap)
@@ -61,13 +61,13 @@ func (p *PluginOps) savePoliciesLocked(s *policyState) error {
 		// A rename is visible even if the directory sync failed. Keep
 		// retrying even if a withdrawal restores the last confirmed set.
 		// Track only the latest replacement, never a history of changes.
-		if changed := s.unsavedKeys(); len(changed) != 0 {
+		if changed := s.unsavedKeys(snapshot); len(changed) != 0 {
 			s.uncertain = changed
 		}
 		return err
 	}
 	s.uncertain = nil
-	s.saved = maps.Clone(s.installed)
+	s.saved = maps.Clone(snapshot)
 	return nil
 }
 

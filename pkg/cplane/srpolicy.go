@@ -154,12 +154,14 @@ type policyState struct {
 	inherited                        time.Time // first registration to keep this declaration
 }
 
-func (s *policyState) effective() srSet {
+// A valid restart hold overrides a newer declaration and remains durable
+// even if the applier has yet to restore the candidate.
+func (s *policyState) withHeld(base srSet) srSet {
 	if len(s.held) == 0 {
-		return s.declared
+		return base
 	}
-	out := make(srSet, len(s.held)+len(s.declared))
-	maps.Copy(out, s.declared)
+	out := make(srSet, len(s.held)+len(base))
+	maps.Copy(out, base)
 	maps.Copy(out, s.held)
 	return out
 }
@@ -207,7 +209,7 @@ func (p *PluginOps) changePolicyLocked(s *policyState, c srCandidate, remove boo
 // Derive the entire self view here, including failed withdrawals under the
 // same key as the original candidate. No event or timer maintains a work list.
 func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
-	want := s.effective()
+	want := s.withHeld(s.declared)
 	next := issues{}
 	for k, c := range s.installed {
 		if _, keep := want[k]; !keep && p.changePolicyLocked(s, c, true) != nil {
@@ -247,14 +249,14 @@ func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
 	p.finishPoliciesLocked(s, next)
 }
 
-func (s *policyState) unsavedKeys() issues {
+func (s *policyState) unsavedKeys(snapshot srSet) issues {
 	changed := issues{}
 	for k, c := range s.saved {
-		if !c.equal(s.installed[k]) {
+		if !c.equal(snapshot[k]) {
 			changed[k] = v1.PluginItemStatus_REASON_APPLY
 		}
 	}
-	for k, c := range s.installed {
+	for k, c := range snapshot {
 		if !c.equal(s.saved[k]) {
 			changed[k] = v1.PluginItemStatus_REASON_APPLY
 		}
@@ -263,9 +265,10 @@ func (s *policyState) unsavedKeys() issues {
 }
 
 func (p *PluginOps) finishPoliciesLocked(s *policyState, next issues) {
-	if err := p.savePoliciesLocked(s); err != nil {
+	snapshot := s.withHeld(s.installed)
+	if err := p.savePoliciesLocked(s, snapshot); err != nil {
 		p.logger.Warn("could not save SR Policy candidates", zap.Error(err))
-		maps.Copy(next, s.unsavedKeys())
+		maps.Copy(next, s.unsavedKeys(snapshot))
 		maps.Copy(next, s.uncertain)
 	}
 	s.issues = next
