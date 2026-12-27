@@ -54,6 +54,7 @@ func (p *PluginOps) beginInputReplay() {
 	p.resetReplayQueueLocked()
 
 	p.startGroupEpochLocked()
+	p.releaseGroupPathsLocked()
 }
 
 // finishInputReplay makes the input ready when a replay is published, and

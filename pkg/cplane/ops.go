@@ -36,7 +36,8 @@ type notifiedSID struct {
 // one plugin from writing as another.
 type PluginOps struct {
 	paths              *pathPool
-	usage              pathUsage // applyMu
+	usage              pathUsage                // applyMu
+	admitted           map[string]*pendingGroup // accepted keys awaiting installation, applyMu
 	unprobed           [2]bool
 	groupCapacity      bool // mu
 	forwardCapacity    bool // applyMu
@@ -146,7 +147,6 @@ type PluginOps struct {
 	// mu.
 	groupDecl                map[string]*pendingGroup
 	groupEntries, groupBytes int
-	groupCommit              uint64
 	groupEpoch               bool
 	groupEpochKeys           map[string]bool
 	groupComplete            bool
@@ -2004,6 +2004,7 @@ func (p *PluginOps) BeginInstance() {
 		p.inputFault = ""
 		p.inputCleanedStrictly = false
 		p.startGroupEpochLocked()
+		p.releaseGroupPathsLocked()
 	}
 }
 

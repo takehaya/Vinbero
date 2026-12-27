@@ -534,7 +534,7 @@ func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendi
 			continue
 		}
 		// A plain group needs no path decision while waiting for publication.
-		if pg.batch != 0 && slices.ContainsFunc(pg.g.Headends, func(h *v1.PluginHeadendEntry) bool { return len(h.GetPaths()) != 0 }) {
+		if p.admitted[pg.g.Key] != pg && slices.ContainsFunc(pg.g.Headends, func(h *v1.PluginHeadendEntry) bool { return len(h.GetPaths()) != 0 }) {
 			continue
 		}
 		if g, err := p.normalizeGroup(pg.g); err == nil {

@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -119,59 +120,79 @@ func (p *PluginOps) setForwardLocked(goal *forwardingGoal) {
 // groups only hold old outputs until replay or takeover ends.
 func keyedPaths(key string) bool { return key != "" && !isRestoredKey(key) }
 
+// An admitted key owns its quota through every retry, including when
+// its VRF is missing or the old group still forwards.
+func (p *PluginOps) groupPaths(key string, g *outputGroup) (v pathView) {
+	if pg := p.admitted[key]; pg != nil {
+		return pg.paths
+	}
+	if g != nil && keyedPaths(key) {
+		for _, e := range g.headends {
+			v.put(p.setFor(&e))
+		}
+	}
+	return v
+}
+
 func (p *PluginOps) groupPathDelta(groups []groupDeclared) (old, next pathView) {
 	for _, g := range groups {
-		if !keyedPaths(g.key) {
-			continue
-		}
-		next.include(g.v4, g.v6)
-		if group := p.groups.groups[g.key]; group != nil {
-			for o, e := range group.headends {
-				if !g.keep[o] {
-					old.put(p.setFor(&e))
-				}
-			}
+		if keyedPaths(g.key) {
+			old = append(old, p.groupPaths(g.key, p.groups.groups[g.key])...)
+			next.include(g.v4, g.v6)
 		}
 	}
 	return old, next
 }
 
-// Decide each commit once, before splitting it into components. Staged
-// commits see earlier decisions in order. Only the store spends quota
-// after the pass, including the old values of components still waiting.
+// Publish the decisions in commit order before splitting into components.
+// Sequence zero is the replay's removal of omitted groups.
 func (p *PluginOps) admitPaths(items []groupDeclared, pending map[string]*pendingGroup, failed map[string]error) []groupDeclared {
-	batches := map[uint64][]groupDeclared{}
+	commits := map[uint64][]groupDeclared{}
 	for _, g := range items {
-		if pg := pending[g.key]; pg == nil {
-			batches[0] = append(batches[0], g) // removals at the end of replay
-		} else if pg.batch != 0 {
-			batches[pg.batch] = append(batches[pg.batch], g)
+		var seq uint64
+		pg := pending[g.key]
+		if pg != nil && p.admitted[g.key] == pg {
+			continue
 		}
+		if pg != nil {
+			seq = pg.seq
+		}
+		commits[seq] = append(commits[seq], g)
 	}
-	for _, batch := range slices.Sorted(maps.Keys(batches)) {
-		old, next := p.groupPathDelta(batches[batch])
+	for _, seq := range slices.Sorted(maps.Keys(commits)) {
+		old, next := p.groupPathDelta(commits[seq])
 		err := p.checkPathQuota(old, next)
-		if err == nil {
-			prev := old
-			p.usage.replace(&old, next)
-			defer p.usage.replace(&old, prev)
-		}
-		for _, g := range batches[batch] {
+		for _, g := range commits[seq] {
 			if err != nil {
 				failed[g.key] = err
-			} else if batch != 0 {
-				pending[g.key].batch = 0
+				continue
 			}
+			if p.admitted == nil {
+				p.admitted = map[string]*pendingGroup{}
+			}
+			pg := cmp.Or(pending[g.key], &pendingGroup{})
+			pg.paths.include(g.v4, g.v6)
+			p.admitted[g.key] = pg
+		}
+		if err == nil {
+			p.usage.replace(&old, next)
 		}
 	}
 	return slices.DeleteFunc(items, func(g groupDeclared) bool { return failed[g.key] != nil })
 }
 
-func (p *PluginOps) countGroupPaths(u *pathUsage, key string, g *outputGroup, n int) {
-	if g != nil && keyedPaths(key) {
-		for _, e := range g.headends {
-			u.add(p.setFor(&e), n)
+// The store takes over on success or cancellation. The caller holds
+// applyMu and mu. Only pending keys need examination.
+func (p *PluginOps) releaseGroupPathsLocked() {
+	for key, pg := range p.admitted {
+		if p.groupDecl[key] == nil && !(pg.g == nil && p.groupSweepDueLocked() && p.groups.groups[key] != nil) {
+			delete(p.admitted, key)
+			old := pg.paths
+			p.usage.replace(&old, p.groupPaths(key, p.groups.groups[key]))
 		}
+	}
+	if len(p.admitted) == 0 {
+		p.admitted = nil
 	}
 }
 
@@ -205,17 +226,26 @@ func (p *PluginOps) pathViews() (u pathUsage) {
 		u.replace(&u.family[af], p.familyPaths(AddressFamily(af)))
 	}
 	for key, g := range p.groups.groups {
-		p.countGroupPaths(&u, key, g, 1)
+		u.replace(new(pathView), p.groupPaths(key, g))
+	}
+	for key, pg := range p.admitted {
+		if p.groups.groups[key] == nil {
+			u.replace(new(pathView), pg.paths)
+		}
 	}
 	if goal := p.forward; goal != nil && !goal.abandoned {
-		u.composition.include(goal.desired.v4, goal.desired.v6)
-		for _, s := range u.composition {
-			u.add(s, 1)
-		}
+		var v pathView
+		v.include(goal.desired.v4, goal.desired.v6)
+		u.replace(&u.composition, v)
 	}
 	return u
 }
-func (p *PluginOps) rebuildPaths() { p.usage = p.pathViews() }
+func (p *PluginOps) rebuildPaths() {
+	p.mu.Lock()
+	p.releaseGroupPathsLocked()
+	p.mu.Unlock()
+	p.usage = p.pathViews()
+}
 
 // Resolve into fresh entries. A held view, retry or forwarding goal may
 // still be using the decoded declaration.

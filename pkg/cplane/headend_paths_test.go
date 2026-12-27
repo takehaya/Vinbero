@@ -827,11 +827,12 @@ func TestHeadendPathsImpossibleGroupDoesNotExtendHold(t *testing.T) {
 	}
 	g.Sources = nil
 	pending := []*pendingGroup{{g: g}}
+	p.admitted = map[string]*pendingGroup{g.Key: pending[0]}
 	if len(p.matchingHeadendsLocked(compositionDesired{}, pending)) != 1 {
 		t.Fatal("missing matching path")
 	}
 	g.Headends = append(g.Headends, pathDeclaration("10.0.0.2/32", "fd00:2::1"))
-	pending[0].batch = 1 // the new commit has no quota decision yet
+	p.admitted = nil // the new commit has no quota decision yet
 	p.quotas.MaxProbeTargets = 1
 	if len(p.matchingHeadendsLocked(compositionDesired{}, pending)) != 0 {
 		t.Fatal("impossible group keeps path")

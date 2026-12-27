@@ -2,15 +2,19 @@ package cplane
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"os"
-	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -19,13 +23,17 @@ import (
 	"github.com/takehaya/vinbero/pkg/headend"
 )
 
-// Each fault covers the next n operations of one kind. Probe metadata
+// Each fault skips some operations of one kind, then fails the next n. Probe metadata
 // belongs to the group transaction. RegisterShared and Unregister have
 // no error return, so inject the failure at the map boundary.
 type pathFaults struct {
 	*pathFixture
-	kind, left int
-	cause      error
+	kind, left, skip int
+	failedKey        string
+	failScan         bool
+	lostOwner        bool
+	deletesByID      map[uint32]int
+	cause            error
 }
 
 const (
@@ -41,6 +49,10 @@ func (f *pathFaults) fail(kind int) error {
 	if f.kind != kind || f.left == 0 {
 		return nil
 	}
+	if f.skip > 0 {
+		f.skip--
+		return nil
+	}
 	f.left--
 	return f.cause
 }
@@ -54,6 +66,10 @@ func (f *pathFaults) PutEcmpGroupPolicy(id uint32, paths []bpf.EcmpPath, owner b
 	return f.fail(probePut)
 }
 func (f *pathFaults) DeleteEcmpGroup(id uint32, owner bpf.OwnerTag) error {
+	if f.deletesByID == nil {
+		f.deletesByID = map[uint32]int{}
+	}
+	f.deletesByID[id]++
 	if err := f.fail(groupDelete); err != nil {
 		return fmt.Errorf("retire group: %w", err)
 	}
@@ -64,27 +80,45 @@ func (f *pathFaults) DeleteEcmpGroup(id uint32, owner bpf.OwnerTag) error {
 }
 func (f *pathFaults) CreateHeadendV4(k string, e *bpf.HeadendEntry, o bpf.OwnerTag) error {
 	if err := f.fail(triggerPut); err != nil {
+		f.failedKey = k
 		return err
+	}
+	if f.lostOwner && e.GroupId != 0 {
+		f.v4[k] = e
+		delete(f.owner4, k)
+		f.lostOwner = false
+		return syscall.EPERM
 	}
 	return f.fakeHeadendOps.CreateHeadendV4(k, e, o)
 }
 func (f *pathFaults) CreateHeadendV6(k string, e *bpf.HeadendEntry, o bpf.OwnerTag) error {
 	if err := f.fail(triggerPut); err != nil {
+		f.failedKey = k
 		return err
 	}
 	return f.fakeHeadendOps.CreateHeadendV6(k, e, o)
 }
 func (f *pathFaults) DeleteHeadendV4(k string, o bpf.OwnerTag) error {
 	if err := f.fail(triggerDelete); err != nil {
+		f.failedKey = k
 		return err
 	}
 	return f.fakeHeadendOps.DeleteHeadendV4(k, o)
 }
 func (f *pathFaults) DeleteHeadendV6(k string, o bpf.OwnerTag) error {
 	if err := f.fail(triggerDelete); err != nil {
+		f.failedKey = k
 		return err
 	}
 	return f.fakeHeadendOps.DeleteHeadendV6(k, o)
+}
+
+func (f *pathFaults) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	if f.failScan {
+		f.failScan = false
+		return nil, syscall.EPERM
+	}
+	return f.pathFixture.ListHeadendV4IDs()
 }
 
 // Standalone and input-policy registrations have different declaration
@@ -93,16 +127,25 @@ func (f *pathFaults) DeleteHeadendV6(k string, o bpf.OwnerTag) error {
 var modelPrefixes = [...]string{"10.0.0.1/32", "10.0.0.2/32", "10.0.0.3/32", "10.0.0.4/32", "fd00:12::/64", "fd00:13::/64"}
 
 const localPath = 5
+const localPlain = 6
 
 type pathState [len(modelPrefixes)]int
 type pathModel struct {
 	*pathFaults
-	p        *PluginOps
-	want     pathState
-	held     pathState
-	sid      netip.Addr
-	revision uint64
-	full     bool
+	p          *PluginOps
+	want       pathState
+	partial    [2]*pathState // successful prefix of a failed live write behind an overlay
+	held       pathState
+	sid        netip.Addr
+	revision   uint64
+	padding    int
+	contested  bool
+	clock      bool // time advances only inside synctest
+	vrfs       *fakeVRFs
+	unresolved bool
+	releasing  bool
+	keys       [6]string
+	members    [6]pathMember
 }
 
 func newPathModel(t *testing.T, strict bool) *pathModel {
@@ -134,10 +177,16 @@ func newPathModel(t *testing.T, strict bool) *pathModel {
 		}
 		m.sid = live[0].SID
 	}
+	m.vrfs = &fakeVRFs{ids: map[string]uint32{testVRF: 0}}
+	p.vrfs = m.vrfs
+	p.guard.scope.VRFs = []string{testVRF}
 	return m
 }
 
 func (m *pathModel) entry(i, v int) *v1.PluginHeadendEntry {
+	if v == localPlain {
+		return &v1.PluginHeadendEntry{TriggerPrefix: modelPrefixes[i], SrcAddr: "fd00::1", Segments: []string{m.sid.String()}}
+	}
 	e := pathDeclaration(modelPrefixes[i], fmt.Sprintf("fd00:2::%d", v%3+1))
 	e.Paths = e.Paths[:1]
 	e.Paths[0].Weight = uint32(v)
@@ -152,6 +201,9 @@ func (m *pathModel) installed() (s pathState) {
 		if i >= 4 {
 			e = m.v6[k]
 		}
+		if e != nil && e.GroupId == 0 && e.NumSegments > 0 {
+			s[i] = localPlain
+		}
 		if e == nil || e.GroupId == 0 {
 			continue
 		}
@@ -165,17 +217,19 @@ func (m *pathModel) installed() (s pathState) {
 }
 
 // A commit can always reuse or remove existing sets, including after a
-// quota reduction. An unwritten key continues to spend its old quota.
+// quota reduction. A waiting key spends its accepted value.
 func (m *pathModel) fits(old, next pathState) bool {
 	var have, sets [6]bool
 	var targets [3]bool
 	var n, k int
 	grows := false
 	for _, v := range old {
-		have[v] = true
+		if v != localPlain {
+			have[v] = true
+		}
 	}
 	for _, v := range next {
-		if v == 0 || sets[v] {
+		if v == 0 || v == localPlain || sets[v] {
 			continue
 		}
 		grows = grows || !have[v]
@@ -190,53 +244,95 @@ func (m *pathModel) fits(old, next pathState) bool {
 	return !grows || (q.MaxECMPGroups < 0 || n <= q.MaxECMPGroups) && (q.MaxProbeTargets < 0 || k <= q.MaxProbeTargets)
 }
 
+// The ledger changes on admission. For a failed live family without a
+// retry, apply just the successful prefix of the sorted deletes and puts.
+// A restart overlay instead rolls back to its previous declaration.
 func (m *pathModel) family(af AddressFamily, v, mask int, staged bool) {
 	p := m.p
+	first := int(af) * 4
+	end := min(first+3, len(m.want))
 	next := m.want
 	var entries []*v1.PluginHeadendEntry
-	for j := range 2 {
-		i := int(af)*4 + j
+	for i := first; i < end; i++ {
 		next[i] = 0
-		if mask&(1<<j) != 0 && v != 0 {
+		if mask&(1<<(i-first)) != 0 && v != 0 {
 			next[i] = v
 			entries = append(entries, m.entry(i, v))
 		}
 	}
+	fits := m.fits(m.want, next)
+	if !fits && (p.pending[headendKinds[af]] != nil || m.left != 0) {
+		// Finish the previous transaction before testing omission on refusal.
+		m.recover()
+		m.check(false)
+		if v == localPath && !p.localSIDs.OwnsSID(p.owner, m.sid) {
+			v = 2
+		}
+		m.family(af, v, mask, staged)
+		return
+	}
 	if staged {
 		p.BeginInstance()
 	}
+	m.failedKey = ""
 	err := commitPaths(p, af, entries...)
 	if staged && err == nil {
 		err = p.Publish()
 	}
-	if !m.fits(m.want, next) {
+	if !fits {
 		if !errors.As(err, new(*QuotaError)) {
 			m.t.Fatalf("missing family refusal %v -> %v: %v", m.want, next, err)
 		}
-		for j := range 2 {
-			i := int(af)*4 + j
-			m.want[i] = m.installed()[i]
-			if m.held[i] != 0 {
+		for i := first; i < end; i++ {
+			if surviving := m.partial[af]; surviving != nil {
+				m.want[i] = surviving[i]
+			}
+			if next[i] == 0 || m.held[i] != 0 {
 				m.want[i] = 0
 			}
 		}
+		m.partial[af] = nil
 		return
 	}
-	if err != nil && !errors.Is(err, errPathCapacity) {
-		if m.kind == groupDelete || m.kind == probeDelete {
-			m.t.Errorf("retirement failed an apply (queued=%t): %v", p.pending[headendKinds[af]] != nil, err)
-		}
-		if !staged || p.pending[headendKinds[af]] == nil {
+	if err == nil || errors.Is(err, errPathCapacity) || staged {
+		if err != nil && p.pending[headendKinds[af]] == nil {
 			m.t.Fatalf("lost family %v: %v", next, err)
 		}
+		if err != nil && (m.kind == groupDelete || m.kind == probeDelete) && !errors.Is(err, errPathCapacity) {
+			m.t.Fatalf("retirement failed an apply: %v", err)
+		}
+		m.partial[af] = nil
+		m.want = next
+		return
 	}
-	m.want = next
+	if m.kind == groupDelete || m.kind == probeDelete || !errors.Is(err, m.cause) {
+		m.t.Fatalf("unexpected live failure: %v", err)
+	}
+	if m.failedKey == "" {
+		return
+	}
+	surviving := &m.want
+	if slices.ContainsFunc(m.held[first:end], func(v int) bool { return v != 0 }) {
+		if m.partial[af] == nil {
+			prior := m.want
+			m.partial[af] = &prior
+		}
+		surviving = m.partial[af]
+	}
+	for i := first; i < end; i++ {
+		if m.held[i] != 0 {
+			continue
+		}
+		before := modelPrefixes[i] < m.failedKey
+		if (m.kind == triggerPut && (next[i] == 0 || before)) || (m.kind == triggerDelete && next[i] == 0 && before) {
+			surviving[i] = next[i]
+		}
+	}
 }
 
 func (m *pathModel) strictEdit(v, mask int) {
 	p := m.p
-	old := m.installed()
-	old[3] = m.want[3]
+	old := m.want
 	next := old
 	if mask == 0 {
 		next[3] = v
@@ -266,6 +362,9 @@ func (m *pathModel) strictEdit(v, mask int) {
 		g := grp(modelPrefixes[i])
 		if v != 0 {
 			g.Headends = []*v1.PluginHeadendEntry{m.entry(i, v)}
+			if i == 1 && m.unresolved {
+				g.Headends[0].Vrf = testVRF
+			}
 		}
 		groups = append(groups, g)
 		next[i] = v
@@ -275,15 +374,13 @@ func (m *pathModel) strictEdit(v, mask int) {
 	}
 	_, _, why := p.OutputState()
 	if !m.fits(old, next) {
-		if why == "" {
-			m.t.Fatalf("missing keyed refusal %v -> %v", old, next)
-		}
-		for i := range 3 {
-			if mask&(1<<i) != 0 {
-				m.want[i] = old[i]
-			}
+		if !strings.Contains(p.groupFailure, "declared, quota") {
+			m.t.Fatalf("missing keyed refusal %v -> %v: %s", old, next, why)
 		}
 		return
+	}
+	if strings.Contains(p.groupFailure, "declared, quota") {
+		m.t.Fatalf("unexpected keyed refusal %v -> %v: %s", old, next, why)
 	}
 	got := m.installed()
 	for i := range 3 {
@@ -291,7 +388,7 @@ func (m *pathModel) strictEdit(v, mask int) {
 			continue
 		}
 		m.want[i] = v
-		if i != 2 && got[i] != v && !m.full && m.left == 0 && m.cause == nil {
+		if i != 2 && !(i == 1 && m.unresolved) && got[i] != v && m.padding == 0 && m.left == 0 && m.cause == nil {
 			m.t.Fatalf("joint replacement blocked (owner=%s): %v -> %v got %v: %s", m.owner4[modelPrefixes[2]], old, next, got, why)
 		}
 	}
@@ -299,20 +396,26 @@ func (m *pathModel) strictEdit(v, mask int) {
 
 func (m *pathModel) retry() {
 	p := m.p
-	if p.pathRetry.Load() != 0 {
-		p.pathRetry.Store(1)
+	if m.clock {
+		// A virtual minute covers the maximum backoff. No writes to timers.
+		time.Sleep(time.Minute)
+	} else {
+		if p.pathRetry.Load() != 0 {
+			p.pathRetry.Store(1)
+		}
+		if p.edits.next.Load() > 0 {
+			p.edits.next.Store(1)
+		}
+		p.groups.settleAfter = time.Time{}
 	}
-	if p.edits.next.Load() > 0 {
-		p.edits.next.Store(1)
-	}
-	p.groups.settleAfter = time.Time{}
 	p.RetryPending()
+	m.released()
 }
 func (m *pathModel) recover() {
-	if m.full {
-		m.p.paths.used = len(m.p.paths.reserved)
-	}
-	m.left, m.cause, m.full = 0, nil, false
+	m.p.paths.used -= m.padding
+	m.left, m.cause, m.padding = 0, nil, 0
+	m.vrfs.ids = map[string]uint32{testVRF: 0}
+	m.unresolved = false
 	m.retry()
 }
 func (m *pathModel) takeover(restore, replace bool) {
@@ -320,13 +423,18 @@ func (m *pathModel) takeover(restore, replace bool) {
 	if replace {
 		q := m.plugin(p.paths, "chain")
 		q.headend, q.headendHolds, q.routeIntent, q.quotas, q.localSIDs, q.caps, q.routeWake = p.headend, p.headendHolds, p.routeIntent, p.quotas, p.localSIDs, p.caps, p.routeWake
+		q.vrfs = p.vrfs
 		p, m.p = q, q
 	}
 	if _, err := p.pruneOutOfScope(context.Background(), restore, nil); err != nil {
 		m.t.Fatal(err)
 	}
-	m.want = m.installed()
+	// A replacement inherits the old held keys and the visible additions.
+	// It cannot see postponed overrides of the held keys.
 	for i, v := range m.want {
+		if surviving := m.partial[i/4]; surviving != nil {
+			m.want[i] = surviving[i]
+		}
 		if restore {
 			m.held[i] = v
 		}
@@ -334,23 +442,50 @@ func (m *pathModel) takeover(restore, replace bool) {
 			m.want[i] = 0
 		}
 	}
+	m.partial = [2]*pathState{}
 }
 func (m *pathModel) expire() {
 	if h := m.p.headendHolds[m.p.owner]; h != nil {
 		m.p.expireHeadendsLocked(h)
 		clear(m.held[:])
+		m.partial = [2]*pathState{}
 	}
 }
 func (m *pathModel) foreign(on bool) {
 	const owner = bpf.OwnerTag("other")
 	k := modelPrefixes[2]
 	if on && m.v4[k] == nil {
+		m.contested = true
 		if err := m.fakeHeadendOps.CreateHeadendV4(k, &bpf.HeadendEntry{}, owner); err != nil {
 			m.t.Fatal(err)
 		}
-	} else if !on && m.owner4[k] == owner {
+	} else if !on && m.contested {
+		m.contested = false
 		if err := m.fakeHeadendOps.DeleteHeadendV4(k, owner); err != nil {
 			m.t.Fatal(err)
+		}
+	}
+}
+func (m *pathModel) released() {
+	if !m.releasing || m.p.localSIDs.OwnsSID(m.p.owner, m.sid) {
+		return
+	}
+	m.releasing = false
+	for af, partial := range m.partial {
+		if partial == nil {
+			continue
+		}
+		for i, v := range *partial {
+			if i/4 == af && (v >= localPath || m.want[i] >= localPath || m.held[i] >= localPath) {
+				m.partial[af] = nil
+			}
+		}
+	}
+	for _, view := range []*pathState{&m.held, &m.want} {
+		for i, v := range view {
+			if v == localPath || v == localPlain {
+				view[i] = 0
+			}
 		}
 	}
 }
@@ -364,7 +499,9 @@ func (m *pathModel) step(op, v, mask int) {
 		if v == localPath && !p.localSIDs.OwnsSID(p.owner, m.sid) {
 			v = 2
 		}
-		m.family(AddressFamily(op%2), v, 1+mask%3, op < 2 || m.left > 0)
+		af := AddressFamily(op % 2)
+		staged := op < 2 || m.left > 0 && (op < 6 || p.pending[headendKinds[af]] != nil)
+		m.family(af, v, 1+mask%3, staged)
 		return
 	}
 	switch op {
@@ -374,11 +511,15 @@ func (m *pathModel) step(op, v, mask int) {
 		p.quotas.MaxECMPGroups, p.quotas.MaxProbeTargets = 8, 8
 	case 12, 13:
 		m.kind, m.left, m.cause = v, 1+mask%3, syscall.EPERM
+		m.skip = 0
+		if op == 13 {
+			m.skip = mask % 3
+		}
 		if mask > 3 {
 			m.cause = syscall.ENOSPC
 		}
 	case 14:
-		m.full = true
+		m.padding += pluginGroupLimit - p.paths.used
 		p.paths.used = pluginGroupLimit
 	case 15:
 		m.recover()
@@ -387,19 +528,29 @@ func (m *pathModel) step(op, v, mask int) {
 	case 17, 18:
 		if p.strictInputs {
 			m.foreign(op == 17)
-		} else if len(p.pending) == 0 && m.left == 0 && (op == 18 || p.headendHolds[p.owner] == nil) {
+		} else if op == 18 || p.headendHolds[p.owner] == nil {
+			if len(p.pending) != 0 || m.left != 0 {
+				m.recover()
+				m.check(false)
+			}
 			m.takeover(op == 17, op == 18 || mask%2 == 0)
 		}
 	case 19:
 		m.expire()
 	case 20:
 		if p.strictInputs {
+			debt := maps.Clone(m.deletesByID)
 			if v%2 == 0 {
-				_ = p.failInput("lost")
+				m.inputError(p.failInput("lost"))
 			} else {
-				_ = p.failInputSparing("trap")
+				m.inputError(p.failInputSparing("trap"))
 			}
 			m.want = pathState{}
+			for id, n := range debt {
+				if m.deletesByID[id] != n {
+					m.t.Fatal("input loss advanced retirement deadline")
+				}
+			}
 			left := m.left
 			p.RetryPending()
 			if (m.kind == groupDelete || m.kind == probeDelete) && m.left != left {
@@ -409,16 +560,26 @@ func (m *pathModel) step(op, v, mask int) {
 			p.BeginInstance()
 			publishComposition(m.t, p)
 		} else if p.localSIDs.OwnsSID(p.owner, m.sid) {
-			if err := commitLocalSIDs(m.t, p); err == nil {
-				for i, x := range m.want {
-					if m.held[i] == localPath {
-						m.held[i] = 0
+			m.failedKey = ""
+			m.releasing = true
+			if err := commitLocalSIDs(m.t, p); err != nil {
+				if !p.localSIDs.OwnsSID(p.owner, m.sid) || p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID] == nil {
+					m.t.Fatalf("failed withdrawal lost SID or retry: %v", err)
+				}
+				// Without an overlay or pending declaration, a successful
+				// prune is final even when a later operation fails.
+				for i, v := range m.want {
+					af := i / 4
+					held := m.held[af*4 : min(af*4+4, len(m.held))]
+					if p.pending[headendKinds[af]] != nil || slices.ContainsFunc(held, func(x int) bool { return x != 0 }) {
+						continue
 					}
-					if x == localPath {
+					if (v == localPath || v == localPlain) && (modelPrefixes[i] < m.failedKey || m.kind == triggerPut && i/4 == slices.Index(modelPrefixes[:], m.failedKey)/4) {
 						m.want[i] = 0
 					}
 				}
 			}
+			m.released()
 		}
 	case 21:
 		if len(p.pending)+len(p.groupDecl) == 0 {
@@ -445,34 +606,78 @@ func (m *pathModel) step(op, v, mask int) {
 		}
 		m.want = pathState{}
 		clear(m.held[:])
+		m.partial = [2]*pathState{}
+		m.releasing = false
+	case 23:
+		if p.strictInputs {
+			m.unresolved = true
+			m.vrfs.ids = nil
+		} else if p.localSIDs.OwnsSID(p.owner, m.sid) {
+			m.family(AFv4, localPlain, 1+mask%7, v%2 == 0 || p.pending[headendKinds[AFv4]] != nil)
+		}
 	}
 }
 
+func (m *pathModel) inputError(err error) {
+	if err != nil && (!m.p.inputCleanupPending || m.cause == nil) {
+		m.t.Fatalf("unexpected input cleanup failure: %v", err)
+	}
+}
+
+// Build the single-member wire identity directly from the input. The
+// model never asks the reconciler which sets or targets should count.
+func (m *pathModel) identity(v int) string {
+	if m.keys[v] != "" {
+		return m.keys[v]
+	}
+	d := m.entry(0, v).Paths[0]
+	var e bpf.HeadendEntry
+	e.Mode = uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS)
+	e.NumSegments = 2
+	e.SrcAddr = netip.MustParseAddr(d.SrcAddr).As16()
+	for i, s := range d.Segments {
+		e.Segments[i] = netip.MustParseAddr(s).As16()
+	}
+	e.DstAddr = e.Segments[0]
+	member := pathMember{Weight: uint16(v), Entry: e, Dst: netip.MustParseAddr(d.Probe.Dst), Transit: []netip.Addr{netip.AddrFrom16(e.DstAddr)}}
+	raw, err := json.Marshal(pathSet{Members: []pathMember{member}, FailClosed: true})
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	m.keys[v], m.members[v] = string(raw), member
+	return m.keys[v]
+}
 func (m *pathModel) check(final bool) {
 	p := m.p
 	got := m.installed()
-	for _, v := range got {
-		if v == localPath && !p.strictInputs && !p.localSIDs.OwnsSID(p.owner, m.sid) {
-			m.t.Fatal("trigger to released SID")
+	sets, targets := map[string]int{}, map[string]int{}
+	var family [2][6]int
+	for i, v := range m.want {
+		if v == 0 || v == localPlain {
+			continue
+		}
+		k := m.identity(v)
+		sets[k]++
+		if sets[k] == 1 {
+			member := m.members[v]
+			targets[fmt.Sprint(member.Dst, member.Transit)]++
+		}
+		if !p.strictInputs {
+			family[i/4][v]++
 		}
 	}
-	if !p.strictInputs {
-		var views [2][6]int
-		for i, v := range m.want {
-			if v != 0 {
-				views[i/4][v]++
-			}
-		}
-		for af, sets := range p.usage.family {
-			for _, set := range sets {
-				views[af][set.Members[0].Weight]--
-			}
-		}
-		if views != [2][6]int{} {
-			m.t.Fatalf("family count differences %v, want %v installed %v held %v", views, m.want, got, m.held)
+	for af, view := range p.usage.family {
+		for _, s := range view {
+			family[af][s.Members[0].Weight]--
 		}
 	}
-	checkPathCounters(m.t, p)
+	if family != [2][6]int{} || !maps.Equal(sets, p.usage.sets) || !maps.Equal(targets, p.usage.targets) {
+		m.t.Fatalf("charges differ: ledger %v held %v installed %v, family diff %v, sets %d/%d targets %d/%d", m.want, m.held, got, family, len(p.usage.sets), len(sets), len(p.usage.targets), len(targets))
+	}
+	m.references(got)
+	if p.pathRetry.Load() != 0 && p.PendingDeclarations() == 0 {
+		m.t.Fatal("retirement not reported")
+	}
 	if !final {
 		return
 	}
@@ -483,25 +688,9 @@ func (m *pathModel) check(final bool) {
 	live := map[uint32]bool{}
 	for _, entries := range []map[string]*bpf.HeadendEntry{m.v4, m.v6} {
 		for _, e := range entries {
-			live[e.GroupId] = true
-		}
-	}
-	for i, v := range m.want {
-		if v == 0 {
-			continue
-		}
-		af := AddressFamily(i / 4)
-		d, err := decodeHeadend(m.entry(i, v), af, netip.Addr{})
-		if err != nil {
-			m.t.Fatal(err)
-		}
-		e := m.v4[modelPrefixes[i]]
-		if af == AFv6 {
-			e = m.v6[modelPrefixes[i]]
-		}
-		id := e.GroupId
-		if !p.matchesHeadend(*e, d) || len(m.entries[id]) != 1 || *m.entries[id][0] != d.paths.Members[0].Entry || !reflect.DeepEqual(m.probes[id], d.paths.targets()) {
-			m.t.Fatalf("wrong policy or probes for %s", modelPrefixes[i])
+			if e.GroupId != 0 {
+				live[e.GroupId] = true
+			}
 		}
 	}
 	n := len(live)
@@ -513,12 +702,83 @@ func (m *pathModel) check(final bool) {
 	}
 }
 
+func (m *pathModel) references(got pathState) {
+	p := m.p
+	o := p.pathOwner()
+	refs := map[uint32]int{}
+	bySet := map[int]uint32{}
+	var counts [2]int
+	for i, k := range modelPrefixes {
+		af := i / 4
+		entries, owners := m.v4, m.owner4
+		if af == 1 {
+			entries, owners = m.v6, m.owner6
+		}
+		e, owner := entries[k], owners[k]
+		if i == 2 && m.contested {
+			if owner != "other" || e == nil || *e != (bpf.HeadendEntry{}) {
+				m.t.Fatalf("lost foreign owner on %s", k)
+			}
+			continue
+		}
+		if e == nil {
+			if owner != "" {
+				m.t.Fatalf("owner %s without trigger %s", owner, k)
+			}
+			continue
+		}
+
+		if owner != p.owner {
+			m.t.Fatalf("trigger %s owner %s want %s", k, owner, p.owner)
+		}
+		v, id := got[i], e.GroupId
+		if (v == localPath || v == localPlain) && !p.strictInputs && !p.localSIDs.OwnsSID(p.owner, m.sid) {
+			m.t.Fatalf("trigger %s to released SID, group %x", k, id)
+		}
+		if v == localPlain && e.NumSegments == 1 && e.Segments[0] == m.sid.As16() {
+			continue
+		}
+		if v < 1 || v > 5 || o == nil || o.refs[af][headend.ID{Prefix: k}] != id || o.groups[id] == nil {
+			m.t.Fatalf("missing reverse reference %s -> %x", k, id)
+		}
+		if other := bySet[v]; other != 0 && other != id {
+			m.t.Fatalf("duplicate IDs for set %d: %x and %x", v, other, id)
+		}
+		bySet[v] = id
+		refs[id]++
+		counts[af]++
+		m.identity(v)
+		member := m.members[v]
+		g := m.groups[id]
+		if *e != (bpf.HeadendEntry{Mode: member.Entry.Mode, GroupId: id}) || g.NumPaths != 1 || g.Primary != 1 || g.Flags != 1 || len(m.entries[id]) != 1 || *m.entries[id][0] != member.Entry {
+			m.t.Fatalf("wrong policy for %s", k)
+		}
+		if probes := m.probes[id]; len(probes) != 1 || probes[0].PathIndex != 0 || probes[0].Dst != member.Dst || !slices.Equal(probes[0].Segments, member.Transit) {
+			m.t.Fatalf("wrong probes for %s: %v", k, probes)
+		}
+	}
+	if o == nil {
+		return
+	}
+	for id, g := range o.groups {
+		if refs[id] != g.refs {
+			m.t.Fatalf("group %x has %d refs want %d", id, g.refs, refs[id])
+		}
+	}
+	if counts != o.probed || len(o.refs[0]) != counts[0] || len(o.refs[1]) != counts[1] {
+		m.t.Fatalf("reverse count mismatch: %v want %v", o.probed, counts)
+	}
+}
+
 func (m *pathModel) settle() {
 	m.foreign(false)
 	m.recover()
 	m.expire()
 	for range 4 {
 		m.retry()
+	}
+	if m.releasing {
+		m.t.Fatal("withdrawal did not finish")
 	}
 	m.check(true)
 }
@@ -551,30 +811,231 @@ func TestHeadendPathTraces(t *testing.T) {
 	}
 }
 
+// Some walks start at a harder boundary. Vary the values, families,
+// conflict, failure position and recovery order, then continue with the
+// same random operations. No case copies the result back into the ledger.
+func (m *pathModel) boundary(r *rand.Rand) {
+	p := m.p
+	a := 1 + r.IntN(5)
+	b := a%5 + 1
+	af := AddressFamily(r.IntN(2))
+	key := 1 << r.IntN(2)
+	staged := r.IntN(2) == 0
+	switch r.IntN(9) {
+	case 0, 1:
+		if p.strictInputs {
+			m.step(10, 0, 0)
+			blocked := 4
+			switch r.IntN(3) {
+			case 0:
+				m.foreign(true)
+			case 1:
+				blocked = 2
+				m.step(23, 0, 0)
+			case 2:
+				m.step(14, 0, 0)
+			}
+			m.strictEdit(a, blocked)
+			m.strictEdit(b, 1)
+		} else {
+			// Leave room for two unheld entries. A failed write can leave
+			// just the first of them installed behind the overlay.
+			m.family(AFv4, a, 4, false)
+			m.takeover(true, staged)
+			m.step(12, triggerPut, r.IntN(3))
+			m.skip = r.IntN(3)
+			m.family(AFv4, localPath+r.IntN(2), 3, staged)
+			m.step(20, 0, 0)
+		}
+	case 2:
+		if p.strictInputs {
+			m.step(10, 0, 0)
+			m.foreign(true)
+			m.revision++
+			c := &v1.PluginApplyChunk{DesiredRevision: m.revision}
+			for i, v := range []int{a, b} {
+				c.ForwardingHeadends = append(c.ForwardingHeadends, &v1.PluginForwardingHeadend{Context: "mobile", Entry: m.entry(2+i, v)})
+			}
+			if err := putComposition(p, c); !errors.As(err, new(*QuotaError)) {
+				m.t.Fatalf("composition conflict masked quota: %v", err)
+			}
+		} else {
+			m.family(af, a, key, false)
+			m.takeover(true, false)
+			m.step(12, triggerDelete, r.IntN(3))
+			m.expire()
+			m.recover()
+			if m.installed() != (pathState{}) {
+				m.t.Fatal("expiry retry lost")
+			}
+		}
+	case 3:
+		if p.strictInputs {
+			m.step(10, 0, 0)
+			m.strictEdit(a, 3)
+			m.step(23, 0, 0)
+			m.strictEdit(b, 3)
+		} else {
+			m.family(AFv4, a, key, false)
+			m.failScan = true
+			m.lostOwner = staged
+			m.step(12, triggerPut, 0)
+			if staged {
+				m.left = 0
+			}
+			err := commitPaths(p, AFv4, m.entry(2, localPath))
+			if err == nil || !p.pathOwner().repair {
+				m.t.Fatal("expected interrupted repair", err)
+			}
+			m.want = pathState{}
+			if staged {
+				m.step(20, 0, 0)
+			} else {
+				m.recover()
+			}
+		}
+	case 4:
+		if !p.strictInputs {
+			m.family(af, a, key, false)
+			m.takeover(true, false)
+			p.BeginInstance()
+			i := int(af)*4 + key%2
+			e := m.entry(i, b)
+			e.Vrf = testVRF
+			m.vrfs.ids = nil
+			if err := commitPaths(p, af, e); err != nil {
+				m.t.Fatal(err)
+			}
+			if err := p.Publish(); err == nil {
+				m.t.Fatal("missing VRF succeeded")
+			}
+			m.want[i] = b
+			m.step(12, triggerDelete, r.IntN(3))
+			m.expire()
+			m.recover()
+			m.check(false)
+		}
+	case 5:
+		if !p.strictInputs {
+			// Keep only persistent group records and kernel entries.
+			p.paths.store = newTestStore(m.t)
+			m.family(af, a, key, false)
+			clear(m.probes)
+			p.paths = &pathPool{maps: m, prober: m, store: p.paths.store}
+			if err := p.paths.seed(); err != nil {
+				m.t.Fatal(err)
+			}
+			if o := p.pathOwner(); o == nil || len(o.refs[af]) != 1 || o.probed[af] != 1 {
+				m.t.Fatal("cold pool lost the trigger")
+			}
+			m.takeover(staged, true)
+			m.p.paths.store = nil
+		}
+	case 6, 7:
+		if p.strictInputs {
+			m.strictEdit(a, key)
+		} else {
+			m.family(af, a, key, false)
+		}
+		m.step(12, groupDelete+2*r.IntN(2), 2)
+		if p.strictInputs {
+			m.strictEdit(0, key)
+		} else {
+			m.family(af, 0, 0, staged)
+		}
+		if m.left != 2 || p.PendingDeclarations() != 1 || p.pathRetry.Load() <= time.Now().UnixNano() {
+			m.t.Fatalf("missing retirement backoff, faults left %d", m.left)
+		}
+		switch r.IntN(4) {
+		case 0:
+			m.left = 0
+			if err := p.Flush(); err != nil || p.PendingDeclarations() != 0 {
+				m.t.Fatalf("flush failed to pay debt: %v", err)
+			}
+		case 1:
+			if p.strictInputs {
+				m.step(20, a, 0)
+			} else {
+				m.takeover(staged, false)
+			}
+		case 2:
+			if p.strictInputs {
+				if _, err := p.PruneOutOfScope(context.Background()); err != nil {
+					m.t.Fatal(err)
+				}
+			} else {
+				m.family(af, b, key, staged)
+			}
+			if m.left != 2 {
+				m.t.Fatal("early retirement")
+			}
+		case 3:
+			if m.clock {
+				time.Sleep(time.Until(time.Unix(0, p.pathRetry.Load())) - 1)
+				p.RetryPending()
+				if m.left != 2 {
+					m.t.Fatal("retry before deadline")
+				}
+				time.Sleep(1)
+				p.RetryPending()
+				if m.left != 1 {
+					m.t.Fatal("missed deadline")
+				}
+			}
+		}
+	case 8:
+		if p.strictInputs {
+			m.strictEdit(a, 3)
+			m.foreign(true)
+			m.step(10, 0, 0)
+			m.strictEdit(b, 7)
+		} else {
+			m.family(AFv4, a, key, false)
+			m.family(AFv6, localPath, key, false)
+			m.takeover(true, false)
+			m.family(AFv4, localPath, key, false)
+			m.step(12, triggerDelete, r.IntN(3))
+			m.step(20, 0, 0)
+		}
+	}
+}
+
 func TestHeadendPathModel(t *testing.T) {
 	first, _ := strconv.Atoi(os.Getenv("VINBERO_PATH_SEED"))
 	n, _ := strconv.Atoi(os.Getenv("VINBERO_PATH_SEQUENCES"))
 	if n == 0 {
-		n = 850
+		n = 600
 	}
 	t.Logf("seeds %d..%d", first, first+n-1)
 	for seed := first; seed < first+n; seed++ {
-		t.Run(strconv.Itoa(seed), func(t *testing.T) {
+		walk := func(t *testing.T) {
 			r := rand.New(rand.NewPCG(uint64(seed), 733))
 			m := newPathModel(t, seed%2 == 0)
+			m.clock = seed%4 < 2
 			var trace []int
 			defer func() {
 				if t.Failed() {
 					t.Logf("seed %d steps (operation, set, mask): %v", seed, trace)
 				}
 			}()
+			if seed%3 != 0 {
+				m.boundary(r)
+				m.check(false)
+			}
 			for range 40 {
-				op, v, mask := r.IntN(23), r.IntN(6), r.IntN(8)
+				op, v, mask := r.IntN(24), r.IntN(6), r.IntN(8)
 				trace = append(trace, op*100+v*10+mask)
 				m.step(op, v, mask)
 				m.check(false)
 			}
 			m.settle()
+		}
+		t.Run(strconv.Itoa(seed), func(t *testing.T) {
+			if seed%4 < 2 {
+				synctest.Test(t, walk)
+			} else {
+				walk(t)
+			}
 		})
 	}
 }
@@ -811,5 +1272,57 @@ func TestHeadendPathStagedCommits(t *testing.T) {
 		t.Fatal("retry lost the first commit's quota decision", got)
 	}
 	m.step(11, 0, 0)
+	m.settle()
+}
+
+func TestHeadendPathWaitingKeys(t *testing.T) {
+	for _, wait := range []string{"owner", "VRF", "pool"} {
+		t.Run(wait, func(t *testing.T) {
+			m := newPathModel(t, true)
+			m.step(10, 0, 0)
+			key := 4
+			switch wait {
+			case "owner":
+				m.foreign(true)
+			case "VRF":
+				m.step(23, 0, 0)
+				key = 2
+			case "pool":
+				m.step(14, 0, 0)
+			}
+			m.strictEdit(1, key)
+			m.strictEdit(2, 1)
+			m.check(false)
+			m.settle()
+		})
+	}
+}
+
+// A split component runs with the committed decision even when evaluated
+// alone it would add a second set. Exercise the component writer directly
+// with the previous store still in place.
+func TestHeadendPathAdmittedComponent(t *testing.T) {
+	m := newPathModel(t, true)
+	m.step(10, 0, 0)
+	m.strictEdit(1, 3)
+	var changes []groupDeclared
+	for i := range 2 {
+		g := grp(modelPrefixes[i])
+		g.Headends = []*v1.PluginHeadendEntry{m.entry(i, 2)}
+		d, err := m.p.normalizeGroup(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes = append(changes, d)
+	}
+	if err := m.p.checkPathQuota(m.p.groupPathDelta(changes)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range changes {
+		if err := m.p.applyProtectingLocked(changes[i:i+1], nil); err != nil {
+			t.Fatal(err)
+		}
+		m.want[i] = 2
+	}
 	m.settle()
 }
