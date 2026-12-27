@@ -116,26 +116,28 @@ func TestLocalSIDNextAdvertisement(t *testing.T) {
 	r := AdvertisedRoute{Family: bgp.FamilyVPNv4, SRv6SID: got[0].SID.String(), EndpointBehavior: 0x8001}
 	p.guard = NewGuard(Scope{Locators: []string{"usid"}, VRFs: []string{"vpn-a"}}, argumentTestLocators(t), testBindings())
 	r.VRF = "vpn-a"
-	if _, state, err := p.routeEligibilityLocked(r, p.sidSnapshot(), nil); state == routeDenied {
-		t.Fatal(err)
-	}
-	if _, err := p.sidSnapshot().bind(r, true, p.behaviors); err == nil {
+	owned := p.sidSnapshot()
+	if _, state, _ := p.routeEligibilityLocked(r, owned, nil, true); state != routeDenied {
 		t.Fatal("accepted raw NEXT without SID Structure")
 	}
-	bound, err := p.sidSnapshot().bind(r, false, p.behaviors)
-	if err != nil || bound.SIDStructure != got[0].Structure || bound.EndpointBehavior != 0x8001 {
+	bound, state, err := p.routeEligibilityLocked(r, owned, nil, false)
+	if state != routeReady || bound.SIDStructure != got[0].Structure || bound.EndpointBehavior != 0x8001 {
 		t.Fatalf("bound %+v: %v", bound, err)
 	}
-	if _, err := p.sidSnapshot().bind(bound, true, p.behaviors); err != nil {
+	if _, state, err := p.routeEligibilityLocked(bound, owned, nil, true); state != routeReady {
 		t.Fatal(err)
+	}
+	bound.SIDStructure.ArgumentLen++
+	if _, state, _ := p.routeEligibilityLocked(bound, owned, nil, false); state != routeDenied {
+		t.Fatal("accepted a new route with a mismatched layout")
+	}
+	if _, state, _ := p.routeEligibilityLocked(bound, owned, p.guard, false); state != routeWaiting {
+		t.Fatal("an accepted route must wait after a layout change")
 	}
 	for _, code := range []uint16{0, bgp.BehaviorEndDT4, 0x002b} {
 		r.EndpointBehavior = code
-		if _, state, _ := p.routeEligibilityLocked(r, p.sidSnapshot(), nil); state != routeDenied {
+		if _, state, _ := p.routeEligibilityLocked(r, owned, nil, false); state != routeDenied {
 			t.Errorf("accepted NEXT declaration with behavior %#x", code)
-		}
-		if _, err := p.sidSnapshot().bind(r, false, p.behaviors); err == nil {
-			t.Fatalf("accepted behavior %#x", code)
 		}
 	}
 }

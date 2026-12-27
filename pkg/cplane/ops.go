@@ -1513,7 +1513,7 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 		// derived from the bindings and the SIDs are resolved route by
 		// route when the declaration is applied, and again whenever they
 		// change.
-		if err := p.checkAdvertiseDeclLocked(txn.routes); err != nil {
+		if err := p.checkAdvertiseDeclLocked(txn.routes, false); err != nil {
 			return fmt.Errorf("apply commit: %w", err)
 		}
 	default:
@@ -1579,24 +1579,10 @@ func (owned sidLayouts) allows(r AdvertisedRoute) bool {
 	return owned[sid] != nil
 }
 
-// bind enforces SID ownership and claimed behavior, then
-// binds or checks the route's SID Structure against the local SID's installed
-// layout. For high-level advertisements (rawPacket=false), an unset structure
-// is derived from the owned local SID; for raw composition advertisements
-// (rawPacket=true), a parameterized or NEXT local SID must carry its matching
-// SID Structure explicitly so the wire matches what the guest serialized.
-func (owned sidLayouts) bind(r AdvertisedRoute, rawPacket bool, behaviors []uint16) (AdvertisedRoute, error) {
-	if err := CheckAdvertisedBehavior(r, behaviors); err != nil {
-		return r, err
-	}
-	if r.SRv6SID == "" {
-		return r, nil
-	}
-	sid, err := netip.ParseAddr(r.SRv6SID)
-	if err != nil {
-		return r, fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
-	}
-	layout := owned[sid]
+// bind checks the installed layout. ADVERTISE can omit the structure,
+// but a raw Prefix-SID must already encode a parameterized or NEXT SID.
+func (layout *sidLayout) bind(r AdvertisedRoute, rawPacket bool) (AdvertisedRoute, error) {
+	sid := r.SRv6SID
 	if layout == nil {
 		return r, fmt.Errorf("advertise: %s %s SRv6 SID %s is not one this plugin was allocated; a plugin may advertise only its own SIDs, not another party's SID that shares its locator", r.Family, r.Prefix, r.SRv6SID)
 	}
@@ -1604,13 +1590,8 @@ func (owned sidLayouts) bind(r AdvertisedRoute, rawPacket bool, behaviors []uint
 	if st.IsZero() {
 		return r, nil
 	}
-	if flavor == CSIDFlavorNext {
-		if err := CheckNextSIDBehavior(r, behaviors); err != nil {
-			return r, err
-		}
-		if rawPacket && r.SIDStructure.IsZero() {
-			return r, fmt.Errorf("advertise: raw Prefix-SID for NEXT local SID %s must carry SID Structure", sid)
-		}
+	if flavor == CSIDFlavorNext && rawPacket && r.SIDStructure.IsZero() {
+		return r, fmt.Errorf("advertise: raw Prefix-SID for NEXT local SID %s must carry SID Structure", sid)
 	}
 	if r.SIDStructure.IsZero() {
 		if rawPacket && st.ArgumentLen > 0 {
@@ -2503,7 +2484,7 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidL
 	p.noteSIDsBoundLocked(held)
 	var waits, errs []error
 	for i, r := range declared {
-		resolved, state, err := p.routeEligibilityLocked(r, owned, p.advertiseGuard)
+		resolved, state, err := p.routeEligibilityLocked(r, owned, p.advertiseGuard, p.composed)
 		declared[i].locatorGrant = resolved.locatorGrant
 		switch state {
 		case routeDenied:

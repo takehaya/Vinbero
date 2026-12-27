@@ -107,7 +107,7 @@ func (p *PluginOps) routesMatchLocked(owned sidLayouts) bool {
 		return false
 	}
 	for _, raw := range p.advertiseDecl {
-		r, state, _ := p.routeEligibilityLocked(raw, owned, p.advertiseGuard)
+		r, state, _ := p.routeEligibilityLocked(raw, owned, p.advertiseGuard, p.composed)
 		if state != routeReady || raw.locatorGrant != r.locatorGrant {
 			return false
 		}
@@ -287,7 +287,7 @@ func (a *routePass) canKeep(h, want AdvertisedRoute) bool {
 		if a.pruneOnly || a.suppressed != 0 {
 			return false
 		}
-		current, state, _ := a.p.routeEligibilityLocked(h, a.owned, a.p.advertiseGuard)
+		current, state, _ := a.p.routeEligibilityLocked(h, a.owned, a.p.advertiseGuard, a.p.composed)
 		return state == routeReady && sameRoute(h, current)
 	}
 	if (a.barrier() || a.pruneOnly) && !slices.Equal(h.RouteTargets, want.RouteTargets) {
