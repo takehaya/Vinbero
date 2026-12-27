@@ -505,6 +505,8 @@ link の準備ができていない unnumbered peer は、起動を止めずに 
 BGP-LS (AFI 16388、SAFI 71) を受け取るには、専用の peer に `families: [ls]` を設定するか、既存の一覧に `ls` を加えます。
 peer group から `ls` を継承することもできます。
 デフォルトの unicast family だけでは LS は有効になりません。
+plugin は LS の経路を読むだけですが、GoBGP は受け取った経路を別の LS peer に広告することがあります。
+広告を止めるには、export policy で `conditions.families: [ls]` と `actions.disposition: reject` を指定し、LS の経路を受理する規則より前に置きます。
 [plugin に渡す](cplane-plugin.md#bgp-ls-の-topology-を受け取る)には、input policy で受信元の peer と `max_paths` を指定します。
 1,000 node で約 8,000 path なら 16,384 以上を指定します。
 読み取り専用の例は SR Policy の entry を消費しません。

@@ -255,6 +255,7 @@ sequenceDiagram
 plugin は BGP-LS speaker が広告した topology を読めます ([RFC 9552](https://www.rfc-editor.org/rfc/rfc9552.html)、[RFC 9514](https://www.rfc-editor.org/rfc/rfc9514.html))。
 [peer の families](configuration.md#bgppeers) に `ls` を加え、input context の grant に `ls` と受信元の peer を指定します。
 peer は address か prefix で指定し、route target と経路の prefix は指定できません。
+unnumbered peer には `fe80::2%eth0` のように interface の zone を付けた link-local address を指定します。その interface だけが対象です。
 grant がない状態で `--family ls` を指定すると、登録は失敗します。
 `--family` を省略した場合も、LS を受け取れるのは grant がある場合だけです。
 plugin を登録しても peer との session は変わりません。
@@ -265,6 +266,7 @@ live の更新でも snapshot でも destination の key は GoBGP が serialize
 現在使っている GoBGP は未知の NLRI descriptor の一部を RIB に入れる前に落とすため、その部分だけが違う経路を 1 つにまとめることがあります。
 Node descriptor の中に未知の sub-TLV があると、GoBGP が NLRI をシリアライズできず、plugin に key が届かないこともあります。
 SDK は受け取った key の全 byte を保ちます。
+GoBGP が End.X の sub-TLV の一部を落とすと、host は LS 属性を検証できないため、属性を除いて NLRI を渡します。
 
 ## behavior の claim
 

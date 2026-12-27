@@ -142,7 +142,7 @@ const (
 	FamilyEVPN         Family = "evpn"     // AFI 25 (L2VPN) / SAFI 70 (EVPN)
 	FamilyMUPIPv4      Family = "mup_ipv4" // AFI 1 (IPv4) / SAFI 85 (BGP MUP, GTP4)
 	FamilyMUPIPv6      Family = "mup_ipv6" // AFI 2 (IPv6) / SAFI 85 (BGP MUP, GTP6)
-	FamilyLS           Family = "ls"       // AFI 16388 / SAFI 71, BGP-LS input only
+	FamilyLS           Family = "ls"       // AFI 16388 / SAFI 71, BGP-LS (plugins cannot originate it)
 )
 
 func (f Family) String() string { return string(f) }

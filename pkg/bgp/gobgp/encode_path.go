@@ -77,39 +77,13 @@ func encodeBGPPath(p *apiutil.Path, bestKnown bool) *bgp.EncodedBGPPath {
 	return out
 }
 
-// RFC 9552 discards a malformed BGP-LS Attribute as a unit. Preserve the
-// NLRI and the other attributes. GoBGP ignores a trailing partial TLV
-// header, so compare the decoded lengths before it rewrites the header.
+// Discard a malformed BGP-LS Attribute as a unit (RFC 9552), keeping
+// the NLRI and other attributes. GoBGP may skip a partial TLV header or
+// an End.X sub-TLV. Once those bytes are gone we cannot distinguish a
+// malformed sub-TLV from an unknown one. Never infer a shorter length.
 func encodeLSAttribute(a *gobgppkt.PathAttributeLs) []byte {
-	size := 0
-	for _, tlv := range a.TLVs {
-		size += tlv.Len()
-	}
-	if a.Length != 0 && size != int(a.Length) {
-		return nil
-	}
-	if data, err := a.Serialize(); err == nil {
-		return data
-	}
-	// GoBGP skips unknown End.X sub-TLVs but retains their length.
-	// Recompute the length of the one SID and optional SID Structure
-	// on our private copy. A sub-TLV needs at least a four-byte header.
-	for _, tlv := range a.TLVs {
-		x, ok := tlv.(*gobgppkt.LsTLVSrv6EndXSID)
-		if !ok || len(x.SIDs) != 1 {
-			continue
-		}
-		length := uint16(22)
-		s := x.Srv6SIDStructure
-		if s.LocalBlock|s.LocalNode|s.LocalFunc|s.LocalArg != 0 {
-			length += 8
-		}
-		if x.Length >= length+4 {
-			x.Length = length
-		}
-	}
 	data, err := a.Serialize()
-	if err != nil {
+	if err != nil || a.Length != 0 && len(data) != a.Len() {
 		return nil
 	}
 	return data

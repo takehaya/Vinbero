@@ -264,6 +264,7 @@ sequenceDiagram
 A plugin can read the topology exported by a BGP-LS speaker ([RFC 9552](https://www.rfc-editor.org/rfc/rfc9552.html), [RFC 9514](https://www.rfc-editor.org/rfc/rfc9514.html)).
 Add `ls` to the [peer's families](configuration.md#bgppeers) and grant `ls` to an input context with explicit peers.
 The grant accepts peer addresses or prefixes and forbids route targets and route prefixes.
+For an unnumbered peer, specify its link-local address with the interface zone, such as `fe80::2%eth0`. It matches only that interface.
 A subscription that names `ls` without this grant fails registration.
 Omitting `--family` includes LS only with the grant.
 Registering a plugin leaves peer sessions unchanged.
@@ -274,6 +275,7 @@ The live stream and snapshots use the same destination key, the complete NLRI se
 The pinned GoBGP decoder drops some unknown NLRI descriptors before they reach its RIB, so paths distinguished only by such a descriptor can collapse.
 An unknown sub-TLV inside a node descriptor can also prevent GoBGP from serializing the NLRI, leaving the plugin without a key.
 The SDK preserves every byte of the key it receives.
+If GoBGP loses part of an End.X sub-TLV, the host can no longer validate the LS attribute. It omits that attribute and keeps the NLRI.
 
 ## Behavior claims
 

@@ -73,7 +73,14 @@ func TestLSWireUnknownDescriptor(t *testing.T) {
 	if bytes.Equal(raw, lsNode(1)) {
 		t.Skip("the pinned GoBGP decoder drops unknown NLRI descriptors before RIB insertion")
 	}
-	testLSWire(t, node)
+	t.Run("top level", func(t *testing.T) { testLSWire(t, node) })
+	t.Run("node descriptor", func(t *testing.T) {
+		testLSWire(t, func(value byte) []byte {
+			b := node(value)
+			b[16] += 5 // include the last TLV inside the local node descriptor
+			return b
+		})
+	})
 }
 
 func testLSWire(t *testing.T, node func(byte) []byte) {
@@ -182,32 +189,37 @@ func TestLSAttributeEncoding(t *testing.T) {
 	endX := []byte{4, 82, 0, 27, 0, 5, 0, 128, 1, 0}
 	endX = append(endX, netip.MustParseAddr("2001:db8::1").AsSlice()...)
 	endX = append(endX, 0xee, 0xff, 0, 1, 42)
+	badStructure := bytes.Clone(endX)
+	badStructure[26], badStructure[27] = 4, 228 // SID Structure must have length four
 	truncated := bytes.Clone(endX[:27])
 	truncated[3] = 23 // just one byte after the SID
-	attr := func(t *testing.T, tlvs []byte) *gp.PathAttributeLs {
-		t.Helper()
-		a := new(gp.PathAttributeLs)
-		if err := a.DecodeFromBytes(append([]byte{0x80, 29, byte(len(tlvs))}, tlvs...)); err != nil {
-			t.Fatal(err)
-		}
-		return a
-	}
 	for _, tc := range []struct {
 		name    string
 		tail    []byte
 		discard bool
 	}{
 		{"unknown End.X sub-TLV", endX, false},
+		{"bad SID Structure", badStructure, true},
 		{"trailing octet", []byte{9}, true},
 		{"truncated sub-TLV header", truncated, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := attr(t, append(bytes.Clone(metric), tc.tail...))
+			tlvs := append(bytes.Clone(metric), tc.tail...)
+			a := new(gp.PathAttributeLs)
+			if err := a.DecodeFromBytes(append([]byte{0x80, 29, byte(len(tlvs))}, tlvs...)); err != nil {
+				if tc.discard {
+					return // the packet decoder already rejected the attribute
+				}
+				t.Fatal(err)
+			}
 			got := encodeBGPPath(&apiutil.Path{Family: gp.RF_LS, Nlri: n, Attrs: []gp.PathAttributeInterface{gp.NewPathAttributeOrigin(0), a}}, false)
 			if got.EncodingError != "" || !bytes.Equal(got.NLRI, lsNode(1)) || len(got.Attributes) == 0 || got.Attributes[0][1] != 1 {
 				t.Fatalf("lost path or origin: %+v", got)
 			}
-			if tc.discard {
+			// If GoBGP lost the sub-TLV, the valid unknown and bad
+			// SID Structure cases leave identical fields and lengths.
+			_, lost := a.Serialize()
+			if tc.discard || lost != nil {
 				if len(got.Attributes) != 1 {
 					t.Fatalf("partial LS attribute %x", got.Attributes)
 				}

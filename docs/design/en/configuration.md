@@ -503,6 +503,8 @@ An unnumbered peer whose link is not ready at start waits as pending rather than
 To receive BGP-LS (AFI 16388, SAFI 71), set `families: [ls]` on a dedicated peer or add `ls` to the peer's existing list.
 The peer can also inherit `ls` from a peer group.
 The default unicast families never enable LS.
+The plugin only reads LS routes. GoBGP can advertise learned routes to other eligible LS peers.
+To prevent this, apply an export policy with `conditions.families: [ls]` and `actions.disposition: reject` before any matching accept rule.
 For [plugin delivery](cplane-plugin.md#bgp-ls-topology-input), set the peer grant and `max_paths` in the input policy.
 For 1,000 nodes and about 8,000 paths, allow at least 16,384 paths.
 The read-only example consumes no SR Policy entries.

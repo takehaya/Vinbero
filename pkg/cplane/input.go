@@ -27,6 +27,7 @@ type inputGrant struct {
 	families        map[string]bool
 	rts             map[string]bool
 	prefixes, peers []netip.Prefix
+	zonedPeers      []netip.Addr
 }
 type inputContext struct {
 	spec      *v1.CplaneInputContext
@@ -139,6 +140,30 @@ func inputPrefixes(raws []string, peer bool) ([]netip.Prefix, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// A prefix drops the interface zone and would grant the unzoned address.
+// Keep zoned LS peers as exact addresses. Other registrations retain their
+// existing peer matching rules.
+func inputPeers(raws []string, ls bool) ([]netip.Prefix, []netip.Addr, error) {
+	var prefixes []netip.Prefix
+	var zoned []netip.Addr
+	for _, raw := range raws {
+		if ls && strings.Contains(raw, "%") {
+			a, err := netip.ParseAddr(raw)
+			if err != nil || a.Zone() == "" || a.Is4In6() {
+				return nil, nil, fmt.Errorf("invalid zoned peer %q", raw)
+			}
+			zoned = append(zoned, a)
+			continue
+		}
+		p, err := inputPrefix(raw, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		prefixes = append(prefixes, p)
+	}
+	return prefixes, zoned, nil
 }
 
 // inputRouteTargets parses route targets into the set of their wire encodings.
@@ -308,7 +333,7 @@ func parseInputGrant(ctxName string, g *v1.CplaneInputGrant, families []bgp.Fami
 	if grant.prefixes, err = inputPrefixes(g.Prefixes, false); err != nil {
 		return inputGrant{}, fmt.Errorf("input %q: %w", ctxName, err)
 	}
-	if grant.peers, err = inputPrefixes(g.Peers, true); err != nil {
+	if grant.peers, grant.zonedPeers, err = inputPeers(g.Peers, grant.families[string(bgp.FamilyLS)]); err != nil {
 		return inputGrant{}, fmt.Errorf("input %q: %w", ctxName, err)
 	}
 	return grant, nil
@@ -519,7 +544,7 @@ func (g *inputGrant) matches(family string, peer netip.Addr, rts map[string]bool
 	if !g.families[family] {
 		return false
 	}
-	if len(g.peers) > 0 && !endpointAllowed(peer, g.peers) {
+	if len(g.peers)+len(g.zonedPeers) > 0 && !endpointAllowed(peer, g.peers) && !slices.Contains(g.zonedPeers, peer) {
 		return false
 	}
 	if len(g.rts) > 0 {
@@ -977,7 +1002,7 @@ func storedGrant(g *v1.CplaneInputGrant) inputGrant {
 	}
 	grant.rts, _ = inputRouteTargets(g.GetRouteTargets())
 	grant.prefixes, _ = inputPrefixes(g.GetPrefixes(), false)
-	grant.peers, _ = inputPrefixes(g.GetPeers(), true)
+	grant.peers, grant.zonedPeers, _ = inputPeers(g.GetPeers(), grant.families[string(bgp.FamilyLS)])
 	return grant
 }
 

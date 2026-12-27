@@ -209,3 +209,21 @@ func BenchmarkLSReplay(b *testing.B) {
 	}
 	b.ReportMetric(float64(st.MemoryPeakPages)*65536, "bytes-linear")
 }
+
+func TestLSZonedPeer(t *testing.T) {
+	p := lsPolicy()
+	p.Contexts[0].Grants[0].Peers = []string{"fe80::2%eth0", "192.0.2.1"}
+	policy, err := parseInputPolicy(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"fe80::2%eth0", "fe80::2%eth1", "fe80::2", "192.0.2.1", "192.0.2.2"} {
+		ev := lsEvent(1, 0, 0)
+		ev.Source.Peer = netip.MustParseAddr(addr)
+		ctx, err := policy.memberships(EncodeRouteEvent(ev))
+		want := addr == "fe80::2%eth0" || addr == "192.0.2.1"
+		if err != nil || (len(ctx) > 0) != want {
+			t.Errorf("%s: got %v, %v", addr, ctx, err)
+		}
+	}
+}
