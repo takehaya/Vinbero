@@ -33,6 +33,12 @@ func newPathFixture(t *testing.T, f *fakeHeadendOps) *pathFixture {
 }
 func (f *pathFixture) ListEcmpGroupOwners() (map[uint32]bpf.OwnerTag, error)  { return f.owners, nil }
 func (f *pathFixture) ListEcmpGroups() (map[uint32]*bpf.EcmpGroupInfo, error) { return f.groups, nil }
+func (f *pathFixture) GetHeadendV4Exact(vrf uint32, key string) (*bpf.HeadendEntry, error) {
+	return f.v4[serviceVRFKey(vrf, key)], nil
+}
+func (f *pathFixture) GetHeadendV6Exact(vrf uint32, key string) (*bpf.HeadendEntry, error) {
+	return f.v6[serviceVRFKey(vrf, key)], nil
+}
 func (f *pathFixture) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
 	out := map[bpf.HeadendID]*bpf.HeadendEntry{}
 	for prefix, e := range f.v4 {
@@ -41,7 +47,11 @@ func (f *pathFixture) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, e
 	return out, nil
 }
 func (f *pathFixture) ListHeadendV6IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
-	return nil, nil
+	out := map[bpf.HeadendID]*bpf.HeadendEntry{}
+	for prefix, e := range f.v6 {
+		out[bpf.HeadendID{Prefix: prefix}] = e
+	}
+	return out, nil
 }
 func (f *pathFixture) GetEcmpGroup(id uint32) (*bpf.EcmpGroupInfo, []*bpf.HeadendEntry, error) {
 	return f.groups[id], f.entries[id], nil
@@ -651,5 +661,140 @@ func TestHeadendPathsUnprobedHandoff(t *testing.T) {
 	next.observeKinds(false)
 	if got := next.observations.kinds["headend_v4"]; got != v1.PluginItemStatus_REASON_UNPROBED {
 		t.Fatal("lost status at handoff", got)
+	}
+}
+
+func TestHeadendPathsOrphanTrigger(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	store := newTestStore(t)
+	first := f.plugin(&pathPool{maps: f, store: store}, "chain")
+	a := pathDeclaration("10.0.0.1/32", "fd00:2::1")
+	if err := commitPaths(first, AFv4, a); err != nil {
+		t.Fatal(err)
+	}
+	delete(f.owner4, a.TriggerPrefix)
+	id := f.v4[a.TriggerPrefix].GroupId
+	p := f.plugin(&pathPool{maps: f, store: store}, "chain")
+	if _, err := p.PruneOutOfScope(context.Background()); err != nil || f.groups[id] == nil || f.v4[a.TriggerPrefix] == nil {
+		t.Fatal("orphan trigger lost its group", err)
+	}
+	delete(f.v4, a.TriggerPrefix)
+	if err := p.Flush(); err != nil || len(f.groups) != 0 {
+		t.Fatal("stale orphan reference", err)
+	}
+}
+
+func TestHeadendPathsExpireStrict(t *testing.T) {
+	old, s := compositionOps(t)
+	f := newPathFixture(t, s.fakeHeadendOps)
+	old.paths = &pathPool{maps: f, prober: f}
+	old.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	g := grp("chain")
+	g.Headends = []*v1.PluginHeadendEntry{pathDeclaration("10.0.0.1/32", "fd00:2::1")}
+	if err := putGroups(old, g); err != nil || len(f.groups) != 1 {
+		t.Fatal("group not installed", err)
+	}
+	p := compositionOpsOn(t, s)
+	p.headend, p.paths = old.headend, old.paths
+	p.guard.scope.ProbeDestinations = old.guard.scope.ProbeDestinations
+	p.groups.sources = newSourceTracker(p.policy, p.logger)
+	if err := p.holdHeadendsLocked(func(headendOutput) keptGroup { return keptGroup{} }, nil); err != nil {
+		t.Fatal(err)
+	}
+	publishComposition(t, p)
+	p.restoredState.decided = true
+	f.failRemove = true
+	if wait := p.expireRestored(); wait != restoredRetryEvery || len(f.v4) != 0 || len(f.groups) != 1 {
+		t.Fatal("missing strict expiry retry", wait, len(f.v4), len(f.groups))
+	}
+	f.failRemove = false
+	if wait := p.expireRestored(); wait != 0 || len(f.groups) != 0 {
+		t.Fatal("lost final strict cleanup", wait)
+	}
+}
+
+func TestHeadendPathsNoHoldForOtherFamily(t *testing.T) {
+	p, f, _, _ := holdOnePath(t)
+	v6 := pathDeclaration("fd00:12::/64", "fd00:5::1")
+	if err := commitPaths(p, AFv6, v6); err != nil {
+		t.Fatal(err)
+	}
+	id := f.v6[v6.TriggerPrefix].GroupId
+	next := f.plugin(p.paths, "chain")
+	next.headendHolds = p.headendHolds
+	var held [2][]HeadendDesired
+	if _, err := next.pruneOutOfScopeHeadendsLocked(&held); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.restoreHeadendsLocked(held, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitPaths(next, AFv6); err != nil || f.groups[id] != nil || f.probes[id] != nil {
+		t.Fatal("family without a hold retained withdrawn group", err)
+	}
+}
+
+func TestHeadendPathsQuotaRemovesOmissions(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: f, prober: f}, "chain")
+	a, b, c := pathDeclaration("10.0.0.1/32", "fd00:1::1"), pathDeclaration("10.0.0.2/32", "fd00:2::1"), pathDeclaration("10.0.0.3/32", "fd00:3::1")
+	if err := commitPaths(p, AFv4, a, b, c); err != nil {
+		t.Fatal(err)
+	}
+	p.quotas.MaxECMPGroups = 1
+	if err := commitPaths(p, AFv4, b, b); err == nil || len(f.v4) != 3 {
+		t.Fatal("malformed set pruned keys")
+	}
+	if err := commitPaths(p, AFv4, b, c); err != nil || len(f.groups) != 2 || f.v4[a.TriggerPrefix] != nil {
+		t.Fatal("shrink above lowered quota", err)
+	}
+	if err := commitPaths(p, AFv4, a, c); err == nil || len(f.groups) != 1 || f.v4[c.TriggerPrefix] == nil {
+		t.Fatal("refusal should prune only omissions", err)
+	}
+	p.paths.used = pluginGroupLimit
+	if err := commitPaths(p, AFv4, a); !errors.Is(err, errPathCapacity) || len(f.v4) != 0 || p.paths.used != pluginGroupLimit-1 {
+		t.Fatal("full pool could not release omitted path", err)
+	}
+	p.RetryPending()
+	if f.v4[a.TriggerPrefix] == nil || p.paths.used != pluginGroupLimit {
+		t.Fatal("capacity retry failed")
+	}
+}
+
+func TestHeadendPathsFailedKeyedWrites(t *testing.T) {
+	p, s := compositionOps(t)
+	f := newPathFixture(t, s.fakeHeadendOps)
+	p.paths = &pathPool{maps: f, prober: f}
+	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	p.quotas.MaxECMPGroups, p.quotas.MaxProbeTargets = 1, 1
+	f.failOn = "10.0.0.1/32"
+	for _, via := range []string{"fd00:1::1", "fd00:2::1", "fd00:3::1"} {
+		g := grp("chain")
+		g.Headends = []*v1.PluginHeadendEntry{pathDeclaration(f.failOn, via)}
+		if failure := putGroupsKept(t, p, g); failure == "" || p.paths.used != 0 || len(f.probes) != 0 {
+			t.Fatalf("failed write kept groups %v, probes %v", f.groups, f.probes)
+		}
+	}
+}
+
+func TestHeadendPathsImpossibleGroupDoesNotExtendHold(t *testing.T) {
+	p, s := compositionOps(t)
+	f := newPathFixture(t, s.fakeHeadendOps)
+	p.paths = &pathPool{maps: f, prober: f}
+	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	g := grp("chain")
+	g.Headends = []*v1.PluginHeadendEntry{pathDeclaration("10.0.0.1/32", "fd00:1::1")}
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	g.Sources = nil
+	pending := []*pendingGroup{{g: g}}
+	if len(p.matchingHeadendsLocked(compositionDesired{}, pending)) != 1 {
+		t.Fatal("missing matching path")
+	}
+	g.Headends = append(g.Headends, pathDeclaration("10.0.0.2/32", "fd00:2::1"))
+	p.quotas.MaxProbeTargets = 1
+	if len(p.matchingHeadendsLocked(compositionDesired{}, pending)) != 0 {
+		t.Fatal("impossible group keeps path")
 	}
 }

@@ -1497,6 +1497,8 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	err = p.preparePathsLocked([][]declaredHeadend{txn.entries}, resolved, &af, nil)
 	if err == nil {
 		res, err = p.applyHeadendSetLocked(h, af, txn, resolved[0])
+	} else if errors.Is(err, errPathCapacity) || errors.As(err, new(*QuotaError)) {
+		res, err = p.prunePathRefusalLocked(h, af, txn, resolved[0], err)
 	}
 	err = errors.Join(err, p.sweepPathsLocked())
 	p.pathStatus(txn.kind, err)

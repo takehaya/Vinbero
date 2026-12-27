@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/cilium/ebpf"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/headend"
@@ -20,6 +21,8 @@ type pathMaps interface {
 	ListEcmpGroups() (map[uint32]*bpf.EcmpGroupInfo, error)
 	ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error)
 	ListHeadendV6IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error)
+	GetHeadendV4Exact(uint32, string) (*bpf.HeadendEntry, error)
+	GetHeadendV6Exact(uint32, string) (*bpf.HeadendEntry, error)
 	GetEcmpGroup(uint32) (*bpf.EcmpGroupInfo, []*bpf.HeadendEntry, error)
 	PutEcmpGroupPolicy(uint32, []bpf.EcmpPath, bpf.OwnerTag, uint8, bool) error
 	DeleteEcmpGroup(uint32, bpf.OwnerTag) error
@@ -52,13 +55,15 @@ type pathOwner struct {
 	groups map[uint32]*installedPath
 	// After a partial write only a successful full set can certify absence.
 	uncertain [2]bool
+	cleanup   bool
 }
 
 type installedPath struct {
-	set      *pathSet
-	refs     [2]map[headend.ID]bool
-	probing  bool
-	retiring bool
+	set         *pathSet
+	refs        [2]map[headend.ID]bool
+	unconfirmed map[headendOutput]bool
+	probing     bool
+	retiring    bool
 }
 
 func (g *installedPath) add(af AddressFamily, id headend.ID) {
@@ -66,6 +71,7 @@ func (g *installedPath) add(af AddressFamily, id headend.ID) {
 		g.refs[af] = map[headend.ID]bool{}
 	}
 	g.refs[af][id] = true
+	delete(g.unconfirmed, headendOutput{af: af, id: id})
 }
 
 func (pool *pathPool) file(id uint32) string {
@@ -96,11 +102,13 @@ func (pool *pathPool) seed() error {
 	for id := range groups {
 		reserve(id)
 	}
-	for _, list := range []func() (map[bpf.HeadendID]*bpf.HeadendEntry, error){pool.maps.ListHeadendV4IDs, pool.maps.ListHeadendV6IDs} {
+	var triggers [2]map[bpf.HeadendID]*bpf.HeadendEntry
+	for af, list := range []func() (map[bpf.HeadendID]*bpf.HeadendEntry, error){pool.maps.ListHeadendV4IDs, pool.maps.ListHeadendV6IDs} {
 		entries, err := list()
 		if err != nil {
 			return err
 		}
+		triggers[af] = entries
 		for _, e := range entries {
 			reserve(e.GroupId)
 		}
@@ -116,6 +124,13 @@ func (pool *pathPool) seed() error {
 		o.uncertain = [2]bool{true, true}
 		o.groups[id] = &installedPath{set: pool.restore(id, owner)}
 		pool.used++
+	}
+	for af, entries := range triggers {
+		for id, e := range entries {
+			if o := pool.owners[owners[e.GroupId]]; o != nil {
+				o.watch(AddressFamily(af), id, e)
+			}
+		}
 	}
 	pool.reserved, pool.next = reserved, bpf.PluginGroupBase
 	return nil
@@ -257,6 +272,9 @@ func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) er
 		pool.prober.Unregister(id)
 		g.probing = false
 	}
+	if live, err := pool.stillReferenced(id, g); err != nil || live {
+		return err
+	}
 	if err := pool.maps.DeleteEcmpGroup(id, owner); err != nil {
 		return err
 	}
@@ -285,4 +303,38 @@ func (p *PluginOps) setFor(e *bpf.HeadendEntry) *pathSet {
 		return g.set
 	}
 	return nil
+}
+
+// The trigger can reach the LPM trie before its owner record is written.
+// Remember possible references across restart and partially failed writes.
+// Confirmed owner entries move to refs. Only exceptional keys need a lookup
+// when retiring a group. Never claim or remove an unowned trigger.
+func (o *pathOwner) watch(af AddressFamily, id headend.ID, e *bpf.HeadendEntry) {
+	if e == nil {
+		return
+	}
+	if g := o.groups[e.GroupId]; g != nil {
+		if g.unconfirmed == nil {
+			g.unconfirmed = map[headendOutput]bool{}
+		}
+		g.unconfirmed[headendOutput{af: af, id: id}] = true
+	}
+}
+
+func (pool *pathPool) stillReferenced(id uint32, g *installedPath) (bool, error) {
+	for key := range g.unconfirmed {
+		get := pool.maps.GetHeadendV4Exact
+		if key.af == AFv6 {
+			get = pool.maps.GetHeadendV6Exact
+		}
+		e, err := get(key.id.VRF, key.id.Prefix)
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, err
+		}
+		if e != nil && e.GroupId == id {
+			return true, nil
+		}
+		delete(g.unconfirmed, key)
+	}
+	return false, nil
 }

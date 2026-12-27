@@ -441,7 +441,7 @@ func (p *Prober) tick(now time.Time) {
 	p.epoch++
 	for groupID, gs := range p.groups {
 		changed := false
-		for _, ps := range gs.paths {
+		for i, ps := range gs.paths {
 			if !ps.probeable || ps.epoch == p.epoch {
 				continue
 			}
@@ -456,7 +456,7 @@ func (p *Prober) tick(now time.Time) {
 				changed = true
 				p.logger.Info("probe path state change",
 					zap.Uint32("group_id", groupID),
-					zap.Uint8("path", ps.target.PathIndex),
+					zap.Uint8("path", gs.index(i)),
 					zap.Bool("up", ps.up),
 					zap.String("dst", ps.target.Dst.String()))
 			}

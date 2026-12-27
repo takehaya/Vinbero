@@ -38,6 +38,11 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 				h.view[af][d.ID()] = d
 			}
 		}
+		// A family with no remaining hold writes directly to the maps.
+		// Its snapshot can never be replayed by the overlay.
+		if len(h.held[af]) == 0 {
+			h.view[af] = nil
+		}
 	}
 	if len(h.held[0])+len(h.held[1]) == 0 {
 		delete(p.headendHolds, p.owner)

@@ -405,6 +405,9 @@ func (p *PluginOps) expireKept() time.Duration {
 		}
 	}
 	p.mu.Unlock()
+	if o := p.pathOwner(); o != nil && o.cleanup && removes && p.sweepPathsLocked() != nil {
+		b.retry()
+	}
 	if !p.keepsReplaced() {
 		return b.next
 	}
@@ -430,7 +433,7 @@ func (p *PluginOps) expireKept() time.Duration {
 		txn, groups := p.waitingCompositionLocked(), slices.Collect(maps.Values(p.groupDecl))
 		p.mu.Unlock()
 		if txn != nil && txn.inherited.IsZero() {
-			if d, err := p.normalizeComposition(txn.composition); err == nil {
+			if d, err := p.normalizeComposition(txn.composition); err == nil && p.checkPathLimits(declaredPathSets([][]declaredHeadend{d.v4, d.v6})) == nil {
 				return d, groups
 			}
 		}
@@ -481,6 +484,9 @@ func (p *PluginOps) pendingGroupsLocked() []*pendingGroup {
 func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendingGroup) map[string]bool {
 	matches := map[string]bool{}
 	check := func(v4, v6 []declaredHeadend) {
+		if p.checkPathLimits(declaredPathSets([][]declaredHeadend{v4, v6})) != nil {
+			return
+		}
 		for af, set := range [][]declaredHeadend{v4, v6} {
 			for _, h := range set {
 				o := headendOutput{af: AddressFamily(af), id: h.ID()}

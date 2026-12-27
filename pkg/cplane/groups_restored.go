@@ -388,7 +388,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 	defer p.applyMu.Unlock()
 	now := time.Now()
 	h := p.headendHolds[p.owner]
-	if p.groups.sources == nil && h == nil {
+	if o := p.pathOwner(); o != nil && o.cleanup {
 		// The last trigger may have gone before its group deletion
 		// failed. Finish the cleanup only while this generation owns it.
 		p.mu.Lock()
@@ -397,6 +397,8 @@ func (p *PluginOps) expireRestored() time.Duration {
 		if owns && p.sweepPathsLocked() != nil {
 			return restoredRetryEvery
 		}
+	}
+	if p.groups.sources == nil && h == nil {
 		return 0
 	}
 	keys := p.groups.restored()

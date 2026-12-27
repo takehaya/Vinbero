@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type sentProbe struct {
@@ -552,5 +553,21 @@ func TestSharedTargets(t *testing.T) {
 	p.Unregister(7)
 	if len(p.tokens) != 0 || len(p.shared) != 0 {
 		t.Fatal("targets still registered")
+	}
+}
+
+func TestSharedProbeLogIndex(t *testing.T) {
+	p, _, _ := testProber(t)
+	core, logs := observer.New(zap.InfoLevel)
+	p.logger = zap.New(core)
+	p.RegisterShared(5, []Target{target(0, "fd00::1", "fd00::2")})
+	p.RegisterShared(6, []Target{{PathIndex: 0}, target(1, "fd00::1", "fd00::2")})
+	p.Unregister(5)
+	for i := range 4 {
+		p.tick(time.Unix(int64(i+1), 0))
+	}
+	changes := logs.FilterMessage("probe path state change").All()
+	if len(changes) != 1 || changes[0].ContextMap()["path"] != uint8(1) || changes[0].ContextMap()["group_id"] != uint32(6) {
+		t.Fatal(changes)
 	}
 }

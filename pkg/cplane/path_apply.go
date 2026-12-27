@@ -22,6 +22,9 @@ func (p *PluginOps) pathQuota(sets [][]declaredHeadend, family *AddressFamily, g
 	if err := p.paths.seed(); err != nil {
 		return err
 	}
+	if err := p.refreshPathRefs(p.paths.owner(p.owner)); err != nil {
+		return err
+	}
 	// Check both the write about to happen and the state after an
 	// accepted composition finishes. Its missing outputs reserve quota.
 	if err := p.checkPathQuota(want, family, groups); err != nil {
@@ -45,6 +48,10 @@ func (p *PluginOps) checkPathQuota(want map[string]*pathSet, family *AddressFami
 			want[g.set.key] = g.set
 		}
 	}
+	return p.checkPathLimits(want)
+}
+
+func (p *PluginOps) checkPathLimits(want map[string]*pathSet) error {
 	if q := p.quotas.MaxECMPGroups; q >= 0 && len(want) > q {
 		return &QuotaError{What: "ECMP groups", Declared: len(want), Quota: q}
 	}
@@ -142,6 +149,9 @@ func (p *PluginOps) writeFamilyLocked(af AddressFamily, entries []HeadendDesired
 	} else if o := p.pathOwner(); o != nil {
 		// A refused addition can still have removed keys or written part of
 		// the set. Keep the old and staged groups if the readback fails.
+		for _, d := range entries {
+			o.watch(af, d.ID(), d.Entry)
+		}
 		held, readErr := p.headend.OwnedEntries(p.owner, af)
 		if readErr != nil {
 			o.uncertain[af] = true
@@ -179,6 +189,14 @@ func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, heade
 	})
 	if headend.ChangedMaps(err) {
 		o.uncertain = [2]bool{true, true}
+		for _, change := range t.changes {
+			o.watch(change.Family, change.Desired.ID(), change.Desired.Entry)
+		}
+		for af, entries := range [][]HeadendDesired{v4, v6} {
+			for _, d := range entries {
+				o.watch(AddressFamily(af), d.ID(), d.Entry)
+			}
+		}
 	}
 	if err != nil {
 		return res, stamp, err
@@ -203,12 +221,48 @@ func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, heade
 	return res, stamp, nil
 }
 
+// A partial delta can leave both installed and recorded values live.
+// Read back only uncertain families and block new allocations on read
+// failure. A later full replay may still rewrite the recorded groups.
+func (p *PluginOps) refreshPathRefs(o *pathOwner) error {
+	for af, uncertain := range o.uncertain {
+		if !uncertain {
+			continue
+		}
+		entries, err := p.headend.OwnedEntries(p.owner, AddressFamily(af))
+		if err != nil {
+			return err
+		}
+		p.recordFamily(AddressFamily(af), entries)
+	}
+	return nil
+}
+
+func (p *PluginOps) deferredPaths() map[uint32]bool {
+	ids := p.headendHolds[p.owner].pathIDs()
+	if p.groups.unsure {
+		if ids == nil {
+			ids = map[uint32]bool{}
+		}
+		for _, group := range p.groups.groups {
+			for _, e := range group.headends {
+				ids[e.GroupId] = true
+			}
+		}
+	}
+	return ids
+}
+
 func (p *PluginOps) sweepPathsLocked() error {
 	o := p.pathOwner()
-	if o == nil || o.uncertain[0] || o.uncertain[1] {
+	if o == nil {
 		return nil
 	}
-	deferred := p.headendHolds[p.owner].pathIDs()
+	if err := p.refreshPathRefs(o); err != nil {
+		o.cleanup = true
+		return err
+	}
+	deferred := p.deferredPaths()
 	var errs []error
 	var missing [2]bool
 	for id, g := range o.groups {
@@ -231,6 +285,7 @@ func (p *PluginOps) sweepPathsLocked() error {
 		}
 	}
 	p.mu.Lock()
+	o.cleanup = len(errs) > 0
 	p.unprobed = missing
 	p.mu.Unlock()
 	return errors.Join(errs...)
@@ -299,4 +354,48 @@ func declaredPathSets(sets [][]declaredHeadend) map[string]*pathSet {
 		}
 	}
 	return want
+}
+
+// A valid standalone declaration can still remove omissions when the
+// remaining paths exceed quota or a new group cannot be allocated.
+// Retain actual values only. An unresolved group must never reach a map.
+func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn *applyTxn, resolved []HeadendDesired, refusal error) (ApplyResult, error) {
+	want := make(map[headend.ID]declaredHeadend, len(resolved))
+	for i, d := range resolved {
+		if _, dup := want[d.ID()]; dup {
+			return ApplyResult{}, fmt.Errorf("apply %s set: %q declared twice", af, d.ID())
+		}
+		want[d.ID()] = txn.entries[i]
+	}
+	installed, err := p.headend.OwnedEntries(p.owner, af)
+	if err != nil {
+		return ApplyResult{}, errors.Join(refusal, err)
+	}
+	if h != nil && len(h.held[af]) > 0 {
+		if txn.complete {
+			p.endHoldLocked(h, af)
+		} else {
+			// Read surviving additions back before the deadline.
+			h.view[af] = nil
+		}
+	}
+	keep := make([]HeadendDesired, 0, len(installed))
+	matched := 0
+	for _, d := range installed {
+		declared, ok := want[d.ID()]
+		if ok && p.matchesHeadend(*d.Entry, declared) {
+			matched++
+		}
+		if ok || (h != nil && h.held[af][d.ID()].Entry != nil) {
+			keep = append(keep, d)
+		}
+	}
+	if len(keep) == len(installed) {
+		return ApplyResult{}, refusal
+	}
+	res, err := p.writeFamilyLocked(af, keep, -1)
+	if matched == len(want) {
+		return res, err
+	}
+	return res, errors.Join(refusal, err)
 }
