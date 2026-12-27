@@ -156,6 +156,29 @@ RPCs do not take part in this exclusion and use the existing BPF owner check. Th
 a pinned or RPC entry that has no lease is also checked before a prune, but conflicts with
 external writes after that are checked at the final map operation.
 
+## Grants at a glance
+
+Registration is one statement: the capabilities, the scope and the behavior claims the plugin
+gets. This table lists them together; the sections below give each one in full.
+
+| capability or grant | CLI flag | what the plugin can then do | example | section |
+|---|---|---|---|---|
+| `headend` | `--capability headend`, `--headend-prefix`, `--headend-v4-slot` / `--headend-v6-slot`, `--vrf` | declare headend encap entries inside the granted prefixes and VRFs | `cplane-service-chain` | [Failover for a headend](#failover-for-a-headend) |
+| path failover | `--probe-dst` | declare one to eight probed paths per prefix and switch between them | `cplane-service-chain` | [Failover for a headend](#failover-for-a-headend) |
+| `advertise` | `--capability advertise`, `--vrf`, `--locator`, `--advertise-prefix`, `--behavior` | originate VPN and IPv6 unicast routes | `cplane-custom-behavior` | [How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration) |
+| `local_sid` | `--capability local_sid`, `--locator`, `--endpoint-slot`, `--vrf` | allocate SIDs from a locator and point them at its own slot | `cplane-custom-behavior` | [Local SIDs and daemon restart](#local-sids-and-daemon-restart) |
+| `map` | `--capability map`, `--map <map>:<slot>/<name>`, `--endpoint-slot` or `--headend-v4-slot` | replace the entries of a private XDP map | `cplane-l4lb` | [Populate a private XDP map](#populate-a-private-xdp-map) |
+| `sr_policy` | `--capability sr_policy`, `--sr-policy-color`, `--sr-policy-endpoint`, `--sr-policy-max-preference` | declare transport candidates per color and endpoint | `cplane-color-steer` | [Select a transport path by color](#select-a-transport-path-by-color) |
+| `mup` | `--capability mup` (with `headend`) | declare MUP uplinks in a composition | `cplane-route-composition` | [Per-group declarations](#per-group-declarations) |
+| `evpn` | `--capability evpn` | declare per-MAC forwarding and flood peers in a bridge domain | `cplane-evpn-imet` | [MUP and EVPN forwarding and what stays in the daemon](#mup-and-evpn-forwarding-and-what-stays-in-the-daemon) |
+| `publish` | `--capability publish` | replace the key and value pairs under its own name | `cplane-custom-behavior` | [Reading values published by a plugin](#reading-values-published-by-a-plugin) |
+| host state | `--observe link:`, `--observe route:`, `--observe peer:` | read a link, a kernel route or a BGP session | `cplane-anycast` | [Observing a local service](#observing-a-local-service) |
+| another plugin's values | `--observe plugin:<name>` | read the set another plugin published | `cplane-custom-behavior` | [Reading values published by a plugin](#reading-values-published-by-a-plugin) |
+| behavior claim | `--behavior` | receive the routes that carry that codepoint, and advertise with it | `cplane-custom-behavior` | [Behavior claims](#behavior-claims) |
+| input policy | `--input-policy` | choose, per context, which routes arrive; required for groups and composition | `cplane-custom-behavior` | [Limits of the input policy](#limits-of-the-input-policy) |
+| `ls` input | `--family ls` and a grant naming peers | read the BGP-LS topology | `cplane-srpce` | [BGP-LS topology input](#bgp-ls-topology-input) |
+| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach sub-sub-TLVs, originate large communities or opaque families, receive ticks | `cplane-opaque-session` | [Scope](#scope) |
+
 ## Route delivery
 
 gobgp's watch can be opened only once per daemon. Each Subscribe opens a WatchEvent
@@ -1132,15 +1155,9 @@ In the second case, the host deletes the outputs that the new registration does 
 registration: those of a kind whose capability was removed, those outside the new scope, and
 advertisements that carry an endpoint behavior it does not claim. Advertisements are withdrawn
 first and local SIDs are deleted last. Every other output stays until a declaration of the new
-instance is applied that leaves it out:
-
-| Output kept | Deleted by the first of these that does not declare it |
-|---|---|
-| Headend of a group with a key | The statement that the declaration of all groups is complete (`groups_complete`) |
-| Headend, MUP uplink and EVPN entry of a composition | A composition |
-| Advertisement | A set of advertisements, or a composition |
-| SR Policy candidate | An accepted SR Policy set, even when the new instance inherits the groups |
-| Local SID | A set of local SIDs |
+instance is applied that leaves it out: a group at `groups_complete`, a composition's forwarding at
+a composition, an advertisement at a set of advertisements or a composition, an SR Policy candidate
+at an accepted SR Policy set, and a local SID at a set of local SIDs.
 
 - What the new instance does not declare is deleted at a limit after the registration that first
   kept it: 5 seconds, or T_stale when `stale_seconds` sets it longer, the same hold restored
@@ -1579,31 +1596,16 @@ Use a cumulative counter for a collector that needs totals.
 ## Capabilities
 
 A plugin declares at registration what it may do, and the host links only the host
-functions those declarations cover. Linking is the coarser of two stages. A plugin that can write
+functions those declarations cover. [Grants at a glance](#grants-at-a-glance) lists each
+capability; `mup` also needs `headend`. Linking is the coarser of two stages. A plugin that can write
 nothing does not get the apply functions linked at all; they are functions it cannot
 reach, not calls that fail. For a plugin that can write, the apply functions are shared
 across declaration kinds, so the per-kind decision is made where the transaction is
 opened.
 
-| capability | allows |
-|---|---|
-| `headend` | Declaring headend encap entries |
-| `advertise` | Originating BGP routes |
-| `map` | Declare entries of private XDP maps in granted slots |
-| `sr_policy` | Declare a candidate for each (color, endpoint) |
-| `local_sid` | Allocating SIDs from a locator and pointing them at its own slot |
-| `mup` | Declaring MUP uplinks (also needs headend) |
-| `evpn` | Declaring EVPN bridge-domain forwarding |
-| `publish` | Replacing the values under this plugin’s name with `PUBLISH` (kind 9) |
-
 `log` and `now_monotonic` are always linked. Neither changes state, and without them a
 plugin author could investigate nothing. `input_features` and `grants` are also read-only
 and grant no permission, so they are always linked.
-
-The desired-set apply functions are shared across declaration kinds, so linking depends on
-"is there at least one capability that can write". The per-kind decision is made again
-where a transaction is opened. Without it, a plugin granted only advertise could open a
-headend transaction through the same door.
 
 A plugin granted nothing can still register. A plugin that only observes and logs is
 useful in practice, and that is the safe default for a plugin that declared no capability.
@@ -2388,6 +2390,34 @@ again. The host writes only the difference from the previous set into the map
 ([Incremental headend apply](#incremental-headend-apply)), so when one /32 is added or removed,
 the other entries are not rewritten.
 
+## Quotas and limits
+
+A quota bounds the state one plugin may hold and a limit bounds what it may cost to run. Both are
+per plugin, a zero field takes the default, and a negative quota means no bound. The host refuses
+a declaration that would exceed a quota and reports the refusal; it does not evict what is already
+there.
+
+| setting | default | bounds |
+|---|---|---|
+| `quotas.max_map_entries` | 131072 | entries declared across the plugin's private XDP maps |
+| `quotas.max_publications` | 1024 | key and value pairs in the plugin's published set |
+| `quotas.max_sr_policy_candidates` | 256 | SR Policy candidates across its colors and endpoints |
+| `quotas.max_headend_entries` | 4096 | headend entries of both families, with MUP uplinks, EVPN peers and MACs |
+| `quotas.max_ecmp_groups` | 256 | distinct path sets the plugin declares |
+| `quotas.max_probe_targets` | 256 | probe destinations |
+| `quotas.max_advertised_routes` | 4096 | routes the plugin originates |
+| `quotas.max_local_sids` | 256 | SIDs from a locator, those draining included |
+| `quotas.max_observed_keys` | 1024 | observed link, route and peer keys; this one can only be lowered |
+| `limits.max_module_bytes` | 16 MiB | the size of a module the daemon loads |
+| `limits.max_memory_pages` | 1024 pages (64 MiB) | the guest's linear memory |
+| `limits.call_timeout_ms` | 2000 | one call into the guest |
+| `limits.max_buffer_bytes` | 4 MiB | one event batch or reply across the boundary |
+
+Some limits are not settings. One declaration holds 4,096 to 131,072 entries and is bounded in
+decoded size as described in [the registration as seen by a plugin](#the-registration-as-seen-by-a-plugin).
+All plugins together can hold 1,024 ECMP groups on the node. One publication topic holds 65,536
+keys. The input policy has its own bounds ([Limits of the input policy](#limits-of-the-input-policy)).
+
 ## Known limitations
 
 Incremental headend apply (above) limits the full map scan that finds the owner's set to these
@@ -2830,6 +2860,23 @@ Partial failures each leave the following.
   state all remain, so it can be retried. On the store side it depends on the stage of the failure:
   before the manifest unlink everything remains; after the unlink, the manifest a restart would read is
   already gone.
+
+### What happens to each output
+
+One table for the five events an operator meets. A plugin without an input policy keeps every
+output through a recoverable trap, because the recreated instance converges from a replay; the trap
+column below is for a plugin with one, where an output that names no sources is deleted.
+
+| output | trap | input loss | re-registration | unregister | daemon restart |
+|---|---|---|---|---|---|
+| headend entry of a full set | kept; the new instance declares it again | not applicable | kept until the new declaration leaves it out, at most 5 seconds or T_stale | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold ends at settlement |
+| group with a key | kept; a group the replay has not reached goes after T_stale under `KEEP`, at once under `REMOVE` and `STRICT` | `KEEP`: affected groups forward for T_stale, then go; `REMOVE`: affected groups go at once; `STRICT`: every group goes at once | inherited with its sources if the registration is unchanged; otherwise kept until `groups_complete` or the deadline | deleted | kept as a restored group only for a plugin the store marks as having declared keyed groups |
+| composition: headend, MUP uplink, EVPN FDB entry and peer | deleted with the other outputs that name no sources, and declared again in the replay | deleted under all three modes; an EVPN entry kept from before a restart waits for its deadline under `KEEP` | kept until a composition declares it or the deadline | deleted | EVPN entries kept with graceful restart; the headend only as restored groups; MUP uplinks not restored |
+| advertisement | deleted | withdrawn under `KEEP`, deleted at once under `REMOVE` and `STRICT` | kept until a set or a composition declares it or the deadline; withdrawn at registration if the new scope or claim does not allow it | withdrawn first | not restored; the declarations advertise again |
+| SR Policy candidate | kept until the replacement declares its set or the deadline | removed by the input cleanup | kept until an accepted set or the deadline | removed | not restored |
+| local SID | deleted after the groups | released after every other deletion | kept in scope and taken over in place; removed if not declared within the hold | deleted last | restored from the inventory and taken over in place |
+| private map declaration | kept; a replacement must restate it before the deadline | declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | not restored; the host reads the map and replaces differing rows |
+| published set | `stale` until the next declaration | cleared when the host stops the plugin | kept for at most 5 seconds or T_stale, then `pending` | `absent` | `pending`; only the registration survives |
 
 ### State transition diagram
 
