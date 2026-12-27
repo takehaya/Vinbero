@@ -386,3 +386,27 @@ func TestUnrepeatedCompositionWaitsForTheHoldToEnd(t *testing.T) {
 		t.Fatalf("after cancellation: %v", got)
 	}
 }
+
+func TestOwnerReleaseCancelledDuringBindingEdit(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"}, mRoute{mP2, mVRFA, "s1"}, mRoute{mP3, mVRFB, "s2"})); err != nil {
+		t.Fatal(err)
+	}
+	w.wire.failWd[mP1] = true
+	if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err == nil {
+		t.Fatal("missing withdrawal failure")
+	}
+	w.heal()
+	if got := w.wireOf(); len(got) != 2 || got[wireKey(mRDA, mP2)] != "" {
+		t.Fatalf("expected only the second path to be withdrawn: %v", got)
+	}
+	// The RD edit has already deferred P2 when the duplicate SID set
+	// cancels the release. Its refusal does not run another route pass.
+	duplicate := localSIDDecl([]LocalSID{mSIDsBoth[0], mSIDsBoth[0]})
+	w.commitDuringEdit(duplicate, mVRFB, mRDA2)
+	w.p.RetryPending()
+	if got := w.wireOf(); len(got) != 3 || got[wireKey(mRDA, mP2)] != w.addr["s1"].String() {
+		t.Fatalf("lost the retry after cancellation: %v", got)
+	}
+}

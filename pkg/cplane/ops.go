@@ -1157,7 +1157,9 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 	// Only publication hands a staged declaration to the owner. A
 	// predecessor can still commit while its successor is being built.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.advertiseDeclHeld.Load() && (p.pending[txn.kind] != nil || p.retrying[txn.kind] != nil) {
-		p.edits.retry(1)
+		// A pass already holding applyMu may have deferred routes on
+		// this release. Its retry deadline must not erase the cancellation.
+		p.edits.markRoutes()
 	}
 	delete(p.pending, txn.kind)
 	if p.strictInputs && txn.composition != nil {
