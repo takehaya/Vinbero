@@ -106,10 +106,29 @@ func decodeEvent(data []byte) (Event, error) {
 				return false
 			}
 			out.LocalSID = v
+		case 8:
+			return d.Type == wire.Bytes && decodeObservation(d.Bytes, &out.Observation)
 		}
 		return true
 	})
 	return out, err
+}
+
+func decodeObservation(data []byte, o *Observation) bool {
+	return decodeMessage(data, func(d *wire.Decoder) bool {
+		switch d.Field {
+		case 1:
+			return decodeBytesString(d, &o.Topic)
+		case 2:
+			return decodeBytesString(d, &o.Key)
+		case 3:
+			return decodeBytesCopy(d, &o.Value)
+		case 4:
+			o.Removed = d.Uint != 0
+			return d.Type == wire.Varint
+		}
+		return true
+	}) == nil
 }
 
 func decodeBytesString(d *wire.Decoder, dst *string) bool {

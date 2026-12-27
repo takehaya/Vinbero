@@ -35,6 +35,7 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
+	observations                     *observations
 	services                         *compositionMaps
 	policy                           *inputPolicy
 	resolveMUPInstance               func(string) (uint32, error)
@@ -963,6 +964,7 @@ func (p *PluginOps) holdRefused(txn *applyTxn) {
 // Retried before each batch, so the first event after the missing piece
 // arrives is what repairs it.
 func (p *PluginOps) RetryPending() {
+	defer p.observeKinds(false)
 	p.mu.Lock()
 	if p.gen.fenced() {
 		p.mu.Unlock()
@@ -1741,6 +1743,8 @@ func kindName(kind v1.PluginApplyKind) string {
 		return "local_sid"
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
 		return "groups"
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
+		return "composition"
 	default:
 		return kind.String()
 	}
@@ -2478,7 +2482,7 @@ func (p *PluginOps) noteSIDsBoundLocked(live []AdvertisedRoute) {
 // Resolve the whole declaration. Only an actual loss of permission
 // removes a route. During a scope check the input is the old live values,
 // which can differ from the declaration that will be checked separately.
-func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidLayouts, held []AdvertisedRoute, mode routeCheck) ([]AdvertisedRoute, []AdvertisedRoute, []error, []error) {
+func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidLayouts, held []AdvertisedRoute, mode routeCheck, problems issues) ([]AdvertisedRoute, []AdvertisedRoute, []error, []error) {
 	var capped []AdvertisedRoute
 	keep := make([]AdvertisedRoute, 0, len(declared))
 	denied := make(map[string]struct{})
@@ -2493,7 +2497,10 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidL
 				denied[unownedKey(r)] = struct{}{}
 			}
 			continue
-		case routeWaiting:
+		case routeWaiting, bindingWaiting:
+			if problems != nil {
+				problems[routeItem(r, p.composed)] = waitReason(state, err)
+			}
 			if len(waits) < maxWaitReasons {
 				waits = append(waits, err)
 			}
@@ -2506,6 +2513,9 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidL
 			_, err = normalizeAdvertised(resolved)
 		}
 		if err != nil {
+			if problems != nil {
+				problems[routeItem(r, p.composed)] = v1.PluginItemStatus_REASON_ENCODING
+			}
 			errs = append(errs, err)
 			continue
 		}

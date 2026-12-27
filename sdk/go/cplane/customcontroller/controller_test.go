@@ -268,3 +268,23 @@ func TestNextLocalSIDRequiresClaimToAdvertise(t *testing.T) {
 		t.Fatalf("NEXT with unclaimed family default: %v", err)
 	}
 }
+
+func TestObservationLegacyNativeHost(t *testing.T) {
+	// The old host has no FeatureHost method and calls only Update and Tick.
+	host := &recordingHost{}
+	c, err := NewWithConfig(Config{Behavior: 0x8002, Locator: "main", Prefix: "10.7.0.0/24", VRF: "blue", Slot: 33, NextHop: "2001:db8::1"}, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.GuestFeatures()&cplane.FeatureObservation == 0 {
+		t.Fatal("missing native feature")
+	}
+	c.Update([]cplane.Event{{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "self", SID: "fd00::1"}}})
+	c.Tick(1)
+	for _, call := range host.calls {
+		if call.kind == cplane.Advertise && len(call.data) > 0 {
+			return
+		}
+	}
+	t.Fatal("controller waited for self on an old host")
+}

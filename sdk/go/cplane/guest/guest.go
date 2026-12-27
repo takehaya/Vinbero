@@ -33,6 +33,9 @@ func Register(h Handlers) {
 //go:wasmexport vinbero_abi_version
 func abiVersion() uint32 { return 1 }
 
+//go:wasmexport vinbero_guest_features
+func guestFeatures() uint64 { return cplane.FeatureObservation }
+
 //go:wasmexport alloc
 func alloc(size uint32) uint32 {
 	if size == 0 {

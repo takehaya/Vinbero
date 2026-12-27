@@ -126,6 +126,8 @@ func (p *PluginOps) keepDelayLocked(k string, d routeDelay) {
 }
 
 type routePass struct {
+	problems   issues
+	stuck      map[string]bool
 	previous   map[string]routeDelay
 	p          *PluginOps
 	mode       routeCheck
@@ -160,6 +162,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 		}
 		p.waiting.Store(0)
 		p.suppressed.Store(0)
+		p.observeRoutesLocked(nil)
 		p.scheduleLocked(false)
 		return 0, nil
 	}
@@ -180,7 +183,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	n, err := pass.apply(ctx, fwdErr)
 	err = errors.Join(resolveErr, err)
 	if p.advertise != nil && mode != checkLiveScope {
-		p.recordRoutesLocked(pass.want, pass.suppressed)
+		pass.recordRoutesLocked()
 	}
 	p.scheduleLocked(err != nil || int(p.waiting.Load()) > pass.deferred || p.forwardPending.Load())
 	return n, err
@@ -202,7 +205,18 @@ func (a *routePass) derive() error {
 			declared = p.declaredLiveLocked(a.held)
 		}
 	}
-	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held, a.mode)
+	waits, errs := a.resolve(declared)
+	a.restrictDuringHold()
+	p.advertiseWaitReason = errors.Join(waits...)
+	return joinBounded(errs)
+}
+
+func (a *routePass) resolve(declared []AdvertisedRoute) ([]error, []error) {
+	p := a.p
+	if p.observations != nil && a.mode != checkLiveScope {
+		a.problems = issues{}
+	}
+	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held, a.mode, a.problems)
 	if len(capped) != 0 {
 		a.capped = make(map[string]bool, len(capped))
 		for _, r := range capped {
@@ -210,15 +224,16 @@ func (a *routePass) derive() error {
 		}
 	}
 	a.want = onePerKey(keep, a.held)
-	a.restrictDuringHold()
 	a.suppressed = len(capped) + len(keep) - len(a.want)
 	// Binding, locator and SID changes all notify the owner. These waits
 	// count as pending but need no timer. Actual errors still schedule one.
 	if a.mode != checkLiveScope {
 		a.deferred = len(p.advertiseDecl) - len(keep) - len(capped)
 	}
-	p.advertiseWaitReason = errors.Join(waits...)
-	return joinBounded(errs)
+	if a.problems != nil && a.suppressed != 0 {
+		a.noteSuppressed(keep, capped)
+	}
+	return waits, errs
 }
 
 // Once the later statement is refused, the earlier composition can
@@ -329,6 +344,7 @@ func (a *routePass) apply(ctx context.Context, fwdErr error) (int, error) {
 	// A failed refresh rules out writes on this pass only. Keep the
 	// replacement check for the retry, but still withdraw obsolete paths.
 	stuck, withdrawErr := a.withdraw(ctx, write && fwdErr == nil && p.forward.destructive)
+	a.stuck = stuck
 	if write {
 		fwdErr = p.applyForwardingLocked(errors.Join(withdrawErr, fwdErr))
 	}
@@ -413,14 +429,21 @@ func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error 
 	return joinBounded(errs)
 }
 
-func (p *PluginOps) recordRoutesLocked(want []AdvertisedRoute, suppressed int) {
-	waiting := len(p.advertiseDecl) - suppressed
-	for _, r := range want {
+func (a *routePass) recordRoutesLocked() {
+	p := a.p
+	waiting := len(p.advertiseDecl) - a.suppressed
+	for _, r := range a.want {
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); ok && sameRoute(h, r) {
 			waiting--
+		} else if a.problems != nil {
+			a.problems[routeItem(r, p.composed)] = a.missingReason(r)
 		}
 	}
-	p.suppressed.Store(int64(suppressed))
+	if a.problems != nil {
+		a.noteWithdrawals()
+		p.observeRoutesLocked(a.problems)
+	}
+	p.suppressed.Store(int64(a.suppressed))
 	p.waiting.Store(int64(waiting))
 	p.noteSIDsBoundLocked(p.advertise.routes(p.owner))
 }

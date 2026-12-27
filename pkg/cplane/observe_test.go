@@ -1,0 +1,310 @@
+package cplane
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
+	selfview "github.com/takehaya/vinbero/sdk/go/cplane/observe"
+)
+
+// Leave the worker stopped to control precisely when a batch is taken.
+func observeForTest(p *PluginOps) *observations {
+	w := &worker{observe: make(chan *observations, 1), queue: make(chan delivery, 1)}
+	o := &observations{worker: w, seq: new(atomic.Uint64), limit: 4096, active: true, pending: map[string]change{}}
+	if p != nil {
+		p.observations = o
+	}
+	return o
+}
+
+func selfBatch(t *testing.T, o *observations) []sdk.Event {
+	t.Helper()
+	select {
+	case <-o.worker.observe:
+		defer o.worker.settle()
+	default:
+		t.Fatal("no observation wake")
+	}
+	b := o.next()
+	if b == nil {
+		return nil
+	}
+	raw, err := proto.Marshal(b)
+	if err != nil || len(raw) > o.limit {
+		t.Fatalf("observation %d bytes: %v", len(raw), err)
+	}
+	ev, err := sdk.DecodeEvents(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ev
+}
+
+func expectItem(t *testing.T, o *observations, key string, state selfview.State, why selfview.Reason) {
+	t.Helper()
+	events := selfBatch(t, o)
+	if len(events) != 1 || events[0].Kind != sdk.EventObservation || events[0].Sequence == 0 {
+		t.Fatalf("events %v", events)
+	}
+	x := events[0].Observation
+	if x.Topic != "self" || x.Key != key || x.Removed != (state == 0) {
+		t.Fatalf("observation %+v", x)
+	}
+	if x.Removed {
+		if len(x.Value) != 0 {
+			t.Fatal("value on removal")
+		}
+		t.Logf("self %s removed", x.Key)
+		return
+	}
+	s, err := selfview.Decode(x.Value)
+	if err != nil || s.State != state || s.Reason != why || s.Text == "" {
+		t.Fatalf("status %+v, err %v", s, err)
+	}
+	t.Logf("self %s %s %s %q", x.Key, v1.PluginItemStatus_State(s.State), reason(s.Reason), s.Text)
+}
+
+func TestObservationRouteChanges(t *testing.T) {
+	p, set, b := advertiseOps(t, NewLeases())
+	o := observeForTest(p)
+	blue, _ := b.Get(testVRF)
+	b.remove(testVRF)
+	r := declaredVPNRoute("10.7.0.0/24")
+	const key = "advertise/vpnv4/vpn-a/10.7.0.0/24"
+	if err := declareAdvertise(t, p, r); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	expectItem(t, o, key, selfview.Waiting, selfview.Binding)
+	if err := declareAdvertise(t, p, r); !acceptedWaiting(err) || !o.worker.caughtUp() {
+		t.Fatalf("restatement changed status: %v", err)
+	}
+	adv := set.adv.(*fakeAdvertiser)
+	adv.failOn = r.Prefix
+	b.set(testVRF, blue)
+	if _, err := p.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("missing BGP failure")
+	}
+	expectItem(t, o, key, selfview.Failed, selfview.Advertise)
+	p.RetryPending()
+	if !o.worker.caughtUp() {
+		t.Fatal("repeated failure sent an update")
+	}
+	adv.failOn = ""
+	p.RetryPending()
+	expectItem(t, o, key, 0, 0)
+	adv.failWithdraw = r.Prefix
+	if err := declareAdvertise(t, p); err == nil {
+		t.Fatal("missing withdrawal failure")
+	}
+	expectItem(t, o, key, selfview.Failed, selfview.Withdraw)
+	adv.failWithdraw = ""
+	p.RetryPending()
+	expectItem(t, o, key, 0, 0)
+}
+
+func TestObservationSuppressionAndComposition(t *testing.T) {
+	p, _, b := twoVRFOps(t)
+	o := observeForTest(p)
+	r := declaredVPNRoute("10.7.0.0/24")
+	if err := declareAdvertise(t, p, r, routeInB(r.Prefix)); err != nil {
+		t.Fatal(err)
+	}
+	blue, _ := b.Get(testVRF)
+	blue.RD = "65000:2"
+	b.set(testVRF, blue)
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	expectItem(t, o, "advertise/vpnv4/vpn-a/10.7.0.0/24", selfview.Suppressed, selfview.SharedKey)
+	p, _, _, _ = compositionVPNFixture(t, r.Prefix)
+	o = observeForTest(p)
+	p.guard.bindings.(*fakeBindingSource).remove(testVRF)
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	expectItem(t, o, "composition/vpnv4/vpn-a/10.7.0.0/24", selfview.Waiting, selfview.Binding)
+}
+
+func TestObservationOverflowReplaysOnlySelf(t *testing.T) {
+	o := observeForTest(nil)
+	o.worker.queue <- delivery{}
+	o.limit = 180
+	next := issues{}
+	for i := range observationDepth + 100 {
+		next[fmt.Sprint(i)] = v1.PluginItemStatus_REASON_LEASE
+	}
+	o.replace(&o.routes, next)
+	if !o.start || len(o.pending) != 0 || o.worker.owesReplay() || o.worker.droppedCount() != 0 || len(o.worker.queue) != 1 {
+		t.Fatal("overflow affected BGP or did not schedule self replay")
+	}
+	v := selfview.View{Items: map[string]selfview.ItemStatus{"old": {}}}
+	if err := v.Update(selfBatch(t, o)); err != nil || !v.Replaying || len(v.Items) != 0 {
+		t.Fatal("missing self start")
+	}
+	o.replace(&o.kinds, issues{"local_sid": v1.PluginItemStatus_REASON_APPLY})
+	for v.Replaying {
+		if err := v.Update(selfBatch(t, o)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(v.Items) != len(next) {
+		t.Fatalf("snapshot holds %d items", len(v.Items))
+	}
+	expectItem(t, o, "local_sid", selfview.Failed, selfview.Apply)
+	o.replace(&o.kinds, nil)
+	o.replace(&o.kinds, issues{"local_sid": v1.PluginItemStatus_REASON_APPLY})
+	if ev := selfBatch(t, o); len(ev) != 0 || !o.worker.caughtUp() {
+		t.Fatal("round trip sent a duplicate")
+	}
+}
+
+func TestObservationExampleParity(t *testing.T) {
+	for _, backend := range []string{BackendNative, BackendWASM} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", backend)
+			core, logs := observer.New(zap.InfoLevel)
+			b := testBindings()
+			m, err := NewManager(exampleManagerConfig(ManagerConfig{Source: newFakeSource(), Headend: newFakeHeadendOps(),
+				Advertiser: &fakeAdvertiser{}, Claims: newFakeClaims(), Locators: &fakeAllocator{}, SIDFunctions: newFakeSIDOps(),
+				EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: b, Logger: zap.New(core)}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close(t.Context())
+			reg := exampleRegistration(Registration{Name: "custom-behavior", Module: examplePlugin(t), Behaviors: []uint16{0x8001},
+				Config: exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"), Capabilities: testCaps(), Scope: testScope()})
+			if err := m.Register(t.Context(), reg); err != nil {
+				t.Fatal(err)
+			}
+			waitDelivered(t, m, reg.Name)
+			blue, _ := b.Get(testVRF)
+			b.remove(testVRF)
+			m.ReconcileAdvertised(t.Context())
+			waitDelivered(t, m, reg.Name)
+			m.ReconcileAdvertised(t.Context())
+			waitDelivered(t, m, reg.Name)
+			if logs.FilterMessageSnippet("waiting for advertise/vpnv4/vpn-a/10.7.0.0/24: VRF binding unavailable").Len() != 1 {
+				t.Fatalf("logs: %v", logs.All())
+			}
+			b.set(testVRF, blue)
+			m.ReconcileAdvertised(t.Context())
+			waitDelivered(t, m, reg.Name)
+			p := m.plugins[reg.Name]
+			if p.ops.waiting.Load() != 0 || p.worker.owesReplay() {
+				t.Fatal("self recovery left work outstanding")
+			}
+		})
+	}
+}
+
+func TestObservationOldWASMGuest(t *testing.T) {
+	m, _ := newTestManager(t, newFakeSource(), nil)
+	for _, name := range []string{"echo", "features"} {
+		if err := m.Register(t.Context(), Registration{Name: name, Module: fixtureModule(t, name), Capabilities: wasm.Capabilities{}}); err != nil {
+			t.Fatal(err)
+		}
+		waitDelivered(t, m, name)
+		if (m.plugins[name].ops.observations != nil) != (name == "features") {
+			t.Fatalf("wrong observation support for %s", name)
+		}
+	}
+}
+
+func TestObservationTrapLimit(t *testing.T) {
+	m, _ := newTestManager(t, newFakeSource(), nil)
+	if err := m.Register(t.Context(), Registration{Name: "trapself", Module: fixtureModule(t, "trapself")}); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, "trapself")
+	st, ok := m.StatsFor("trapself")
+	if !ok || !st.Dead || st.Restarts != maxRestarts+1 {
+		t.Fatalf("dead=%v restarts=%d", st.Dead, st.Restarts)
+	}
+}
+
+func TestObservationKindRetry(t *testing.T) {
+	w := newModelWorld(t, true)
+	o := observeForTest(w.p)
+	w.p.beginInputReplay()
+	if err := w.commit(localSIDDecl([]LocalSID{mSIDsBoth[1], mSIDsBoth[1]})); err != nil {
+		t.Fatal(err)
+	}
+	w.m.publish(w.pl, nil)
+	expectItem(t, o, "local_sid", selfview.Failed, selfview.Apply)
+	w.p.RetryPending()
+	if !o.worker.caughtUp() {
+		t.Fatal("same failure triggered an observation")
+	}
+	if err := w.commit(localSIDDecl(mSIDsBoth)); err != nil {
+		t.Fatal(err)
+	}
+	w.p.RetryPending()
+	expectItem(t, o, "local_sid", 0, 0)
+}
+
+func TestObservationRestartAndLease(t *testing.T) {
+	leases := NewLeases()
+	p, set, _ := advertiseOps(t, leases)
+	o := observeForTest(p)
+	r := declaredVPNRoute("10.7.0.0/24")
+	const key = "advertise/vpnv4/vpn-a/10.7.0.0/24"
+	if err := declareAdvertise(t, p, r); err != nil {
+		t.Fatal(err)
+	}
+	k := set.LiveRoutes(ownerA)[0].key()
+	if err := declareAdvertise(t, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := leases.Acquire(LeaseAdvertise, k, ownerB); err != nil {
+		t.Fatal(err)
+	}
+	if err := declareAdvertise(t, p, r); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	expectItem(t, o, key, selfview.Waiting, selfview.Lease)
+	m := &Manager{}
+	pl := &plugin{ops: p, worker: o.worker}
+	m.observeInstance(pl, observingInstance{})
+	p.observeKinds(true)
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventStartOfReplay || e.ReplaySource != "self" {
+		t.Fatal(e)
+	}
+	leases.Release(LeaseAdvertise, k, ownerB)
+	p.RetryPending()
+	expectItem(t, o, key, selfview.Waiting, selfview.Lease)
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventEndOfReplay || e.ReplaySource != "self" {
+		t.Fatal(e)
+	}
+	expectItem(t, o, key, 0, 0)
+	m.observeInstance(pl, fakeInstance{})
+	if p.observations != nil {
+		t.Fatal("new guest did not opt in")
+	}
+}
+
+type observingInstance struct{ fakeInstance }
+
+func (observingInstance) GuestFeatures() uint64 { return sdk.FeatureObservation }
+
+func TestObservationTinyBuffer(t *testing.T) {
+	o := observeForTest(nil)
+	o.limit = 32
+	w := o.worker
+	w.logger = zap.NewNop()
+	w.handler = func(context.Context, []byte) ([]byte, error) { t.Fatal("oversized call"); return nil, nil }
+	o.replace(&o.routes, issues{"advertise/vpnv4/vpn-a/10.0.0.0/24": v1.PluginItemStatus_REASON_BINDING})
+	w.deliverObservation(<-w.observe)
+	w.settle()
+	if !w.caughtUp() || w.owesReplay() {
+		t.Fatal("oversized value damaged delivery")
+	}
+}

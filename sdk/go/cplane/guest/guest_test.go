@@ -14,6 +14,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -327,4 +328,32 @@ func guestImports(t *testing.T, module []byte) map[string]bool {
 		}
 	}
 	return out
+}
+
+// Model an ABI 1 host with just the observer's old imports. It does not
+// even inspect the feature export before calling the guest.
+func TestObservationLegacyWASMHost(t *testing.T) {
+	ctx := t.Context()
+	rt := wazero.NewRuntime(ctx)
+	defer func() { _ = rt.Close(ctx) }()
+	wasi_snapshot_preview1.MustInstantiate(ctx, rt)
+	b := rt.NewHostModuleBuilder("vinbero")
+	b.NewFunctionBuilder().WithFunc(func(int32, int32, int32) {}).Export("log")
+	b.NewFunctionBuilder().WithFunc(func() int64 { return 123 }).Export("now_monotonic")
+	if _, err := b.Instantiate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m, err := rt.InstantiateWithConfig(ctx, buildGuest(t, "observer.go", false), wazero.NewModuleConfig().WithStartFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ExportedFunction("_initialize").Call(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ExportedFunction("on_tick").Call(ctx, 123); err != nil {
+		t.Fatal(err)
+	}
+	if m.ExportedFunction("vinbero_guest_features") == nil {
+		t.Fatal("expected a new guest")
+	}
 }

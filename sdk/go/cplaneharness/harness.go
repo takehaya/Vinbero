@@ -62,6 +62,7 @@ type Harness struct {
 	inst *wasm.Instance
 	ops  *recorder
 	seq  uint64
+	self map[string]*v1.PluginObservation
 }
 
 // Options configure a harness.
@@ -177,7 +178,51 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	if err := h.flushAllocated(); err != nil {
 		tb.Fatalf("plugin declared local SIDs during configure: %v", err)
 	}
+	h.replaySelf()
 	return h
+}
+
+// Observe injects a self update and retains the latest values for Restart.
+// As in the daemon, a guest without the feature receives nothing.
+func (h *Harness) Observe(o *v1.PluginObservation) error {
+	h.tb.Helper()
+	if o.GetTopic() != "self" || o.Key == "" {
+		return fmt.Errorf("expected self observation with a key")
+	}
+	h.mu.Lock()
+	if h.self == nil {
+		h.self = make(map[string]*v1.PluginObservation)
+	}
+	if o.Removed {
+		delete(h.self, o.Key)
+	} else {
+		h.self[o.Key] = proto.Clone(o).(*v1.PluginObservation)
+	}
+	enabled := h.inst.GuestFeatures()&wasm.FeatureObservation != 0
+	h.mu.Unlock()
+	if !enabled {
+		return nil
+	}
+	_, err := h.Deliver(&v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o})
+	return err
+}
+
+func (h *Harness) replaySelf() {
+	h.mu.Lock()
+	if h.inst.GuestFeatures()&wasm.FeatureObservation == 0 {
+		h.mu.Unlock()
+		return
+	}
+	events := []*v1.PluginEvent{{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: "self"}}
+	for _, o := range h.self {
+		events = append(events, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o})
+	}
+	h.mu.Unlock()
+	for _, e := range append(events, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: "self"}) {
+		if _, err := h.Deliver(e); err != nil {
+			h.tb.Fatalf("self replay: %v", err)
+		}
+	}
 }
 
 // Deliver hands the plugin a batch of events and returns what it reported.
@@ -322,6 +367,7 @@ func (h *Harness) Restart() {
 	if err := h.flushAllocated(); err != nil {
 		h.tb.Fatalf("plugin declared local SIDs during configure: %v", err)
 	}
+	h.replaySelf()
 }
 
 // Reconfigure replaces the instance with new configuration while retaining its

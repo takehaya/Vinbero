@@ -103,6 +103,7 @@ type routeEligibility int
 const (
 	routeReady routeEligibility = iota
 	routeWaiting
+	bindingWaiting
 	routeDenied
 )
 
@@ -158,7 +159,7 @@ func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, 
 	}
 	resolved, err := p.guard.bindAdvertisement(r)
 	if err != nil {
-		return r, routeWaiting, err
+		return r, bindingWaiting, err
 	}
 	if sidErr != nil {
 		return r, routeWaiting, sidErr
@@ -209,6 +210,7 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.edits.retry(0)
 	p.waiting.Store(0)
 	p.suppressed.Store(0)
+	p.observeRoutesLocked(nil)
 }
 
 // withdrawAllLocked withdraws every route of the owner, which no longer
@@ -310,12 +312,12 @@ func (p *PluginOps) countOwnerWaitsLocked() {
 		return
 	}
 	live := p.advertise.routes(p.owner)
-	keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, p.sidSnapshot(), live, retryOwner)
-	winners := onePerKey(keep, live)
-	p.recordRoutesLocked(winners, len(capped)+len(keep)-len(winners))
+	pass := routePass{p: p, held: live, owned: p.sidSnapshot(), mode: retryOwner}
+	pass.resolve(p.advertiseDecl)
+	pass.recordRoutesLocked()
 	// The scope change can remove the last waiting path. Equal counts
 	// alone would miss an obsolete live value or an outstanding move.
-	if len(live) == len(winners) && p.waiting.Load() == 0 && !p.forwardPending.Load() {
+	if len(live) == len(pass.want) && p.waiting.Load() == 0 && !p.forwardPending.Load() {
 		p.scheduleLocked(false)
 	}
 }

@@ -297,6 +297,21 @@ Stable SID names retain their addresses across guest replacement with the same l
 within one daemon run. Changing the locator reallocates the SID; daemon restarts
 do not guarantee the name/address mapping.
 
+## Tracking declarations after a commit
+
+When `cplane.Accepted(err)` is true, the declaration stands even if the commit returned `StatusWaiting` (4).
+To see which items still need work, keep an `observe.View` from `github.com/takehaya/vinbero/sdk/go/cplane/observe` for the life of the instance.
+Call `view.Update(events)` on every batch and check the error.
+While `view.Replaying` is true, defer decisions that depend on the complete table.
+Otherwise, `view.Items` holds the latest outstanding items by key.
+Recovery removes the key.
+
+The Go guest SDK reports `cplane.FeatureObservation` (1024) automatically.
+An older host sends no self replay, so the zero value of the view is ready and empty.
+You can also decode one `self` value with `observe.Decode(ev.Observation.Value)` after checking the topic and ruling out a removal.
+Use `Harness.Observe` to inject a `PluginObservation` in a test.
+`Restart` replays the values still present.
+
 ## Maintaining a route view
 
 `RouteView` supports `vpnv4`, `vpnv6` and `ipv6_unicast` prefix routes. It also

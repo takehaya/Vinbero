@@ -12,6 +12,7 @@ const (
 	EventEndOfReplay   EventKind = 3
 	EventLocalSID      EventKind = 5
 	EventStartOfReplay EventKind = 6
+	EventObservation   EventKind = 7
 	BGPSource                    = "bgp"
 )
 
@@ -22,7 +23,19 @@ type Event struct {
 	MAC          MACEvent
 	ReplaySource string
 	LocalSID     LocalSIDAllocated
+	Observation  Observation
 }
+
+// Observation owns its value. A removed key carries no value.
+type Observation struct {
+	Topic, Key string
+	Value      []byte
+	Removed    bool
+}
+
+// FeatureObservation says the host can send observations to a guest
+// reporting the same bit. Older hosts ignore the guest export.
+const FeatureObservation uint64 = 1024
 
 // Route owns its strings and bytes; they survive the host freeing its buffer.
 type Route struct {

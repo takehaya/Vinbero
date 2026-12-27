@@ -40,6 +40,8 @@ type controller interface {
 // Instance owns one controller. Calls, including Close, are serialized. A hung
 // call can block this worker and Close; process supervision is the hard stop.
 type Instance struct {
+	guestFeatures uint64
+
 	mu         sync.Mutex
 	closed     bool
 	controller controller
@@ -114,6 +116,9 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			}
 			i.controller, err = ext.build(cfg.ConfigBlob, grants, h.client(), h.log)
 		}
+		if c, ok := i.controller.(interface{ GuestFeatures() uint64 }); ok && err == nil {
+			i.guestFeatures = c.GuestFeatures()
+		}
 		return err
 	})
 	if err != nil {
@@ -127,8 +132,13 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 	return i, nil
 }
 
+// GuestFeatures reports the controller's optional input formats.
+func (i *Instance) GuestFeatures() uint64 { return i.guestFeatures }
+
 // inputFeatures is what the native host offers a controller decoding the envelope.
-func inputFeatures() uint64 { return wasm.InputFeatureBGPPath | wasm.InputFeatureContexts }
+func inputFeatures() uint64 {
+	return wasm.InputFeatureBGPPath | wasm.InputFeatureContexts | wasm.FeatureObservation
+}
 
 // decodeInput decodes the input envelope of a native controller. The host
 // sends a native controller no call timeout, since a unit of its work costs

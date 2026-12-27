@@ -23,3 +23,17 @@ func TestNativeHostReportsHeadendVRF(t *testing.T) {
 		t.Errorf("features = %#x, want %#x with headend VRF, local SID argument, and scoped BGP metadata bits", fh.Features(), wasm.HostFeatures)
 	}
 }
+
+func TestObservationLegacyNativeController(t *testing.T) {
+	i, err := Instantiate(t.Context(), config(&recorder{}, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = i.Close(t.Context()) }()
+	if i.GuestFeatures() != 0 || (&host{}).Features()&cplane.FeatureObservation == 0 {
+		t.Fatal("a host feature alone must not opt in a controller")
+	}
+	if _, err := i.HandleEvents(t.Context(), replay()); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1100,6 +1100,7 @@ guest が export するもの。
 | export | 意味 |
 |---|---|
 | `vinbero_abi_version() -> i32` | 対応する ABI version。不一致は登録時に拒否 |
+| `vinbero_guest_features() -> i64` | guest が対応する機能の bitmap。省略可 |
 | `alloc(size) -> ptr` | host が書き込む領域を確保 |
 | `free(ptr, size)` | 領域を解放 |
 | `configure(ptr, len) -> i32` | operator 設定を受け取る。省略可 |
@@ -1143,6 +1144,51 @@ plugin が決めた文字列を引用するときは 512 byte で切ります。
 daemon では `on_tick` と `now_monotonic` が起動時からの同じ clock を共有し、
 instance を作り直しても原点を変えません。harness では `Tick(elapsed)` で
 進めた時刻を host function からも読み、restart 後にも引き継ぎます。
+
+### 適用が済んでいない宣言を調べる
+
+commit が 4 を返したとき、plugin はどの経路が何を待っているか、その後の再試行で広告できたかを調べられます。
+host は `self` という topic で、状態の変化を `PLUGIN_EVENT_KIND_OBSERVATION` の event として伝えます。
+たとえば `vpn-a` の binding がなくなると、`advertise/vpnv4/vpn-a/10.7.0.0/24` に対して状態 `WAITING`、理由 `BINDING` が届きます。
+再び広告できたら、同じ key で `removed = true`、値は空の event が届きます。
+宣言から経路を外した場合も、撤回が済むとその経路の状態は消えます。
+
+受け取るには、WASM の `vinbero_guest_features() -> i64` または native controller の `GuestFeatures() uint64` で `OBSERVATION` の bit (1024) を立てて返します。
+Go の guest SDK は自動でこの bit を返します。
+host は `input_features` で同じ bit を返します。
+どちらかがこの bit を返さない場合も ABI 1 のまま動作し、観測の event は届きません。
+capability の追加や operator による設定は不要です。
+
+`PluginEvent.observation` には `PluginObservation` が入ります。
+`self` では `key` 全体で項目を識別し、値があれば `value` を `PluginItemStatus` として decode します。
+経路の key は `advertise/` または `composition/` で始まり、family、VRF と prefix または opaque key を含みます。
+binding の RD が変わっても key は変わりません。
+宣言全体の問題には、種類を表す `local_sid`、`headend_v4`、`headend_v6`、`groups`、`advertise`、`composition` のいずれかをそのまま key に使います。
+処理の分岐には `state` と `reason` を使い、ログには `text` を使います。
+表では enum の接頭辞 `STATE_` と `REASON_` を省きます。
+
+| 状態 | 理由 | 何が起きたか |
+|---|---|---|
+| WAITING | BINDING | host が VRF の binding を解決できない |
+| WAITING | LOCATOR | locator を利用できない |
+| WAITING | SID | local SID または必要な layout を利用できない |
+| WAITING | LEASE | 別の owner が経路の key を持っている |
+| WAITING | FORWARDING | composition の転送用 entry を先に書く必要がある |
+| WAITING | HOLD | 別の transaction が済むまで更新を待っている |
+| FAILED | ENCODING | 解決後の経路を encode できない |
+| FAILED | ADVERTISE | BGP が広告を拒否した |
+| FAILED | WITHDRAW | BGP が撤回を拒否した。以前の RD を持つ経路の場合もある |
+| FAILED | APPLY | 宣言の適用か後片付けに失敗した |
+| SUPPRESSED | VRF_CAP | binding の経路数の上限でこの経路が外れた |
+| SUPPRESSED | SHARED_KEY | wire 上で同じ key を持つ別の VRF の経路が選ばれた |
+| SUPPRESSED | GROUP_SIZE | group が大きさの上限を超えた |
+
+worker は BGP とは別の batch でこれらの event を渡します。
+instance ごとに、`replay_source = "self"` の `START_OF_REPLAY` と `END_OF_REPLAY` の間に、その時点で適用が済んでいない項目がすべて届きます。
+開始時に消すのは self の表だけです。表全体を使う判断は対応する終了の印まで待ちます。
+host は key ごとに最新の変化だけを残すので、再試行で結果が変わらなければ event は届かず、途中の状態は省かれることがあります。
+配信待ちの key が 256 個を超えたら、BGP の入力を落とさずに self だけを replay し直します。
+1 件の event が guest の buffer の上限に収まらない場合、host はログに記録してその 1 件を飛ばします。
 
 ## capability
 
