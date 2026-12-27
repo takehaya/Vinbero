@@ -274,16 +274,16 @@ ageing で古い entry を削除したあとも `fdb_map` が満杯なら、vinb
 
 | キー | デフォルト | 対応 map |
 |---|---|---|
-| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
-| `headendv4.capacity` | `1024` | `headend_v4_map` |
-| `headendv6.capacity` | `1024` | `headend_v6_map` |
+| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_function_owner_map`, `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
+| `headendv4.capacity` | `1024` | `headend_v4_map`, `headend_v4_owner_map` |
+| `headendv6.capacity` | `1024` | `headend_v6_map`, `headend_v6_owner_map` |
 | `local_prefix.capacity` | `16384` | pin しない `local_prefix_v4_map` と `local_prefix_v6_map` それぞれの上限。[長い prefix](vrf.md#connected-prefix-と自分のアドレス) を優先します。同じ長さなら operator や plugin の entry と MUP の gate、local prefix、BGP 経路の順です。 |
 | `headend_l2.capacity` | `1024` | `headend_l2_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `bd_es_port_map` |
-| `fdb.capacity` | `1024` | `fdb_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
-| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
+| `fdb.capacity` | `1024` | `fdb_map`, `fdb_owner_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
+| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_owner_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
-| `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` はこの 8 倍) |
+| `ecmp_group.capacity` | `1024` | `ecmp_group_map`, `ecmp_group_owner_map`, `ecmp_live_map` (`ecmp_path_map` はこの 8 倍) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` と `ad_cache_map` (どちらも proxy circuit がキー) |
 | `max_segments` | `10` | 効果はありません。segment list は最大 10 個で、data plane の build 時に決まります。別の値も受け付け、vinberod は起動時に warning を出します |
 
@@ -735,7 +735,7 @@ SRv6 の locator を、BGP session が始まる前の起動時に登録します
 自動割り当てには [LIB の範囲](usid.md#自動の-function-の範囲-gib--lib) 0xE000〜0xFDFF (7,680 個) を使います。
 32 bit なら 0xE0000000〜0xFDFFFFFF です。
 
-7,680 個を超えるなら両端を書きます。
+16 bit の function を 7,680 個より多く自動で割り当てるには両端を書きます。
 次の例では手動用の 0xFE00〜0xFFFE も自動で使います。
 
 ```yaml

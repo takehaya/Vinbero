@@ -276,16 +276,16 @@ For `ecmp_group.capacity` the maximum is 536,870,911 because each group needs ei
 
 | Key | Default | Map |
 |---|---|---|
-| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
-| `headendv4.capacity` | `1024` | `headend_v4_map` |
-| `headendv6.capacity` | `1024` | `headend_v6_map` |
+| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_function_owner_map`, `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
+| `headendv4.capacity` | `1024` | `headend_v4_map`, `headend_v4_owner_map` |
+| `headendv6.capacity` | `1024` | `headend_v6_map`, `headend_v6_owner_map` |
 | `local_prefix.capacity` | `16384` | Limit per family for the unpinned `local_prefix_v4_map` and `local_prefix_v6_map`. The [longest prefix](vrf.md#connected-prefixes-and-own-addresses) wins. Equal prefixes rank operator, plugin or MUP gate first, then local, then BGP. |
 | `headend_l2.capacity` | `1024` | `headend_l2_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `bd_es_port_map` |
-| `fdb.capacity` | `1024` | `fdb_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
-| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
+| `fdb.capacity` | `1024` | `fdb_map`, `fdb_owner_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
+| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_owner_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
-| `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` is 8 times this) |
+| `ecmp_group.capacity` | `1024` | `ecmp_group_map`, `ecmp_group_owner_map`, `ecmp_live_map` (`ecmp_path_map` is 8 times this) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` and `ad_cache_map` (both keyed by proxy circuit) |
 | `max_segments` | `10` | Has no effect: a segment list holds at most 10 segments, fixed when the data plane is built. Another value is accepted, and vinberod logs a warning at start |
 
@@ -731,7 +731,7 @@ Registers SRv6 locators at startup, before the BGP sessions start, so that auto-
 For 16-bit `usid`, omit both bounds, number node C-SIDs below 0xE000 and pin functions manually from 0xFE00 up.
 Automatic allocation uses the [LIB band](usid.md#automatic-function-range-gib--lib) 0xE000–0xFDFF (7,680 functions), or 0xE0000000–0xFDFFFFFF for 32 bits.
 
-For more than 7,680 functions, specify both bounds.
+To allocate more than 7,680 functions automatically with 16-bit `usid`, set both bounds.
 This example also allocates 0xFE00–0xFFFE automatically, using space normally reserved for manual assignments.
 
 ```yaml
