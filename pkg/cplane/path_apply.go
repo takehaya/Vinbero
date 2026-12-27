@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
 )
 
@@ -139,7 +140,6 @@ func (p *PluginOps) recordFamily(af AddressFamily, entries []HeadendDesired) {
 			}
 		}
 	}
-	o.uncertain[af] = false
 }
 
 func (p *PluginOps) writeFamilyLocked(af AddressFamily, entries []HeadendDesired, quota int) (ApplyResult, error) {
@@ -147,17 +147,7 @@ func (p *PluginOps) writeFamilyLocked(af AddressFamily, entries []HeadendDesired
 	if err == nil {
 		p.recordFamily(af, entries)
 	} else if o := p.pathOwner(); o != nil {
-		// A refused addition can still have removed keys or written part of
-		// the set. Keep the old and staged groups if the readback fails.
-		for _, d := range entries {
-			o.watch(af, d.ID(), d.Entry)
-		}
-		held, readErr := p.headend.OwnedEntries(p.owner, af)
-		if readErr != nil {
-			o.uncertain[af] = true
-		} else {
-			p.recordFamily(af, held)
-		}
+		o.repair = true
 	}
 	return res, err
 }
@@ -165,6 +155,11 @@ func (p *PluginOps) writeFamilyLocked(af AddressFamily, entries []HeadendDesired
 func (p *PluginOps) pruneFamilyLocked(af AddressFamily) (int, error) {
 	if p.paths != nil {
 		if err := p.paths.seed(); err != nil {
+			return 0, err
+		}
+	}
+	if o := p.pathOwner(); o != nil {
+		if err := p.refreshPathRefs(o); err != nil {
 			return 0, err
 		}
 	}
@@ -188,15 +183,7 @@ func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, heade
 		return v4, v6
 	})
 	if headend.ChangedMaps(err) {
-		o.uncertain = [2]bool{true, true}
-		for _, change := range t.changes {
-			o.watch(change.Family, change.Desired.ID(), change.Desired.Entry)
-		}
-		for af, entries := range [][]HeadendDesired{v4, v6} {
-			for _, d := range entries {
-				o.watch(AddressFamily(af), d.ID(), d.Entry)
-			}
-		}
+		o.repair = true
 	}
 	if err != nil {
 		return res, stamp, err
@@ -221,20 +208,29 @@ func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, heade
 	return res, stamp, nil
 }
 
-// A partial delta can leave both installed and recorded values live.
-// Read back only uncertain families and block new allocations on read
-// failure. A later full replay may still rewrite the recorded groups.
+// A failed write can leave an arbitrary subset installed, including a
+// trigger whose owner write and rollback both failed. Rebuild from the
+// triggers themselves before retiring groups or accepting another edit.
 func (p *PluginOps) refreshPathRefs(o *pathOwner) error {
-	for af, uncertain := range o.uncertain {
-		if !uncertain {
-			continue
-		}
-		entries, err := p.headend.OwnedEntries(p.owner, AddressFamily(af))
+	if !o.repair {
+		return nil
+	}
+	for af, list := range []func() (map[bpf.HeadendID]*bpf.HeadendEntry, error){p.paths.maps.ListHeadendV4IDs, p.paths.maps.ListHeadendV6IDs} {
+		entries, err := list()
 		if err != nil {
 			return err
 		}
-		p.recordFamily(AddressFamily(af), entries)
+		p.recordFamily(AddressFamily(af), nil)
+		for id, e := range entries {
+			if g := o.groups[e.GroupId]; g != nil {
+				g.add(AddressFamily(af), id)
+				if err := p.paths.maps.RestoreHeadendOwner(id, e.GroupId, p.owner); err != nil {
+					return err
+				}
+			}
+		}
 	}
+	o.repair = false
 	return nil
 }
 

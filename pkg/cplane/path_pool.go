@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/cilium/ebpf"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/prober"
+	"go.uber.org/zap"
 )
 
 type pathMaps interface {
@@ -21,8 +21,7 @@ type pathMaps interface {
 	ListEcmpGroups() (map[uint32]*bpf.EcmpGroupInfo, error)
 	ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error)
 	ListHeadendV6IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error)
-	GetHeadendV4Exact(uint32, string) (*bpf.HeadendEntry, error)
-	GetHeadendV6Exact(uint32, string) (*bpf.HeadendEntry, error)
+	RestoreHeadendOwner(bpf.HeadendID, uint32, bpf.OwnerTag) error
 	GetEcmpGroup(uint32) (*bpf.EcmpGroupInfo, []*bpf.HeadendEntry, error)
 	PutEcmpGroupPolicy(uint32, []bpf.EcmpPath, bpf.OwnerTag, uint8, bool) error
 	DeleteEcmpGroup(uint32, bpf.OwnerTag) error
@@ -42,6 +41,7 @@ var errPathCapacity = errors.New("plugin ECMP group capacity exhausted")
 // All access is under the manager's applyMu. No registration or instance
 // owns an id. A successor sees the same groups until it changes the keys.
 type pathPool struct {
+	logger   *zap.Logger
 	maps     pathMaps
 	store    *Store
 	prober   pathProber
@@ -52,18 +52,16 @@ type pathPool struct {
 }
 
 type pathOwner struct {
-	groups map[uint32]*installedPath
-	// After a partial write only a successful full set can certify absence.
-	uncertain [2]bool
-	cleanup   bool
+	groups  map[uint32]*installedPath
+	repair  bool // a partial write needs a fresh inventory before any group can go
+	cleanup bool
 }
 
 type installedPath struct {
-	set         *pathSet
-	refs        [2]map[headend.ID]bool
-	unconfirmed map[headendOutput]bool
-	probing     bool
-	retiring    bool
+	set      *pathSet
+	refs     [2]map[headend.ID]bool
+	probing  bool
+	retiring bool
 }
 
 func (g *installedPath) add(af AddressFamily, id headend.ID) {
@@ -71,7 +69,6 @@ func (g *installedPath) add(af AddressFamily, id headend.ID) {
 		g.refs[af] = map[headend.ID]bool{}
 	}
 	g.refs[af][id] = true
-	delete(g.unconfirmed, headendOutput{af: af, id: id})
 }
 
 func (pool *pathPool) file(id uint32) string {
@@ -121,19 +118,30 @@ func (pool *pathPool) seed() error {
 			continue
 		}
 		o := pool.owner(owner)
-		o.uncertain = [2]bool{true, true}
 		o.groups[id] = &installedPath{set: pool.restore(id, owner)}
 		pool.used++
 	}
 	for af, entries := range triggers {
 		for id, e := range entries {
-			if o := pool.owners[owners[e.GroupId]]; o != nil {
-				o.watch(AddressFamily(af), id, e)
+			if reserved[e.GroupId] {
+				pool.seedTrigger(AddressFamily(af), id, e.GroupId, owners[e.GroupId])
 			}
 		}
 	}
 	pool.reserved, pool.next = reserved, bpf.PluginGroupBase
 	return nil
+}
+
+func (pool *pathPool) seedTrigger(af AddressFamily, id headend.ID, group uint32, owner bpf.OwnerTag) {
+	if owner == "" && pool.logger != nil {
+		pool.logger.Warn("reserving headend group without an owner", zap.Stringer("trigger", id), zap.Uint32("group", group))
+	}
+	if o := pool.owners[owner]; o != nil {
+		o.groups[group].add(af, id)
+		if err := pool.maps.RestoreHeadendOwner(id, group, owner); err != nil {
+			o.repair = true
+		}
+	}
 }
 
 type storedPaths struct {
@@ -267,13 +275,13 @@ func (pool *pathPool) start(id uint32, g *installedPath) {
 // Retiring groups can have just some path slots left. They must never
 // satisfy a declaration, even one with exactly the same path set.
 func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) error {
+	if len(g.refs[0])+len(g.refs[1]) != 0 {
+		return fmt.Errorf("headend still references plugin group %d", id)
+	}
 	g.retiring = true
 	if g.probing {
 		pool.prober.Unregister(id)
 		g.probing = false
-	}
-	if live, err := pool.stillReferenced(id, g); err != nil || live {
-		return err
 	}
 	if err := pool.maps.DeleteEcmpGroup(id, owner); err != nil {
 		return err
@@ -303,38 +311,4 @@ func (p *PluginOps) setFor(e *bpf.HeadendEntry) *pathSet {
 		return g.set
 	}
 	return nil
-}
-
-// The trigger can reach the LPM trie before its owner record is written.
-// Remember possible references across restart and partially failed writes.
-// Confirmed owner entries move to refs. Only exceptional keys need a lookup
-// when retiring a group. Never claim or remove an unowned trigger.
-func (o *pathOwner) watch(af AddressFamily, id headend.ID, e *bpf.HeadendEntry) {
-	if e == nil {
-		return
-	}
-	if g := o.groups[e.GroupId]; g != nil {
-		if g.unconfirmed == nil {
-			g.unconfirmed = map[headendOutput]bool{}
-		}
-		g.unconfirmed[headendOutput{af: af, id: id}] = true
-	}
-}
-
-func (pool *pathPool) stillReferenced(id uint32, g *installedPath) (bool, error) {
-	for key := range g.unconfirmed {
-		get := pool.maps.GetHeadendV4Exact
-		if key.af == AFv6 {
-			get = pool.maps.GetHeadendV6Exact
-		}
-		e, err := get(key.id.VRF, key.id.Prefix)
-		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return false, err
-		}
-		if e != nil && e.GroupId == id {
-			return true, nil
-		}
-		delete(g.unconfirmed, key)
-	}
-	return false, nil
 }

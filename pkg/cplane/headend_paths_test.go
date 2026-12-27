@@ -35,11 +35,16 @@ func newPathFixture(t *testing.T, f *fakeHeadendOps) *pathFixture {
 }
 func (f *pathFixture) ListEcmpGroupOwners() (map[uint32]bpf.OwnerTag, error)  { return f.owners, nil }
 func (f *pathFixture) ListEcmpGroups() (map[uint32]*bpf.EcmpGroupInfo, error) { return f.groups, nil }
-func (f *pathFixture) GetHeadendV4Exact(vrf uint32, key string) (*bpf.HeadendEntry, error) {
-	return f.v4[serviceVRFKey(vrf, key)], nil
-}
-func (f *pathFixture) GetHeadendV6Exact(vrf uint32, key string) (*bpf.HeadendEntry, error) {
-	return f.v6[serviceVRFKey(vrf, key)], nil
+func (f *pathFixture) RestoreHeadendOwner(id bpf.HeadendID, group uint32, owner bpf.OwnerTag) error {
+	owners := f.owner4
+	if netip.MustParsePrefix(id.Prefix).Addr().Is6() {
+		owners = f.owner6
+	}
+	if old := owners[id.Prefix]; old != "" && old != owner {
+		return bpf.ErrEntryOwnerMismatch
+	}
+	owners[id.Prefix] = owner
+	return nil
 }
 func (f *pathFixture) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
 	out := map[bpf.HeadendID]*bpf.HeadendEntry{}
@@ -677,8 +682,10 @@ func TestHeadendPathsOrphanTrigger(t *testing.T) {
 	if _, err := p.PruneOutOfScope(context.Background()); err != nil || f.groups[id] == nil || f.v4[a.TriggerPrefix] == nil {
 		t.Fatal("orphan trigger lost its group", err)
 	}
-	delete(f.v4, a.TriggerPrefix)
-	if err := p.Flush(); err != nil || len(f.groups) != 0 {
+	if f.owner4[a.TriggerPrefix] != p.owner {
+		t.Fatal("missing owner was not repaired")
+	}
+	if err := p.Flush(); err != nil || len(f.groups)+len(f.v4) != 0 {
 		t.Fatal("stale orphan reference", err)
 	}
 }
@@ -883,5 +890,40 @@ func TestHeadendPathsAcceptedShrinkAtExpiry(t *testing.T) {
 	}
 	if retry := p.expireHeadendsLocked(h); retry != 0 || len(f.groups) != 2 || f.v4[a.TriggerPrefix] == nil || f.v4[b.TriggerPrefix] == nil {
 		t.Fatalf("accepted routes lost at expiry: %v, retry %v", f.v4, retry)
+	}
+}
+
+func TestHeadendPathsRestartUnregister(t *testing.T) {
+	for _, gap := range []string{"owner only", "trigger", "foreign"} {
+		t.Run(gap, func(t *testing.T) {
+			s := newServiceFake()
+			f := newPathFixture(t, s.fakeHeadendOps)
+			id, prefix := bpf.PluginGroupBase, "10.0.0.1/32"
+			f.owners[id] = bpf.OwnerPluginBundle("chain")
+			if gap != "owner only" {
+				f.groups[id] = &bpf.EcmpGroupInfo{NumPaths: 1}
+				f.v4[prefix] = &bpf.HeadendEntry{GroupId: id}
+			}
+			if gap == "foreign" {
+				f.owner4[prefix] = bpf.OwnerRPC
+			}
+			m, err := NewManager(ManagerConfig{Claims: newFakeClaims(), Headend: s, EncapSource: testEncapSource,
+				Store: newTestStore(t), ForwardingMaps: s, PathMaps: f})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			defer m.Close(ctx)
+			if gap == "foreign" {
+				if err := m.Unregister(ctx, "chain"); !errors.Is(err, bpf.ErrEntryOwnerMismatch) || f.groups[id] == nil || f.owner4[prefix] != bpf.OwnerRPC {
+					t.Fatal("unregister did not protect a foreign reference", err)
+				}
+				delete(f.owner4, prefix)
+				delete(f.v4, prefix)
+			}
+			if err := m.Unregister(ctx, "chain"); err != nil || len(f.groups)+len(f.owners)+len(f.v4)+len(f.owner4)+m.paths.used != 0 {
+				t.Fatal("incomplete cleanup after restart", err)
+			}
+		})
 	}
 }

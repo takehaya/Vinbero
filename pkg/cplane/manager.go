@@ -555,7 +555,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		m.localSIDs.now = cfg.localSIDNow
 	}
 	if cfg.PathMaps != nil {
-		m.paths = &pathPool{maps: cfg.PathMaps, store: cfg.Store, prober: cfg.PathProber}
+		m.paths = &pathPool{logger: logger, maps: cfg.PathMaps, store: cfg.Store, prober: cfg.PathProber}
 	}
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
