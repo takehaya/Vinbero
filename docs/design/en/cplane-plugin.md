@@ -1228,7 +1228,7 @@ Each instance receives the current outstanding items between `START_OF_REPLAY` a
 Clear only the self table at the start and wait for the matching end before using the whole table.
 The host keeps the latest change per key, so a retry with the same outcome produces no event and intermediate states may disappear.
 More than 256 distinct pending changes trigger a fresh self replay without dropping BGP input.
-A single event must fit the guest buffer limit. The host logs and skips an event that cannot fit.
+The host reserves room for the largest sequence number. If a single event would exceed the guest buffer limit, the host omits the text and sends the state and reason. It logs and skips an event that still cannot fit.
 
 ## Capabilities
 

@@ -18,10 +18,16 @@ type issues map[string]reason
 
 // Reasons determine both the state and the entire payload. An error's
 // wording (or an attempt number in it) cannot trigger another update.
-var selfValues = func() map[reason][]byte {
-	values := make(map[reason][]byte)
+type selfValue struct{ full, compact []byte }
+
+var selfValues = func() map[reason]selfValue {
+	values := make(map[reason]selfValue)
 	add := func(state v1.PluginItemStatus_State, r reason, text string) {
-		values[r], _ = proto.Marshal(&v1.PluginItemStatus{State: state, Reason: r, Text: text})
+		status := &v1.PluginItemStatus{State: state, Reason: r, Text: text}
+		full, _ := proto.Marshal(status)
+		status.Text = ""
+		compact, _ := proto.Marshal(status)
+		values[r] = selfValue{full, compact}
 	}
 	const (
 		wait = v1.PluginItemStatus_STATE_WAITING
@@ -138,27 +144,45 @@ func (o *observations) next() *v1.PluginEventBatch {
 		return marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY)
 	}
 	var batch v1.PluginEventBatch
-	remaining := o.limit
+	remaining, budget := o.limit, 64
 	add := func(key string, r reason) bool {
-		ev := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Sequence: o.seq.Add(1),
-			Observation: &v1.PluginObservation{Topic: "self", Key: key, Removed: r == 0, Value: selfValues[r]}}
-		remaining -= 1 + protowire.SizeBytes(proto.Size(ev))
-		if len(batch.Events) > 0 && remaining < 0 {
+		// Oversized keys also count toward the work between BGP batches.
+		if budget == 0 {
 			return false
 		}
+		budget--
+		// Reserve the largest sequence field up front. A key that fits
+		// once must still fit when the reason or sequence grows.
+		value := selfValues[r]
+		ev := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Sequence: ^uint64(0),
+			Observation: &v1.PluginObservation{Topic: "self", Key: key, Removed: r == 0, Value: value.full}}
+		size := 1 + protowire.SizeBytes(proto.Size(ev))
+		if size > o.limit {
+			ev.Observation.Value = value.compact
+			size = 1 + protowire.SizeBytes(proto.Size(ev))
+			if size > o.limit {
+				o.worker.logOversizedObservation()
+				return true
+			}
+		}
+		if size > remaining {
+			return false
+		}
+		remaining -= size
+		ev.Sequence = o.seq.Add(1)
 		batch.Events = append(batch.Events, ev)
 		return true
 	}
 	if o.replay != nil {
 		for k, r := range o.replay {
-			if len(batch.Events) == 64 || !add(k, r) {
+			if !add(k, r) {
 				break
 			}
 			delete(o.replay, k)
 		}
 	} else {
 		for k, d := range o.pending {
-			if len(batch.Events) == 64 || !add(k, d.after) {
+			if !add(k, d.after) {
 				break
 			}
 			delete(o.pending, k)
@@ -239,6 +263,10 @@ func (p *PluginOps) observeKinds(publish bool) {
 	}
 }
 
+func (w *worker) logOversizedObservation() {
+	w.statusLog.Warn(w.logger, "skipping a plugin observation", "event exceeds buffer limit", zap.String("plugin", w.name))
+}
+
 // Observation batches do not drive retries. A guest reacting to a failed
 // declaration must not cause the host to attempt it again immediately.
 func (w *worker) deliverObservation(o *observations) {
@@ -249,10 +277,9 @@ func (w *worker) deliverObservation(o *observations) {
 	if b == nil {
 		return
 	}
-	// A single key may exceed a small guest buffer. Never turn that
-	// into a trap that discards unrelated input.
-	if len(b.Events) == 1 && proto.Size(b) > o.limit {
-		w.statusLog.Warn(w.logger, "skipping a plugin observation", "event exceeds buffer limit", zap.String("plugin", w.name))
+	// Even replay markers must fit the guest buffer.
+	if b.Events[0].Observation == nil && proto.Size(b) > o.limit {
+		w.logOversizedObservation()
 		return
 	}
 	w.observing = true

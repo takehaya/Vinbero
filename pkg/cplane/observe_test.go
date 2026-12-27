@@ -301,7 +301,16 @@ func TestObservationTinyBuffer(t *testing.T) {
 	w := o.worker
 	w.logger = zap.NewNop()
 	w.handler = func(context.Context, []byte) ([]byte, error) { t.Fatal("oversized call"); return nil, nil }
-	o.replace(&o.routes, issues{"advertise/vpnv4/vpn-a/10.0.0.0/24": v1.PluginItemStatus_REASON_BINDING})
+	next := issues{}
+	for i := range 65 {
+		next[fmt.Sprintf("advertise/vpnv4/vpn-a/10.0.%d.0/24", i)] = v1.PluginItemStatus_REASON_BINDING
+	}
+	o.replace(&o.routes, next)
+	w.deliverObservation(<-w.observe)
+	w.settle()
+	if len(o.pending) != 1 {
+		t.Fatal("oversized keys exceeded one batch of work")
+	}
 	w.deliverObservation(<-w.observe)
 	w.settle()
 	if !w.caughtUp() || w.owesReplay() {
@@ -396,5 +405,23 @@ func TestObservationWithdrawalAcrossKinds(t *testing.T) {
 	}
 	adv.failWithdraw = ""
 	p.RetryPending()
+	expectItem(t, o, key, 0, 0)
+}
+
+func TestObservationLargerReason(t *testing.T) {
+	const key = "advertise/vpnv4/vpn-a/10.7.0.0/24"
+	o := observeForTest(nil)
+	o.seq.Store(1 << 63)
+	// Choose a buffer just large enough for the first update.
+	o.replace(&o.routes, issues{key: v1.PluginItemStatus_REASON_BINDING})
+	<-o.worker.observe
+	o.limit = proto.Size(o.next())
+	o.worker.settle()
+	o.replace(&o.routes, issues{key: v1.PluginItemStatus_REASON_LEASE})
+	var v selfview.View
+	if err := v.Update(selfBatch(t, o)); err != nil || v.Items[key].Reason != selfview.Lease {
+		t.Fatalf("lost reason change: %v, %v", v.Items, err)
+	}
+	o.replace(&o.routes, nil)
 	expectItem(t, o, key, 0, 0)
 }

@@ -1188,7 +1188,7 @@ instance ごとに、`replay_source = "self"` の `START_OF_REPLAY` と `END_OF_
 開始時に消すのは self の表だけです。表全体を使う判断は対応する終了の印まで待ちます。
 host は key ごとに最新の変化だけを残すので、再試行で結果が変わらなければ event は届かず、途中の状態は省かれることがあります。
 配信待ちの key が 256 個を超えたら、BGP の入力を落とさずに self だけを replay し直します。
-1 件の event が guest の buffer の上限に収まらない場合、host はログに記録してその 1 件を飛ばします。
+host は sequence 番号の最大値が入るだけの領域を確保します。1 件の event が guest の buffer の上限を超える場合、host は text を省いて state と reason を送ります。それでも収まらない場合はログに記録してその 1 件を飛ばします。
 
 ## capability
 
