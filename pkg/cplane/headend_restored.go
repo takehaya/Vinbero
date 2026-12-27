@@ -133,15 +133,14 @@ func (h *headendHold) quota(q int) int {
 }
 
 func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn *applyTxn, entries []HeadendDesired) (ApplyResult, error) {
-	quota := h.quota(p.headendQuota())
-	if txn.accepted {
-		quota = -1
-	}
 	if h == nil || len(h.held[af]) == 0 {
+		quota := h.quota(p.headendQuota())
+		if txn.accepted {
+			quota = -1
+		}
 		return p.writeFamilyLocked(af, entries, quota)
 	}
-	// DecodeHeadendEntry has already canonicalized the prefixes. Check
-	// duplicates before merging keys or ending the hold.
+	// Reject duplicate canonical keys before changing the hold.
 	next := make(map[headend.ID]HeadendDesired, len(entries))
 	for _, d := range entries {
 		if _, dup := next[d.ID()]; dup {
@@ -153,10 +152,12 @@ func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn 
 		p.endHoldLocked(h, af)
 		return p.releaseHeadendsLocked(af, txn, entries, h.quota(p.headendQuota()))
 	}
+	if _, err := p.loadSurvivorsLocked(h, af, nil); err != nil {
+		return ApplyResult{}, err
+	}
 	old := h.view[af]
 	h.view[af], h.seq[af] = next, txn.seq
-	quota = h.quota(p.headendQuota()) // the new view names other keys
-	res, err := p.writeFamilyLocked(af, p.heldSetLocked(h, af), quota)
+	res, err := p.writeFamilyLocked(af, p.heldSetLocked(h, af), h.quota(p.headendQuota()))
 	if err != nil {
 		h.view[af] = old
 		if refusedForwardingAddition(err) {
@@ -202,7 +203,7 @@ func (p *PluginOps) waitForFamily(af AddressFamily, txn *applyTxn) {
 // A partial write can leave a trigger outside both overlay views.
 // Check the actual survivors even when a previous view is still valid.
 func (p *PluginOps) loadSurvivorsLocked(h *headendHold, af AddressFamily, prefixes map[int]map[netip.Addr]bool) (bool, error) {
-	list := p.headend.OwnedEntries // expiry after a refusal needs a fresh read
+	list := p.headend.OwnedEntries // recover a refused view before expiry or another write
 	if prefixes != nil {
 		list = p.headend.AppliedEntries
 	} else if h.view[af] != nil {

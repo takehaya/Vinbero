@@ -1326,3 +1326,35 @@ func TestHeadendPathAdmittedComponent(t *testing.T) {
 	}
 	m.settle()
 }
+
+// A refusal leaves the surviving additions as the restart view. A later
+// failed live edit must not change that view by pruning an addition or
+// writing another one before it fails.
+func TestHeadendPathInterruptedAfterRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mask, skip int
+	}{
+		{"prune before failure", 1, 0},
+		{"put before failure", 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newPathModel(t, false)
+			m.family(AFv4, 2, 4, false)
+			m.takeover(true, false)
+			m.family(AFv4, 2, 2, false)
+			m.family(AFv6, 2, 1, false)
+			m.step(10, 0, 0)
+			m.family(AFv4, 1, 3, false) // refused while IPv6 uses set 2
+			m.check(false)
+			m.step(11, 0, 0)
+			m.step(13, triggerPut, tc.skip)
+			m.family(AFv4, 1, tc.mask, false)
+			if m.failedKey == "" {
+				t.Fatal("expected a trigger write failure")
+			}
+			m.check(false)
+			m.settle()
+		})
+	}
+}
