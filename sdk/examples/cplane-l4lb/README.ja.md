@@ -21,6 +21,8 @@ controller は replay の終わりと、経路が変わった後の tick で、�
 最後の経路が取り消されると、その転送先は表から消えます。
 転送先が一つもなければ program は packet を破棄します。
 
+## 後片付け
+
 ```sh
 vinbero headend-v4 delete --trigger-prefix 198.51.100.1/32
 vinbero plugin cplane unregister --name l4lb

@@ -47,3 +47,9 @@ A withdrawal that names its path by key alone, as every withdrawal does under an
 Native execution is statically linked and runs inside the daemon without WASM memory isolation or forced interruption.
 Rebuild the daemon when updating the implementation and explicitly update persisted registrations if their native identity no longer matches.
 The native/WASM differential tests compare encoded event statuses, route and withdrawal logs, and the absence of output transactions.
+
+## Clean up
+
+```sh
+vinbero plugin cplane unregister --name bgp-observer
+```
