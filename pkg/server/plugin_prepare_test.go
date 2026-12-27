@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -85,7 +84,7 @@ func TestRegisterParsesAfterTheLoadBeforeIt(t *testing.T) {
 	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 	s.SetRecordDir(t.TempDir())
 	loading, release := make(chan struct{}), make(chan struct{})
-	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+	s.loadFn = func(*v1.PluginRegisterRequest, *preparedPlugin) error {
 		close(loading)
 		<-release
 		return nil

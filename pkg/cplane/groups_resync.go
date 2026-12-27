@@ -65,6 +65,8 @@ func (p *PluginOps) RefusePut(generation uint64, reason string) {
 		return
 	}
 	switch txn.kind {
+	case mapKind:
+		txn.declarationErr = fmt.Errorf("map chunk refused: %s", reason)
 	case publishKind:
 		txn.declarationErr = fmt.Errorf("publication chunk refused: %s", reason)
 	case policyKind:

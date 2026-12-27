@@ -174,8 +174,18 @@ func (m *Manager) takePolicies(p *plugin) error {
 		ops.policyReplay = p.worker
 		p.worker.trackLive.Store(true)
 	}
+	flushPolicies, allGroups := ops.cleanup == cleanupFull, ops.removeAllGroups
 	ops.mu.Unlock()
-	ops.reconcilePoliciesLocked(s)
+	switch {
+	case flushPolicies && allGroups:
+		return nil // flushPendingOwner withdraws these before any retry
+	case flushPolicies:
+		// An identified drop defers group cleanup until after handover.
+		// Still enforce the narrower grant before registration succeeds.
+		_ = ops.flushPoliciesLocked()
+	default:
+		ops.reconcilePoliciesLocked(s)
+	}
 	for _, c := range s.installed {
 		if !ops.guard.scope.allowsCandidate(c) {
 			return fmt.Errorf("could not withdraw %s outside new scope", c.key())

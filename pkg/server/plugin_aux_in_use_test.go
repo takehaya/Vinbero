@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -79,7 +78,7 @@ func TestPluginAuxPurge_WaitsForARegister(t *testing.T) {
 		t.Fatal(err)
 	}
 	inSlot, finish := make(chan struct{}), make(chan struct{})
-	s.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+	s.loadFn = func(msg *v1.PluginRegisterRequest, _ *preparedPlugin) error {
 		close(inSlot) // the program is in its slot, the registry does not say so yet
 		<-finish
 		s.mu.Lock()

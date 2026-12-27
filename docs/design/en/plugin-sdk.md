@@ -304,7 +304,7 @@ Of the remaining 3 maps, only `fdb_map` and `tailcall_ctx_map` are written by vi
 
 This is a breaking change. Writes to the 25 maps fail registration even with `ro_enforce=warn`, because the kernel verifier rejects them with `write into map forbidden`. All that `warn` still lets through are writes to `headend_l2_ext_map`, the one of the remaining 3 that is not an integrity map, and writes by the helpers in the table above. Fix an out-of-tree plugin as follows.
 
-- Do not write to the 25 maps. Keep the plugin's own state in maps the ELF declares itself, which are created fresh at registration.
+- Do not write to the 25 maps. Keep the plugin's own state in maps the ELF declares itself, which start fresh unless bound to a controller.
 - If you want the control plane to change some state, pass it to the control plane through cplane plugin declarations or RPCs.
 - A plugin built with the headers of an older SDK can still be registered as it is, because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Only plugins that contain writes are rejected. The verifier can count passing a value pointer of such a map to a global (non-static `__noinline`) function as a write, so such a plugin can be rejected too.
 
@@ -357,7 +357,20 @@ The BGP applier can reuse that ID after it withdraws the last candidate and rele
 
 ### Plugin-owned maps
 
-Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY`, are created fresh at registration, with the initial contents the ELF declares. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vinbero plugin list -v` shows how each map was classified at registration (owned / shared RO / shared RW).
+Unbound maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY`, are created fresh at registration, with the initial contents the ELF declares. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vinbero plugin list -v` shows how each map was classified at registration (owned / shared RO / shared RW).
+
+Give a [controller](cplane-plugin.md) a private `HASH`, `ARRAY`, `PERCPU_HASH`, `PERCPU_ARRAY` or `LPM_TRIE` with no ELF initializers.
+Keep the map readable and writable from user space.
+LRU maps can evict declared keys and are ineligible.
+The selected program must reference the map directly. It can also use it as an inner map.
+The XDP program may write to the map. If the registration check detects a write, the host logs one warning per binding with the map name.
+Indirect writes can escape detection, for example through an outer map.
+Use `BPF_F_RDONLY_PROG` if the program only reads the map.
+
+A [controller declaration](cplane-plugin.md#populate-a-private-xdp-map) leaves unchanged rows alone and replaces changed values in full, including any packet counters.
+A replacement program gets the same map before entering the slot.
+Changing the map name, type, key or value size, BTF type names, flags or capacity, or unloading the program fails with `FAILED_PRECONDITION` naming the controller.
+Unregister the controller first to change the layout.
 
 ### Plugin aux (per-SID configuration)
 
@@ -556,7 +569,7 @@ Registering into an occupied slot replaces the program in place (`BPF_ANY`) with
 2. Run `vinbero plugin register` with the same `--type` and `--index`.
 3. Confirm the active program and maps with `vinbero plugin list -v`.
 
-SIDs, headend entries, BD peers and standalone aux indices owned by the slot stay in place across the replacement. Maps owned by the plugin ELF are created fresh, so they start with the new ELF's initial contents; counters and table entries the previous program wrote do not carry over. Each write of the `xdp-plugins/` record is atomic. If loading returns an error, the daemon restores the previous record. If that restore fails, or the write that completes the record fails after the new program is live, check the live slot with `vinbero plugin list -v` and register again before restarting. A registration that panics while changing the slot is not listed, and its record stays incomplete: register again before restarting. A start skips a record that did not complete.
+SIDs, headend entries, BD peers and standalone aux indices owned by the slot stay in place across the replacement. Unbound maps owned by the plugin ELF are created fresh, so they start with the new ELF's initial contents; counters and table entries the previous program wrote do not carry over. Each write of the `xdp-plugins/` record is atomic. If loading returns an error, the daemon restores the previous record. If that restore fails, or the write that completes the record fails after the new program is live, check the live slot with `vinbero plugin list -v` and register again before restarting. A registration that panics while changing the slot is not listed, and its record stays incomplete: register again before restarting. A start skips a record that did not complete.
 
 ### Empty slots
 
@@ -593,7 +606,7 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
     owned:     [plugin_counter_map]
 ```
 
-`shared_ro` / `shared_rw` / `owned` classify the maps the plugin ELF refers to. As the "Plugin-owned maps" section explains, the `owned` maps were created fresh at registration and are outside vinbero's management.
+`shared_ro` / `shared_rw` / `owned` classify the maps the plugin ELF refers to. As the "Plugin-owned maps" section explains, `owned` includes private maps a controller manages.
 
 ## Observability
 

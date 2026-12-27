@@ -162,6 +162,7 @@ jobs:
           make -C sdk/examples/plugin-custom-behavior BPF_CLANG=clang-18
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
+          make -C sdk/examples/plugin-l4lb BPF_CLANG=clang-18
           make -C sdk/examples/plugin-counter BPF_CLANG=clang-18
           make -C sdk/examples/plugin-acl-prefix BPF_CLANG=clang-18
           make -C sdk/examples/simple-acl BPF_CLANG=clang-18

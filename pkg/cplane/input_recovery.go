@@ -256,14 +256,14 @@ func (p *PluginOps) inputStateForStats() (ready bool, fault string, cleanup bool
 	r := &p.recovery
 	if fault != "" && p.inputRecoveryReplay && !r.at.IsZero() && !p.gen.dead() {
 		wait := time.Until(r.at)
-		if p.inputCleanupPending && wait <= 0 {
+		if p.cleanup != cleanupNone && wait <= 0 {
 			fault += fmt.Sprintf("; the host replays the input once its outputs are removed (failure %d in a row)", r.failures)
 		} else {
 			fault += fmt.Sprintf("; the host replays the input in %s (failure %d in a row)",
 				max(wait, 0).Round(time.Second), r.failures)
 		}
 	}
-	return p.inputReady, fault, p.inputCleanupPending
+	return p.inputReady, fault, p.cleanup != cleanupNone
 }
 
 // failInputStrictly fails the plugin's input for a fault that means the

@@ -74,7 +74,7 @@ func TestHandoffFlushesUnlessHealthy(t *testing.T) {
 			if why == "input fault" {
 				p.ops.inputFault = "injected"
 			} else {
-				p.ops.inputCleanupPending = true
+				p.ops.cleanup = cleanupFull
 			}
 			p.ops.mu.Unlock()
 			src.setRib(routes...)

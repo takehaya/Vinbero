@@ -27,6 +27,9 @@ func forceGeneration(p *PluginOps, s generationState) {
 	p.mu.Lock()
 	p.genMu.Lock()
 	p.gen = s
+	if s == genDeadRemoving {
+		p.cleanup, p.removeAllGroups = cleanupFull, true
+	}
 	p.genMu.Unlock()
 	p.mu.Unlock()
 }
@@ -451,7 +454,7 @@ func flushingWith(t *testing.T, m *Manager, ops *fakeHeadendOps, p *plugin, duri
 	t.Helper()
 	reg := p.reg
 	p.ops.mu.Lock()
-	p.ops.inputCleanupPending = true
+	p.ops.cleanup = cleanupFull
 	p.ops.mu.Unlock()
 	var once sync.Once
 	ops.mu.Lock()

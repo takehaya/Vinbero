@@ -223,6 +223,7 @@ const (
 	// Groups declares headends per group: see Client.ApplyGroups.
 	Groups     Kind = 6
 	SRPolicies Kind = 7
+	Maps       Kind = 8
 )
 
 // HeadendEntry is one headend declaration. VRF names the VRF the entry

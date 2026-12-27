@@ -56,6 +56,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if !held {
 		return fmt.Errorf("cplane: %w: %q", ErrPluginNotRegistered, name)
 	}
+	m.detachedCleanup[name] = cleanupFull
 	ops, err := NewPluginOps(PluginOpsConfig{
 		Owner: bpf.OwnerPluginBundle(name), HeadendReconciler: m.headend,
 		Advertise: m.advertise, LocalSIDs: m.localSIDs, Leases: m.leases,
@@ -63,6 +64,17 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	})
 	if err != nil {
 		return err
+	}
+	ops.mapBook = &m.mapBook
+	if registry := m.mapBook.registry; registry != nil {
+		if ids := registry.OwnerMaps(name); len(ids) > 0 {
+			m.applyMu.Lock()
+			_, err = m.mapBook.adopt(name, ids, false)
+			m.applyMu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
 	}
 	ops.headendHolds = m.headendHolds
 	ops.paths = m.paths
@@ -76,6 +88,9 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	m.mu.Unlock()
 	if err := ops.Flush(); err != nil {
 		return fmt.Errorf("cplane: flush unrestored plugin %q: %w", name, err)
+	}
+	if err := m.releaseMaps(name); err != nil {
+		return err
 	}
 	m.ownerFlushed(name)
 	m.applyMu.Lock()

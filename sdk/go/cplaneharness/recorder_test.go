@@ -148,6 +148,50 @@ func TestSRPolicyRecorder(t *testing.T) {
 	}
 }
 
+func TestMapRecorder(t *testing.T) {
+	const table = "headend_v4:16/backends"
+	r := &recorder{scope: cplane.Scope{Maps: []string{table}, HeadendV4Slots: []uint32{16}}}
+	kind := uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_MAP)
+	if _, err := r.ApplyBegin(kind); err == nil {
+		t.Fatal("missing map capability accepted")
+	}
+	r.caps = wasm.Capabilities{wasm.CapMap: {}}
+	put := func(g uint64, id string) error {
+		b, err := proto.Marshal(&v1.PluginApplyChunk{MapEntries: []*v1.PluginMapEntry{{Map: id, Key: []byte{1}, Value: []byte{2}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.ApplyPut(g, b)
+	}
+	for _, action := range []string{"valid", "scope", "duplicate", "oversized"} {
+		g, err := r.ApplyBegin(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := put(g, table); err != nil {
+			t.Fatal(err)
+		}
+		switch action {
+		case "scope":
+			if err := put(g, "headend_v4:16/buckets"); err == nil {
+				t.Fatal("ungranted map accepted")
+			}
+		case "duplicate":
+			if err := put(g, table); err != nil {
+				t.Fatal(err)
+			}
+		case "oversized":
+			r.RefusePut(g, "over buffer limit")
+		}
+		if err := r.ApplyCommit(g); (err == nil) != (action == "valid") {
+			t.Fatalf("commit %s: %v", action, err)
+		}
+	}
+	if len(r.committed) != 1 || r.committed[0].MapEntries[0].Map != table {
+		t.Fatalf("recorded %v", r.committed)
+	}
+}
+
 func TestPublishRecorder(t *testing.T) {
 	r := &recorder{}
 	kind := uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH)

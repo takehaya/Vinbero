@@ -85,6 +85,9 @@ const FeatureOpaqueFamilies uint64 = 32
 // locator's function prefix and retains the plugin's behavior codepoint.
 const FeatureLocalSIDCSID uint64 = 64
 
+// FeatureMap supports declarations of private XDP map entries.
+const FeatureMap uint64 = 256
+
 // FeatureSRPolicy allows a guest to declare SR Policy candidates.
 const FeatureSRPolicy uint64 = 2048
 
@@ -100,7 +103,7 @@ const FeatureHeadendPaths uint64 = 4096
 const FeatureLS uint64 = 8192
 
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID | FeatureObservation | FeatureSRPolicy | FeaturePublish | FeatureHeadendPaths | FeatureLS
+const HostFeatures = FeatureMap | InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID | FeatureObservation | FeatureSRPolicy | FeaturePublish | FeatureHeadendPaths | FeatureLS
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.

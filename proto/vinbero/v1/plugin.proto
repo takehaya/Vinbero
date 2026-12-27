@@ -303,6 +303,10 @@ message CplanePluginScope {
   uint32 sr_policy_max_preference = 12; // Zero selects the default of 100.
   // IPv6 prefixes a plugin may send path probes to. Empty grants none.
   repeated string probe_destinations = 20;
+  // Private XDP maps granted by map_type:slot/name. The program can
+  // write them too. See PluginGrants.maps for when a declaration
+  // overwrites program updates.
+  repeated string maps = 41;
   repeated string observe = 51; // Exact plugin:<name> topics.
 }
 

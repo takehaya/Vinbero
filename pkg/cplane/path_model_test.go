@@ -619,7 +619,7 @@ func (m *pathModel) step(op, v, mask int) {
 }
 
 func (m *pathModel) inputError(err error) {
-	if err != nil && (!m.p.inputCleanupPending || m.cause == nil) {
+	if err != nil && (m.p.cleanup == cleanupNone || m.cause == nil) {
 		m.t.Fatalf("unexpected input cleanup failure: %v", err)
 	}
 }
@@ -681,7 +681,7 @@ func (m *pathModel) check(final bool) {
 	if !final {
 		return
 	}
-	if got != m.want || p.PendingDeclarations() != 0 || p.inputCleanupPending || p.groups.unsure {
+	if got != m.want || p.PendingDeclarations() != 0 || p.cleanup != cleanupNone || p.groups.unsure {
 		_, _, why := p.OutputState()
 		m.t.Fatalf("after recovery got %v want %v pending %d: %s", got, m.want, p.PendingDeclarations(), why)
 	}

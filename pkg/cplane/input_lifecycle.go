@@ -43,7 +43,7 @@ func (p *PluginOps) beginInputReplay() {
 	// This replay cannot publish then: another is asked for, unless one is
 	// asked for already (the cleanup may have failed again after the
 	// replay asked for was taken).
-	if !p.inputCleanupPending {
+	if p.cleanup == cleanupNone {
 		p.inputFault = ""
 		p.dropRecoveryRequestLocked()
 	} else if !p.inputRecoveryReplay {
@@ -77,7 +77,7 @@ func (p *PluginOps) markInputReady() (uint64, error) {
 	defer p.mu.Unlock()
 	// A refused replay no longer protects its staged composition at expiry.
 	p.inputReplaying = false
-	if p.inputFault != "" || p.inputCleanupPending {
+	if p.inputFault != "" || p.cleanup != cleanupNone {
 		return 0, fmt.Errorf("input incomplete: %s", p.inputFault)
 	}
 	if t := p.groups.sources; t != nil {
@@ -152,15 +152,13 @@ func (p *PluginOps) markInputLost(strict bool) {
 		return
 	}
 	// Without per-group handling every loss is strict.
-	p.inputCleanupStrict = p.inputCleanupStrict || strict || !p.perGroup()
+	p.removeAllGroups = p.removeAllGroups || strict || !p.perGroup()
 	p.inputReady = false
 	p.inputReplaying = false
-	p.keepPublicationsOnTrap = false
-	p.keepPoliciesOnTrap = false
+	p.cleanup = cleanupFull
 	p.inputFault = "delivery queue lost input"
 	p.askRecoveryNowLocked()
 	p.endRecoveredRunLocked()
-	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.pending = nil
 
@@ -237,15 +235,18 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	// batches of a replay that failed, and the live events after it, fail
 	// again one by one; each would otherwise read both headend maps under
 	// the apply lock all plugins share.
-	cleaned := p.inputCleanedStrictly && !p.inputCleanupPending
-	p.inputCleanupStrict = p.inputCleanupStrict || strict
+	cleaned := p.inputCleanedStrictly && p.cleanup == cleanupNone
+	p.removeAllGroups = p.removeAllGroups || strict
 	p.inputReady = false
 	p.inputReplaying = false
 
-	// A second trap can arrive while the first trap's cleanup retries.
-	// Only actual loss wins over the standing publication in that case.
-	p.keepPublicationsOnTrap = p.publications != nil && ask != recoverAfterWait && (!p.inputCleanupPending || p.keepPublicationsOnTrap)
-	p.keepPoliciesOnTrap = p.policySweeper != nil && ask != recoverAfterWait && !p.inputCleanupPending
+	if !cleaned {
+		if ask == recoverAfterWait {
+			p.cleanup = cleanupFull
+		} else {
+			p.cleanup = max(p.cleanup, cleanupSpare)
+		}
+	}
 	p.inputFault = reason
 	switch ask {
 	case recoverNow:
@@ -257,16 +258,14 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 		p.askRecoveryAfterStrictFailureLocked(reason, time.Now())
 	}
 	if cleaned {
-		p.inputCleanupStrict = false
-	} else {
-		p.inputCleanupPending = true
+		p.removeAllGroups = false
 	}
 	p.inputEpoch++
 	p.open = map[uint64]*applyTxn{}
 	p.pending = nil
 	p.staged = nil
 	p.startGroupEpochLocked()
-	strict = p.inputCleanupStrict || cleaned
+	strict = p.removeAllGroups || cleaned
 	p.mu.Unlock()
 	if strict {
 		p.groups.sources.inputFailedStrictly()
@@ -292,25 +291,7 @@ func (p *PluginOps) cleanupInput() error {
 // retryInputCleanup retries an owed or failed input cleanup: one that
 // succeeded on another goroutine since is not run again, as its replay may
 // be applying by now.
-func (p *PluginOps) retryInputCleanup() {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	if p.generation() == genDeadRemoving {
-		// The dead plugin's cleanup, which ends the dead generation once
-		// it succeeded.
-		_ = p.cleanupDeadLocked()
-		return
-	}
-	cleanupToken := p.groups.sources.cleanupToken()
-	p.mu.Lock()
-	owed := p.inputCleanupPending
-	p.mu.Unlock()
-	if owed {
-		_ = p.cleanupInputLocked()
-		return
-	}
-	p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
-}
+func (p *PluginOps) retryInputCleanup() { _ = p.cleanupInput() }
 
 // releasesSIDs decides, right before the release, whether a cleanup
 // releases the owner's local SIDs. A sparing cleanup whose loss turned
@@ -319,7 +300,7 @@ func (p *PluginOps) retryInputCleanup() {
 func (p *PluginOps) releasesSIDs(strict bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return strict || !p.inputCleanupStrict
+	return strict || !p.removeAllGroups
 }
 
 // cleanupInputLocked removes the outputs an input failure leaves stale.
@@ -327,27 +308,18 @@ func (p *PluginOps) releasesSIDs(strict bool) bool {
 func (p *PluginOps) cleanupInputLocked() error {
 	cleanupToken := p.groups.sources.cleanupToken()
 	p.mu.Lock()
-	// Only the holder, or a dead plugin's ops that owe the removal
-	// (cleanupDead), remove the owner's state. One that does not hold the
-	// owner yet leaves the cleanup owed (inputCleanupPending) to the
-	// handover's end; retired ops handed the owner off. With applyMu held,
-	// no move changes this meanwhile.
-	removes := p.gen.removesOwnerState()
-	// A dead plugin's cleanup removes everything (cleanupDead).
-	strict := p.inputCleanupStrict || p.gen.fenced()
-	keepPublications := p.keepPublicationsOnTrap && !p.gen.fenced()
-	keepPolicies := p.keepPoliciesOnTrap && !p.gen.fenced()
-	// What an earlier run or the replaced instance left goes at the bounds
-	// of its own instead (groups_restored.go, outputs_kept.go).
-	left := p.keepsOnCleanupLocked(strict, time.Now())
-	p.mu.Unlock()
-	if !removes {
-		// Owed to the handover's end, or to the successor; not to the
-		// sweeper.
+	// Another caller may already have finished the cleanup. Until
+	// handover ends only the predecessor can remove owner state.
+	debt := p.cleanup
+	if debt == cleanupNone || !p.gen.removesOwnerState() {
+		p.mu.Unlock()
 		p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
 		return nil
 	}
-	p.invalidatePublications(keepPublications)
+	strict := p.removeAllGroups
+	left := p.keepsOnCleanupLocked(strict, time.Now())
+	p.mu.Unlock()
+	p.invalidatePublications(debt == cleanupSpare)
 	delete(p.headendHolds, p.owner)
 	defer p.rebuildPaths()
 	var errs []error
@@ -357,7 +329,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	if err := p.withdrawAllLocked(context.Background()); err != nil {
 		errs = append(errs, err)
 	}
-	if !keepPolicies {
+	if debt == cleanupFull {
 		if err := p.flushPoliciesLocked(); err != nil {
 			errs = append(errs, err)
 		}
@@ -369,18 +341,22 @@ func (p *PluginOps) cleanupInputLocked() error {
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
 	strict, errs = p.pruneAndReleaseSIDsLocked(strict, left, errs)
+	if debt == cleanupFull && len(errs) == 0 {
+		if err := p.flushMapsLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if strict || !left.replaced {
 		p.keptRoutes, p.keptServices = nil, nil
 	}
 	err := errors.Join(errs...)
 	p.mu.Lock()
-	// A strict loss that arrived while a sparing cleanup ran is still
-	// owed: this cleanup kept the groups naming a source.
-	again := p.inputCleanupStrict && !strict || keepPolicies && !p.keepPoliciesOnTrap || keepPublications && !p.keepPublicationsOnTrap
-	p.inputCleanupPending = err != nil || again
-	if err == nil && strict {
-		p.inputCleanupStrict = false
-		p.inputCleanedStrictly = !keepPolicies && !keepPublications
+	// A loss during cleanup may also require the remaining groups
+	// or the standing declarations to go.
+	again := p.removeAllGroups && !strict || p.cleanup > debt
+	if err == nil && !again {
+		p.cleanup, p.removeAllGroups = cleanupNone, false
+		p.inputCleanedStrictly = strict && debt == cleanupFull
 	}
 	p.mu.Unlock()
 	owed := err
@@ -544,7 +520,7 @@ func (p *PluginOps) trySparingDeltaLocked(keep map[string]bool) bool {
 func (p *PluginOps) InputState() (bool, string, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.inputReady, p.inputFault, p.inputCleanupPending
+	return p.inputReady, p.inputFault, p.cleanup != cleanupNone
 }
 
 // A replay started before cleanup completed cannot authorize writes. Request a
@@ -554,7 +530,7 @@ func (p *PluginOps) InputState() (bool, string, bool) {
 func (p *PluginOps) takeInputRecoveryReplay() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.inputRecoveryReplay || p.inputCleanupPending || !p.recoveryDueLocked(time.Now()) {
+	if !p.inputRecoveryReplay || p.cleanup != cleanupNone || !p.recoveryDueLocked(time.Now()) {
 		return false
 	}
 	p.dropRecoveryRequestLocked()

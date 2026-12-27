@@ -35,22 +35,27 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
-	paths                  *pathPool
-	usage                  pathUsage                // applyMu
-	admitted               map[string]*pendingGroup // accepted keys awaiting installation, applyMu
-	unprobed               [2]bool
-	groupCapacity          bool // mu
-	forwardCapacity        bool // applyMu
-	publications           *publicationBook
-	keepPublicationsOnTrap bool // under mu
+	paths           *pathPool
+	usage           pathUsage                // applyMu
+	admitted        map[string]*pendingGroup // accepted keys awaiting installation, applyMu
+	unprobed        [2]bool
+	groupCapacity   bool // mu
+	forwardCapacity bool // applyMu
+	mapBook         *mapBook
+	mapHandles      map[string]PluginMap
+	mapSweeper      *sweeper
+	mapReplay       *worker
+	mapEpoch        uint64
+	mapPending      bool
+	mapCounts       map[string]int // current registration only, under mu
+	publications    *publicationBook
 
-	policies           *policyBook
-	policyName         string
-	policySweeper      *sweeper
-	policyReplay       *worker
-	policyEpoch        uint64
-	policyPending      bool // derived at the end of the candidate pass, under mu
-	keepPoliciesOnTrap bool // cleanup is for a recoverable trap alone, under mu
+	policies      *policyBook
+	policyName    string
+	policySweeper *sweeper
+	policyReplay  *worker
+	policyEpoch   uint64
+	policyPending bool // derived at the end of the candidate pass, under mu
 
 	observations                     *observations
 	services                         *compositionMaps
@@ -79,10 +84,10 @@ type PluginOps struct {
 	strictInputs               bool
 	inputReady, inputReplaying bool
 	inputFault                 string
-	inputCleanupPending        bool
-	// inputCleanupStrict: the owed cleanup removes every headend, not only
-	// outputs without a source.
-	inputCleanupStrict bool
+	cleanup                    cleanupDebt
+	// Group selection is independent of standing sets. Both a trap and
+	// a loss can remove all groups or only those without a source.
+	removeAllGroups bool
 	// inputCleanedStrictly: a strict cleanup removed every output of the
 	// owner since the last replay began. Nothing writes one while the input
 	// is not ready, so a further input failure before the next replay owes
@@ -260,6 +265,8 @@ type PluginOps struct {
 
 // applyTxn is one open desired-set declaration.
 type applyTxn struct {
+	mapItems         []*v1.PluginMapEntry
+	maps             mapDeclaration
 	publicationItems []*v1.PluginPublication
 	values           map[string]string
 	declarationErr   error
@@ -484,6 +491,9 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 		epoch = p.headendReplay.replayEnd.Load()
 	}
 	p.open[gen] = &applyTxn{kind: applyKind, inputEpoch: epoch}
+	if applyKind == mapKind && p.mapReplay != nil {
+		p.open[gen].policyEpoch = p.mapReplay.replayEnd.Load()
+	}
 	if applyKind == policyKind && p.policyReplay != nil {
 		p.open[gen].policyEpoch = p.policyReplay.replayEnd.Load()
 	}
@@ -494,14 +504,11 @@ func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) 
 	// The kind is checked against the granted capabilities here because
 	// one apply_begin serves them all: a plugin granted only advertise
 	// would otherwise open a headend transaction through the same door.
-	if p.strictInputs && applyKind != publishKind && applyKind != policyKind &&
-		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
-		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID &&
-		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS &&
-		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
-		return fmt.Errorf("context input requires composition output")
-	}
 	switch applyKind {
+	case mapKind:
+		if !p.caps.Has(wasm.CapMap) || p.mapHandles == nil {
+			return fmt.Errorf("apply begin: missing map capability or binding")
+		}
 	case publishKind:
 		if !p.caps.Has(wasm.CapPublish) || p.publications == nil {
 			return fmt.Errorf("apply begin: publish capability unavailable")
@@ -524,6 +531,9 @@ func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) 
 		}
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
 		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
+		if p.strictInputs {
+			return fmt.Errorf("context input requires composition output")
+		}
 		if !p.caps.Has(wasm.CapHeadend) {
 			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
 		}
@@ -666,6 +676,8 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 		n = quota(q.MaxAdvertisedRoutes)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
 		n = quota(q.MaxLocalSIDs)
+	case mapKind:
+		n = quota(q.MaxMapEntries)
 	case policyKind:
 		n = quota(q.MaxSRPolicyCandidates)
 	case publishKind:
@@ -707,8 +719,8 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	if !ok {
 		return fmt.Errorf("apply put: no open transaction %d", generation)
 	}
-	declared := len(msg.Publications) + len(msg.SrPolicies) + len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg) + groupsCount(msg.GetGroupReplaces())
-	held := len(txn.publicationItems) + len(txn.policyItems) + groupsCount(txn.groups)
+	declared := len(msg.MapEntries) + len(msg.Publications) + len(msg.SrPolicies) + len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg) + groupsCount(msg.GetGroupReplaces())
+	held := len(txn.mapItems) + len(txn.publicationItems) + len(txn.policyItems) + groupsCount(txn.groups)
 	if txn.composition != nil {
 		held += compositionCount(txn.composition)
 	}
@@ -771,6 +783,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 		sids = append(sids, sid)
 	}
 	txn.bytes += size
+	txn.mapItems = append(txn.mapItems, msg.MapEntries...)
 	txn.publicationItems = append(txn.publicationItems, msg.Publications...)
 	txn.policyItems = append(txn.policyItems, msg.SrPolicies...)
 	txn.entries = append(txn.entries, entries...)
@@ -831,6 +844,9 @@ func (p *PluginOps) Publish() error {
 	staged := applyOrder(p.staged)
 	p.staged = nil
 	for _, txn := range staged {
+		if txn.kind == mapKind {
+			p.chargeMapsLocked(txn, nil)
+		}
 		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
 		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
@@ -979,7 +995,7 @@ func deferPath(r AdvertisedRoute, retained map[netip.Addr]struct{}) bool {
 // holdForRetry keeps one failed declaration, replacing any older one of
 // the same kind.
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
-	if !p.strictInputs || txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+	if !p.strictInputs || txn.kind == mapKind || txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 		return
 	}
 	p.holdRefused(txn)
@@ -1031,7 +1047,7 @@ func (p *PluginOps) RetryPending() {
 		return
 	}
 	if p.strictInputs && !p.inputReady {
-		owed := p.inputCleanupPending
+		owed := p.gen == genHolds && p.cleanup != cleanupNone
 		p.mu.Unlock()
 		// Only a cleanup owed or failed runs again. One that succeeded
 		// removed what the failure left, and nothing is written while the
@@ -1146,6 +1162,9 @@ func (p *PluginOps) PendingDeclarations() int {
 	if p.pathRetry.Load() != 0 {
 		n++
 	}
+	if p.mapPending {
+		n++
+	}
 	if p.policyPending {
 		n++
 	}
@@ -1194,6 +1213,12 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 	delete(p.open, generation)
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		return p.commitGroupsLocked(txn, pause)
+	}
+	if txn.kind == mapKind {
+		if err := p.checkMapsLocked(txn); err != nil {
+			p.mu.Unlock()
+			return err
+		}
 	}
 	if txn.kind == publishKind {
 		if txn.declarationErr == nil {
@@ -1245,7 +1270,7 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 		// this release. Its retry deadline must not erase the cancellation.
 		p.edits.markRoutes()
 	}
-	if txn.kind != policyKind && p.headendReplay != nil && p.restoredSweepDueLocked(txn.inputEpoch) {
+	if txn.kind != mapKind && txn.kind != policyKind && p.headendReplay != nil && p.restoredSweepDueLocked(txn.inputEpoch) {
 		txn.complete = p.headendReplay.completeReplay(txn.inputEpoch)
 	}
 	if p.strictInputs && txn.composition != nil {
@@ -1406,6 +1431,9 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	// a local SID allocation, can fail and need a declaration retry.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		return p.applyCompositionTxnLocked(txn)
+	}
+	if txn.kind == mapKind {
+		return p.declareMapsLocked(txn)
 	}
 	if txn.kind == policyKind {
 		return p.declarePoliciesLocked(txn)
@@ -1777,6 +1805,10 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	if err := checkChunkKind(kind, msg); err != nil {
 		return err
 	}
+	if kind == mapKind {
+		_, err := decodeMaps(msg.MapEntries, nil, nil)
+		return err
+	}
 	if kind == publishKind {
 		_, err := decodePublications(msg.Publications, DefaultQuotas().MaxPublications)
 		return err
@@ -1820,6 +1852,13 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 // decidable outside a daemon, so those stay the daemon's; naming a locator,
 // a VRF or a slot the plugin was not given is decidable here.
 func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, scope Scope) error {
+	if kind == mapKind {
+		if err := checkChunkKind(kind, msg); err != nil {
+			return err
+		}
+		_, err := decodeMaps(msg.MapEntries, &scope, nil)
+		return err
+	}
 	if kind == policyKind {
 		if err := checkChunkKind(kind, msg); err != nil {
 			return err
@@ -1872,6 +1911,9 @@ func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, sco
 // transaction was opened for.
 func checkChunkKind(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	var unexpected []string
+	if len(msg.MapEntries) > 0 && kind != mapKind {
+		unexpected = append(unexpected, "map entries")
+	}
 	if len(msg.Publications) > 0 && kind != publishKind {
 		unexpected = append(unexpected, "publications")
 	}
@@ -1916,6 +1958,8 @@ func kindName(kind v1.PluginApplyKind) string {
 		return "groups"
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 		return "composition"
+	case mapKind:
+		return "map"
 	case policyKind:
 		return "sr_policy"
 	case publishKind:
@@ -1945,7 +1989,14 @@ func (p *PluginOps) isStale(txn *applyTxn) bool {
 
 // The caller holds applyMu and mu.
 func (p *PluginOps) isStaleLocked(txn *applyTxn) bool {
-	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || txn.seq < p.lastDesired[txn.kind] || (txn.seq != 0 && (txn.seq < p.lastApplied[txn.kind] || txn.seq < p.clearOrder.Load())) ||
+	if p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) {
+		return true
+	}
+	// MAP replaces only named tables. Each table tracks its own sequence.
+	if txn.kind != mapKind && (txn.seq < p.lastDesired[txn.kind] || txn.seq != 0 && txn.seq < p.lastApplied[txn.kind]) {
+		return true
+	}
+	return (txn.seq != 0 && txn.seq < p.clearOrder.Load()) ||
 		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && txn.seq < p.advertiseDeclSeq)
 }
 
@@ -2005,7 +2056,7 @@ func (p *PluginOps) BeginInstance() {
 	}
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
-	if w := cmp.Or(p.headendReplay, p.policyReplay); w != nil {
+	if w := cmp.Or(p.headendReplay, p.policyReplay, p.mapReplay); w != nil {
 		// Even a replay end queued for the failed instance is now stale.
 		w.mu.Lock()
 		w.snapshotEpoch++
@@ -2025,7 +2076,7 @@ func (p *PluginOps) BeginInstance() {
 	p.published = false
 	if p.strictInputs {
 
-		if !p.inputCleanupPending {
+		if p.cleanup == cleanupNone {
 			p.dropRecoveryRequestLocked()
 		}
 		delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
@@ -2095,7 +2146,7 @@ func (p *PluginOps) handoffCleanLocked() bool {
 // removed. What it was never handed is not counted. The caller holds applyMu
 // and p.mu.
 func (p *PluginOps) followedInputLocked() bool {
-	return p.strictInputs && !p.handoffUnclean && !p.trapPending && p.inputFault == "" && !p.inputCleanupPending &&
+	return p.strictInputs && !p.handoffUnclean && !p.trapPending && p.inputFault == "" && p.cleanup == cleanupNone &&
 		p.groups.sources.pendingRemovals() == 0 && !p.groups.sources.lossAffects(p.groups.groups)
 }
 
@@ -2250,8 +2301,19 @@ func (p *PluginOps) retire() {
 		// removed: a successor keeps none of it.
 		p.handoffUnclean = true
 	}
+	// Interrupting a recoverable restart prevents group inheritance, but
+	// the trap alone does not revoke standing sets. A completed death
+	// cleanup stays complete. Unregister has a record with the manager.
+	if p.strictInputs && !p.gen.dead() {
+		switch {
+		case p.trapPending:
+			p.cleanup = max(p.cleanup, cleanupSpare)
+		case p.handoffUnclean:
+			p.cleanup = cleanupFull
+		}
+	}
 	// A loss may still be waiting for the sweeper that teardown stopped.
-	if p.gen.removesOwnerState() && p.inputCleanupPending && !p.keepPublicationsOnTrap {
+	if p.gen.removesOwnerState() && p.cleanup == cleanupFull {
 		p.invalidatePublications(false)
 	}
 	p.saveRetiredSetsLocked()
@@ -2415,7 +2477,7 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 		if !p.pruneFlushesOwner() {
 			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
 		}
-		if err := p.flush(false, false); err != nil {
+		if err := p.flush(cleanupSpare, false); err != nil {
 			return 0, err
 		}
 		return 0, nil
@@ -2595,7 +2657,7 @@ func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr
 
 func (p *PluginOps) bindingEditWaitsLocked() bool {
 	return p.strictInputs && !p.inputReady &&
-		(p.inputFault != "" || p.inputCleanupPending)
+		(p.inputFault != "" || p.cleanup != cleanupNone)
 }
 
 // ReconcileAdvertised re-derives what this plugin originates and applies
@@ -2843,8 +2905,8 @@ func prefersRoute(r, cur AdvertisedRoute, live string, isLive bool) bool {
 // is what unregistering runs, and it is deliberately not what a trap runs:
 // a plugin that dies is restarted and re-declares, so flushing there would
 // blackhole traffic for the length of a restart.
-func (p *PluginOps) Flush() error { return p.flush(true, true) }
-func (p *PluginOps) flush(policies, explicit bool) error {
+func (p *PluginOps) Flush() error { return p.flush(cleanupFull, true) }
+func (p *PluginOps) flush(debt cleanupDebt, explicit bool) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	defer p.rebuildPaths()
@@ -2853,8 +2915,15 @@ func (p *PluginOps) flush(policies, explicit bool) error {
 	p.keptRoutes, p.keptServices = nil, nil
 	// Nothing declared before the flush may come back after it.
 	p.mu.Lock()
+	debt = max(debt, p.cleanup)
+	if p.gen == genHandingOver { // unregister already owns the detached debt
+		p.cleanup = debt
+	}
 	p.clearGroupsLocked()
 	p.mu.Unlock()
+	if debt == cleanupFull {
+		p.invalidatePublications(false)
+	}
 	var firstErr error
 	if p.localSIDs != nil {
 		// No route is withdrawn while the local SID inventory may be past
@@ -2871,7 +2940,7 @@ func (p *PluginOps) flush(policies, explicit bool) error {
 	}
 	// Service entries that cannot be removed do not keep the headends
 	// forwarding: the headends are removed even so.
-	if policies {
+	if debt == cleanupFull {
 		if err := p.flushPoliciesLocked(); err != nil {
 			return err
 		}
@@ -2897,6 +2966,9 @@ func (p *PluginOps) flush(policies, explicit bool) error {
 			firstErr = err
 		}
 	}
+	if firstErr == nil && debt == cleanupFull {
+		firstErr = p.flushMapsLocked()
+	}
 	if p.leases != nil {
 		if firstErr != nil {
 			// Something is still installed. The steps above each keep the
@@ -2917,8 +2989,9 @@ func (p *PluginOps) flush(policies, explicit bool) error {
 		// plugin without showing a cleanup pending.
 		p.mu.Lock()
 		p.endGroupStateLocked()
-		p.inputCleanupPending = false
-		p.inputCleanupStrict = false
+		if p.cleanup <= debt {
+			p.cleanup, p.removeAllGroups = cleanupNone, false
+		}
 		p.mu.Unlock()
 	}
 	return firstErr
