@@ -384,3 +384,32 @@ func TestHostFeedSettledRoute(t *testing.T) {
 	present = false
 	pass(false)
 }
+
+func TestHostFeedDeadMultipath(t *testing.T) {
+	f := NewHostFeed(nil)
+	const key = "global:192.0.2.0/24"
+	o := watchHost(t, f, "route:"+key)
+	_, dst, _ := net.ParseCIDR("192.0.2.0/24")
+	dead := netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: dst, Type: unix.RTN_UNICAST, MultiPath: []*netlink.NexthopInfo{{Flags: unix.RTNH_F_DEAD}, {Flags: unix.RTNH_F_DEAD}}}
+	backup := netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: dst, Type: unix.RTN_UNICAST, Priority: 20, Gw: net.ParseIP("10.55.0.2")}
+	f.lookup = func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) { return nil, unix.ENETUNREACH }
+	var rows []*netlink.Route
+	f.dump = func(_ int, _ uint32, _ map[uint8]bool, visit func(*netlink.Route)) error {
+		for _, r := range rows {
+			visit(r)
+		}
+		return nil
+	}
+	check := func(want string, routes ...*netlink.Route) {
+		t.Helper()
+		rows = routes
+		f.Resync()
+		f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+		if got := routeGateway(t, o, key); got != want {
+			t.Errorf("gateway %q, want %q", got, want)
+		}
+	}
+	check("10.55.0.2", &dead, &backup)
+	check("10.55.0.2", &backup, &dead)
+	check("absent", &dead)
+}

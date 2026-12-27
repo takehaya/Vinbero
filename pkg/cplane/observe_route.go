@@ -4,6 +4,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -97,19 +98,25 @@ func (f *HostFeed) readRoute(p netip.Prefix, table uint32, index int) (proto.Mes
 	}
 	r := &routes[0]
 	q := routeNetwork(r)
-	if q == p && r.Type == unix.RTN_UNICAST {
-		return routeState(r), true
+	if q == p {
+		if state := routeState(r); state != nil {
+			return state, true
+		}
 	}
 	return nil, q.IsValid() && q.Bits() < p.Bits()
 }
 
 func routeState(r *netlink.Route) *v1.PluginKernelRoute {
+	if r.Type != unix.RTN_UNICAST || r.Flags&unix.RTNH_F_DEAD != 0 {
+		return nil
+	}
 	gw, via := r.Gw, r.Via
-	for _, leg := range r.MultiPath {
-		if leg.Flags&unix.RTNH_F_DEAD == 0 {
-			gw, via = leg.Gw, leg.Via
-			break
+	if len(r.MultiPath) > 0 {
+		i := slices.IndexFunc(r.MultiPath, func(h *netlink.NexthopInfo) bool { return h.Flags&unix.RTNH_F_DEAD == 0 })
+		if i < 0 {
+			return nil
 		}
+		gw, via = r.MultiPath[i].Gw, r.MultiPath[i].Via
 	}
 	if v, ok := via.(*netlink.Via); ok {
 		gw = v.Addr
@@ -139,11 +146,11 @@ func (f *HostFeed) fallback(table uint32, wanted map[netip.Prefix][]*hostEntry, 
 	best := map[netip.Prefix]*v1.PluginKernelRoute{}
 	err := f.dump(family, table, lengths, func(r *netlink.Route) {
 		p := routeNetwork(r)
-		if wanted[p] == nil || r.Type != unix.RTN_UNICAST || r.Flags&unix.RTNH_F_DEAD != 0 {
+		if b := best[p]; wanted[p] == nil || b != nil && b.Metric <= uint32(r.Priority) {
 			return
 		}
-		if b := best[p]; b == nil || b.Metric > uint32(r.Priority) {
-			best[p] = routeState(r)
+		if state := routeState(r); state != nil {
+			best[p] = state
 		}
 	})
 	if err != nil {
