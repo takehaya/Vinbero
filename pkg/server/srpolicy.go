@@ -684,6 +684,8 @@ func invalidSegmentListStrings(lists []bgp.InvalidSegmentList) []string {
 
 func originToProto(o bgp.Origin) v1.SrPolicyOrigin {
 	switch o {
+	case bgp.OriginPlugin:
+		return v1.SrPolicyOrigin_SR_POLICY_ORIGIN_PLUGIN
 	case bgp.OriginLocal:
 		return v1.SrPolicyOrigin_SR_POLICY_ORIGIN_LOCAL
 	case bgp.OriginBGP:

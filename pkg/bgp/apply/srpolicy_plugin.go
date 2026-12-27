@@ -1,0 +1,100 @@
+package apply
+
+import (
+	"fmt"
+	"net/netip"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+)
+
+// ApplyPluginSRPolicy replaces one owner's candidate. Nil segments withdraw it.
+// The caller retries a rejected change. Never leave that change on the table's
+// independent BGP retry queue, where it could outlive the registration.
+func (a *Applier) ApplyPluginSRPolicy(key bgp.SRPolicyKey, preference uint32, segments []netip.Addr, pool int) error {
+	t := a.srPolicy
+	t.mu.Lock()
+	err := t.pluginLocked(policyKey{key.Color, key.Endpoint}, bgp.CandidatePath{
+		Origin: bgp.OriginPlugin, Distinguisher: key.Distinguisher, Preference: preference, SegmentList: segments,
+	}, pool)
+	freed := t.takeRoomFreedLocked()
+	t.mu.Unlock()
+	t.notifyRoomFreed(freed)
+	return err
+}
+
+func (t *srPolicyTable) admitPluginLocked(key policyKey, cp bgp.CandidatePath, pool int) error {
+	if err := ValidateSRPolicyCandidate(cp); err != nil {
+		return err
+	}
+	if t.pluginKeys[key] == 0 && len(t.pluginKeys) >= pool {
+		return bgp.ErrSRPolicyCapacity
+	}
+	return nil
+}
+
+func (t *srPolicyTable) pluginLocked(key policyKey, cp bgp.CandidatePath, pool int) error {
+	cid := candidateID{origin: cp.Origin, distinguisher: cp.Distinguisher}
+	src := bgp.PathSource{}
+	st := t.byKey[key]
+	allocated := st == nil && t.retainedIDs[key] == 0
+	remove := cp.SegmentList == nil
+	if remove && (st == nil || st.candidates[cid] == nil) {
+		return nil
+	}
+	if !remove {
+		if err := t.admitPluginLocked(key, cp, pool); err != nil {
+			return err
+		}
+		if st == nil {
+			st = t.newStateLocked(key)
+		}
+	}
+	old, had := st.candidates[cid][src]
+	failed := t.failedLocked(key)
+	_, waiting := t.waiting[key]
+	if remove {
+		st.dropPath(cid, src)
+	} else {
+		st.setPath(cid, src, cp)
+	}
+	t.reconcile(key, st)
+	if st.id == 0 || t.failedLocked(key) {
+		_, full := t.waiting[key]
+		if had {
+			st.setPath(cid, src, old)
+		} else {
+			st.dropPath(cid, src)
+		}
+		if allocated {
+			// This ID never reached the map, even during restart retention.
+			t.releaseStateLocked(key, st)
+		} else if !failed {
+			t.settledLocked(key, st)
+			t.gc(key, st)
+		} else if waiting {
+			t.waiting[key] = struct{}{}
+		} else {
+			delete(t.waiting, key)
+		}
+		if full {
+			return bgp.ErrSRPolicyCapacity
+		}
+		return fmt.Errorf("cannot write SR Policy %d/%s", key.color, key.endpoint)
+	}
+	if allocated {
+		t.markDirty()
+	}
+	if remove {
+		t.pluginKeys[key]--
+		if t.pluginKeys[key] == 0 {
+			delete(t.pluginKeys, key)
+		}
+		t.gc(key, st)
+	} else if !had {
+		if t.pluginKeys == nil {
+			t.pluginKeys = make(map[policyKey]int)
+		}
+		t.pluginKeys[key]++
+	}
+	return nil
+}

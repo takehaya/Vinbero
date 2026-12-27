@@ -132,3 +132,14 @@ func TestAChunkOverTheBufferLimitIsSaidAndRecorded(t *testing.T) {
 		t.Fatalf("lines: %v", logs.All())
 	}
 }
+
+func TestInvalidLengthRefusesTheOpenDeclaration(t *testing.T) {
+	ops := &refusalRecorder{}
+	inst := &Instance{ops: ops}
+	if st := inst.hostApplyPut(context.Background(), nil, 13, 0, -1); st != StatusInvalid {
+		t.Fatalf("invalid length returned %d", st)
+	}
+	if len(ops.refused) != 1 || ops.refused[0] != 13 {
+		t.Fatalf("refusals recorded: %v", ops.refused)
+	}
+}
