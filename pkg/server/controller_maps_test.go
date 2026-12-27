@@ -148,3 +148,31 @@ func TestControllerMapSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDisabledControllerMapPins(t *testing.T) {
+	root := t.TempDir()
+	dir := root + "/plugin_maps"
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pin := "headend_v4:16-maglev-6c62-" + mapSignature(bpf.PluginMapShape{})
+	for _, name := range []string{pin, "unrelated"} {
+		if err := os.WriteFile(dir+"/"+name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &PluginServer{}
+	if err := s.OpenMapPins(root, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir + "/" + pin); err != nil {
+		t.Fatal("removed pin before startup succeeded")
+	}
+	if err := s.RemoveDisabledMapPins(root); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 || files[0].Name() != "unrelated" {
+		t.Fatalf("remaining pins: %v %v", files, err)
+	}
+}

@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -28,6 +30,31 @@ func mapSignature(layout bpf.PluginMapShape) string {
 
 func mapPrefix(kind string, slot uint32) string { return fmt.Sprintf("%s:%d/", kind, slot) }
 
+var controllerPin = regexp.MustCompile(`^(headend_v[46]|endpoint):[1-9][0-9]*-[a-zA-Z_][a-zA-Z_0-9]{0,63}-[0-9a-f]+-[0-9a-f]{64}$`)
+
+// RemoveDisabledMapPins runs only after startup has succeeded. A later
+// start with pinning enabled must not resurrect stale forwarding state.
+func (s *PluginServer) RemoveDisabledMapPins(root string) error {
+	if s.mapPins != "" {
+		return nil
+	}
+	dir := filepath.Join(root, "plugin_maps")
+	files, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var failed error
+	for _, f := range files {
+		if f.Type().IsRegular() && controllerPin.MatchString(f.Name()) {
+			failed = errors.Join(failed, os.Remove(filepath.Join(dir, f.Name())))
+		}
+	}
+	return failed
+}
+
 // OpenMapPins runs before RestoreRecorded. Keep the owner with the pin so
 // cleanup is possible even if the controller cannot be instantiated.
 func (s *PluginServer) OpenMapPins(root string, enabled bool) error {
@@ -43,10 +70,10 @@ func (s *PluginServer) OpenMapPins(root string, enabled bool) error {
 		return err
 	}
 	for _, file := range files {
-		parts := strings.Split(file.Name(), "-")
-		if len(parts) != 4 {
-			return fmt.Errorf("unexpected plugin map pin %q", file.Name())
+		if !controllerPin.MatchString(file.Name()) {
+			continue
 		}
+		parts := strings.Split(file.Name(), "-")
 		owner, err := hex.DecodeString(parts[2])
 		id := parts[0] + "/" + parts[1]
 		if err != nil || bpf.ValidatePluginBundleName(string(owner)) != nil || s.tables[id] != nil {

@@ -590,7 +590,8 @@ A second restart preserves this hold unless a reduced quota no longer covers the
 Without graceful restart, the first declaration for a map replaces the pinned entries immediately.
 If the controller stays silent, the entries expire at the takeover deadline.
 
-Before downgrading to a daemon without `MAP` or disabling pinning, unregister the controllers while the current daemon can still clear and unpin their maps.
+A successful startup with pinning disabled removes old controller map pins.
+Before downgrading to a daemon without `MAP`, unregister the controllers while the current daemon can still clear and unpin their maps.
 An older daemon cannot restore the grant and loads the program with a separate map.
 A later upgrade could reuse stale pins.
 

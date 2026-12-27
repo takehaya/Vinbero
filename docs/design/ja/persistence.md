@@ -590,7 +590,8 @@ controller を差し替えても保留は引き継ぎます。
 graceful restart が無効なら、map ごとに最初の宣言で直ちに entry を入れ替えます。
 宣言が届かない map の entry は引継ぎの期限に消します。
 
-`MAP` に対応していない版に戻すときや pin を無効にするときは、今の daemon が entry と pin を消せるうちに controller の登録を解除してください。
+pin を無効にして起動に成功すると、controller の古い map の pin を消します。
+`MAP` に対応していない版に戻すときは、今の daemon が entry と pin を消せるうちに controller の登録を解除してください。
 古い版では権限を復元できず、別の map で program を load します。
 pin が残っていると、再び新しい版にしたときに古い値を読み込むおそれがあります。
 
