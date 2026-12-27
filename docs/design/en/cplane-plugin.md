@@ -947,9 +947,7 @@ So taking and releasing claims is matched against the flow of routes.
   lifetime of a claim follows the lifetime of the plugin's state. While the state is in the
   maps, routes with that codepoint are not handed to the built-in applier (which is why a
   failed restore keeps the claim), and after the state is gone they go back to ordinary routes
-  (which is why unregister releases after the flush). The cases where this correspondence
-  breaks and what the operator does about them are summarized in the table at the end of this
-  section.
+  (which is why unregister releases after the flush).
 - The claim of a plugin that failed to restore is not released. Releasing it would make the
   built-in applier install routes with a codepoint it cannot implement as service SIDs. Not
   forwarding until the operator fixes it is better than silently forwarding wrongly.
@@ -979,21 +977,6 @@ So taking and releasing claims is matched against the flow of routes.
   before the plugin is built, so the prefix is free at the first declaration.
   This redelivery is not recorded in the withdrawal ledger. Recording it would make a real
   withdraw arriving later be judged as already processed.
-
-### Guarantees, violations and remedies
-
-The prose above, restated in three columns: what is guaranteed, when it breaks, and what the
-operator does.
-
-| What is guaranteed | When it breaks | What the operator does |
-|---|---|---|
-| At startup, behavior claims in the store are reserved before the demux starts. Even if restore fails, the claim is kept, and routes with a codepoint that nothing implements are withheld rather than handed to the built-in applier. | A failed restore by itself does not break this guarantee. | Check the warning and the unrestored section of stats. If the plugin will not be recovered, remove its state with unregister. When forgetting a plugin without a SID inventory, the operator takes on the leftover state. |
-| The retract after a claim is taken runs once the plugin has been built and has subscribed, withdrawing routes with the target behavior in the rib from the built-in applier and freeing the prefix before the first declaration. | No retract runs for a module that fails before publish, such as in admission. This prevents leaving only an irreversible side effect behind. | Nothing needed. |
-| Unregister releases the claim only after the flush of the owner state succeeds. If the flush fails, the claim and store are kept, and the plugin goes back into the registry as dead. | The flush proceeds per surface and does not roll back partial deletions. Also, the built-in applier applies its own ECMP / steering / encap rules, and the mode, segment list or source the plugin declared are not reproduced. | For a failed flush, retry unregister. Treat the fact that forwarding can change shape with churn after unregister as an operating condition. |
-| An upgrade widens the behavior claims to the union of the old and new sets before the build, and narrows them to the new set before subscribing. This avoids a state where another plugin takes a codepoint partway and the change can no longer be rolled back. A failure before publish goes back to the previous set. | In an upgrade that removes behaviors, the claim on a removed codepoint is returned before the old state is reconciled, and routes arriving in between go to the built-in applier. | To avoid the window, flush with unregister and then register again with the new set. Addresses are allocated anew. |
-| With the store enabled, owner state can be removed using the SID inventory after a restart, even before the plugin declares again. | SID names from before the inventory was introduced cannot be restored. Old entries whose owner record was also lost cannot be swept. | Unregister a plugin with an inventory even if its WASM cannot be read. If old entries are found to remain, do not reuse their slots and locators. |
-| If the manifest and state are consistent, claims are reserved at restart too, keeping the correspondence between pinned state and the built-in applier. | If a new registration or an upgrade that adds behaviors fails at persist before the manifest rename, that run works with the instance, claims and state, but at restart there is no manifest, so the claims are not reserved and the pinned state's codepoint flows to the built-in applier. | On a persist failure error, retry the registration to bring the manifest in line, or flush the state with unregister. |
-| The overall invariant is that a claim's lifetime follows the lifetime of the plugin's state. | Forget of a plugin without a local SID inventory returns the claim and scope reservations while leaving the leftover state. | Check the leftover state, and do not reuse the returned slots and locators until a force-delete path exists. From then on the operator takes on the leftover state (see the known limitations section). |
 
 ## Advertisement ownership
 
