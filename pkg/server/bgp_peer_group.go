@@ -59,6 +59,9 @@ func (s *BgpPeerServer) PeerGroupPut(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("peer group %q is declared in config; update vinbero.yml instead", pg.Name))
 	}
+	if err := s.refuseGroupOfWaitingRangeLocked(pg.Name); err != nil {
+		return nil, err
+	}
 	if err := s.checkAuthRefsLocked(pg.Auth); err != nil {
 		return nil, err
 	}
@@ -83,6 +86,9 @@ func (s *BgpPeerServer) PeerGroupPut(ctx context.Context, req *connect.Request[v
 		}
 		return nil, classifyPeerError(err)
 	}
+	// A pending group is installed now; its pending members and ranges
+	// wait for the next start.
+	delete(s.pendingPeerGroups, pg.Name)
 	return connect.NewResponse(&v1.PeerGroupPutResponse{
 		PeerGroup: peerGroupConfigToProto(pg, false),
 	}), nil
@@ -106,6 +112,9 @@ func (s *BgpPeerServer) PeerGroupDelete(ctx context.Context, req *connect.Reques
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("peer group %q not found", name))
 	}
+	if err := s.refuseGroupOfWaitingRangeLocked(name); err != nil {
+		return nil, err
+	}
 	if ref := s.peerGroupReferencedByLocked(name); ref != "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("peer group %q is referenced by %s", name, ref))
@@ -114,6 +123,11 @@ func (s *BgpPeerServer) PeerGroupDelete(ctx context.Context, req *connect.Reques
 	if err := s.persistPeerGroupsLocked(); err != nil {
 		s.runtimePeerGroups[name] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer group delete %q: %w", name, err))
+	}
+	if _, pending := s.pendingPeerGroups[name]; pending {
+		// GoBGP never had it.
+		delete(s.pendingPeerGroups, name)
+		return connect.NewResponse(&v1.PeerGroupDeleteResponse{}), nil
 	}
 	if err := s.mgr.DeletePeerGroup(context.WithoutCancel(ctx), name); err != nil {
 		s.runtimePeerGroups[name] = prev
@@ -137,7 +151,11 @@ func (s *BgpPeerServer) PeerGroupList(_ context.Context, _ *connect.Request[v1.P
 		out = append(out, peerGroupConfigToProto(pg, true))
 	}
 	for _, pg := range s.runtimePeerGroups {
-		out = append(out, peerGroupConfigToProto(pg, false))
+		m := peerGroupConfigToProto(pg, false)
+		if reason, ok := s.pendingPeerGroups[pg.Name]; ok {
+			m.PendingReason = &reason
+		}
+		out = append(out, m)
 	}
 	slices.SortFunc(out, func(a, b *v1.BgpPeerGroupConfig) int {
 		return cmp.Compare(a.GetName(), b.GetName())
@@ -167,6 +185,13 @@ func (s *BgpPeerServer) DynamicNeighborAdd(ctx context.Context, req *connect.Req
 	if !ok {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("peer group %q does not exist", dn.PeerGroup))
+	}
+	if err := s.refusePendingGroupLocked(dn.PeerGroup); err != nil {
+		return nil, err
+	}
+	if reason := RangeCoverReason(dn.Prefix, s.pendingDynamicNeighbors, s.unheldPeers); reason != "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("dynamic neighbor %s: %s, which GoBGP does not have until a start that takes it in or after it is deleted", dn.Prefix, reason))
 	}
 	if !dn.AllowOpenImport && !pg.HasImportProtection() {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
@@ -219,7 +244,10 @@ func (s *BgpPeerServer) DynamicNeighborDelete(ctx context.Context, req *connect.
 		s.runtimeDynamicNeighbors[prefix] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist dynamic neighbor delete %s: %w", prefix, err))
 	}
-	if err := s.mgr.DeleteDynamicNeighbor(context.WithoutCancel(ctx), prev.Prefix, prev.PeerGroup); err != nil {
+	// GoBGP does not have a pending range, or a range that waits for one.
+	_, pending := s.pendingDynamicNeighbors[prefix]
+	err = s.mgr.DeleteDynamicNeighbor(context.WithoutCancel(ctx), prev.Prefix, prev.PeerGroup)
+	if err != nil && !(pending && errors.Is(err, bgp.ErrDynamicNeighborNotFound)) {
 		s.runtimeDynamicNeighbors[prefix] = prev
 		if perr := s.persistDynamicNeighborsLocked(); perr != nil {
 			s.logger.Error("failed to revert persisted dynamic neighbor after delete failure",
@@ -227,6 +255,7 @@ func (s *BgpPeerServer) DynamicNeighborDelete(ctx context.Context, req *connect.
 		}
 		return nil, classifyPeerError(err)
 	}
+	delete(s.pendingDynamicNeighbors, prefix)
 	return connect.NewResponse(&v1.DynamicNeighborDeleteResponse{}), nil
 }
 
@@ -237,11 +266,17 @@ func (s *BgpPeerServer) DynamicNeighborList(_ context.Context, _ *connect.Reques
 		return nil, err
 	}
 	out := make([]*v1.BgpDynamicNeighborConfig, 0, len(s.configDynamicNeighbors)+len(s.runtimeDynamicNeighbors))
-	for _, dn := range s.configDynamicNeighbors {
-		out = append(out, dynamicNeighborConfigToProto(dn, true))
-	}
-	for _, dn := range s.runtimeDynamicNeighbors {
-		out = append(out, dynamicNeighborConfigToProto(dn, false))
+	for _, owned := range []struct {
+		dns    map[string]bgp.DynamicNeighborConfig
+		config bool
+	}{{s.configDynamicNeighbors, true}, {s.runtimeDynamicNeighbors, false}} {
+		for _, dn := range owned.dns {
+			m := dynamicNeighborConfigToProto(dn, owned.config)
+			if reason, ok := s.pendingDynamicNeighbors[dn.Prefix]; ok {
+				m.PendingReason = &reason
+			}
+			out = append(out, m)
+		}
 	}
 	slices.SortFunc(out, func(a, b *v1.BgpDynamicNeighborConfig) int {
 		if d := cmp.Compare(a.GetPrefix(), b.GetPrefix()); d != 0 {
@@ -250,6 +285,21 @@ func (s *BgpPeerServer) DynamicNeighborList(_ context.Context, _ *connect.Reques
 		return cmp.Compare(a.GetPeerGroup(), b.GetPeerGroup())
 	})
 	return connect.NewResponse(&v1.DynamicNeighborListResponse{DynamicNeighbors: out}), nil
+}
+
+// refuseGroupOfWaitingRangeLocked refuses a change of a peer group that a
+// waiting range of the config names. GoBGP does not have the range, so it
+// cannot check the group against it, and a group the range does not fit
+// would stop the next start, which preflights every range of the config.
+// The walk is over the pending and waiting ranges only.
+func (s *BgpPeerServer) refuseGroupOfWaitingRangeLocked(name string) error {
+	for prefix, reason := range s.pendingDynamicNeighbors {
+		if dn, ok := s.configDynamicNeighbors[prefix]; ok && dn.PeerGroup == name {
+			return connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("cannot change peer group %q while dynamic neighbor range %s of the config waits because %s. Restore the missing dependencies in the config or through the API, or delete the pending record, then restart vinberod", name, prefix, reason))
+		}
+	}
+	return nil
 }
 
 func (s *BgpPeerServer) lookupPeerGroupLocked(name string) (bgp.PeerGroupConfig, bool) {
@@ -510,4 +560,41 @@ func dynamicNeighborConfigToProto(dn bgp.DynamicNeighborConfig, configOwned bool
 		AllowOpenImport: dn.AllowOpenImport,
 		ConfigOwned:     configOwned,
 	}
+}
+
+// RangeCoverReason says why a dynamic neighbor range of prefix would admit
+// what a pending record keeps closed, or returns "": it covers a pending
+// range, or one that waits for it (of the config too), which GoBGP does not
+// have, or an address of unheld, where no
+// administratively down neighbor holds a pending record's address. GoBGP
+// would admit those addresses through the broader range. The walk is over
+// the pending records only.
+func RangeCoverReason(prefix string, pendingRanges, unheld map[string]string) string {
+	if len(pendingRanges)+len(unheld) == 0 {
+		return ""
+	}
+	p, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return ""
+	}
+	// The smallest key that matches, so that the reason is the same at
+	// every start.
+	var rng, addr string
+	for key := range pendingRanges {
+		if q, err := netip.ParsePrefix(key); err == nil && p.Bits() <= q.Bits() && p.Contains(q.Addr()) && (rng == "" || key < rng) {
+			rng = key
+		}
+	}
+	if rng != "" {
+		return fmt.Sprintf("it covers the pending or waiting dynamic neighbor range %s", rng)
+	}
+	for key := range unheld {
+		if a, err := netip.ParseAddr(key); err == nil && p.Contains(a) && (addr == "" || key < addr) {
+			addr = key
+		}
+	}
+	if addr != "" {
+		return fmt.Sprintf("it covers %s, the address of a pending record that no administratively down neighbor holds (%s)", addr, unheld[addr])
+	}
+	return ""
 }

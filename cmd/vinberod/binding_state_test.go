@@ -355,7 +355,7 @@ func TestSavedBindings_RefusesBadRecords(t *testing.T) {
 		"no name":          `{"vrf_name":"","families":null}`,
 		"bad direction":    `{"vrf_name":"a","families":{"vpnv4":{"route_targets":[{"rt":"65000:1","direction":"sideways"}]}}}`,
 		"no direction":     `{"vrf_name":"a","families":{"vpnv4":{"route_targets":[{"rt":"65000:1","direction":""}]}}}`,
-		"bad family":       `{"vrf_name":"a","families":{"ipv4":{"route_targets":[]}}}`,
+		"bad family":       `{"vrf_name":"a","families":{"ipv6_unicast":{"route_targets":[]}}}`,
 		"bad prefix":       `{"vrf_name":"a","rd":"65000:1","families":null,"mup_gtp4_source_prefix":"10.0.0.0/8"}`,
 		"twice":            `{"vrf_name":"a","families":null},{"vrf_name":"a","families":null}`,
 		"legacy disagrees": `{"vrf_name":"a","export_rts":["65000:9"],"families":{"vpnv4":{"route_targets":[{"rt":"65000:1","direction":"both"}]}}}`,
@@ -367,6 +367,42 @@ func TestSavedBindings_RefusesBadRecords(t *testing.T) {
 				t.Fatal("boot accepted the record")
 			}
 		})
+	}
+}
+
+// A binding saved while an opaque family was configured comes back after the
+// family left the config: the start goes on, the family is kept and shown
+// pending, a change of another family saves it again, and RemoveFamily
+// removes it.
+func TestBindingRestart_KeepsAFamilyTheConfigNoLongerHas(t *testing.T) {
+	const gone = "zz_gone_opaque"
+	_, path := resourceManagerAt(t, `{"vrfs":[],"bridges":[],"runtime_vrf_bindings":[{"vrf_name":"a","rd":"65000:1","import_rts":["65000:7"],"export_rts":["65000:7"],`+
+		`"families":{"`+gone+`":{"route_targets":[{"rt":"65000:7","direction":"both"}]}}}]}`)
+	n, err := bootBindings(path, config.VRFsConfig{}, nil)
+	if err != nil {
+		t.Fatalf("boot refused a binding whose family left the config: %v", err)
+	}
+	got := n.list(t)
+	if len(got) != 1 || got[0].GetFamilies()[gone].GetPendingReason() == "" {
+		t.Fatalf("VrfBgpList = %v, want binding a with %s pending", got, gone)
+	}
+	if rts := got[0].GetFamilies()[gone].GetRouteTargets(); len(rts) != 1 || rts[0].GetRt() != "65000:7" {
+		t.Errorf("%s route targets = %v, want [65000:7]", gone, rts)
+	}
+
+	ctx := context.Background()
+	if _, err := n.srv.AddFamily(ctx, connect.NewRequest(&v1.AddFamilyRequest{VrfName: "a", Family: "vpnv4"})); err != nil {
+		t.Fatalf("AddFamily vpnv4: %v", err)
+	}
+	if b, ok := mustBoot(t, path).mgr.Get("a"); !ok || len(b.Families[gone].RouteTargets) != 1 {
+		t.Fatalf("after a change of another family the next start has %+v (exists %v), want %s kept", b, ok, gone)
+	}
+
+	if _, err := n.srv.RemoveFamily(ctx, connect.NewRequest(&v1.RemoveFamilyRequest{VrfName: "a", Family: gone})); err != nil {
+		t.Fatalf("RemoveFamily of the pending family: %v", err)
+	}
+	if b, _ := mustBoot(t, path).mgr.Get("a"); len(b.Families) != 1 {
+		t.Errorf("after RemoveFamily the next start has families %v, want vpnv4 only", b.Families)
 	}
 }
 

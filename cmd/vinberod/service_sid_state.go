@@ -137,7 +137,7 @@ func reserveSavedServiceSIDs(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, loca
 func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, savedLoc func(string) string) []export.ServiceSIDTarget {
 	var targets []export.ServiceSIDTarget
 	for _, b := range vrfBgpMgr.List() {
-		if b.DefaultLocator == "" {
+		if b.DefaultLocator == "" || b.FamiliesPending() {
 			continue
 		}
 		if cfg.BGP.Global.AutoAdvertise && len(b.Redistribute) > 0 && b.EndpointBehavior == 0 {
@@ -168,7 +168,7 @@ func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, sav
 
 func appendIRBL3SIDTargets(targets []export.ServiceSIDTarget, vrfBgpMgr *vrfbgp.Manager, l3VRFName, fallbackLoc string, savedLoc func(string) string) []export.ServiceSIDTarget {
 	l3b, ok := vrfBgpMgr.Get(l3VRFName)
-	if !ok || l3b.EndpointBehavior != 0 {
+	if !ok || l3b.EndpointBehavior != 0 || l3b.FamiliesPending() {
 		return targets
 	}
 	locName := l3b.DefaultLocator

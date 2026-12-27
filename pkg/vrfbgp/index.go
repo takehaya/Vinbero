@@ -29,6 +29,7 @@ type indexKeys struct {
 	imports  []familyRT
 	declared []bgp.Family
 	rd       string
+	waiting  bool
 }
 
 type familyRT struct {
@@ -45,10 +46,16 @@ func newBindingIndex() bindingIndex {
 	}
 }
 
-// indexKeysOf returns what b is indexed under.
+// indexKeysOf returns what b is indexed under. A family this run does not
+// have is not indexed. A waiting binding still owns its RD for ambiguity
+// checks, but BindingByRD cannot select it.
 func indexKeysOf(b Binding) indexKeys {
-	k := indexKeys{rd: b.RD}
+	k := indexKeys{rd: b.RD, waiting: len(b.Families) > 0}
 	for fam, fp := range b.Families {
+		if ValidateFamily(string(fam)) != nil {
+			continue
+		}
+		k.waiting = false
 		if len(fp.RouteTargets) > 0 {
 			k.declared = append(k.declared, fam)
 		}

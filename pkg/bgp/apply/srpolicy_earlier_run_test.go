@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -472,5 +473,85 @@ func TestEarlierRunGroupRemovedDuringPolicyScan(t *testing.T) {
 	}
 	if _, ok := dp.policies[5]; ok {
 		t.Fatal("the older scan lost the request to remove policy 5 after group 7 was deleted")
+	}
+}
+
+// wholeGroupDeleteDP fails the first delete of each id in fails before it
+// removes anything, so the group stays listed.
+type wholeGroupDeleteDP struct {
+	*srPolicyRefDP
+	fails map[uint32]int
+}
+
+func newWholeGroupDeleteDP(ids ...uint32) *wholeGroupDeleteDP {
+	d := &wholeGroupDeleteDP{
+		srPolicyRefDP: &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{}},
+		fails:         map[uint32]int{},
+	}
+	for _, id := range ids {
+		d.fails[id] = 1
+		d.ecmpGroups[id] = []bpf.EcmpPath{{Entry: &bpf.HeadendEntry{}}}
+		d.ecmpOwners[id] = bpf.OwnerBGPVPNGroup(65000)
+	}
+	return d
+}
+
+func (d *wholeGroupDeleteDP) DeleteEcmpGroup(id uint32, owner bpf.OwnerTag) error {
+	if d.fails[id] > 0 {
+		d.fails[id]--
+		return errors.New("delete ecmp_group_map failed")
+	}
+	return d.srPolicyRefDP.DeleteEcmpGroup(id, owner)
+}
+
+func applyVPNPrefixes(t *testing.T, a *Applier, dp *wholeGroupDeleteDP, prefixes ...string) []uint32 {
+	t.Helper()
+	var ids []uint32
+	for _, prefix := range prefixes {
+		a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+		entry := dp.v4created[prefix]
+		if entry == nil {
+			t.Fatalf("%s has no trigger", prefix)
+		}
+		ids = append(ids, entry.GroupId)
+	}
+	return ids
+}
+
+// An earlier run's group whose whole delete fails stays listed. Its id is
+// reserved by itself, so even the highest VPN id leaves the low ones to new
+// prefixes once the tracked pass has deleted it.
+func TestNewApplier_StillListedEarlierGroupKeepsLowIDs(t *testing.T) {
+	const last = esGroupIDBase - 1
+	dp := newWholeGroupDeleteDP(last)
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, still := dp.ecmpGroups[last]; still || a.vpnGroups.staleIDs != nil {
+		t.Fatal("tracked pass did not delete the earlier run's group")
+	}
+	if got := applyVPNPrefixes(t, a, dp, "10.1.0.0/24", "10.2.0.0/24"); !slices.Equal(got, []uint32{1, 2}) {
+		t.Fatalf("group ids %v, want [1 2]", got)
+	}
+}
+
+// An earlier run's group that another owner holds by the time of the retry
+// keeps its id off the allocator, and the earlier groups below it that the
+// retry deleted go back to new prefixes.
+func TestNewApplier_EarlierGroupTakenOverKeepsLowerIDs(t *testing.T) {
+	dp := newWholeGroupDeleteDP(1, 3)
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	dp.ecmpOwners[3] = bpf.OwnerTag("rpc:other")
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := dp.ecmpGroups[3]; !kept || a.vpnGroups.staleIDs != nil {
+		t.Fatal("retry deleted the group another owner holds, or kept retrying")
+	}
+	if got := applyVPNPrefixes(t, a, dp, "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24"); !slices.Equal(got, []uint32{1, 2, 4}) {
+		t.Fatalf("group ids %v, want [1 2 4]", got)
 	}
 }

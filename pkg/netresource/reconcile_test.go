@@ -256,3 +256,34 @@ func TestConcurrentBridgeAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A bridge adopted under an altname that is a format template to the kernel
+// ('%') cannot be made again under that name: the attach and the reconcile
+// of a recorded one whose device is gone refuse instead of leaving a device
+// the kernel named rb0.
+func TestCreateBridge_RecordedTemplateNameIsNotMadeAgain(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	live := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "live-tpl"}}
+	if err := netlink.LinkAdd(live); err != nil {
+		t.Fatalf("LinkAdd: %v", err)
+	}
+	if err := netlink.LinkAddAltName(live, "rb%d"); err != nil {
+		t.Skipf("altname: %v", err)
+	}
+	if _, err := m.CreateBridge("rb%d", 77, nil, "red"); err != nil {
+		t.Fatalf("adopt by altname: %v", err)
+	}
+	if err := netlink.LinkDel(live); err != nil {
+		t.Fatalf("LinkDel: %v", err)
+	}
+	if _, err := m.CreateBridge("rb%d", 77, nil, "red"); err == nil || !strings.Contains(err.Error(), "altname") {
+		t.Errorf("CreateBridge of the recorded template name: %v, want a refusal that names the altname", err)
+	}
+	if err := m.Reconcile(); err == nil {
+		t.Error("Reconcile made the bridge of the recorded template name")
+	}
+	if l, err := netlink.LinkByName("rb0"); err == nil {
+		t.Errorf("left the device %s (ifindex %d)", l.Attrs().Name, l.Attrs().Index)
+	}
+}

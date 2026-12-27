@@ -309,12 +309,14 @@ func (e *Exporter) WaitInitialReplay(ctx context.Context, bound time.Duration) b
 	}
 }
 
-// enableBindings enables every binding with a redistribute set, for Start.
-// On a failure it unwinds the VRFs it enabled and returns the error.
+// enableBindings enables every binding with a redistribute set, for Start,
+// except one that waits for its families (vrfbgp.Binding.FamiliesPending),
+// which gets no service SID. On a failure it unwinds the VRFs it enabled and
+// returns the error.
 func (e *Exporter) enableBindings() ([]string, error) {
 	enabled := make([]string, 0)
 	for _, b := range e.vrfBindings.List() {
-		if len(b.Redistribute) == 0 {
+		if len(b.Redistribute) == 0 || b.FamiliesPending() {
 			continue
 		}
 		// enableAndWatch disables the VRF itself on a RegisterTable failure, so
@@ -732,13 +734,19 @@ func (e *Exporter) withdrawRoutes(keys []bgp.RouteKey) []error {
 }
 
 // AddVRF enables a VRF binding at runtime (e.g. from a VrfBgpBind RPC)
-// after Start has begun watching. A binding with no redistribute set is a
+// after Start has begun watching. A binding with no redistribute set, or
+// one that waits for its families (vrfbgp.Binding.FamiliesPending), is a
 // no-op. next_hop is assumed already validated by Start.
 //
 // Normalize runs first so a caller that has not gone through commitBinding
 // (a unit test, the boot path) hands ExportRTsForFamily a populated map.
 func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	b = b.Normalize()
+	if b.FamiliesPending() {
+		// It waits for its families: it advertises nothing, as one with no
+		// redistribute set.
+		b.Redistribute = nil
+	}
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 	if e.stopped {

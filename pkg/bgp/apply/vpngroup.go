@@ -233,6 +233,11 @@ type vpnGroupTable struct {
 	// again (retryStaleGroupsLocked). The value is true if allocID
 	// skipped the id and needs it back on freeIDs once deletion succeeds.
 	staleIDs map[uint32]bool
+	// heldIDs are earlier groups another owner took over before the retry
+	// deleted them, above the ids allocID has handed out. allocID passes
+	// over each once; reserving them one by one keeps a single high id
+	// from using up the VPN range.
+	heldIDs map[uint32]struct{}
 	// freed records that a group or trigger was removed since the holder of
 	// vpnMu last looked (Applier.flushVPNFreedLocked): a destination whose
 	// write failed for want of room may now be written.
@@ -465,6 +470,10 @@ func (t *vpnGroupTable) reset() bool {
 		if id >= esGroupIDBase {
 			continue
 		}
+		// An id whose delete failed is reserved by itself (staleIDs).
+		if _, stale := t.staleIDs[id]; stale {
+			continue
+		}
 		if id > t.nextID {
 			t.nextID = id
 		}
@@ -495,9 +504,10 @@ func (a *Applier) retryStaleGroupsLocked() int {
 		case errors.Is(err, bpf.ErrEntryOwnerMismatch):
 			t.logger.Warn("an ECMP group of the earlier run has another owner by now; leaving it",
 				zap.Uint32("group_id", id), zap.Error(err))
-			// As for another owner's surviving group at reset, allocate above it.
-			if id < esGroupIDBase {
-				t.reserveID(id)
+			// Keep allocID off it, as off another owner's surviving group
+			// at reset, without passing over the ids below it.
+			if !skipped && id > t.nextID {
+				t.holdID(id)
 			}
 		case err != nil:
 			t.logger.Debug("sweep stale ecmp group", zap.Uint32("group_id", id), zap.Error(err))
@@ -525,10 +535,18 @@ func (a *Applier) retryStaleGroupsLocked() int {
 // reserveID keeps allocID off id, which a trigger left in place names. The
 // group itself may be gone (the restart sweep removes the earlier groups while
 // a prefix delivered again still waits for its write): given to another prefix,
-// the id would send the trigger's traffic there. A group taken over by
-// another owner during cleanup also reserves its id. id is below esGroupIDBase.
+// the id would send the trigger's traffic there. id is below esGroupIDBase.
 func (t *vpnGroupTable) reserveID(id uint32) {
 	t.nextID = max(t.nextID, id)
+}
+
+// holdID keeps allocID off id, which is above nextID, until allocID
+// passes it.
+func (t *vpnGroupTable) holdID(id uint32) {
+	if t.heldIDs == nil {
+		t.heldIDs = make(map[uint32]struct{})
+	}
+	t.heldIDs[id] = struct{}{}
 }
 
 func (t *vpnGroupTable) allocID() (uint32, error) {
@@ -541,6 +559,10 @@ func (t *vpnGroupTable) allocID() (uint32, error) {
 	// path skip each pending deletion once, stopping before the EVPN range.
 	for t.nextID < esGroupIDBase-1 {
 		t.nextID++
+		if _, held := t.heldIDs[t.nextID]; held {
+			delete(t.heldIDs, t.nextID)
+			continue
+		}
 		if _, stale := t.staleIDs[t.nextID]; !stale {
 			return t.nextID, nil
 		}
