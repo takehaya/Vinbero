@@ -1300,19 +1300,24 @@ retries it with the worker's timer and counts it in `pending_declarations` until
 newer declaration replaces it. While it is held, a binding edit only withdraws routes of the
 declaration it replaces, and puts none back.
 
-A live commit accepted with routes waiting returns 4 and logs the counts and reasons. The
-accepted declaration has replaced the previous one, and the host advertises a waiting route once
-it can go out, so the plugin need not declare again. A route without a binding is matched again
-when the binding changes, and a route whose SID the plugin does not hold when the plugin next
-applies a local SID declaration. If the plugin still lacks the SID, the host drops that route
-from the declaration. While the host keeps its index of the declared routes, a local SID apply
-resolves again only the routes naming a SID that left, arrived or changed its structure, and a key
-BGP refused keeps its retry delay. A binding edit resolves the routes of the edited VRF. A locator registration or removal
-refreshes the plugins with that grant. Releasing a lease wakes the workers waiting for that key.
-After a BGP error the worker retries the failed keys. It waits at least one second between
-attempts and doubles the delay up to a minute. While any route waits, the plugin
-counts once in the stats' `pending_declarations`, whatever the number of routes. A withdrawal or
-advertisement that fails for one route does not stop the reconcile of the rest.
+A live ADVERTISE or COMPOSITION commit returns 4 if the host accepts it with work still pending.
+This includes a failed withdrawal or a forwarding write even when every declared route is live.
+In Go, check `cplane.Accepted(err)` before resubmitting a declaration.
+The host logs the reason and retries the outstanding work.
+
+The host checks the accepted declaration against current bindings, locators and local SIDs.
+If a replay drops a refused ADVERTISE, the host resumes advertising eligible routes from the accepted declaration.
+For example, when two VRFs share a key and the previous winner loses its SID, the other route can take its place.
+A binding edit in another VRF cannot cancel that recovery.
+A route waiting for a local SID leaves the declaration if the plugin still lacks that SID after its next successful local SID apply.
+
+The host leaves unchanged paths on the wire.
+It withdraws every live reference to a departing SID before releasing it.
+After a BGP failure the worker waits at least one second before retrying that operation and doubles the delay up to a minute.
+An unrelated SID change preserves that delay.
+Releasing a lease wakes the workers waiting for that key.
+A failure on one route allows unrelated routes to proceed.
+The host counts pending work on the accepted declaration once per owner in `pending_declarations`, regardless of the number of routes.
 
 When two VRFs share a wire key, only one route is selected. The host counts the other routes
 and those excluded by a lowered VRF prefix cap in `suppressed_routes` (the `SUPPRESSED` column
