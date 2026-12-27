@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/zap"
@@ -222,7 +224,8 @@ func TestStartAsyncLogsServeFailure(t *testing.T) {
 func TestShutdownDeadlineClosesConnections(t *testing.T) {
 	s := newLifecycleServer(zap.NewNop())
 	inHandler, release := make(chan struct{}), make(chan struct{})
-	defer close(release)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	s.Mux().HandleFunc("/block", func(http.ResponseWriter, *http.Request) {
 		close(inHandler)
 		<-release
@@ -241,14 +244,59 @@ func TestShutdownDeadlineClosesConnections(t *testing.T) {
 	waitClosed(t, inHandler)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if err := s.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Shutdown with a call running = %v, want %v", err, context.DeadlineExceeded)
-	}
-	requireNotListening(t, "after Shutdown")
+	done := make(chan error, 1)
+	go func() { done <- s.Shutdown(ctx) }()
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("read on a connection left open at the deadline = %v, want it closed", err)
+		t.Fatalf("read on a connection left open at the deadline = %v, want it closed", err)
 	}
+	requireNotListening(t, "after the deadline")
+	unblock()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("shutdown error = %v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown did not return")
+	}
+}
+
+// Dispatch directly through the listener's handler so closing the listener
+// cannot by itself keep a late request out or wait for the running one.
+func TestShutdownDrainsHandlersBeforeTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newLifecycleServer(zap.NewNop())
+		started, release := make(chan struct{}), make(chan struct{})
+		s.Mux().HandleFunc("/block", func(http.ResponseWriter, *http.Request) {
+			close(started)
+			<-release
+		})
+		s.Mux().HandleFunc("/late", func(http.ResponseWriter, *http.Request) {
+			t.Error("a late request reached the mux")
+		})
+		srv, _, err := s.openListener()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go srv.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/block", nil))
+		<-started
+		done := make(chan error, 1)
+		go func() { done <- s.Shutdown(t.Context()) }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Error("teardown could start with a handler still running")
+		}
+		w := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(w, httptest.NewRequest("GET", "/late", nil))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("late dispatch returned %d, want 503", w.Code)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // A listener that Serve has not taken over yet is closed by Shutdown too.
