@@ -141,6 +141,33 @@ func TestObservationSuppressionAndComposition(t *testing.T) {
 	expectItem(t, o, "composition/vpnv4/vpn-a/10.7.0.0/24", selfview.Waiting, selfview.Binding)
 }
 
+// The delay of a refused route covers its wire key. Another VRF taking over
+// the key waits for it, but BGP has not refused that VRF's route.
+func TestObservationRefusalStaysWithItsRoute(t *testing.T) {
+	p, set, b := twoVRFOps(t)
+	o := observeForTest(p)
+	p.routeWake = make(chan struct{}, 1)
+	blue, _ := b.Get(testVRF)
+	blue.RD = "65000:2"
+	b.set(testVRF, blue)
+	r := declaredVPNRoute("10.7.0.0/24")
+	adv := set.adv.(*fakeAdvertiser)
+	adv.failOn = r.Prefix
+	if err := declareAdvertise(t, p, r, routeInB(r.Prefix)); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	adv.failOn = ""
+	b.remove(testVRF)
+	_, _ = p.ReconcileAdvertised(t.Context(), testVRF)
+	var v selfview.View
+	if err := v.Update(selfBatch(t, o)); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.Items["advertise/vpnv4/vpn-b/"+r.Prefix]; got.State != selfview.Waiting || got.Reason != selfview.Hold {
+		t.Fatalf("vpn-b was never tried: %+v", got)
+	}
+}
+
 func TestObservationOverflowReplaysOnlySelf(t *testing.T) {
 	o := observeForTest(nil)
 	o.worker.queue <- delivery{}

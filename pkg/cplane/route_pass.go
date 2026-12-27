@@ -19,6 +19,7 @@ type routeDelay struct {
 	delay    time.Duration
 	withdraw bool
 	err      error
+	route    string // declaration tried last. Another can win the same key.
 }
 
 func (p *PluginOps) stopWatchingLocked() {
@@ -28,7 +29,7 @@ func (p *PluginOps) stopWatchingLocked() {
 	p.unwatch = nil
 }
 
-func (p *PluginOps) failedRouteLocked(k string, withdraw bool, err error) {
+func (p *PluginOps) failedRouteLocked(k, route string, withdraw bool, err error) {
 	if errors.Is(err, ErrLeaseHeld) && !withdraw && p.advertise.leases != nil {
 		delete(p.delays, k)
 		p.unwatch = append(p.unwatch, p.advertise.leases.WatchRelease(LeaseAdvertise, k, p.owner, &p.releases, p.routeWake))
@@ -38,7 +39,7 @@ func (p *PluginOps) failedRouteLocked(k string, withdraw bool, err error) {
 	f := p.delays[k]
 	f.delay = min(time.Minute, max(time.Second, 2*f.delay))
 	f.next = time.Now().Add(f.delay)
-	f.err, f.withdraw = err, withdraw
+	f.err, f.withdraw, f.route = err, withdraw, route
 	p.keepDelayLocked(k, f)
 }
 
@@ -81,7 +82,7 @@ func (p *PluginOps) withdrawRoutesLocked(ctx context.Context, keys []string, mod
 				n++
 				continue
 			}
-			p.failedRouteLocked(key, true, err)
+			p.failedRouteLocked(key, r.id(), true, err)
 		}
 		stuck[r.id()] = true
 		errs = append(errs, err)
@@ -425,7 +426,7 @@ func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error 
 			return errInputLostDuringMove
 		}
 		if err := p.advertise.advertiseOne(ctx, p.owner, updates[k]); err != nil {
-			p.failedRouteLocked(k, false, err)
+			p.failedRouteLocked(k, updates[k].id(), false, err)
 			errs = append(errs, err)
 		} else {
 			delete(p.delays, k)

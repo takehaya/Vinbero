@@ -49,7 +49,7 @@ func (a *routePass) noteSuppressed(keep, capped []AdvertisedRoute) {
 
 func (a *routePass) missingReason(r AdvertisedRoute) reason {
 	p, k := a.p, r.key()
-	if d := p.delays[k]; d.err != nil && !d.withdraw {
+	if d := p.delays[k]; d.err != nil && !d.withdraw && d.route == r.id() {
 		return v1.PluginItemStatus_REASON_ADVERTISE
 	}
 	if a.barrier() {
