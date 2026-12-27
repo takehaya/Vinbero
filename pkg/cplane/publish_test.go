@@ -37,6 +37,7 @@ func publishValues(p *PluginOps, items ...*v1.PluginPublication) error {
 }
 
 func TestPublishAtomic(t *testing.T) {
+	t.Run("topic limit", testPublicationTopicLimit)
 	m, _ := policyManager(t, nil, false, 0)
 	r := publicationReg("source")
 	p := policyRegister(t, m, r)
@@ -91,6 +92,26 @@ func TestPublishAtomic(t *testing.T) {
 	check("absent", 0)
 	if publishValues(p) == nil {
 		t.Fatal("missing grant")
+	}
+}
+
+func testPublicationTopicLimit(t *testing.T) {
+	const limit = 1 << 16
+	rows := make([]*v1.PluginPublication, limit+1)
+	for i := range rows {
+		rows[i] = &v1.PluginPublication{Key: []byte{byte(i >> 16), byte(i >> 8), byte(i)}}
+	}
+	if _, err := decodePublications(rows, -1); err == nil {
+		t.Error("unlimited quota exceeded the topic limit")
+	}
+	old, err := decodePublications(rows[:limit], -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &publicationBook{sets: map[string]*publicationSnapshot{"edge": {state: "current", values: map[string]string{"new": ""}}}}
+	f := publicationFeed{book: b, queue: []string{"edge"}, seen: map[string]*publicationSnapshot{"edge": {state: "current", values: old}}}
+	if !f.advance() || !f.end || len(f.keys) != 1 || f.keys[0] != "new" {
+		t.Fatalf("oversized diff queued %d keys instead of replaying the new set", len(f.keys))
 	}
 }
 
@@ -222,6 +243,22 @@ func TestPublishInputLossAfterTrap(t *testing.T) {
 	}
 }
 
+type refuseRestoringWriter struct {
+	*fakeClaims
+	host   *Manager
+	during string
+}
+
+func (r *refuseRestoringWriter) Replace(name string, behaviors []uint16) error {
+	if name == "writer" {
+		if r.during == "" {
+			r.during, _ = r.host.Publications(name)
+		}
+		return fmt.Errorf("writer cannot start")
+	}
+	return r.fakeClaims.Replace(name, behaviors)
+}
+
 func TestPublishRestartAndGrants(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {
@@ -258,6 +295,22 @@ func TestPublishRestartAndGrants(t *testing.T) {
 		t.Fatal("borrowed grant")
 	}
 	m.Close(t.Context())
+	t.Run("reader restores before a refused writer", func(t *testing.T) {
+		claims := &refuseRestoringWriter{fakeClaims: newFakeClaims()}
+		host, err := NewManager(ManagerConfig{AllowNative: true, Source: newFakeSource(), Headend: newFakeHeadendOps(), Store: store, Claims: claims})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer host.Close(t.Context())
+		claims.host = host
+		if err := host.Restore(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		waitDelivered(t, host, reader.Name)
+		if after, _ := host.Publications(r.Name); claims.during != "pending" || after != "absent" {
+			t.Fatalf("publisher during restore %q, after refusal %q", claims.during, after)
+		}
+	})
 	fresh, _ := policyManager(t, store, true, 0)
 	if err := fresh.Restore(t.Context()); err != nil {
 		t.Fatal(err)

@@ -333,7 +333,7 @@ err := client.Publish([]cplane.Publication{
 `Publish(nil)` declares an empty set.
 Keys are unique byte strings of 1–256 bytes.
 Values take up to 4096 bytes each and 4 MiB in total.
-The default quota is 1024 keys.
+The default quota is 1024 keys. A topic holds at most 65536 keys.
 The host rejects the entire set on error.
 The SDK returns `ErrNoPublish` before opening a transaction on a host without `FeaturePublish` (512).
 

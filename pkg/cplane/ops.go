@@ -663,7 +663,7 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 	case policyKind:
 		n = quota(q.MaxSRPolicyCandidates)
 	case publishKind:
-		n = quota(q.MaxPublications)
+		n = min(quota(q.MaxPublications), maxPublicationKeys)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 		n = quota(q.MaxHeadendEntries) + quota(q.MaxAdvertisedRoutes)
 	}

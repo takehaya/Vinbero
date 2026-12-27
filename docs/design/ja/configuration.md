@@ -314,7 +314,7 @@ BGP を無効にしても、`enabled: true` なら保存済みの local SID は�
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_sr_policy_candidates` | `256` | plugin ごとの (color, endpoint) の組数の上限。負の値で quota を外しても、1 回の宣言は 131072 件まで |
-| `quotas.max_publications` | `1024` | plugin ごとの公開値の件数。負の値でこの quota を外せます。key は 1～256 byte、値は 4096 byte までです。1 回の宣言は 131072 件までで、値の合計は 4 MiB までです。 |
+| `quotas.max_publications` | `1024` | plugin ごとの公開値の件数。負の値でこの quota を外せます。key は 1～256 byte、値は 4096 byte までです。1 回の宣言は 65536 件までで、値の合計は 4 MiB までです。 |
 | `sr_policy_pool` | `256` | node 全体で plugin の candidate がある key の数の上限 (1〜1024)。複数の plugin が同じ key を使っても 1 件と数える。map の 1024 件を LOCAL と BGP とで共有し、plugin 用の枠は予約しない |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
 | `limits.max_memory_pages` | `1024` (64 MiB) | WASM の linear memory の上限。単位は 64 KiB の page。最大 65536 (4 GiB) で、それを超える値は起動時に拒否する |

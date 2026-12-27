@@ -1,6 +1,8 @@
 package cplane
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -153,6 +155,13 @@ func (f *publicationFeed) advance() bool {
 	}
 	for k := range old.values {
 		if _, ok := next.values[k]; !ok {
+			// Disjoint sets can require twice the topic limit in deltas.
+			// Replay just this topic instead of buffering those removals.
+			if len(f.keys) == maxPublicationKeys {
+				f.keys = slices.Collect(maps.Keys(next.values))
+				f.end = true
+				return true
+			}
 			f.keys = append(f.keys, k)
 		}
 	}

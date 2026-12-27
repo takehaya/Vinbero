@@ -13,9 +13,13 @@ import (
 )
 
 const publishKind = v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH
+const maxPublicationKeys = 1 << 16
 
 func decodePublications(items []*v1.PluginPublication, limit int) (map[string]string, error) {
-	if limit >= 0 && len(items) > limit {
+	if limit < 0 || limit > maxPublicationKeys {
+		limit = maxPublicationKeys
+	}
+	if len(items) > limit {
 		return nil, fmt.Errorf("publication quota %d exceeded", limit)
 	}
 	values := make(map[string]string, len(items))
@@ -122,6 +126,21 @@ func (b *publicationBook) remove(name string) {
 	b.replaceLocked(name, nil)
 }
 
+// Reserve the names before any restored reader can start a replay. Only
+// a reservation that never reached handover can disappear on failure.
+func (b *publicationBook) beginRestore(regs []Registration) *publicationSnapshot {
+	restoring := &publicationSnapshot{state: "pending"}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range regs {
+		reg := &regs[i]
+		if reg.Capabilities.Has(wasm.CapPublish) && b.sets[reg.Name] == nil {
+			b.replaceLocked(reg.Name, restoring)
+		}
+	}
+	return restoring
+}
+
 func (p *PluginOps) declarePublications(txn *applyTxn) {
 	b, name := p.publications, p.policyName
 	b.mu.Lock()
@@ -169,7 +188,10 @@ func (b *publicationBook) take(p *plugin) {
 	old := b.sets[name]
 	if old == nil {
 		b.replaceLocked(name, pendingPublication)
-	} else if old.values != nil && old.timer == nil {
+	} else if old.state == "pending" {
+		// Claim a restore reservation without restarting a reader's replay.
+		b.sets[name] = pendingPublication
+	} else if old.timer == nil {
 		next := &publicationSnapshot{state: "stale", values: old.values}
 		next.timer = time.AfterFunc(hold, func() { b.expire(name, next) })
 		b.replaceLocked(name, next)
@@ -177,9 +199,13 @@ func (b *publicationBook) take(p *plugin) {
 }
 
 func (b *publicationBook) expire(name string, held *publicationSnapshot) {
+	b.replaceIf(name, held, pendingPublication)
+}
+
+func (b *publicationBook) replaceIf(name string, held, next *publicationSnapshot) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sets[name] == held {
-		b.replaceLocked(name, pendingPublication)
+		b.replaceLocked(name, next)
 	}
 }

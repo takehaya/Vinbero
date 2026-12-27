@@ -1309,10 +1309,14 @@ graceful restart を含め、daemon の再起動をまたいで残るのは登�
 `START_OF_REPLAY` でその topic の表だけを空にし、`END_OF_REPLAY` で組み立て直した表を使います。
 `pending` の間は開始の印だけが届き、次の replay がそれを置き換えます。
 `absent` では空の表で replay が完了します。
+起動時には、読み手を起動する前に、保存したすべての公開元を `pending` にします。
+登録に失敗した公開元は `absent` になります。
 
 各観測には `publication_state` が入ります。
 更新では `publication_key` と `value` を byte 列として読み、`removed` が true ならその key を消します。
 replay と replay の間に届くのは、購読を許した topic の変更分だけです。
+1 つの topic が持てる key は 65,536 件までです。
+変更と削除を合わせてこれを超えると、host はその topic だけを replay します。
 読み手が遅いと途中の値は省かれるので、合計が必要なら累積値を公開してください。
 
 ## capability
@@ -1915,6 +1919,7 @@ WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と�
 transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
 宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
 quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+公開値の宣言には、さらに topic ごとに 65536 件という上限があります。
 local SID の宣言には、plugin が持っている SID の数までも入れられます。quota を下げた後も、
 持っている集合を宣言し直せるようにするためです。
 宣言の大きさは、wire の byte 数ではなく、復号したときに host が確保する量で数えます (message

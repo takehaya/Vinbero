@@ -1603,9 +1603,14 @@ func (m *Manager) Restore(ctx context.Context) error {
 	// the daemon holding their pinned state under owners nothing can
 	// reconcile.
 	regs, listErr := m.store.List()
+	restoring := m.publications.beginRestore(regs)
 	for _, reg := range regs {
 		delegates := m.reserveInputDelegation(reg)
-		m.restoreOne(reg, delegates, m.Register(ctx, reg))
+		err := m.Register(ctx, reg)
+		if err != nil {
+			m.publications.replaceIf(reg.Name, restoring, nil)
+		}
+		m.restoreOne(reg, delegates, err)
 	}
 
 	// A manifest that would not even load -- an older format, most often --

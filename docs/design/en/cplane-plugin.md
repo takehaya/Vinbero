@@ -1340,10 +1340,14 @@ The host sends a replay on subscription and when the state changes.
 Clear this topic at `START_OF_REPLAY` and use the rebuilt set at `END_OF_REPLAY`.
 A pending publisher sends only the start marker until another replay supersedes it.
 An absent publisher completes an empty replay.
+During startup the host marks all stored publishers as pending before it starts any reader.
+A publisher that fails to register becomes absent.
 
 Each observation carries `publication_state`.
 Read the raw `publication_key` and `value` bytes on updates and delete the key when `removed` is true.
 The host delivers only changes to the granted topic between replays.
+A topic holds at most 65,536 keys.
+If the changes and removals together exceed that limit, the host replays just this topic.
 A slow reader can miss intermediate values.
 Use a cumulative counter for a collector that needs totals.
 
@@ -1974,6 +1978,7 @@ entries that fit in one declaration (one transaction) follows the quota that dec
 against: headend declarations use the headend quota, advertisements and local SIDs use their own
 quotas, and composition uses the sum of the headend and advertisement quotas. The lower bound is
 4096 and the upper bound 131072; even with an unlimited quota, one declaration is capped there.
+Publication transactions have a lower ceiling of 65536 keys per topic.
 A local SID declaration can also hold up to the number of SIDs the plugin holds, so that the held
 set can be declared again after the quota is lowered.
 A declaration's size is not its wire size but what the host allocates to decode it (the struct of each

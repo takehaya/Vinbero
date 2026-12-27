@@ -322,7 +322,7 @@ err := client.Publish([]cplane.Publication{
 `Publish(nil)` は空の集合を宣言します。
 key には重複のない 1～256 byte の byte 列を使います。
 値の上限は 1 件あたり 4096 byte、合計 4 MiB です。
-key の数は既定で 1024 件までです。
+key の数は既定で 1024 件、1 つの topic の上限は 65536 件です。
 誤りがあると host は宣言全体を拒否します。
 host が `FeaturePublish` (512) を返さない場合、SDK は transaction を開く前に `ErrNoPublish` を返します。
 
