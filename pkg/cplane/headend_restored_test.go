@@ -1029,3 +1029,29 @@ func TestRestoredHeadendsRetryReadingAfterRefusal(t *testing.T) {
 		t.Fatalf("retry after refusal: retry=%v routes=%v", wait, sortedV4(r.ops))
 	}
 }
+
+func TestRestoredHeadendsStoppedSuccessorInheritsDeadline(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	for _, decision := range []string{"during takeover", "after takeover"} {
+		t.Run(decision, func(t *testing.T) {
+			r := newCustomRestartRig(t)
+			r.firstRun(t)
+			m, p := r.restore(t, true)
+			succ, release, done := replacingInTheWindow(t, m, r.src, p, customBehaviorRoute("10.1.2.0/24", "fd00:2::102"))
+			m.markPluginDead(succ)
+			setRestoredHold(succ, 50*time.Millisecond)
+			if decision == "during takeover" {
+				m.RestartDecided()
+			}
+			release()
+			stoppedBeforeTakeover(t, <-done)
+			if decision == "after takeover" {
+				if !installed(r.ops, "10.1.9.0/24") {
+					t.Fatal("stopped replacement dropped the hold before the decision")
+				}
+				m.RestartDecided()
+			}
+			waitFor(t, "stopped replacement to expire held entries", func() bool { return !installed(r.ops, "10.1.9.0/24") })
+		})
+	}
+}

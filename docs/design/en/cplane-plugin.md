@@ -1024,6 +1024,7 @@ Once synchronization settles, the host replays the routes.
 For each address family, the host ends the hold and applies the first complete declaration from a replay begun after settlement.
 A declaration made while routes are still queued is incomplete.
 If no complete declaration arrives within 5 seconds of settlement, the host applies the last accepted set for that family.
+The deadline still applies if a replacement plugin stops before taking over.
 A route withdrawn during the outage can therefore keep forwarding to its old destination for up to 5 seconds after settlement.
 With graceful restart disabled, the first declaration takes effect immediately.
 
