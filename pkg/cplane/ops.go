@@ -1335,7 +1335,8 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 }
 
 func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
-	if _, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids); err != nil {
+	keep, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids)
+	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
@@ -1362,8 +1363,10 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 	// allocations, so a notice dropped on the way is sent again
 	// (RetryLocalSIDNotices) rather than suppressed for good.
 	p.noticeLocalSIDs(allocated)
+	// Only a completed release ends the old declaration. A replacement
+	// can reuse the same address for a different dispatch entry.
 	owned := p.sidSnapshot()
-	p.filterRoutesLocked(owned.allows)
+	p.filterRoutesLocked(func(r AdvertisedRoute) bool { return keep(r) && owned.allows(r) })
 	p.markApplied(txn)
 	p.afterSIDChangeLocked()
 	return nil
@@ -2175,10 +2178,11 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if err := p.localSIDs.CatchUp(); err != nil {
 		return 0, true, err
 	}
-	removed, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop, checkLiveScope)
+	removed, allowedRoute, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop, checkLiveScope)
 	if err != nil {
 		return removed, true, err
 	}
+	p.filterRoutesLocked(allowedRoute)
 	res, err := p.localSIDs.PruneExcept(p.owner, keep)
 	removed += res.Pruned
 	if err != nil {
@@ -2326,8 +2330,9 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 // withdrawSIDReferencesLocked retires references before an allocation or dispatch
 // entry changes. It applies to live commits, publication retries and authorization
 // pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
-func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (int, error) {
-	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil, sidChange)
+func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (func(AdvertisedRoute) bool, error) {
+	_, keep, err := p.withdrawSIDReferencesExceptLocked(ctx, desired, nil, sidChange)
+	return keep, err
 }
 
 func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]struct{}, error) {
@@ -2337,41 +2342,53 @@ func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]
 	return p.localSIDs.unchangedAddresses(p.owner, desired)
 }
 
-// withdrawSIDReferencesExceptLocked is withdrawSIDReferencesLocked that also
-// withdraws the routes naming the draining SIDs in drop, which are about to
-// be removed. Called with applyMu held.
-func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, error) {
+// Return the filter to apply to the declaration once the release is
+// confirmed. Actions after the withdrawal can still fail. Revoking scope
+// is final as soon as the withdrawal succeeds. The caller holds applyMu.
+func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, func(AdvertisedRoute) bool, error) {
 	addresses, err := p.retainedAddressesLocked(desired)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for sid := range drop {
 		delete(addresses, sid)
 	}
-	removed, err := p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool {
+	leaves := func(sid netip.Addr) bool {
 		_, kept := addresses[sid]
 		return !kept
-	}, p.sidSnapshot(), mode)
-	if err != nil {
-		return removed, err
 	}
-	return removed, p.removeSIDHeadendsLocked(func(got AllocatedSID) bool {
-		_, kept := addresses[got.SID]
-		return !kept
-	})
+	removed, err := p.withdrawSIDsLocked(ctx, leaves, mode)
+	if err != nil {
+		return removed, nil, err
+	}
+	if err := p.removeSIDHeadendsLocked(func(got AllocatedSID) bool { return leaves(got.SID) }); err != nil {
+		return removed, nil, err
+	}
+	before := p.sidSnapshot()
+	return removed, func(r AdvertisedRoute) bool {
+		// A previously unallocated address may be supplied by this apply.
+		return !before.allows(r) || !deferPath(r, addresses)
+	}, nil
 }
 
 func (p *PluginOps) withdrawAddressesLocked(ctx context.Context, drop map[netip.Addr]struct{}) error {
 	if len(drop) == 0 {
 		return nil
 	}
-	_, err := p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool { _, gone := drop[sid]; return gone }, nil, sidChange)
-	return err
+	leaves := func(sid netip.Addr) bool { _, gone := drop[sid]; return gone }
+	if _, err := p.withdrawSIDsLocked(ctx, leaves, sidChange); err != nil {
+		return err
+	}
+	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		return err != nil || !leaves(sid)
+	})
+	return nil
 }
 
 // Check every live reference, including a previous value left by a
 // failed update. A departing address cannot wait for the worker.
-func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr) bool, owned sidLayouts, mode routeCheck) (int, error) {
+func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr) bool, mode routeCheck) (int, error) {
 	if p.advertise == nil {
 		return 0, nil
 	}
@@ -2385,18 +2402,7 @@ func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr
 	if n > 0 {
 		p.edits.retry(1)
 	}
-	// A LOCAL_SID commit can still fail removing headends or SIDs.
-	// Filter its declaration only after Apply confirms the release.
-	// A scope revocation or an expired drain is already final.
-	if err != nil || (mode == sidChange && owned != nil) {
-		return n, err
-	}
-	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		// An unallocated SID can be supplied by this very apply.
-		return err != nil || !drop(sid) || (owned != nil && !owned.allows(r))
-	})
-	return n, nil
+	return n, err
 }
 
 func (p *PluginOps) bindingEditWaitsLocked() bool {

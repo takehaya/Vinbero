@@ -620,11 +620,12 @@ type modelLog struct {
 }
 
 type modelCall struct {
-	op   string // advertise, withdraw, create, update, delete
-	key  string // wire key, or headend trigger
-	vrf  string // the VRF a route's route target names
-	sid  string
-	fail bool
+	op       string // advertise, withdraw, create, update, delete
+	key      string // wire key, or headend trigger
+	vrf      string // the VRF a route's route target names
+	sid      string
+	behavior uint16 // actual endpoint behavior at withdrawal
+	fail     bool
 }
 
 func (l *modelLog) add(c modelCall) {
@@ -647,7 +648,7 @@ type wireRecorder struct {
 	fakeAdvertiser
 	log      *modelLog
 	mu       sync.Mutex
-	routes   map[string]string // key -> SID
+	routes   map[string]bgp.VPNRoute
 	failAdv  map[string]bool
 	failWd   map[string]bool
 	operator map[string]bool
@@ -655,7 +656,7 @@ type wireRecorder struct {
 }
 
 func newWireRecorder(log *modelLog) *wireRecorder {
-	return &wireRecorder{log: log, routes: map[string]string{}, failAdv: map[string]bool{}, failWd: map[string]bool{}, operator: map[string]bool{}}
+	return &wireRecorder{log: log, routes: map[string]bgp.VPNRoute{}, failAdv: map[string]bool{}, failWd: map[string]bool{}, operator: map[string]bool{}}
 }
 
 // rtVRF names the VRF of a route by its route target, which an RD edit keeps.
@@ -676,7 +677,7 @@ func (w *wireRecorder) Advertise(_ context.Context, r bgp.VPNRoute) error {
 	key := wireKey(r.RD, r.Prefix)
 	fail := w.failAdv[r.Prefix] || w.operator[key]
 	if !fail {
-		w.routes[key] = r.SRv6SID
+		w.routes[key] = r
 	}
 	hook := w.onAdv
 	w.onAdv = nil
@@ -694,12 +695,13 @@ func (w *wireRecorder) Advertise(_ context.Context, r bgp.VPNRoute) error {
 func (w *wireRecorder) Withdraw(_ context.Context, k bgp.RouteKey) error {
 	w.mu.Lock()
 	key := wireKey(k.RD, k.Prefix)
+	behavior := w.routes[key].EndpointBehavior
 	fail := w.failWd[k.Prefix]
 	if !fail {
 		delete(w.routes, key)
 	}
 	w.mu.Unlock()
-	w.log.add(modelCall{op: "withdraw", key: key, fail: fail})
+	w.log.add(modelCall{op: "withdraw", key: key, behavior: behavior, fail: fail})
 	if fail {
 		return fmt.Errorf("simulated withdraw failure of %s", key)
 	}
@@ -709,7 +711,11 @@ func (w *wireRecorder) Withdraw(_ context.Context, k bgp.RouteKey) error {
 func (w *wireRecorder) snapshot() map[string]string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return cloneMap(w.routes)
+	out := make(map[string]string, len(w.routes))
+	for k, r := range w.routes {
+		out[k] = r.SRv6SID
+	}
+	return out
 }
 
 // bSID is the SID ownerB's route carries, which tells it apart on the wire.
@@ -1624,13 +1630,13 @@ func checkOrder(calls []modelCall, before, s *modelState, prevWire map[string]st
 			}
 		}
 	}
-	// Only a composition's route carries the explicit endpoint behavior.
-	// Changing declaration kinds can change a path even at the same SID.
-	changedBehavior := before.fromComp != s.fromComp && slices.ContainsFunc(calls, func(c modelCall) bool {
+	// Only a composition carries an explicit endpoint behavior. A failed
+	// update can leave the earlier behavior live across several steps.
+	replaces := slices.ContainsFunc(calls, func(c modelCall) bool {
 		return c.op == "update" || c.op == "delete"
 	})
 	for _, c := range calls {
-		if c.op != "withdraw" || c.fail || changedBehavior {
+		if c.op != "withdraw" || c.fail || (replaces && (c.behavior != 0) != s.fromComp) {
 			continue
 		}
 		if sid := prevWire[c.key]; sid != "" && before.wire[c.key] == sid && s.wire[c.key] == sid && !s.partialRelease(sid, calls) {
@@ -1919,6 +1925,8 @@ var modelSequences = []struct {
 	strict bool
 	events string
 }{
+	{"a failed behavior update leaves the previous value until a forwarding replacement", true,
+		"advertise A1 -> advertise of 10.1 fails -> advertise out of scope -> compose C1 forwarding only -> compose out of scope -> drain deadline -> vpn-a old RD -> compose via a"},
 	{"takeover cannot move an old value to the new RD after a failed SID update", false,
 		"advertise A1 -> advertise of 10.1 fails -> advertise via s2 -> re-register, vpn-a new RD in the handover"},
 	{"a binding edit completes forwarding after the last withdrawal succeeds", true,
