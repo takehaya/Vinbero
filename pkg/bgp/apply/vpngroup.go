@@ -711,13 +711,19 @@ func (t *vpnGroupTable) roomAfterRetire() bool {
 	return false
 }
 
-// replayRefused moves the families of the refused routes to replay, with one
-// line that says how many refusals there were.
-func (t *vpnGroupTable) replayRefused(free int) {
+// stopRefusedReplay stops and clears refusedTimer so an armed or already
+// spawned callback becomes a no-op once it acquires vpnMu. Callers hold vpnMu.
+func (t *vpnGroupTable) stopRefusedReplay() {
 	if t.refusedTimer != nil {
 		t.refusedTimer.Stop()
 		t.refusedTimer = nil
 	}
+}
+
+// replayRefused moves the families of the refused routes to replay, with one
+// line that says how many refusals there were.
+func (t *vpnGroupTable) replayRefused(free int) {
+	t.stopRefusedReplay()
 	families := slices.Sorted(maps.Keys(t.refused))
 	t.logger.Warn("VPN routes were dropped for want of a destination; requesting replay of their families",
 		zap.Int("refusals", t.dropped), zap.Int("free", free), zap.Any("families", families))

@@ -148,7 +148,7 @@ neighbour 未解決を表す `BPF_FIB_LKUP_RET_NO_NEIGH` だけは扱いが分�
 
 ### container がこのノードで終わる場合
 
-Argument がゼロになったら classic behavior へ fall through します。SRH があれば `process_end` または `process_end_x` を呼びます。SRH がなければ segment list のない classic End なので、RFC 8986 Sec.4.1 に従って upper layer、つまり kernel に渡します。ただし、SID が decapsulate しない tunnel の payload (IPIP、IPv6、Ethernet) は、kernel が転送しないとき (この node のアドレスあてなど) だけ kernel に渡します。USD flavor が無いときと、payload が Ethernet フレームのときがこれにあたります。kernel はそのパケットを変えずに SID を覆う経路へ送るので、転送するときは `DECAP_PROTO_DROP` として drop します。classic の End、End.T、End.X、REPLACE-C-SID の SID、End.B6、End.B6.Encaps、End.M.GTP6.D.Di と、進める C-SID が残っていない uB6 も、SRH が無ければ同じように扱います。
+Argument がゼロになったら classic behavior へ fall through します。SRH があれば `process_end` または `process_end_x` を呼びます。SRH がなければ segment list のない classic End なので、RFC 8986 Sec.4.1 に従って upper layer、つまり kernel に渡します。ただし、SID が decapsulate しない tunnel の payload (IPIP、IPv6、Ethernet) は、kernel が転送しないとき (この node のアドレスあてなど) だけ kernel に渡します。USD flavor が無いときと、payload が Ethernet フレームのときがこれにあたります。kernel はそのパケットを変えずに SID を覆う経路へ送るので、転送するときは `DECAP_PROTO_DROP` として drop します。classic の End、End.T、End.X、REPLACE-C-SID の SID、End.B6、End.B6.Encaps、End.M.GTP6.D、End.M.GTP6.D.Di と、進める C-SID が残っていない uB6 も、SRH が無ければ同じように扱います。
 
 この経路には 2 つの形があります。1 つは shift を 1 回も行わなかった場合で、DA は uN SID そのものです。もう 1 つは container が自ノードの uSID だけで構成されていた場合で、DA は shift されて uN SID まで縮んでいます。どちらも kernel が見る DA は自ノードの SID なので、書き換え済みのパケットを渡してよいのはここだけです。ただしこれは uN SID がノードのローカルアドレスとして設定されていることを前提にします。設定がないと kernel は locator prefix の経路でルーティングを試みます。
 

@@ -14,6 +14,7 @@
 #include "core/srv6_gtp.h"
 #include "headend/srv6_headend_utils.h"
 #include "core/srv6_fib.h"
+#include "endpoint/srv6_endpoint_core.h" // endpoint_nosrh_not_decapsulated
 #include "endpoint/srv6_gtp_encap.h" // gtp_e_save_macs, gtp_e_fib_action
 #include "headend/srv6_gtp6_headend.h" // gtp6_d_parse, gtp6_d_build_srv6_policy
 
@@ -302,7 +303,8 @@ static __always_inline int process_end_m_gtp6_d(
 // IPv6 header and an SRH of the SR Policy B bound to the SID, from its
 // source S, with Args.Mob.Session in SRH[0], as H.M.GTP6.D does for a
 // headend entry. A packet that is not GTP-U (S10-S11) goes to the kernel,
-// and so does any packet to a SID with no policy bound.
+// and so does any packet to a SID with no policy bound, unless it carries a
+// tunnel payload the kernel would forward (endpoint_nosrh_not_decapsulated).
 //
 // Receives: [Eth][tags?][IPv6(DA=SID)][UDP:2152][GTP-U(+ext)][Inner IP]
 // Produces: [Eth][IPv6(DA=first SID of B)][SRH(B, Args.Mob.Session in SRH[0])][Inner IP]
@@ -314,6 +316,8 @@ static __always_inline int process_end_m_gtp6_d_nosrh(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
+    if (ip6h->nexthdr != IPPROTO_UDP)
+        return endpoint_nosrh_not_decapsulated(ctx, ip6h->nexthdr, l3_offset);
     if (!aux || aux->gtp6d.num_segments == 0)
         return XDP_PASS;
 

@@ -107,3 +107,52 @@ func TestApplier_EVPNIRB_BridgingOnlyPEIsNotToldToBindAnL3VRF(t *testing.T) {
 		t.Errorf("%d warnings for an RT2 no VRF imports, want 1", n)
 	}
 }
+
+// A Dual-TLV RT2 of a bridge domain this node does not have still installs its
+// L3 host route when an L3 VRF here imports it: dropping only its
+// bridge-domain part logs at Debug rather than warning that the route is not
+// usable, while truly unusable or unimported routes keep the warning.
+func TestApplier_EVPNIRB_RemoteBridgeDomainWithInstalledHostRouteLogsDebug(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	a, fh, l3ID := setupIRBApplierVPNRTs(t, zap.New(core))
+
+	// Remote BD 65000:200 is absent here, while L3 VRF tenant-a imports 65000:10.
+	a.Apply(irbHostRT2("10.20.0.10", "65000:200", "65000:10"))
+	if fh.v4created[fmt.Sprintf("vrf %d 10.20.0.10/32", l3ID)] == nil {
+		t.Fatalf("no host route 10.20.0.10/32 in tenant-a (vrf %d); created %v", l3ID, fh.v4created)
+	}
+	if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 0 {
+		t.Fatalf("got %d warnings when L3 host route was installed, want 0: %v", len(warns), warns)
+	}
+	debugs := logs.FilterLevelExact(zapcore.DebugLevel).FilterMessageSnippet("bridge-domain").All()
+	if len(debugs) != 1 {
+		t.Fatalf("got %d debug lines for dropped bridge-domain part, want 1: %v", len(debugs), logs.All())
+	}
+
+	const unusableMsg = "EVPN route is not usable; dropping it and the one its source sent before"
+
+	// L2-only RT2 for an absent bridge domain has no L3 host route to install: keeps Warn.
+	logs.TakeAll()
+	l2Only := irbHostRT2("10.20.0.11", "65000:200", "65000:10")
+	l2Only.EVPN.L3SRv6SID = ""
+	a.Apply(l2Only)
+	if n := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessage(unusableMsg).Len(); n != 1 {
+		t.Fatalf("L2-only RT2: got %d unusable warnings, want 1: %v", n, logs.All())
+	}
+
+	// Dual-TLV RT2 imported by neither a local BD nor an L3 VRF: keeps Warn.
+	logs.TakeAll()
+	a.Apply(irbHostRT2("10.99.0.10", "65000:200", "65000:99"))
+	if n := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessage(unusableMsg).Len(); n != 1 {
+		t.Fatalf("unimported Dual-TLV RT2: got %d unusable warnings, want 1: %v", n, logs.All())
+	}
+
+	// Local BD matched (65000:100), but L2 SID is unusable: keeps Warn.
+	logs.TakeAll()
+	badL2SID := irbHostRT2("10.10.0.12", "65000:100", "65000:10")
+	badL2SID.EVPN.SRv6SID = "::1"
+	a.Apply(badL2SID)
+	if n := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessage(unusableMsg).Len(); n != 1 {
+		t.Fatalf("bad L2 SID on local BD: got %d unusable warnings, want 1: %v", n, logs.All())
+	}
+}
