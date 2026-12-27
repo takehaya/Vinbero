@@ -48,3 +48,25 @@ func TestFailedWithdrawalDelaysForwardingAndRetries(t *testing.T) {
 		t.Fatalf("after recovery: target %s, wire %v, pending %d", got, w.wireOf(), w.p.PendingDeclarations())
 	}
 }
+
+func TestSIDReleaseCompletesARouteMove(t *testing.T) {
+	w := newModelWorld(t, true)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.wire.failWd[mP1] = true
+	w.setRD(mVRFA, mRDB)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s2"})); !acceptedWaiting(err) {
+		t.Fatalf("expected accepted with waits, got %v", err)
+	}
+	w.heal()
+	if err := w.commit(localSIDDecl([]LocalSID{{Name: "s2", Locator: "main", Slot: 34}})); err != nil {
+		t.Fatal(err)
+	}
+	if w.p.waiting.Load() != 0 || w.p.retryRoutes.Load() {
+		t.Fatal("SID release left the move pending")
+	}
+	if w.wireOf()[wireKey(mRDB, mP1)] != w.addr["s2"].String() {
+		t.Fatalf("wire %v want %s via %s, waiting=%d retry=%v failed=%v calls=%+v", w.wireOf(), wireKey(mRDB, mP1), w.addr["s2"], w.p.waiting.Load(), w.p.retryRoutes.Load(), w.p.index.failed, w.log.take())
+	}
+}

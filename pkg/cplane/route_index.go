@@ -20,7 +20,7 @@ type routeIndex struct {
 	byVRF       map[string]map[string]AdvertisedRoute
 	bySID       map[netip.Addr]map[string]bool
 	positions   map[string]int
-	liveSID     map[netip.Addr]map[string]bool
+	liveSID     map[netip.Addr]map[livePath]bool
 	byKey       map[string]map[string]AdvertisedRoute
 	resolved    map[string]string // declaration id -> candidate key
 	live        map[string]string // declaration id -> wire key
@@ -30,6 +30,10 @@ type routeIndex struct {
 	retries     map[time.Duration]*list.List // FIFO per backoff, at most seven queues
 	failed      map[string]routeFailure
 }
+
+// A live path may outlast its declaration or move to a new key. Keep
+// the declaration ID with the wire key until both ends are refreshed.
+type livePath struct{ key, id string }
 
 type routeFailure struct {
 	entry    *list.Element
@@ -52,7 +56,7 @@ func (p *PluginOps) indexRoutesLocked(candidates, capped, live []AdvertisedRoute
 	x := &routeIndex{
 		watching: map[string]func(){}, releases: ownership.Notifications{Wake: p.routeWake},
 		byVRF: map[string]map[string]AdvertisedRoute{}, bySID: map[netip.Addr]map[string]bool{},
-		positions: map[string]int{}, liveSID: map[netip.Addr]map[string]bool{},
+		positions: map[string]int{}, liveSID: map[netip.Addr]map[livePath]bool{},
 		byKey: map[string]map[string]AdvertisedRoute{}, resolved: map[string]string{},
 		live: map[string]string{}, satisfied: map[string]bool{}, capped: map[string]bool{}, failed: map[string]routeFailure{}, retries: map[time.Duration]*list.List{},
 	}
@@ -73,7 +77,7 @@ func (p *PluginOps) indexRoutesLocked(candidates, capped, live []AdvertisedRoute
 	}
 	for _, r := range live {
 		x.live[r.id()] = r.key()
-		indexSID(x.liveSID, r, r.key(), true)
+		indexSID(x.liveSID, r, livePath{r.key(), r.id()}, true)
 	}
 	p.index = x
 }
@@ -222,13 +226,13 @@ func (p *PluginOps) recordProgressLocked(keep, held, now []AdvertisedRoute) {
 		delete(x.satisfied, r.id())
 	}
 	for _, r := range held {
-		indexSID(x.liveSID, r, r.key(), false)
+		indexSID(x.liveSID, r, livePath{r.key(), r.id()}, false)
 		delete(x.live, r.id())
 		delete(x.satisfied, r.id())
 	}
 	for _, r := range now {
 		x.live[r.id()] = r.key()
-		indexSID(x.liveSID, r, r.key(), true)
+		indexSID(x.liveSID, r, livePath{r.key(), r.id()}, true)
 		if target, ok := desired[r.key()]; ok && reflect.DeepEqual(target, r) {
 			x.satisfied[r.id()] = true
 		}
@@ -318,7 +322,7 @@ func (p *PluginOps) trackWithdrawalsLocked(stale []string, heldAt map[string]Adv
 	}
 }
 
-func indexSID(index map[netip.Addr]map[string]bool, r AdvertisedRoute, key string, add bool) {
+func indexSID[K comparable](index map[netip.Addr]map[K]bool, r AdvertisedRoute, key K, add bool) {
 	if r.SRv6SID == "" {
 		return
 	}
@@ -334,7 +338,7 @@ func indexSID(index map[netip.Addr]map[string]bool, r AdvertisedRoute, key strin
 		return
 	}
 	if index[sid] == nil {
-		index[sid] = map[string]bool{}
+		index[sid] = map[K]bool{}
 	}
 	index[sid][key] = true
 }
@@ -361,9 +365,18 @@ func (p *PluginOps) moveSIDsLocked(ctx context.Context, drop, arrived map[netip.
 		return ok && b.MaxPrefixes > 0
 	}
 	for sid := range drop {
-		for k := range x.liveSID[sid] {
-			keys[k] = true
+		// LOCAL_SID may already have withdrawn the path. A drain
+		// still has it on the wire. In either case recordProgressLocked
+		// will put back only paths still live after the refresh.
+		for path := range x.liveSID[sid] {
+			keys[path.key] = true
+			if to := x.resolved[path.id]; to != "" {
+				keys[to] = true
+			}
+			delete(x.live, path.id)
+			delete(x.satisfied, path.id)
 		}
+		delete(x.liveSID, sid)
 		for id := range x.bySID[sid] {
 			i := x.positions[id]
 			r := p.advertiseDecl[i]

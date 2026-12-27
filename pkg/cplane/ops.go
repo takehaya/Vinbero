@@ -2425,12 +2425,8 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 	// The index refreshes the keys of the routes that leave, which can
 	// advertise another candidate. A declaration a newer ADVERTISE
 	// replaces only loses routes (newerAdvertiseCommittedLocked).
-	indexed := p.index != nil && !p.newerAdvertiseCommittedLocked()
-	if indexed && !p.liveSIDLeavesLocked(addresses) {
-		// Nothing to withdraw. The scan is over the live routes' distinct
-		// SIDs, and the index and the retry delays stay.
-		p.dropLeavingSIDsLocked(ctx, nil, addresses)
-		return 0, nil
+	if p.index != nil && !p.newerAdvertiseCommittedLocked() {
+		return p.withdrawIndexedSIDsLocked(ctx, addresses)
 	}
 	retained := func(route AdvertisedRoute) bool {
 		sid, _ := netip.ParseAddr(route.SRv6SID)
@@ -2470,63 +2466,48 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 	if err == nil {
 		// The declaration loses the routes only once they are off the
 		// wire: a failure leaves the SID, and the plugin may keep it.
-		if indexed && p.index != nil {
-			p.dropLeavingSIDsLocked(ctx, routes, addresses)
-			return n, nil
-		}
 		p.filterRoutesLocked(declared)
 	}
 	return n, err
 }
 
-// liveSIDLeavesLocked reports whether a live route of the plugin names a
-// SID outside addresses, by the index's live record. Called with applyMu
-// held and an index.
-func (p *PluginOps) liveSIDLeavesLocked(addresses map[netip.Addr]struct{}) bool {
-	for sid := range p.index.liveSID {
-		if _, unchanged := addresses[sid]; !unchanged {
-			return true
+// Withdraw only the live paths on SIDs that leave. The index keeps
+// those paths linked to their replacements until expireSIDsLocked has
+// both keys, even when no declaration still names the old SID.
+func (p *PluginOps) withdrawIndexedSIDsLocked(ctx context.Context, kept map[netip.Addr]struct{}) (int, error) {
+	drop := map[netip.Addr]struct{}{}
+	var keys []string
+	for sid, paths := range p.index.liveSID {
+		if _, ok := kept[sid]; !ok {
+			drop[sid] = struct{}{}
+			for path := range paths {
+				keys = append(keys, path.key)
+			}
 		}
 	}
-	return false
-}
-
-// dropLeavingSIDsLocked is the index's side of a withdrawal of the routes
-// naming a SID the plugin gives up: the withdrawn routes leave the index's
-// live record, and the declaration loses the routes naming such a SID
-// (expireSIDsLocked). The rest of the index, and the retry delay of a key
-// BGP refused, stay. What the refresh of the keys left to do is retried on
-// its own (retryRoutes) and does not fail the local SID set. Called with
-// applyMu held.
-func (p *PluginOps) dropLeavingSIDsLocked(ctx context.Context, withdrawn []AdvertisedRoute, addresses map[netip.Addr]struct{}) {
-	if len(p.keptRoutes) > 0 {
-		// As filterRoutesLocked: a withdrawn route ends its hold.
-		defer p.trimRouteHoldsLocked()
-	}
-	x := p.index
-	for _, r := range withdrawn {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if _, unchanged := addresses[sid]; err != nil || unchanged {
-			continue
+	n, _, err := p.advertise.withdrawKeys(ctx, p.owner, keys)
+	if err != nil {
+		if n > 0 {
+			p.appliedSIDs = nil
+			p.resetIndexLocked()
 		}
-		indexSID(x.liveSID, r, r.key(), false)
-		if x.live[r.id()] == r.key() {
-			delete(x.live, r.id())
-			delete(x.satisfied, r.id())
+		return n, err
+	}
+	// A declaration awaiting its first allocation may yet get it.
+	for sid := range p.index.bySID {
+		if _, ok := kept[sid]; !ok && p.localSIDs.OwnsSID(p.owner, sid) {
+			drop[sid] = struct{}{}
 		}
 	}
-	leaving := map[netip.Addr]struct{}{}
-	for sid := range x.bySID {
-		if _, unchanged := addresses[sid]; !unchanged && p.localSIDs.OwnsSID(p.owner, sid) {
-			leaving[sid] = struct{}{}
+	if len(drop) != 0 {
+		if err := p.expireSIDsLocked(ctx, drop); err != nil {
+			p.logger.Debug("the keys of routes whose SID left could not all be refreshed", zap.Error(err))
+		}
+		if len(p.keptRoutes) != 0 {
+			p.trimRouteHoldsLocked()
 		}
 	}
-	if len(leaving) == 0 {
-		return
-	}
-	if err := p.expireSIDsLocked(ctx, leaving); err != nil {
-		p.logger.Debug("the keys of routes whose SID left could not all be refreshed", zap.Error(err))
-	}
+	return n, nil
 }
 
 // withdrawAddressesLocked withdraws every live advertisement of p.owner whose
