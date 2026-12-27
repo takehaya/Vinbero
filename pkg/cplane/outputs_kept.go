@@ -258,7 +258,7 @@ func (p *PluginOps) takeOverRoutesLocked(ctx context.Context, old *PluginOps) (i
 		}
 	}
 	n, _, err := p.advertise.WithdrawExcept(ctx, p.owner, keep)
-	p.countOwnerWaitsLocked()
+	p.countOwnerWaitsLocked(nil)
 	return n, err
 }
 
@@ -375,7 +375,7 @@ func (p *PluginOps) expireRoutesLocked(due map[string]bool) error {
 	keep := func(r AdvertisedRoute) bool { return !due[r.holdKey()] }
 	p.filterRoutesLocked(keep)
 
-	defer p.countOwnerWaitsLocked()
+	defer p.countOwnerWaitsLocked(due)
 
 	return p.advertise.withdrawMatching(context.Background(), p.owner, func(r AdvertisedRoute) bool { return !keep(r) })
 }

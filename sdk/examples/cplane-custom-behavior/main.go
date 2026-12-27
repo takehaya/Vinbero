@@ -22,8 +22,9 @@ func init() {
 			}
 			return err
 		},
-		Events: func(events []cplane.Event) []cplane.EventResult { return current.Update(events) },
-		Tick:   func(now int64) { current.Tick(now) },
+		Observe: func(events []cplane.Event) { current.Observe(events) },
+		Events:  func(events []cplane.Event) []cplane.EventResult { return current.Update(events) },
+		Tick:    func(now int64) { current.Tick(now) },
 	})
 }
 

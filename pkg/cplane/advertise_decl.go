@@ -103,6 +103,7 @@ type routeEligibility int
 const (
 	routeReady routeEligibility = iota
 	routeWaiting
+	bindingWaiting
 	routeDenied
 )
 
@@ -158,7 +159,7 @@ func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, 
 	}
 	resolved, err := p.guard.bindAdvertisement(r)
 	if err != nil {
-		return r, routeWaiting, err
+		return r, bindingWaiting, err
 	}
 	if sidErr != nil {
 		return r, routeWaiting, sidErr
@@ -203,6 +204,7 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.mu.Unlock()
 	p.forward = nil
 	p.forwardPending.Store(false)
+	p.observeForwardingLocked()
 	p.advertiseDeclSeq = clearAt
 	p.composed = false
 	p.advertiseWaitReason = nil
@@ -219,9 +221,10 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	p.forgetAdvertiseDeclLocked()
 	if p.advertise == nil {
+		p.observeRoutesLocked(nil)
 		return nil
 	}
-	if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+	if err := p.withdrawOwnerLocked(ctx); err != nil {
 		return err
 	}
 	p.keptRoutes = nil
@@ -298,24 +301,24 @@ func (p *PluginOps) restrictOwnerRoutesLocked() {
 	if !p.strictInputs {
 		p.discardForwardingLocked()
 	}
-	p.countOwnerWaitsLocked()
+	p.countOwnerWaitsLocked(nil)
 	p.advertiseGuard = p.guard
 	p.prepareOwnerRoutes()
 }
 
 // Recount after pruning. Takeover cannot advertise until it holds the
 // owner. Only the holder will run the pass and subscribe to lease wakeups.
-func (p *PluginOps) countOwnerWaitsLocked() {
+func (p *PluginOps) countOwnerWaitsLocked(expired map[string]bool) {
 	if !p.advertiseDeclHeld.Load() || p.advertise == nil {
 		return
 	}
 	live := p.advertise.routes(p.owner)
-	keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, p.sidSnapshot(), live, retryOwner)
-	winners := onePerKey(keep, live)
-	p.recordRoutesLocked(winners, len(capped)+len(keep)-len(winners))
+	pass := routePass{p: p, held: live, owned: p.sidSnapshot(), mode: retryOwner, expired: expired}
+	pass.resolve(p.advertiseDecl)
+	pass.recordRoutesLocked()
 	// The scope change can remove the last waiting path. Equal counts
 	// alone would miss an obsolete live value or an outstanding move.
-	if len(live) == len(winners) && p.waiting.Load() == 0 && !p.forwardPending.Load() {
+	if len(live) == len(pass.want) && p.waiting.Load() == 0 && !p.forwardPending.Load() {
 		p.scheduleLocked(false)
 	}
 }
@@ -323,5 +326,13 @@ func (p *PluginOps) countOwnerWaitsLocked() {
 func (p *PluginOps) prepareOwnerRoutes() {
 	if p.edits.scheduled() || p.waiting.Load() > 0 || p.forwardPending.Load() || p.withdrawalOwed() {
 		p.edits.mark(nil)
+		return
+	}
+	// Suppression alone needs no retry, but a new observer needs the keys
+	// for its first replay. Check after the predecessor's last write.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.observations != nil && p.suppressed.Load() > 0 {
+		p.edits.markRoutes()
 	}
 }

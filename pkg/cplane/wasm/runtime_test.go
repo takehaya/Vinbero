@@ -671,3 +671,15 @@ func TestConfigureReasonIsBoundedValidUTF8(t *testing.T) {
 		}
 	}
 }
+
+func TestObservationFeatures(t *testing.T) {
+	if HostFeatures&FeatureObservation == 0 || mustInstantiate(t, "features", Config{}).GuestFeatures() != 1024 || mustInstantiate(t, "echo", Config{}).GuestFeatures() != 0 {
+		t.Fatal("host and guest feature bits")
+	}
+}
+
+func TestObservationBadSignature(t *testing.T) {
+	if _, err := instantiate(t, "badfeatures", Config{}); !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), ExportGuestFeatures) {
+		t.Fatalf("want guest feature signature error, got %v", err)
+	}
+}

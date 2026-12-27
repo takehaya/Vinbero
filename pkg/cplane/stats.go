@@ -113,8 +113,9 @@ type PluginStats struct {
 	DroppedEvents uint64
 	// Restarts counts instances lost to a trap or an overrun budget since
 	// the last successful delivery or tick to an instance that had finished
-	// its replay, or, when more, the periodic callback's failures since its
-	// last success. The plugin is stopped once it exceeds the limit.
+	// its replay, or the larger count of consecutive tick failures or
+	// observation failures since the last successful self replay.
+	// The plugin is stopped once it exceeds the limit.
 	Restarts int
 	// Quarantined counts events the plugin asked the host to stop
 	// redelivering.
@@ -258,10 +259,18 @@ func (m *Manager) StatsFor(name string) (PluginStats, bool) {
 	return m.statsFor(p), true
 }
 
+func (p *plugin) restartCountLocked() int {
+	n := max(p.restarts, p.tickFailures)
+	if p.worker != nil {
+		n = max(n, int(p.worker.observationFailures.Load()))
+	}
+	return n
+}
+
 // statsFor gathers one plugin's numbers.
 func (m *Manager) statsFor(p *plugin) PluginStats {
 	m.mu.Lock()
-	restarts := max(p.restarts, p.tickFailures)
+	restarts := p.restartCountLocked()
 	dead := p.isDead()
 	reg := p.reg
 	memory := instanceMemory(p.inst)

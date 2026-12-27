@@ -143,6 +143,8 @@ func ApplyCommit(ctx context.Context, ops HostOps, generation uint64) error {
 // so a plugin cannot name another plugin's owner tag in a call -- the
 // identity is not a parameter it can forge, it is bound at link time.
 type Instance struct {
+	guestFeatures uint64
+
 	name         string
 	caps         Capabilities
 	grants       []byte
@@ -520,6 +522,9 @@ func (i *Instance) initialize(ctx context.Context) error {
 	return nil
 }
 
+// GuestFeatures reports what this instance can receive.
+func (i *Instance) GuestFeatures() uint64 { return i.guestFeatures }
+
 // checkABIVersion refuses a module built against an ABI this host does not
 // implement.
 func (i *Instance) checkABIVersion(ctx context.Context) error {
@@ -539,6 +544,13 @@ func (i *Instance) checkABIVersion(ctx context.Context) error {
 	if got := int32(res[0]); got != ABIVersion {
 		return fmt.Errorf("%w: module declares ABI version %d, this daemon implements %d",
 			ErrAdmission, got, ABIVersion)
+	}
+	if features := i.mod.ExportedFunction(ExportGuestFeatures); features != nil {
+		bits, err := features.Call(callCtx)
+		if callFailed(callCtx, err) {
+			return fmt.Errorf("%w: %s: %w", ErrAdmission, ExportGuestFeatures, i.classify(callCtx, err))
+		}
+		i.guestFeatures = bits[0]
 	}
 	return nil
 }

@@ -37,6 +37,10 @@ type controller interface {
 	Tick(int64)
 }
 
+type observationHandler interface {
+	Observe([]cplane.Event)
+}
+
 // Instance owns one controller. Calls, including Close, are serialized. A hung
 // call can block this worker and Close; process supervision is the hard stop.
 type Instance struct {
@@ -127,8 +131,20 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 	return i, nil
 }
 
+// GuestFeatures reports the controller's optional input formats.
+func (i *Instance) GuestFeatures() uint64 {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if _, ok := i.controller.(observationHandler); ok {
+		return wasm.FeatureObservation
+	}
+	return 0
+}
+
 // inputFeatures is what the native host offers a controller decoding the envelope.
-func inputFeatures() uint64 { return wasm.InputFeatureBGPPath | wasm.InputFeatureContexts }
+func inputFeatures() uint64 {
+	return wasm.InputFeatureBGPPath | wasm.InputFeatureContexts | wasm.FeatureObservation
+}
 
 // decodeInput decodes the input envelope of a native controller. The host
 // sends a native controller no call timeout, since a unit of its work costs
@@ -152,6 +168,12 @@ func (i *Instance) HandleEvents(ctx context.Context, batch []byte) (out []byte, 
 		events, err := cplane.DecodeEvents(batch)
 		if err != nil {
 			return fmt.Errorf("native: malformed event batch: %w", err)
+		}
+		if len(events) > 0 && events[0].IsObservation() {
+			if c, ok := i.controller.(observationHandler); ok {
+				c.Observe(events)
+			}
+			return nil
 		}
 		out = cplane.EncodeResults(i.controller.Update(events))
 		if len(out) > i.limit {

@@ -85,8 +85,11 @@ const FeatureOpaqueFamilies uint64 = 32
 // locator's function prefix and retains the plugin's behavior codepoint.
 const FeatureLocalSIDCSID uint64 = 64
 
+// FeatureObservation is negotiated in both directions.
+const FeatureObservation uint64 = 1024
+
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID
+const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID | FeatureObservation
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.
@@ -99,7 +102,8 @@ const (
 	// global is awkward to export from most languages that target
 	// WebAssembly, and a plugin that cannot declare its version cannot be
 	// checked.
-	ExportABIVersion = "vinbero_abi_version"
+	ExportABIVersion    = "vinbero_abi_version"
+	ExportGuestFeatures = "vinbero_guest_features"
 	// ExportAlloc reserves guest memory for a host-supplied buffer.
 	ExportAlloc = "alloc"
 	// ExportFree releases a region obtained from alloc.
