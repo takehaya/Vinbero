@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"slices"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -12,6 +13,8 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"go.uber.org/zap"
 )
+
+var headendKinds = []v1.PluginApplyKind{v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6}
 
 // The manager owns the overlay across instances and registrations. Only
 // plugins without an input policy declare standalone headend sets. Each
@@ -234,7 +237,7 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 	if p.vrfs != nil {
 		defer p.vrfs.HoldIDs()()
 	}
-	for i, kind := range []v1.PluginApplyKind{v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6} {
+	for i, kind := range headendKinds {
 		af := AddressFamily(i)
 		if len(h.held[af]) == 0 {
 			continue
@@ -273,7 +276,18 @@ func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[n
 		defer p.vrfs.HoldIDs()()
 	}
 	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if len(h.held[af]) == 0 {
+		if t := p.usage.waiting[af]; t != nil {
+			t.entries = slices.DeleteFunc(t.entries, func(d declaredHeadend) bool {
+				return d.paths.targetsSID(prefixes) || targetsSID(*d.Entry, prefixes)
+			})
+			for id, set := range p.usage.family[af] {
+				if set.targetsSID(prefixes) {
+					p.usage.add(set, -1)
+					delete(p.usage.family[af], id)
+				}
+			}
+		}
+		if h == nil || len(h.held[af]) == 0 {
 			continue
 		}
 		if err := p.loadSurvivorsLocked(h, af); err != nil {

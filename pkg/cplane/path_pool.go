@@ -260,32 +260,24 @@ func (p *PluginOps) mayProbe(g *installedPath) bool {
 }
 
 func (p *PluginOps) pathTargetsSID(e bpf.HeadendEntry, prefixes map[int]map[netip.Addr]bool) bool {
-	if g := p.pathGroup(e.GroupId); g != nil && g.set != nil {
-		for _, m := range g.set.Members {
-			if targetsSID(m.Entry, prefixes) {
-				return true
-			}
-		}
-	}
-	return targetsSID(e, prefixes)
+	return p.setFor(&e).targetsSID(prefixes) || targetsSID(e, prefixes)
+}
+
+func (s *pathSet) targetsSID(prefixes map[int]map[netip.Addr]bool) bool {
+	return s != nil && slices.ContainsFunc(s.Members, func(m pathMember) bool { return targetsSID(m.Entry, prefixes) })
 }
 
 func (pool *pathPool) install(owner bpf.OwnerTag, s *pathSet) (uint32, error) {
-	if pool.used >= pluginGroupLimit || len(pool.reserved) >= int(bpf.PluginGroupEnd-bpf.PluginGroupBase) {
+	const base, size = bpf.PluginGroupBase, bpf.PluginGroupEnd - bpf.PluginGroupBase
+	if pool.used >= pluginGroupLimit || len(pool.reserved) >= int(size) {
 		return 0, errPathCapacity
 	}
 	// At most len(reserved) occupied IDs can precede the next free one.
-	var id uint32
-	for {
-		if pool.next >= bpf.PluginGroupEnd {
-			pool.next = bpf.PluginGroupBase
-		}
-		id = pool.next
-		pool.next++
-		if !pool.reserved[id] {
-			break
-		}
+	id := base + (pool.next-base)%size
+	for pool.reserved[id] {
+		id = base + (id-base+1)%size
 	}
+	pool.next = id + 1
 	if pool.store != nil {
 		data, err := json.Marshal(storedPaths{owner, s})
 		if err != nil {

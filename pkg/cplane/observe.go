@@ -288,7 +288,7 @@ func (p *PluginOps) observeKinds(publish bool) {
 		return
 	}
 	next := issues{}
-	for i, k := range []v1.PluginApplyKind{v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6} {
+	for i, k := range headendKinds {
 		if p.unprobed[i] {
 			next[kindName(k)] = v1.PluginItemStatus_REASON_UNPROBED
 		}

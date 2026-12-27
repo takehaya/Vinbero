@@ -397,3 +397,99 @@ func TestHeadendPathsSharedCapacityStatus(t *testing.T) {
 		t.Fatalf("SR Policy and ECMP share this status: %v", &s)
 	}
 }
+
+func TestHeadendPathsInterruptedReplacement(t *testing.T) {
+	for _, staged := range []bool{true, false} {
+		t.Run(fmt.Sprint("staged=", staged), func(t *testing.T) {
+			f := newPathFixture(t, newFakeHeadendOps())
+			p := f.plugin(&pathPool{maps: f, used: pluginGroupLimit}, "chain")
+			p.quotas.MaxECMPGroups = 1
+			a := pathDeclaration("10.0.1.0/24", "fd00:3::1")
+			b := pathDeclaration("10.0.2.0/24", "fd00:5::1")
+			if err := commitPaths(p, AFv4, a); !errors.Is(err, errPathCapacity) {
+				t.Fatal(err)
+			}
+			checkPathUsage(t, p, a)
+			if staged {
+				p.BeginInstance()
+				if err := commitPaths(p, AFv4, b); err != nil {
+					t.Fatal(err)
+				}
+				// Configure trapped before publishing B. A still owns its retry.
+				p.BeginInstance()
+				if err := p.Publish(); err != nil {
+					t.Fatal(err)
+				}
+				checkPathUsage(t, p, a)
+				p.paths.used = 0
+				p.RetryPending()
+				if f.v4[a.TriggerPrefix] == nil || p.PendingDeclarations() != 0 {
+					t.Fatal("discarded staging lost the previous retry")
+				}
+				checkPathUsage(t, p, a)
+				return
+			}
+			chunk := &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{b}}
+			if err := commitAfterAWait(t, p, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, chunk, false); !errors.Is(err, errBudgetEnded) {
+				t.Fatal(err)
+			}
+			// The live commit canceled A, but its budget ran out before applying B.
+			checkPathUsage(t, p)
+			p.paths.used = 0
+			if err := commitPaths(p, AFv6, pathDeclaration("fd00:12::/64", "fd00:6::1")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestHeadendPathsReleaseAfterRefusal(t *testing.T) {
+	p, f, _, old := holdOnePath(t)
+	b := pathDeclaration("10.0.0.0/24", "fd00:5::1")
+	if err := commitPaths(p, AFv4, b); err != nil {
+		t.Fatal(err)
+	}
+	c := pathDeclaration(b.TriggerPrefix, "fd00:6::1")
+	c.Paths[0].Probe.Dst = "fd00:9::1"
+	if err := commitPaths(p, AFv4, c); err == nil {
+		t.Fatal("accepted out-of-scope probe")
+	}
+	checkPathUsage(t, p, b)
+	writes := &failingPathWrites{fakeHeadendOps: f.fakeHeadendOps, down: true}
+	r, err := headend.NewReconciler(writes, p.leases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.headend = r
+	p.expireHeadendsLocked(p.headendHolds[p.owner])
+	checkPathUsage(t, p, b)
+	writes.down = false
+	p.RetryPending()
+	if e := f.v4[b.TriggerPrefix]; e == nil || e.GroupId == old || p.PendingDeclarations() != 0 {
+		t.Fatal("refused commit prevented the accepted release from retrying")
+	}
+	checkPathUsage(t, p, b)
+}
+
+func TestHeadendPathsWaitingForSID(t *testing.T) {
+	p, f, _, _ := holdOnePath(t)
+	p.paths.used = pluginGroupLimit
+	b := pathDeclaration("10.0.0.0/24", "fd00:5::1")
+	c := pathDeclaration("10.0.1.0/24", "fd00:6::1")
+	c.Paths[0].Segments[1] = "fd00:4::d5"
+	if err := commitPaths(p, AFv4, b, c); !errors.Is(err, errPathCapacity) {
+		t.Fatal(err)
+	}
+	checkPathUsage(t, p, b, c)
+	prefixes := map[int]map[netip.Addr]bool{128: {netip.MustParseAddr("fd00:4::d4"): true}}
+	if err := p.dropSIDHeadendsLocked(p.headendHolds[p.owner], prefixes); err != nil {
+		t.Fatal(err)
+	}
+	checkPathUsage(t, p, c)
+	p.paths.used = len(f.groups)
+	p.RetryPending()
+	if f.v4[b.TriggerPrefix] != nil || f.v4[c.TriggerPrefix] == nil || p.PendingDeclarations() != 0 {
+		t.Fatal("retry restored a reference to the departed SID or dropped an unrelated path")
+	}
+	checkPathUsage(t, p, c)
+}

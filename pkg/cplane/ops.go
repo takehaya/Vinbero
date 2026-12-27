@@ -1216,7 +1216,6 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 		// this release. Its retry deadline must not erase the cancellation.
 		p.edits.markRoutes()
 	}
-	delete(p.pending, txn.kind)
 	if txn.kind != policyKind && p.headendReplay != nil && p.restoredSweepDueLocked(txn.inputEpoch) {
 		txn.complete = p.headendReplay.completeReplay(txn.inputEpoch)
 	}
@@ -1233,6 +1232,8 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 }
 
 func (p *PluginOps) numberCommitLocked(txn *applyTxn) {
+	// An instance that traps before publication never supersedes a retry.
+	delete(p.pending, txn.kind)
 	txn.seq = p.order.Add(1)
 	if p.lastDesired == nil {
 		p.lastDesired = map[v1.PluginApplyKind]uint64{}
@@ -1297,10 +1298,8 @@ func (p *PluginOps) settleReleased(txn *applyTxn) error {
 	return nil
 }
 
-// lockApply takes applyMu. Held, it is the work of another plugin or of the
-// host, which pause, when not nil, leaves out of the budget of the call
-// waiting for it. It reports false, with applyMu not held, when that
-// budget ended by the time applyMu was free.
+// lockApply returns with applyMu held. Pause excludes the wait from the
+// call budget. The result says whether time remains to apply the declaration.
 func (p *PluginOps) lockApply(pause func() func() bool) bool {
 	if pause == nil {
 		p.applyMu.Lock()
@@ -1311,11 +1310,7 @@ func (p *PluginOps) lockApply(pause func() func() bool) bool {
 	}
 	resume := pause()
 	p.applyMu.Lock()
-	if !resume() {
-		p.applyMu.Unlock()
-		return false
-	}
-	return true
+	return resume()
 }
 
 // applyTransaction is the reconcile itself, shared by a live commit and by
@@ -1340,10 +1335,22 @@ func (p *PluginOps) applySuperseding(txn *applyTxn) error {
 // applySupersedingPausing is applySuperseding for a live commit; pause is
 // lockApply's.
 func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool, onRefusal func(*applyTxn)) error {
-	if !p.lockApply(pause) {
+	running := p.lockApply(pause)
+	defer p.applyMu.Unlock()
+	// Publication supersedes an older wait even if this call times out.
+	// A surviving overlay must still be able to retry its release.
+	if af := slices.Index(headendKinds, txn.kind); af >= 0 {
+		if h := p.headendHolds[p.owner]; h != nil {
+			h.seq[af] = max(h.seq[af], txn.seq)
+		}
+		if old := p.usage.waiting[af]; old != nil && old.seq < txn.seq {
+			p.usage.replace(&p.usage.family[af], nil)
+			p.usage.waiting[af] = nil
+		}
+	}
+	if !running {
 		return errBudgetEnded
 	}
-	defer p.applyMu.Unlock()
 	if err := p.applyTransactionLocked(txn); err != nil {
 		// Publish a failed release before an intervening binding edit
 		// can restore a sibling that was already withdrawn.
@@ -1361,15 +1368,6 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 		// A newer declaration of this kind has already been applied, so
 		// this one describes a set the plugin has moved on from.
 		return nil
-	}
-
-	// recordCommitLocked canceled any earlier wait of this kind. Its
-	// reservation ends even when the new declaration is refused.
-	for af, old := range p.usage.waiting {
-		if old != nil && old.kind == txn.kind && old != txn {
-			p.usage.replace(&p.usage.family[af], nil)
-			p.usage.waiting[af] = nil
-		}
 	}
 
 	// The scope is checked here rather than where the chunk was decoded,
@@ -1533,10 +1531,7 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	if err := p.countServicesLocked(); err != nil {
 		return err
 	}
-	af := AFv4
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6 {
-		af = AFv6
-	}
+	af := AddressFamily(slices.Index(headendKinds, txn.kind))
 	h := p.headendHolds[p.owner]
 	if h != nil && p.vrfs != nil && !namesVRF(txn.entries) {
 		// The hold can add keys in VRFs the declaration does not name.

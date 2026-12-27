@@ -258,10 +258,11 @@ func (p *PluginOps) applyPendingGroups() error {
 // is lockApply's. A budget that ended during the wait applies nothing
 // (errBudgetEnded); the declaration stays pending like one that failed.
 func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
-	if !p.lockApply(pause) {
+	running := p.lockApply(pause)
+	defer p.applyMu.Unlock()
+	if !running {
 		return errBudgetEnded
 	}
-	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	sweep, epoch := p.groupSweepDueLocked(), p.inputEpoch
 	// An unsure store applies with nothing declared too: what a failed
