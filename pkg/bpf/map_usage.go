@@ -42,6 +42,7 @@ func (m *MapOperations) ReadMapUsage() ([]MapUsage, error) {
 		{"bd_peer_map", m.objs.BdPeerMap},
 		{"dx2v_map", m.objs.Dx2vMap},
 		{"sr_policy_map", m.objs.SrPolicyMap},
+		{"sr_policy_lists_map", m.objs.SrPolicyListsMap},
 		{"ecmp_group_map", m.objs.EcmpGroupMap},
 		{"ecmp_path_map", m.objs.EcmpPathMap},
 		{"service_ingress_map", m.objs.ServiceIngressMap},
@@ -100,6 +101,9 @@ func measureMapUsage(name string, m *ebpf.Map) (MapUsage, error) {
 	count, err := countMapKeys(m, int(info.KeySize), uint64(info.MaxEntries))
 	if err != nil {
 		return MapUsage{}, fmt.Errorf("%s next_key: %w", name, err)
+	}
+	if name == "sr_policy_lists_map" {
+		info.MaxEntries-- // exclude the replacement slot
 	}
 	return MapUsage{
 		Name:       name,

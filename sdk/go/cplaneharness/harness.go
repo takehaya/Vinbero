@@ -69,6 +69,8 @@ type Harness struct {
 }
 
 // QueryFunc supplies test data after the harness has checked the grant.
+// For an active policy, set Lists in candidate order and Segments to the
+// first installed list, as the daemon does for older guests.
 type QueryFunc func(context.Context, *v1.PluginQuery, int) (*v1.PluginQueryResult, int64)
 
 // Options configure a harness.

@@ -336,6 +336,9 @@ for err == nil {
 key を指定して読む場合は、どのページでも第 2 引数に同じ key の列を渡します。
 per-CPU map の `row.Values` は CPU 番号順です。
 slot の合計は `client.SlotStats("headend_v4", 16)` で、scope 内の使用中の candidate は `client.ActiveSRPolicy(10, "2001:db8::1")` で読みます。
+`QueryResult.Lists` には、採用した segment list が candidate 内の順に並び、各 list の `Weight` で適用した重みを確認できます。
+`Segments` には従来どおり、採用した最初の list が入ります。
+古い host が `Segments` だけを返すときは、SDK が weight 1 の list 1 本として返します。
 エラーは `ErrQueryInvalid`、`ErrQueryDenied`、`ErrQueryRetry`、`ErrQueryAbsent` を区別して処理します。
 テストでは `cplaneharness.Options.Query` に関数を渡して、権限の確認を通った要求に応答します。
 
@@ -357,7 +360,10 @@ if !cplane.Accepted(err) {
 
 `Grants` から `SRPolicyColors`、`SRPolicyEndpoints`、`SRPolicyMaxPreference` を読み取れます。
 preference に 0 を指定すると 100 になります。
-candidate には重みを付けず、1〜9 個の SID からなる list を 1 本だけ指定します。
+複数の転送列を指定するには、candidate の `Segments` を空にして `Lists` に `cplane.SegmentList` の slice を渡します。
+各 list の `Segments` に 1〜9 個の IPv6 SID を、`Weight` に重みを指定します (0 は既定値の 1)。
+使える list の先頭 16 本に重みの比で flow を振り分けます。
+list を 1 本しか扱えない旧版の host は複数の list を含む宣言を拒否します。
 host が `FeatureSRPolicy` (2048) に対応していなければ、client は transaction を開く前に `ErrNoSRPolicy` を返します。
 `ApplySRPolicies(nil)` で全件を撤去できます。
 `cplaneharness` でテストするには、`Options.Capabilities` に `sr_policy` を加え、`Options.Scope` に許可する color と endpoint を指定します。

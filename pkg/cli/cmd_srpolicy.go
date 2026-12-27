@@ -73,7 +73,20 @@ func srPolicyDefFromFlags(c *cli.Context) (*v1.SrPolicyDef, error) {
 	if err != nil {
 		return nil, err
 	}
+	var lists []*v1.SrPolicyTransport
+	for _, raw := range c.StringSlice("list") {
+		w, s, ok := strings.Cut(raw, "@")
+		weight, err := strconv.ParseUint(w, 10, 32)
+		if !ok || err != nil || s == "" {
+			return nil, fmt.Errorf("invalid --list %q, expected weight@SID[+SID...]", raw)
+		}
+		lists = append(lists, &v1.SrPolicyTransport{Weight: uint32(weight), Segments: strings.Split(s, "+")})
+	}
+	if len(lists) == 0 && !c.IsSet("segments") {
+		return nil, fmt.Errorf(`provide "segments" or --list`)
+	}
 	return &v1.SrPolicyDef{
+		Lists:        lists,
 		Color:        color,
 		Endpoint:     c.String("endpoint"),
 		Segments:     csvFlag(c.String("segments")),
@@ -99,7 +112,8 @@ func srPolicyCommand() *cli.Command {
 	defFlags := []cli.Flag{
 		&cli.UintFlag{Name: "color", Required: true, Usage: "SR Policy color (matched by the Color Extended Community)"},
 		&cli.StringFlag{Name: "endpoint", Required: true, Usage: "Endpoint IPv6 (= egress PE BGP next hop)"},
-		&cli.StringFlag{Name: "segments", Required: true, Usage: "Comma-separated transport SRv6 SIDs, e.g. fd00:2::1,fd00:2::2"},
+		&cli.StringSliceFlag{Name: "list", Usage: "Weighted local transport, weight@SID[+SID...] (repeatable)"},
+		&cli.StringFlag{Name: "segments", Usage: "Comma-separated transport SRv6 SIDs, e.g. fd00:2::1,fd00:2::2"},
 		&cli.StringFlag{Name: "segment-meta", Usage: "Optional comma-separated per-segment behavior:block/node/func/arg metadata, e.g. 0x0065:48/16/16/0,0x0065:48/16/16/0"},
 		&cli.UintFlag{Name: "preference", Value: 0, Usage: "Candidate path preference (0 = RFC default 100)"},
 		&cli.BoolFlag{Name: "advertise", Usage: "Also advertise this policy into BGP (SAFI 73) using bgp.global.next_hop. update is a full replace: omitting --advertise withdraws a previously advertised policy, so pass it again to keep advertising"},
@@ -184,13 +198,14 @@ func srPolicyCommand() *cli.Command {
 					if useJSON(c) {
 						return printJSON(resp.Msg.Entries)
 					}
-					headers := []string{"COLOR", "ENDPOINT", "POLICY_ID", "ORIGIN", "PREF", "ACTIVE", "SEGMENTS", "INVALID_LISTS"}
+					headers := []string{"COLOR", "ENDPOINT", "POLICY_ID", "ORIGIN", "PREF", "ACTIVE", "SEGMENTS", "WEIGHT", "INSTALLED", "INVALID_LISTS"}
 					var rows [][]string
 					for _, e := range resp.Msg.Entries {
-						if len(e.Candidates) == 0 {
+						rows = append(rows, retainedPolicyRows(e)...)
+						if len(e.Candidates) == 0 && len(e.RetainedLists) == 0 {
 							rows = append(rows, []string{
 								fmt.Sprintf("%d", e.Color), e.Endpoint, fmt.Sprintf("%d", e.PolicyId),
-								"-", "-", "-", "(awaiting candidate)", "-",
+								"-", "-", "-", "(awaiting candidate)", "-", "-", "-",
 							})
 							continue
 						}
@@ -199,14 +214,7 @@ func srPolicyCommand() *cli.Command {
 							if cand.Active {
 								active = "*"
 							}
-							rows = append(rows, []string{
-								fmt.Sprintf("%d", e.Color), e.Endpoint, fmt.Sprintf("%d", e.PolicyId),
-								formatSRPolicyOrigin(cand.Origin),
-								fmt.Sprintf("%d", cand.Preference),
-								active,
-								strings.Join(cand.Segments, ","),
-								strings.Join(cand.InvalidSegmentLists, "; "),
-							})
+							rows = append(rows, policyListRows(e, cand, active)...)
 						}
 					}
 					printTable(headers, rows)
@@ -219,4 +227,31 @@ func srPolicyCommand() *cli.Command {
 
 func formatSRPolicyOrigin(o v1.SrPolicyOrigin) string {
 	return formatProtoEnum(o, "SR_POLICY_ORIGIN_")
+}
+
+func retainedPolicyRows(e *v1.SrPolicyEntry) [][]string {
+	var rows [][]string
+	for _, l := range e.RetainedLists {
+		rows = append(rows, []string{fmt.Sprint(e.Color), e.Endpoint, fmt.Sprint(e.PolicyId), "-", "-", "retained", strings.Join(l.Segments, ","), fmt.Sprint(l.Weight), "true", "-"})
+	}
+	return rows
+}
+
+func policyListRows(e *v1.SrPolicyEntry, c *v1.SrPolicyCandidate, active string) [][]string {
+	lists := c.Lists
+	if len(lists) == 0 {
+		lists = []*v1.SrPolicyTransport{{Segments: c.Segments}}
+	}
+	var rows [][]string
+	invalid := strings.Join(c.InvalidSegmentLists, "; ")
+	for _, l := range lists {
+		weight, installed := "-", "-"
+		if len(c.Lists) > 0 {
+			weight = fmt.Sprint(l.Weight)
+			installed = strconv.FormatBool(l.Installed)
+		}
+		rows = append(rows, []string{fmt.Sprint(e.Color), e.Endpoint, fmt.Sprint(e.PolicyId), formatSRPolicyOrigin(c.Origin), fmt.Sprint(c.Preference), active, strings.Join(l.Segments, ","), weight, installed, strings.Trim(strings.Join([]string{invalid, l.Reason}, "; "), "; ")})
+		invalid = ""
+	}
+	return rows
 }

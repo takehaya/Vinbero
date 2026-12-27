@@ -68,6 +68,7 @@ func TestOverrideMapCapacities(t *testing.T) {
 		"bd_peer_l2_ext_map":      2053,
 		"dx2v_map":                2054,
 		"sr_policy_map":           2055,
+		"sr_policy_lists_map":     2056,
 		"ecmp_group_map":          2056,
 		"ecmp_group_owner_map":    2056,
 		"ecmp_live_map":           2056,
@@ -871,4 +872,169 @@ func TestPinnedMapShrinkAndBPFReferencedMismatchRefused(t *testing.T) {
 			t.Fatalf("owner after reload = (%q, %v, %v), want (%q, true, nil)", owner, ok, err, OwnerRPC)
 		}
 	})
+}
+
+func TestWeightedPolicyAtCapacity(t *testing.T) {
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Setting.Entries.SrPolicy.Capacity = 1
+	if err = overrideMapCapacities(spec, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ms := spec.Maps["sr_policy_lists_map"]
+	if ms.MaxEntries != 2 {
+		t.Fatalf("need a spare trie slot for atomic replacement, got %d slots", ms.MaxEntries)
+	}
+	mp, err := ebpf.NewMap(ms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mp.Close() }()
+	h := newXDPTestHelper(t)
+	objs := *h.objs
+	objs.SrPolicyListsMap = mp
+	ops := NewMapOperations(&objs)
+	if err = ops.UpsertSRPolicyLists(1, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
+	ops = NewMapOperations(&objs)
+	if err = ops.UpsertSRPolicyLists(2, weightedLists()); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("limit after restart: %v", err)
+	}
+	var fallback BpfSrPolicyValue
+	if err := objs.SrPolicyMap.Lookup(uint32(2), &fallback); err != nil || fallback.Segs[MaxSegments-1][0] != 0 || fallback.Segs[0] != weightedLists()[0].Segments[0].As16() {
+		t.Fatal(fallback, err)
+	}
+	if err = ops.UpsertSRPolicyLists(1, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := measureMapUsage("sr_policy_lists_map", mp)
+	if err != nil || usage.Entries != 1 || usage.MaxEntries != 1 {
+		t.Fatalf("usage: %+v %v", usage, err)
+	}
+	if err = ops.DeleteSRPolicy(1); err != nil {
+		t.Fatal(err)
+	}
+	if err = ops.UpsertSRPolicyLists(2, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Freeze one map at a time so the kernel refuses exactly the write or
+// deletion under test. A marked hash already exposes a replaced trie row.
+func TestWeightedPolicyWriteFailures(t *testing.T) {
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after int
+		freezeHash    bool
+		live, partial int
+	}{
+		{"promote-trie", 1, 2, false, 1, 1},
+		{"promote-hash", 1, 2, true, 1, -1},
+		{"replace-trie", 2, 2, false, 1, 1},
+		{"replace-hash", 2, 2, true, 2, 2},
+		{"demote-hash", 2, 1, true, 2, -1},
+		{"demote-trie", 2, 1, false, 1, 1},
+		{"withdraw-hash", 2, 0, true, 2, -1},
+		{"withdraw-trie", 2, 0, false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			makeMap := func(name string) *ebpf.Map {
+				m, err := ebpf.NewMap(spec.Maps[name])
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = m.Close() })
+				return m
+			}
+			o := &BpfObjects{}
+			o.SrPolicyMap = makeMap("sr_policy_map")
+			o.SrPolicyListsMap = makeMap("sr_policy_lists_map")
+			ops := &MapOperations{objs: o}
+			const id = uint32(7)
+			if err := ops.UpsertSRPolicyLists(id, weightedLists()[:tc.before]); err != nil {
+				t.Fatal(err)
+			}
+			target := o.SrPolicyListsMap
+			if tc.freezeHash {
+				target = o.SrPolicyMap
+			}
+			if err := target.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			lists := weightedLists()
+			lists[0].Segments[0] = lists[0].Segments[0].Prev()
+			if tc.after == 0 {
+				err = ops.DeleteSRPolicy(id)
+			} else {
+				err = ops.UpsertSRPolicyLists(id, lists[:tc.after])
+			}
+			var partial *PolicyWriteError
+			if !errors.Is(err, unix.EPERM) || errors.As(err, &partial) != (tc.partial >= 0) || partial != nil && partial.Installed != tc.partial {
+				t.Fatalf("write outcome: %+v", err)
+			}
+			var row BpfSrPolicyValue
+			err = o.SrPolicyMap.Lookup(id, &row)
+			if tc.live == 0 {
+				ids, listErr := ops.ListSRPolicyIDs()
+				if !errors.Is(err, ebpf.ErrKeyNotExist) || listErr != nil || !slices.Equal(ids, []uint32{id}) {
+					t.Fatal(err, ids, listErr)
+				}
+				return
+			}
+			got, lookupErr := ops.policyTransports(id, &row)
+			if tc.partial < 0 {
+				lists = weightedLists()
+			}
+			if err != nil || lookupErr != nil || len(got) != tc.live || got[0].Segs[0] != lists[0].Segments[0].As16() {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
+func TestWeightedPolicyPins(t *testing.T) {
+	dir := requireBpffs(t)
+	cfg := &config.Config{Setting: config.SettingConfig{PinMaps: config.PinMapsConfig{Enabled: true, Path: dir}}}
+	old, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 164, MaxEntries: 1024, Flags: unix.BPF_F_RDONLY_PROG})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	const id = uint32(5)
+	if err := old.Put(id, [164]byte{1, 0, 0, 0, 0xfd}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Pin(filepath.Join(dir, "sr_policy_map")); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= 2; n++ {
+		o, err := ReadCollection(nil, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops := NewMapOperations(o)
+		var row BpfSrPolicyValue
+		if err := o.SrPolicyMap.Lookup(id, &row); err != nil {
+			t.Fatal(err)
+		}
+		if lists, err := ops.policyTransports(id, &row); err != nil || len(lists) != n || row.Segs[0][0] != 0xfd {
+			t.Fatal(n, row, err)
+		}
+		if n == 1 {
+			if err := ops.UpsertSRPolicyLists(id, weightedLists()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := o.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

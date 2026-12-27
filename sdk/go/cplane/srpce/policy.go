@@ -21,6 +21,7 @@ type intent struct {
 	Metric     string
 	Exclude    []string
 	Preference uint32
+	Weights    []uint32
 	mask       uint32
 	status     string
 }
@@ -32,6 +33,9 @@ func validIP(a netip.Addr) bool {
 func (i *intent) validate(g cplane.Grants) error {
 	if i.Color == 0 || !validIP(i.Endpoint) || i.Preference == 0 {
 		return fmt.Errorf("need nonzero color and preference and a global IPv6 unicast endpoint")
+	}
+	if len(i.Weights) != 0 && len(i.Weights) != 2 {
+		return fmt.Errorf("weights must contain two shares for the chosen metric and the alternate metric")
 	}
 	if i.Metric != "igp" && i.Metric != "te" {
 		return fmt.Errorf("metric must be igp or te")
@@ -184,13 +188,30 @@ func (c *Controller) compute(nodes []*vertex, root *vertex, d destinations) {
 	c.wanted = nil
 	for n := range c.intents {
 		i := &c.intents[n]
-		list, status := i.compute(nodes, root, d.lookup(i.Endpoint))
+		dst := d.lookup(i.Endpoint)
+		list, status := i.compute(nodes, root, dst)
+		entry := cplane.SRPolicyCandidate{Color: i.Color, Endpoint: i.Endpoint.String(), Preference: i.Preference, Segments: list}
+		if len(i.Weights) == 2 {
+			alt := *i
+			alt.Metric = "te"
+			if i.Metric == "te" {
+				alt.Metric = "igp"
+			}
+			other, second := alt.compute(nodes, root, dst)
+			status += ", " + alt.Metric + " " + second
+			if list == nil {
+				entry.Segments = other
+			} else if other != nil && !slices.Equal(list, other) {
+				entry.Segments = nil
+				entry.Lists = []cplane.SegmentList{{Segments: list, Weight: i.Weights[0]}, {Segments: other, Weight: i.Weights[1]}}
+			}
+		}
 		if status != i.status {
 			i.status = status
 			c.log(cplane.LogInfo, fmt.Sprintf("srpce color=%d endpoint=%s %s", i.Color, i.Endpoint, status))
 		}
-		if list != nil {
-			c.wanted = append(c.wanted, cplane.SRPolicyCandidate{Color: i.Color, Endpoint: i.Endpoint.String(), Preference: i.Preference, Segments: list})
+		if len(entry.Segments)+len(entry.Lists) > 0 {
+			c.wanted = append(c.wanted, entry)
 		}
 	}
 	c.pending = c.force || !reflect.DeepEqual(c.wanted, c.accepted)

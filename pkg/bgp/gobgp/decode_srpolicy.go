@@ -59,9 +59,7 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 		OtherRouteTargets:   otherRTs,
 		NoAdvertise:         noAdvertise,
 	}
-	// SegmentList is the single-list view every current consumer reads: the
-	// first usable list, which is also what gets programmed until weighted
-	// selection lands in the data plane.
+	// Keep the first decoded list for single-list readers.
 	if len(lists) > 0 {
 		cand.SegmentList = lists[0].Segments
 		cand.SegmentMeta = lists[0].SegmentMeta
@@ -368,9 +366,7 @@ func decodeSegmentTypeBMeta(b *gobgppkt.SegmentTypeB) bgp.SRPolicySegmentMeta {
 // that list from the ECMP set. The distinction is safe to rely on: gobgp
 // only allocates Weight when a Weight sub-TLV is actually present on the
 // wire, and Vinbero's own advertise path leaves it unset, so a peer that
-// omits the weight is never mistaken for one that disabled the list. Reading it as 1 would put a list the sender
-// disabled back into service, and if it were the first list it would become
-// the one actually programmed.
+// omits the weight is never mistaken for one that disabled the list.
 func segmentListWeight(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) (uint32, bool) {
 	if v.Weight == nil {
 		return bgp.SRPolicyDefaultWeight, true

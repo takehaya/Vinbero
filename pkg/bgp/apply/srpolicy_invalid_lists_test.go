@@ -72,3 +72,17 @@ func TestSRPolicyTable_CandidateWithOnlyInvalidListsIsListedAndLoggedOnce(t *tes
 		t.Errorf("refusal logged %d times after the path became one for this headend, want 3", n)
 	}
 }
+
+func TestWeightedPolicyLimit(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	tbl := newSRPolicyTable(newFakePolicyMap(), zap.New(core))
+	c := bgpCand(1, 100, "fd00::1")
+	for i := range 17 {
+		c.SegmentLists = append(c.SegmentLists, bgp.WeightedSegmentList{Segments: c.SegmentList, Weight: uint32(i + 1)})
+	}
+	tbl.apply(policy(1, "2001:db8::1", c), testSource, false)
+	ls := tbl.list()[0].Candidates[0].Lists
+	if len(ls) != 17 || !ls[15].Installed || ls[16].Installed || ls[16].Reason == "" || logs.FilterMessage("SR Policy segment list limit reached").Len() != 1 {
+		t.Fatal(ls, logs.All())
+	}
+}

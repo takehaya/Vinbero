@@ -32,10 +32,10 @@ func newSRPolicyGRDP() *srPolicyGRDP {
 	}
 }
 
-func (d *srPolicyGRDP) UpsertSRPolicyWithFold(id uint32, tr []netip.Addr, fold bpf.PolicyFold) error {
+func (d *srPolicyGRDP) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.policies[id] = slices.Clone(tr)
+	d.policies[id] = slices.Clone(lists[0].Segments)
 	return nil
 }
 
@@ -719,5 +719,42 @@ func TestSRPolicyGR_LiveRouteDropsTheLastReferenceToASavedID(t *testing.T) {
 	}
 	if id := a.srPolicy.idOf(7, ep); id != 0 {
 		t.Errorf("policy keeps id %d after the last reference went", id)
+	}
+}
+
+type partialPolicyInventory struct {
+	*srPolicyGRDP
+	unreadable bool
+}
+
+func (d *partialPolicyInventory) ListSRPolicyIDs() ([]uint32, error) {
+	if d.unreadable {
+		return []uint32{1}, errors.New("trie unavailable")
+	}
+	return d.srPolicyGRDP.ListSRPolicyIDs()
+}
+
+func TestSRPolicyRetryPartialInventory(t *testing.T) {
+	dp := &partialPolicyInventory{newSRPolicyGRDP(), true}
+	for _, id := range []uint32{1, 2, 3} {
+		dp.policies[id] = segs("fd00::1")
+	}
+	tbl := newSRPolicyTable(dp, zap.NewNop())
+	tbl.initGracefulRestart(nil, true)
+	if _, ok := tbl.retainedMapIDs[1]; !ok {
+		t.Error("lost partial inventory")
+	}
+	if _, failed, _ := tbl.sweepRetained(nil); failed == 0 || !tbl.hasPendingSweep() {
+		t.Error("incomplete sweep reported success")
+	}
+	tbl.apply(policy(4, "2001:db8::4", bgpCand(4, 100, "fd00::4")), testSource, false)
+	dp.unreadable = false
+	tbl.sweepRetained(map[uint32]struct{}{3: {}})
+	if got := slices.Sorted(maps.Keys(dp.policies)); !slices.Equal(got, []uint32{3, 4}) {
+		t.Fatalf("want protected and owned rows, got %v", got)
+	}
+	tbl.sweepRetained(nil)
+	if tbl.hasPendingSweep() || len(dp.policies) != 1 || dp.policies[4] == nil {
+		t.Fatal(dp.policies)
 	}
 }

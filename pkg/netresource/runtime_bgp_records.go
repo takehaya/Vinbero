@@ -26,8 +26,15 @@ func (m *ManagedSrPolicySegmentMeta) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type ManagedPolicyList struct {
+	Segments    []string                     `json:"segments"`
+	Weight      uint32                       `json:"weight"`
+	SegmentMeta []ManagedSrPolicySegmentMeta `json:"segment_meta,omitempty"`
+}
+
 // ManagedSrPolicy is one operator-defined local SR Policy (SrPolicyService).
 type ManagedSrPolicy struct {
+	Lists       []ManagedPolicyList          `json:"lists,omitempty"`
 	Color       uint32                       `json:"color"`
 	Endpoint    string                       `json:"endpoint"`
 	Preference  uint32                       `json:"preference,omitempty"`
@@ -337,6 +344,11 @@ func cloneSrPolicies(in []ManagedSrPolicy) []ManagedSrPolicy {
 	}
 	out := make([]ManagedSrPolicy, len(in))
 	for i, p := range in {
+		p.Lists = slices.Clone(p.Lists)
+		for j, l := range p.Lists {
+			p.Lists[j].Segments = slices.Clone(l.Segments)
+			p.Lists[j].SegmentMeta = slices.Clone(l.SegmentMeta)
+		}
 		p.Segments = slices.Clone(p.Segments)
 		p.SegmentMeta = slices.Clone(p.SegmentMeta)
 		p.RouteTargets = slices.Clone(p.RouteTargets)

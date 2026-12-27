@@ -161,11 +161,11 @@ type failingPolicyDP struct {
 	written map[uint32][]netip.Addr
 }
 
-func (d *failingPolicyDP) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
+func (d *failingPolicyDP) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
 	if d.full.Load() {
 		return errMapFull("sr_policy_map")
 	}
-	d.written[id] = slices.Clone(transport)
+	d.written[id] = slices.Clone(lists[0].Segments)
 	return nil
 }
 
@@ -380,11 +380,11 @@ type cappedPolicyMap struct {
 	capacity int
 }
 
-func (c *cappedPolicyMap) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
+func (c *cappedPolicyMap) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
 	if _, ok := c.current[id]; !ok && len(c.current) >= c.capacity {
 		return errMapFull("sr_policy_map")
 	}
-	return c.fakePolicyMap.UpsertSRPolicyWithFold(id, transport, fold)
+	return c.fakePolicyMap.UpsertSRPolicyLists(id, lists)
 }
 
 // In one tracked pass the removals come before the writes, so a write that
@@ -415,7 +415,7 @@ type cappedGRDP struct {
 	capacity int
 }
 
-func (d *cappedGRDP) UpsertSRPolicyWithFold(id uint32, tr []netip.Addr, fold bpf.PolicyFold) error {
+func (d *cappedGRDP) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
 	d.mu.Lock()
 	_, ok := d.policies[id]
 	full := !ok && len(d.policies) >= d.capacity
@@ -423,7 +423,7 @@ func (d *cappedGRDP) UpsertSRPolicyWithFold(id uint32, tr []netip.Addr, fold bpf
 	if full {
 		return errMapFull("sr_policy_map")
 	}
-	return d.srPolicyGRDP.UpsertSRPolicyWithFold(id, tr, fold)
+	return d.srPolicyGRDP.UpsertSRPolicyLists(id, lists)
 }
 
 // Under graceful restart the earlier run's entries take room in

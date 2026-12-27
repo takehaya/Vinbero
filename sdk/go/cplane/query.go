@@ -28,7 +28,8 @@ type QueryResult struct {
 	Packets, Bytes            uint64
 	Origin                    string
 	Distinguisher, Preference uint32
-	Segments                  []string
+	Segments                  []string      // first installed list
+	Lists                     []SegmentList // all installed lists in candidate order
 }
 
 // ReadMap reads a page. Repeat the same keys with the returned cursor
@@ -62,7 +63,12 @@ func (c *Client) ActiveSRPolicy(color uint32, endpoint string) (QueryResult, err
 	var req wire.Encoder
 	req.Uint(1, uint64(color))
 	req.String(2, endpoint)
-	return c.query(3, req)
+	r, err := c.query(3, req)
+	if len(r.Lists) == 0 && len(r.Segments) != 0 {
+		// A host predating weighted steering returns only segments.
+		r.Lists = []SegmentList{{Segments: r.Segments, Weight: 1}}
+	}
+	return r, err
 }
 
 func (c *Client) query(field int, req wire.Encoder) (QueryResult, error) {
@@ -121,6 +127,20 @@ func (r *QueryResult) field(d *wire.Decoder) bool {
 		r.Preference = uint32(d.Uint)
 	case 8:
 		r.Segments = append(r.Segments, string(d.Bytes))
+	case 9:
+		var list SegmentList
+		if decodeMessage(d.Bytes, func(v *wire.Decoder) bool {
+			switch v.Field {
+			case 1:
+				list.Segments = append(list.Segments, string(v.Bytes))
+			case 2:
+				list.Weight = uint32(v.Uint)
+			}
+			return true
+		}) != nil || len(list.Segments) == 0 {
+			return false
+		}
+		r.Lists = append(r.Lists, list)
 	}
 	return true
 }

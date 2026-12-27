@@ -213,6 +213,11 @@ Once the ELF parses, the control-flow and pointer dataflow pass (`pkg/bpf/plugin
 
 ### Available shared maps
 
+`sr_policy_map` still uses a 32-bit policy ID and a 164-byte value.
+Plugins built with the previous headers can register and reload unchanged.
+They read the first installed segment list in input order.
+Only built-in headends use `sr_policy_lists_map` for weighted selection. The SDK does not declare it.
+
 When a plugin declares a map with the same name, the loader replaces it with vinbero's real map at load time. The maps fall into two categories by access intent, and `vinbero plugin list -v` shows each map's category:
 
 | Category | Example maps | Purpose | How plugins may use them |

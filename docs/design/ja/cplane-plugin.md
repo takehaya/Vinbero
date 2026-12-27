@@ -1522,7 +1522,9 @@ ABI 1 の任意の import `vinbero.query` は `PluginQuery` を受け取り、`P
   各行には key と値がそのまま入ります。per-CPU map では、取り得る CPU 番号の順に padding を除いた値が一つずつ入ります。
 - `slot_stats` は、指定した種類と番号の slot が許可されていれば、packet 数と byte 数の合計を返します。
 - `sr_policy` には、許可された範囲の color と、許可された prefix に含まれる IPv6 endpoint を渡します。
-  転送に使っている candidate の origin、distinguisher、preference と segment の列が返ります。
+  転送に使っている candidate の origin、distinguisher、preference が返ります。
+  `lists` には、採用した segment list と適用した weight が candidate 内の順に並びます。
+  古い guest のために、`segments` にも採用した最初の list を入れます。
   preference の上限は宣言に適用します。
 
 特定の key を調べるには、`keys` に key を連結し、`key_size` に一つの長さを指定します。
@@ -1704,9 +1706,10 @@ preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よ�
 fresh な candidate 同士で preference が同じなら、plugin よりも LOCAL や BGP を優先します。
 
 apply kind 7 は、この plugin の candidate を一括で置き換えます。
-`PluginSrPolicyCandidate` ごとに 0 以外の color、IPv6 の endpoint、1〜9 個の IPv6 SID からなる list を 1 本指定します。
+`PluginSrPolicyCandidate` ごとに 0 以外の color、IPv6 の endpoint、1〜9 個の IPv6 SID からなる list を 1 本以上指定します。
 endpoint と SID には global scope の unicast address を使います。
-key の重複、list の形式の誤り、scope 外の値、plugin ごとの quota 超過があると、host は宣言全体を拒否します。
+使える list の先頭 16 本に `weight` の比で flow を振り分けます (0 は既定値の 1)。
+key の重複、使える list のない candidate、scope 外の値、plugin ごとの quota 超過があると、host は宣言全体を拒否します。
 空の集合で全件を撤去できます。
 trap からの復旧で instance を作り直すときは、最後に受け入れた集合を残して replay します。
 同じ名前で登録し直すと、新しい scope に収まる candidate は、新しい登録の宣言を初めて受け入れるか、引継ぎの期限が来るまで残します。

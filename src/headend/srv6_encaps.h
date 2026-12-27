@@ -146,6 +146,46 @@ __noinline int fold_service_sid(struct headend_entry *entry, __u64 idx,
     return 1;
 }
 
+// Private to the built-in headend. The SDK continues to declare only
+// the original hash, whose reserved last slot holds the marker.
+struct sr_policy_key {
+    __u32 prefixlen;
+    __u32 id;
+};
+
+#define SR_POLICY_LISTS 16
+struct sr_policy_lists {
+    struct sr_policy_value lists[SR_POLICY_LISTS];
+    __u32 cutoff[SR_POLICY_LISTS - 1];
+    __u32 count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct sr_policy_key);
+    __type(value, struct sr_policy_lists);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} sr_policy_lists_map SEC(".maps");
+
+// Use the high and low bits together, independently of the VPN group's
+// hash modulo. Count crossed boundaries without branching at every list.
+// The writer pads unused boundaries with UINT32_MAX.
+static __always_inline const struct sr_policy_value *policy_list(const struct sr_policy_lists *set)
+{
+    struct tailcall_ctx *tctx = tailcall_ctx_read();
+    __u64 hash = tctx ? tctx->flow_hash : 0;
+    __u32 idx = 0;
+    #pragma unroll
+    for (int i = 0; i < SR_POLICY_LISTS - 1; i++) {
+        __u64 diff = (__u64)set->cutoff[i] - hash;
+        barrier_var(diff); // keep clang from emitting 15 conditional jumps
+        idx += diff >> 63;
+    }
+    barrier_var(idx);
+    return &set->lists[idx & (SR_POLICY_LISTS - 1)];
+}
+
 // The last slot is outside the transport list. Its serial is aligned
 // at map offset 152. Read it once, even though the struct is packed.
 static __always_inline __u64 policy_serial(const struct sr_policy_value *pol)
@@ -177,6 +217,28 @@ static __always_inline void prepend_transport(struct headend_entry *entry,
     }
 }
 
+static __always_inline int compose_policy_list(struct xdp_md *ctx, struct headend_entry *entry,
+                                                const struct sr_policy_value *list)
+{
+    // Trie nodes retire through RCU. Selection, transport and fold
+    // metadata come from the same immutable publication.
+    __u8 n = list->len;
+    __u16 count = (__u16)n + entry->num_segments;
+    if (!n || count > MAX_SEGMENTS)
+        return 0;
+    __u8 off = list->fold_off, kind = list->fold_kind_csid, info = list->fold_block_len;
+    bool candidate = can_fold_service(entry, list, n, off, kind, info);
+    prepend_transport(entry, list, n, count);
+    if (candidate && fold_service_sid(entry, n - 1, off, kind, info))
+        count = n;
+    if (enable_stats && candidate)
+        STATS_INC(count == n ? STATS_CSID_FOLD : STATS_CSID_FOLD_FALLBACK,
+                  ctx->data_end - ctx->data);
+    entry->num_segments = (__u8)count;
+    entry->policy_id = 0;
+    return 1;
+}
+
 // compose_sr_policy applies color-based SR Policy steering (RFC 9252 §8).
 // When entry->policy_id is set and sr_policy_map has a transport list for
 // it, it rewrites *entry in place into the effective entry whose segment
@@ -184,7 +246,7 @@ static __always_inline void prepend_transport(struct headend_entry *entry,
 // when possible. With no steering, a missing policy or too many segments it
 // leaves entry unchanged so the route encaps to its bare service SID -- the
 // fallback path. The transport is shared per policy in the map, so a policy
-// change is one map write and never rewrites this route's entry.
+// change never rewrites this route's entry.
 //
 // entry is the per-CPU tail-call context's copy (&tctx->headend), which the
 // dispatcher writes for every packet and nothing reads after this program,
@@ -210,6 +272,12 @@ __noinline int compose_sr_policy(struct xdp_md *ctx, struct headend_entry *entry
     struct sr_policy_value *pol = bpf_map_lookup_elem(&sr_policy_map, &pid);
     if (!pol)
         return 0; // policy absent/withdrawn -> bare service SID
+    if (pol->segs[MAX_SEGMENTS - 1][0]) {
+        struct sr_policy_key key = { .prefixlen = 32, .id = pid };
+        const struct sr_policy_lists *set = bpf_map_lookup_elem(&sr_policy_lists_map, &key);
+        if (set)
+            return compose_policy_list(ctx, entry, policy_list(set));
+    }
     __u8 tlen = pol->len;
     __u16 total = (__u16)tlen + entry->num_segments;
     if (!tlen || total > MAX_SEGMENTS)

@@ -41,7 +41,8 @@ func newFakePolicyMap() *fakePolicyMap {
 	return &fakePolicyMap{current: map[uint32][]netip.Addr{}}
 }
 
-func (f *fakePolicyMap) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
+func (f *fakePolicyMap) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
+	transport, fold := lists[0].Segments, lists[0].Fold
 	f.upserts = append(f.upserts, upsertCall{fold, id, transport})
 	if f.upsertErr != nil {
 		return f.upsertErr
@@ -557,5 +558,143 @@ func TestPolicyProbeChangesWithoutMapWrite(t *testing.T) {
 	tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
 	if got := target.Transport(); len(got) != 0 || len(fm.upserts) != 1 {
 		t.Fatalf("want a plain echo without another map write, got %v, writes %v", got, fm.upserts)
+	}
+}
+
+func TestWeightedPolicySources(t *testing.T) {
+	for _, origin := range []bgp.Origin{bgp.OriginBGP, bgp.OriginLocal, bgp.OriginPlugin} {
+		tbl, fm := newTestTable()
+		ep := netip.MustParseAddr("2001:db8::1")
+		key := policyKey{7, ep}
+		meta := bgp.SRPolicySegmentMeta{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}}
+		lists := []bgp.WeightedSegmentList{
+			{Segments: slices.Repeat(segs("fd00::a"), 10)},
+			{Segments: segs("fc00:0:1::", "fc00:0:2::"), SegmentMeta: []bgp.SRPolicySegmentMeta{meta, meta}},
+			{Segments: segs("fd00::1"), Weight: 3},
+		}
+		submit := func(ls []bgp.WeightedSegmentList) error {
+			if origin == bgp.OriginPlugin {
+				return (&Applier{srPolicy: tbl}).ApplyPluginSRPolicyLists(bgp.SRPolicyKey{Color: 7, Endpoint: ep}, 100, ls, 1)
+			}
+			c := bgp.CandidatePath{Origin: origin, Preference: 100, SegmentLists: ls, SegmentList: ls[0].Segments}
+			tbl.apply(policy(7, ep.String(), c), testSource, false)
+			return nil
+		}
+		if err := submit(lists); err != nil {
+			t.Fatal(err)
+		}
+		state := tbl.list()[0].Candidates[0]
+		if !slices.Equal(state.SegmentList, lists[1].Segments) || !slices.Equal(state.SegmentMeta, lists[1].SegmentMeta) {
+			t.Fatalf("legacy view: %v", state.SegmentList)
+		}
+		if !state.Active || len(state.Lists) != 3 || state.Lists[0].Installed || state.Lists[0].Reason == "" || !state.Lists[1].Installed || state.Lists[1].Weight != 1 || !state.Lists[2].Installed {
+			t.Fatal(state)
+		}
+		got := tbl.byKey[key].installed
+		if len(got) != 2 || !slices.Equal(got[0].Segments, segs("fc00:0:1:2::")) || got[0].Fold.Offset != 8 || got[1].Weight != 3 {
+			t.Fatal(got)
+		}
+		reordered := []bgp.WeightedSegmentList{lists[2], lists[1], lists[0]}
+		if err := submit(reordered); err != nil || len(fm.upserts) != 2 || !slices.Equal(fm.upserts[1].transport, lists[2].Segments) {
+			t.Fatalf("reorder: %v, writes: %d", err, len(fm.upserts))
+		}
+		changed := slices.Clone(lists)
+		changed[2].Weight = 7
+		fm.upsertErr = errors.New("write failed")
+		err := submit(changed)
+		if (err != nil) != (origin == bgp.OriginPlugin) || tbl.byKey[key].installed[0].Weight != 3 {
+			t.Fatalf("failed publication: %v", err)
+		}
+		if tbl.list()[0].Candidates[0].Active != (origin == bgp.OriginPlugin) {
+			t.Fatal("incorrect active candidate after failed weight update")
+		}
+		retained := tbl.list()[0].Retained
+		if origin != bgp.OriginPlugin && (len(retained) != 2 || retained[0].Weight != 3 || !slices.Equal(retained[0].Segments, lists[2].Segments)) {
+			t.Fatalf("retained transports after failed publication: %v", retained)
+		}
+		fm.upsertErr = nil
+		if err = submit(changed); err != nil || tbl.byKey[key].installed[1].Weight != 7 {
+			t.Fatalf("retry: %v", err)
+		}
+		if len(tbl.list()[0].Retained) > 0 {
+			t.Fatal("old lists survived retry")
+		}
+	}
+}
+
+func TestWeightedPolicyPartialWrites(t *testing.T) {
+	table, dp := newTestTable()
+	a := &Applier{srPolicy: table}
+	key := bgp.SRPolicyKey{Color: 5, Endpoint: netip.MustParseAddr("2001:db8::1")}
+	lists := []bgp.WeightedSegmentList{{Weight: 3, Segments: segs("fd00::9")}, {Weight: 1, Segments: segs("fd00::1")}}
+	notified := 0
+	table.onWriteFailed = func() { notified++ }
+	for _, n := range []int{1, 2} {
+		dp.upsertErr = &bpf.PolicyWriteError{Installed: n, Err: errors.New("lists map refused")}
+		lists[0].Weight++
+		if err := a.ApplyPluginSRPolicyLists(key, 100, lists, 1); err != nil {
+			t.Fatal(err)
+		}
+		state := table.list()[0].Candidates[0]
+		if !state.Active || !state.Lists[0].Installed || state.Lists[1].Installed != (n == 2) || (state.Lists[1].Reason != "") != (n == 1) {
+			t.Fatal(state)
+		}
+		got, err := a.ActiveSRPolicy(key.Color, key.Endpoint)
+		if err != nil || len(got.SegmentLists) != n || !slices.Equal(got.SegmentList, lists[0].Segments) {
+			t.Fatal(got, err)
+		}
+		dp.upsertErr = nil
+		writes := len(dp.upserts)
+		if table.retryFailed() != 0 || len(dp.upserts) != writes+1 || !table.list()[0].Candidates[0].Lists[1].Installed {
+			t.Fatal("incomplete write was not retried")
+		}
+	}
+	dp.deleteErr = &bpf.PolicyWriteError{Err: errors.New("trie delete failed")}
+	if err := a.ApplyPluginSRPolicyLists(key, 0, nil, 1); err != nil {
+		t.Fatal(err)
+	}
+	if notified != 3 || table.retryFailed() != 1 || table.idOf(key.Color, key.Endpoint) == 0 || len(table.list()[0].Retained) > 0 {
+		t.Fatal("withdrawal must hold the ID, with no live transport")
+	}
+	dp.deleteErr = nil
+	if table.retryFailed() != 0 || table.idOf(key.Color, key.Endpoint) != 0 {
+		t.Fatal("orphan cleanup did not release ID")
+	}
+}
+
+func TestWeightedPolicyRejectedOrphan(t *testing.T) {
+	table, dp := newTestTable()
+	key := bgp.SRPolicyKey{Color: 5, Endpoint: netip.MustParseAddr("2001:db8::1")}
+	lists := []bgp.WeightedSegmentList{{Segments: segs("fd00::9")}, {Segments: segs("fd00::1")}}
+	dp.upsertErr = &bpf.PolicyWriteError{Err: errors.New("hash write and trie cleanup failed")}
+	if err := (&Applier{srPolicy: table}).ApplyPluginSRPolicyLists(key, 100, lists, 1); err == nil {
+		t.Fatal("accepted unpublished policy")
+	}
+	if table.retryFailed() != 0 || len(dp.deletes) != 1 || len(dp.upserts) != 1 || len(table.byKey) != 0 {
+		t.Fatal("retry must remove the orphan without installing the rejected candidate")
+	}
+}
+
+func TestWeightedPolicyGCPartialDelete(t *testing.T) {
+	tbl, dp := newTestTable()
+	c := bgpCand(2, 100, "fd00::3", "fd00::4")
+	c.SegmentLists = []bgp.WeightedSegmentList{{Segments: c.SegmentList}, {Segments: segs("fd00::5")}}
+	p := policy(2, "2001:db8::2", c)
+	tbl.apply(p, testSource, false)
+	id := tbl.ref(p.Color, p.Endpoint)
+	target := prober.Target{Policy: tbl.probePolicy(id)}
+	dp.deleteErr = errors.New("hash delete failed")
+	tbl.apply(p, testSource, true)
+	if len(target.Transport()) == 0 {
+		t.Fatal("lost probe before hash deletion")
+	}
+	dp.deleteErr = &bpf.PolicyWriteError{Err: errors.New("trie delete failed")}
+	tbl.unref(p.Color, p.Endpoint)
+	if tbl.idOf(p.Color, p.Endpoint) != id || len(tbl.list()[0].Retained) != 0 || len(target.Transport()) != 0 {
+		t.Fatal("partial GC must hold only the ID for cleanup")
+	}
+	dp.deleteErr = nil
+	if tbl.retryFailed() != 0 || tbl.idOf(p.Color, p.Endpoint) != 0 {
+		t.Fatal("cleanup did not release ID")
 	}
 }

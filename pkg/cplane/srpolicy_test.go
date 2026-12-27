@@ -27,7 +27,7 @@ type testPolicyWriter struct {
 	live         map[bgp.SRPolicyKey]netip.Addr
 }
 
-func (w *testPolicyWriter) ApplyPluginSRPolicy(key bgp.SRPolicyKey, pref uint32, segs []netip.Addr, pool int) error {
+func (w *testPolicyWriter) ApplyPluginSRPolicyLists(key bgp.SRPolicyKey, pref uint32, segs []bgp.WeightedSegmentList, pool int) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.calls++
@@ -44,7 +44,7 @@ func (w *testPolicyWriter) ApplyPluginSRPolicy(key bgp.SRPolicyKey, pref uint32,
 		delete(w.live, key)
 		return nil
 	}
-	w.live[key] = segs[0]
+	w.live[key] = segs[0].Segments[0]
 	return nil
 }
 func (w *testPolicyWriter) failure(err error) { w.mu.Lock(); defer w.mu.Unlock(); w.fail = err }
@@ -125,7 +125,7 @@ func TestSRPolicyDeclaration(t *testing.T) {
 		{func(c *v1.PluginSrPolicyCandidate) { c.Color = 99 }, "scope"},
 		{func(c *v1.PluginSrPolicyCandidate) { c.Endpoint = "2001:db8:1::1" }, "scope"},
 		{func(c *v1.PluginSrPolicyCandidate) { c.Preference = 101 }, "scope"},
-		{func(c *v1.PluginSrPolicyCandidate) { c.Lists = append(c.Lists, c.Lists[0]) }, "exactly one"},
+		{func(c *v1.PluginSrPolicyCandidate) { c.Lists = nil }, "at least one"},
 		{func(c *v1.PluginSrPolicyCandidate) { c.Lists[0].Segments = make([]string, 10) }, "1..9"},
 		{func(c *v1.PluginSrPolicyCandidate) { c.Endpoint = "2001:db8::01"; c.Color = 101 }, "duplicate"},
 	} {
@@ -741,4 +741,36 @@ func TestSRPolicyLossWhileNarrowing(t *testing.T) {
 	w.failure(nil)
 	policyRegister(t, m, r)
 	w.check(t, 0, "")
+}
+
+func TestWeightedPolicySnapshot(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := policyReg(t)
+	first, _ := policyManager(t, store, false, 0)
+	p := policyRegister(t, first, r)
+	c := candidate(100)
+	c.Lists = append(c.Lists, &v1.PluginSegmentList{Segments: []string{"fd00::2"}, Weight: 3})
+	for _, weight := range []uint32{3, 7} {
+		c.Lists[1].Weight = weight
+		if err := declarePolicies(p, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first.Close(context.Background())
+	m, w := policyManager(t, store, true, 0)
+	if err = m.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, r.Name)
+	w.check(t, 1, "fd00::1")
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	for _, candidate := range m.plugins[r.Name].ops.policyState().installed {
+		if len(candidate.Lists) != 2 || candidate.Lists[1].Weight != 7 {
+			t.Fatal(candidate)
+		}
+	}
 }

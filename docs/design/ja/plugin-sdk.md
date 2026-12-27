@@ -213,6 +213,11 @@ ELF の parse が通った後、制御フローと pointer の dataflow 解析 (
 
 ### 利用可能な共有 map
 
+`sr_policy_map` の key は従来どおり 32 bit の policy ID で、value は 164 byte です。
+旧版の header でビルドした plugin もそのまま登録でき、再起動時に復元できます。
+plugin が読めるのは、入力順で最初に採用した segment list です。
+weight による選択に使う `sr_policy_lists_map` は組み込みの headend 専用で、SDK の header には宣言がありません。
+
 plugin が同名で宣言するとロード時に vinbero の実 map に差し替えられます。map は **アクセス意図** で 2 カテゴリに分かれ、`vinbero plugin list -v` に分類が表示されます:
 
 | カテゴリ | map 例 | 用途 | plugin の扱い |

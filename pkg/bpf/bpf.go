@@ -41,6 +41,7 @@ var pinnedControlMaps = []string{
 	"bd_peer_reverse_map",
 	"bd_peer_l2_ext_map",
 	"dx2v_map",
+	"sr_policy_lists_map",
 	"sr_policy_map", // headend policy_id refs persist here, so pin it alongside the headend maps
 	// headend group_id refs persist in the pinned headend maps, so the group
 	// tables pin with them. ecmp_live_map stays unpinned on purpose: a stale
@@ -101,7 +102,7 @@ func validateMapCapacity(setting string, capacity, multiplier int) (uint32, erro
 
 func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error {
 	if cfg == nil {
-		return nil
+		cfg = &config.Config{}
 	}
 	entries := cfg.Setting.Entries
 	overrides := []mapCapacityOverride{
@@ -168,7 +169,7 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 			setting:    "sr_policy",
 			capacity:   entries.SrPolicy.Capacity,
 			multiplier: 1,
-			maps:       []string{"sr_policy_map"},
+			maps:       []string{"sr_policy_map", "sr_policy_lists_map"},
 		},
 		{
 			setting:    "ecmp_group",
@@ -195,6 +196,9 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 		if err != nil {
 			return err
 		}
+		if ov.setting == "sr_policy" && size == math.MaxUint32 {
+			return fmt.Errorf("sr_policy capacity needs one additional slot for replacement")
+		}
 		sizes[i] = size
 	}
 	for i, ov := range overrides {
@@ -206,6 +210,10 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 				ms.MaxEntries = sizes[i]
 			}
 		}
+	}
+	// An old kernel refuses even a replacement in a full trie.
+	if ms := spec.Maps["sr_policy_lists_map"]; ms != nil {
+		ms.MaxEntries++
 	}
 	return nil
 }

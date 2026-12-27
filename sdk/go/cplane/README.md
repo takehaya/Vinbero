@@ -346,6 +346,9 @@ Grant the map with `--observe map:headend_v4:16/maglev`.
 For a lookup, replace the second argument with the same list of raw keys on each page.
 Read `row.Values` in CPU order on per-CPU maps.
 Use `client.SlotStats("headend_v4", 16)` for the slot totals and `client.ActiveSRPolicy(10, "2001:db8::1")` for the installed candidate within scope.
+`QueryResult.Lists` gives the installed segment lists in candidate order, each with its effective `Weight`.
+`Segments` still holds the first installed list.
+When an older host returns only `Segments`, the SDK reports one list with weight 1.
 Handle `ErrQueryInvalid`, `ErrQueryDenied`, `ErrQueryRetry` and `ErrQueryAbsent` separately.
 In tests supply `cplaneharness.Options.Query` to answer authorized requests.
 
@@ -367,7 +370,10 @@ if !cplane.Accepted(err) {
 
 Read `SRPolicyColors`, `SRPolicyEndpoints` and `SRPolicyMaxPreference` from `Grants`.
 A zero preference selects 100.
-Each candidate has one unweighted list of 1–9 SIDs.
+For multiple transports set `Lists` to a slice of `cplane.SegmentList` and leave `Segments` empty on the candidate.
+Each list takes 1–9 IPv6 SIDs in `Segments` and a relative `Weight` (zero defaults to one).
+The first 16 usable lists share flows by weight.
+Older hosts that accept only a single list reject multi-list declarations.
 The client returns `ErrNoSRPolicy` before opening a transaction when the host lacks `FeatureSRPolicy` (2048).
 Use `ApplySRPolicies(nil)` to withdraw the entire set.
 When testing with `cplaneharness`, include `sr_policy` in `Options.Capabilities` and set the color and endpoint grants in `Options.Scope`.

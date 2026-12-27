@@ -22,7 +22,7 @@ group の定義は 3 つの map に分かれます。書き手ごとに map を�
 ECMP の各 member は `headend_entry` に mode、src_addr、policy_id と service SID の畳み込みに必要な情報を持ちます。
 経路を受け取った時点で SR Policy がなくてもこの情報を記録し、SID Structure の変更で値が変われば member と fallback 用の entry を書き直します。
 `resolve_sr_policy` は member を選んだ後で、その policy の最後の [C-SID container](usid.md) に service SID が入るかを調べます。
-policy の変更は `sr_policy_map` の 1 件の更新で済みます。
+policy を変更しても group や経路は書き換えません。
 probe の宛先は引き続き PE のアドレスなので、データと probe で SRH の有無が異なることがあります。
 
 NEXT の container が 1 つだけなら、service SID を畳み込むと外側の宛先が変わります。
@@ -163,17 +163,41 @@ liveness は「prober の報告がまだ無い」状態と「実際に全 path �
 
 ## SR Policy の weighted segment list
 
-candidate path は Segment List を複数持てて、まとめて weighted ECMP の集合になります (RFC 9256 2.2)。受信側はこれを全部 decode し、各 list の weight とともに `CandidatePath.SegmentLists` に載せます。従来は最初の 1 本だけ残して捨てていました。
+active な candidate の各 segment list に、weight の比に応じて flow を振り分けます (RFC 9256 §2.11)。
+例えば weight が 1 と 3 なら、最初の list に約 4 分の 1 の flow が流れます。
+BGP の Weight sub-TLV を省略すると、weight は 1 になります (RFC 9256 §2.2)。
+RFC 9830 §2.4.4.1 では、この sub-TLV は省略できますが、値に 0 を指定すると無効です。
+手動設定と plugin からの入力では 0 を既定値の 1 として扱います。
 
-Weight sub-TLV が無い場合は等分として扱います。RFC 9256 が既定値を 1 と定めているためです。
+list が 1 本なら `--segments` を使えます。
+複数の list に weight を指定するには、次の例のように `--list` を繰り返します。
+この例では約 4 分の 3 の flow が transport SID を 2 つ通ります。
 
-Weight sub-TLV があって値が 0 の場合は、その list を落とします。省略と明示的な 0 は別物で、同一視すると広告側の意図を上書きします。RFC 9256 は weight が 0 の segment list を invalid と規定しており、明示的な 0 は送信側がその list を ECMP 集合から外す意思表示です。既定値として読むと、送信側が無効化した list を復活させることになり、それが先頭なら実際に program される list になってしまいます。
+```sh
+vinbero sr-policy create --color 100 --endpoint 2001:db8::7 \
+  --list 1@fd00::1 --list 3@fd00::2+fd00::3
+vinbero sr-policy list
+```
 
-壊れた list は、その list だけを落とします。list が 1 本しか無い前提なら、壊れていたら candidate ごと ineligible にするのが正しい判断でした。より低い preference の代替に steer するより、読めなかった list から組んだ経路に流す方が危険だからです。複数ある場合、他の list は同じ endpoint への独立した記述なので、1 本の破損で全部落とすとまだ使える policy を落とすことになります。全 list が使えない candidate は従来どおり ineligible になります。
+`WEIGHT` と `INSTALLED` に、各 list の実際の weight と転送に使うかどうかが表示されます。
+BGP で受けた segment を解決できない場合など、list を使えない理由は `INVALID_LISTS` で確認できます。
+transport は list ごとに最大 9 entry に詰め、末尾に service SID の分を空けます。
+使える list の先頭 16 本を採用し、上限を超えると警告を記録します。
+使える list が 1 本もない candidate は選びません。
+更新に失敗し、現在のどの candidate も転送中の内容と一致しないときは、`retained` の行に引き続き使っている転送列と weight を表示します。転送列は詰めた後の値です。
+`--list` と `--advertise` は併用できません。
 
-segment を 1 つも指さない list も使えないものとして落とします。空のまま有効として扱うと、どこにも encap しない policy を install することになるためです。
-
-program されるのは今のところ先頭の list だけです。data plane 側の weighted 選択は後続の変更です。
+XDP はまず VPN や headend の group で生きている member を選びます。
+hash の `sr_policy_map` には、入力順で最初に採用した list が入ります。
+複数の list を示す印があるときだけ、policy ID の 32 bit 全体を key にして trie の `sr_policy_lists_map` を引きます。
+trie に entry がなければ hash の list を使います。trie が書き込みを拒んでも先頭の list は使えます。残りの list が再試行を待っている理由は CLI で確認できます。
+list が複数あれば、weight に応じて区間を分け、計算済みの inner flow hash が入る区間で list を選びます。
+採用した各 list には、0 以外の hash 値を少なくとも 1 つ割り当てます。
+古い kernel でも設定件数の上限で policy を差し替えられるよう、policy の trie には設定件数に加えて 1 件分の空きを確保します。
+採用した list と weight が同じなら、入力順を変えても各 flow は同じ list を通ります。
+list の長さが異なる場合は、最も長い list でカプセル化したパケットが収まるように underlay の MTU を設定します。
+PE への probe は入力順で最初に使える list を通ります。
+ほかの list は個別に監視しません。
 
 ## EVPN RT1 の decode
 
@@ -254,5 +278,4 @@ probe の宛先は PE の loopback であり、service SID (locator 配下) そ�
 ## 制約と今後
 
 - `mup_uplink_v4/v6_map` の値も `headend_entry` ですが、behavior プログラム内で lookup されるため group 解決を通りません。`CreateMupUplinkV4/V6` が書き込み時に `group_id` を 0 に強制します。
-- SR Policy の weighted segment list は受信側の decode が済んでいます (上記)。data plane 側は `sr_policy_value` に group_id を足し、`tailcall_ctx.flow_hash` で選択する形で拡張します。tailcall_ctx に flow_hash を先に載せてあるのはこのためです。
 - hash の seed は固定です。path 選択はノード内で per-flow に安定していればよく、固定 seed は BPF_PROG_TEST_RUN のテストを再現可能にします。

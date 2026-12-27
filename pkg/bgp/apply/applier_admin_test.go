@@ -292,8 +292,8 @@ type policyWrite struct {
 	transport []netip.Addr
 }
 
-func (d *policyRecordingDP) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
-	d.upserts = append(d.upserts, policyWrite{id: id, transport: slices.Clone(transport)})
+func (d *policyRecordingDP) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
+	d.upserts = append(d.upserts, policyWrite{id: id, transport: slices.Clone(lists[0].Segments)})
 	return nil
 }
 
@@ -414,5 +414,34 @@ func TestQueryActiveSRPolicy(t *testing.T) {
 	a.srPolicy.mu.Unlock()
 	if err == nil {
 		t.Fatal("did not report contention")
+	}
+}
+
+func TestQueryActiveSRPolicyLists(t *testing.T) {
+	ep := netip.MustParseAddr("2001:db8::a")
+	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	p := LocalSRPolicy(20, ep, segs("fd00::bad"), 123)
+	lists := []bgp.WeightedSegmentList{
+		{Segments: slices.Repeat(segs("fd00::bad"), bpf.MaxSegments)},
+		{Segments: segs("fd00::9"), Weight: 7},
+		{Segments: segs("fd00::1", "fd00::2")},
+	}
+	for len(lists) < bpf.MaxPolicyLists+2 {
+		lists = append(lists, bgp.WeightedSegmentList{Segments: segs("fd00::3"), Weight: uint32(len(lists))})
+	}
+	p.Candidates[0].SegmentLists = lists
+	a.ApplyLocalSRPolicy(p, false)
+	for range 2 {
+		cp, err := a.ActiveSRPolicy(20, ep)
+		if err != nil || len(cp.SegmentLists) != bpf.MaxPolicyLists || !slices.Equal(cp.SegmentList, segs("fd00::9")) {
+			t.Fatal(err, cp)
+		}
+		for i, l := range cp.SegmentLists {
+			want := lists[i+1]
+			if l.Weight != max(1, want.Weight) || !slices.Equal(l.Segments, want.Segments) {
+				t.Fatalf("list %d: %+v, want %+v", i, l, want)
+			}
+			l.Segments[0] = netip.Addr{}
+		}
 	}
 }

@@ -48,6 +48,15 @@ message SrPolicySegmentMeta {
   uint32 arg_len = 5; // Argument length in bits
 }
 
+// SrPolicyTransport carries one weighted list. Installed and reason are output only.
+message SrPolicyTransport {
+  repeated string segments = 1;
+  uint32 weight = 2;
+  repeated SrPolicySegmentMeta segment_meta = 3;
+  bool installed = 4;
+  string reason = 5;
+}
+
 // SrPolicyDef is an operator-defined SR Policy candidate path, keyed by
 // {color, endpoint}. Create and Update both upsert it.
 message SrPolicyDef {
@@ -58,6 +67,7 @@ message SrPolicyDef {
   bool advertise = 5; // When true, also advertise this policy into BGP (SAFI 73, origin local) using bgp.global.next_hop; default false = local steering only.
   repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata (empty or 1:1 with segments).
   repeated string route_targets = 7; // With advertise: BGP Identifiers (IPv4) of the headends the advertisement is for, sent as Route Targets; empty -> the advertisement carries NO_ADVERTISE (see BgpSrPolicy). Requires advertise.
+  repeated SrPolicyTransport lists = 8; // Local steering only, mutually exclusive with segments.
 }
 
 // SrPolicyKey identifies a policy for deletion / lookup.
@@ -77,6 +87,7 @@ message SrPolicyCandidate {
   repeated string route_targets = 7; // Received path: the BGP Identifiers its IPv4-address Route Targets name. Empty for a local path.
   bool not_for_this_headend = 8; // Received path with Route Targets none of which is this node's BGP Identifier (RFC 9830 Section 4.2.2): kept, never active.
   repeated string invalid_segment_lists = 9; // Received path (the one selected for the candidate): each Segment List that cannot be used and why, as "segment list <n>: <reason>", or the reason alone when the path carries no Segment List to judge (RFC 9256 Section 5.1). It is not in segments; a path with no valid list is never active.
+  repeated SrPolicyTransport lists = 10;
 }
 
 // SrPolicyEntry is the full state of one {color, endpoint} policy.
@@ -85,6 +96,8 @@ message SrPolicyEntry {
   string endpoint = 2;
   uint32 policy_id = 3; // Opaque data-plane handle (sr_policy_map key).
   repeated SrPolicyCandidate candidates = 4;
+  // Packed transports still forwarding while no current candidate matches the map.
+  repeated SrPolicyTransport retained_lists = 5;
 }
 
 message SrPolicyCreateRequest {

@@ -13,6 +13,8 @@ func TestSrPolicyCommands(t *testing.T) {
 	del := &rpc[v1.SrPolicyDeleteRequest, v1.SrPolicyDeleteResponse]{procedure: vinberov1connect.SrPolicyServiceSrPolicyDeleteProcedure}
 	rpcs := []fakeRPC{create, update, del}
 	checkRequests(t, rpcs, []requestCase{
+		{name: "weighted", rpc: create, args: []string{"srp", "create", "--color", "7", "--endpoint", "fc00::1", "--list", "1@fd00::1", "--list", "3@fd00::2+fd00::3"},
+			want: &v1.SrPolicyCreateRequest{Policies: []*v1.SrPolicyDef{{Color: 7, Endpoint: "fc00::1", Lists: []*v1.SrPolicyTransport{{Weight: 1, Segments: []string{"fd00::1"}}, {Weight: 3, Segments: []string{"fd00::2", "fd00::3"}}}}}}},
 		{name: "create advertised", rpc: create,
 			args: []string{"sr-policy", "create", "--color", "100", "--endpoint", "fc00:2::1", "--segments", "fd00:2::1, fd00:2::2", "--preference", "200", "--advertise"},
 			want: &v1.SrPolicyCreateRequest{Policies: []*v1.SrPolicyDef{{Color: 100, Endpoint: "fc00:2::1", Segments: []string{"fd00:2::1", "fd00:2::2"}, Preference: 200, Advertise: true}}}},
@@ -77,4 +79,18 @@ func TestSrPolicyList(t *testing.T) {
 		{"COLOR": "200", "ENDPOINT": "fc00:3::1", "POLICY_ID": "8", "ORIGIN": "-", "PREF": "-", "ACTIVE": "-", "SEGMENTS": "(awaiting candidate)", "INVALID_LISTS": "-"},
 	})
 	checkJSON(t, run, list.resp.Entries, "srp", "list")
+}
+
+func TestWeightedPolicyList(t *testing.T) {
+	c := &v1.SrPolicyCandidate{Lists: []*v1.SrPolicyTransport{
+		{Segments: []string{"fd00::1"}, Weight: 1, Reason: "too long"},
+		{Segments: []string{"fd00::2"}, Weight: 3, Installed: true}}}
+	retained := retainedPolicyRows(&v1.SrPolicyEntry{RetainedLists: c.Lists[1:]})
+	if len(retained) != 1 || retained[0][5] != "retained" || retained[0][6] != "fd00::2" || retained[0][7] != "3" || retained[0][8] != "true" {
+		t.Fatal(retained)
+	}
+	rows := policyListRows(&v1.SrPolicyEntry{}, c, "*")
+	if len(rows) != 2 || rows[0][8] != "false" || rows[0][9] != "too long" || rows[1][6] != "fd00::2" || rows[1][7] != "3" || rows[1][8] != "true" {
+		t.Fatal(rows)
+	}
 }

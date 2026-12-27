@@ -172,6 +172,14 @@ func (s *SrPolicyServer) upsertOneLocked(ctx context.Context, b *routeBatch, def
 
 	rec := managedSrPolicyFromPolicy(p, def.GetPreference(), def.GetAdvertise())
 	advErr := s.syncAdvertise(ctx, def.GetAdvertise(), p)
+	if advErr != nil && len(rec.Lists) > 0 && hadPrev && prev.Advertise {
+		// A failed withdrawal cannot turn the new weighted record into an advertisement.
+		old, err := localSRPolicyFromRecord(prev)
+		if err == nil {
+			s.ctrl.ApplyLocalSRPolicy(localCandidate(old), false)
+		}
+		return errors.Join(advErr, err)
+	}
 	if advErr != nil {
 		// The advertisement in BGP is still the earlier one, if any: record
 		// its route targets, so a restart advertises what was advertised.
@@ -408,15 +416,17 @@ func (s *SrPolicyServer) SrPolicyList(
 }
 
 func managedSrPolicyFromPolicy(p bgp.SRPolicy, preference uint32, advertise bool) netresource.ManagedSrPolicy {
-	segs := make([]string, len(p.Candidates[0].SegmentList))
-	for i, sid := range p.Candidates[0].SegmentList {
-		segs[i] = sid.String()
+	c := p.Candidates[0]
+	var lists []netresource.ManagedPolicyList
+	for _, l := range c.SegmentLists {
+		lists = append(lists, netresource.ManagedPolicyList{Weight: l.Weight, Segments: addrStrings(l.Segments), SegmentMeta: segmentMetaToManaged(l.SegmentMeta)})
 	}
 	return netresource.ManagedSrPolicy{
+		Lists:        lists,
 		Color:        p.Color,
 		Endpoint:     p.Endpoint.String(),
 		Preference:   preference,
-		Segments:     segs,
+		Segments:     addrStrings(c.SegmentList),
 		SegmentMeta:  segmentMetaToManaged(p.Candidates[0].SegmentMeta),
 		Advertise:    advertise,
 		RouteTargets: addrStrings(p.Candidates[0].RouteTargets),
@@ -436,6 +446,17 @@ func addrStrings(addrs []netip.Addr) []string {
 }
 
 func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, error) {
+	if len(rec.Lists) > 0 {
+		def := &v1.SrPolicyDef{Color: rec.Color, Endpoint: rec.Endpoint, Preference: rec.Preference, Advertise: rec.Advertise, RouteTargets: rec.RouteTargets}
+		for _, l := range rec.Lists {
+			meta, err := managedToSegmentMeta(l.SegmentMeta, len(l.Segments))
+			if err != nil {
+				return bgp.SRPolicy{}, err
+			}
+			def.Lists = append(def.Lists, &v1.SrPolicyTransport{Segments: l.Segments, Weight: l.Weight, SegmentMeta: segmentMetaToProto(meta)})
+		}
+		return protoToLocalSRPolicy(def)
+	}
 	endpoint, segments, err := parseSRPolicyEndpointSegments(rec.Endpoint, rec.Segments)
 	if err != nil {
 		return bgp.SRPolicy{}, err
@@ -479,6 +500,9 @@ func withSRPolicyRouteTargets(p bgp.SRPolicy, routeTargets []string, advertise b
 }
 
 func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
+	if len(def.GetLists()) > 0 {
+		return localPolicyLists(def)
+	}
 	endpoint, segments, err := parseSRPolicyEndpointSegments(def.GetEndpoint(), def.GetSegments())
 	if err != nil {
 		return bgp.SRPolicy{}, err
@@ -492,6 +516,29 @@ func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
 		return bgp.SRPolicy{}, err
 	}
 	return withSRPolicyRouteTargets(p, def.GetRouteTargets(), def.GetAdvertise())
+}
+
+func localPolicyLists(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
+	if def.Advertise || len(def.RouteTargets)+len(def.Segments)+len(def.SegmentMeta) > 0 {
+		return bgp.SRPolicy{}, errors.New("lists require local steering without top-level segments or metadata")
+	}
+	var p bgp.SRPolicy
+	for i, l := range def.Lists {
+		ep, segs, err := parseSRPolicyEndpointSegments(def.Endpoint, l.GetSegments())
+		if err != nil {
+			return bgp.SRPolicy{}, fmt.Errorf("list %d: %w", i+1, err)
+		}
+		meta, err := protoToSegmentMeta(l.GetSegmentMeta(), len(segs))
+		if err != nil {
+			return bgp.SRPolicy{}, fmt.Errorf("list %d: %w", i+1, err)
+		}
+		if i == 0 {
+			p = apply.LocalSRPolicyWithMeta(def.Color, ep, segs, meta, def.Preference)
+		}
+		c := &p.Candidates[0]
+		c.SegmentLists = append(c.SegmentLists, bgp.WeightedSegmentList{Segments: segs, Weight: max(1, l.Weight), SegmentMeta: meta})
+	}
+	return p, apply.ValidateSRPolicyCandidate(p.Candidates[0])
 }
 
 func protoToSegmentMeta(in []*v1.SrPolicySegmentMeta, segCount int) ([]bgp.SRPolicySegmentMeta, error) {
@@ -651,7 +698,12 @@ func snapshotToProto(snap *apply.SRPolicySnapshot) *v1.SrPolicyEntry {
 		for j, sid := range c.SegmentList {
 			segs[j] = sid.String()
 		}
+		var lists []*v1.SrPolicyTransport
+		for _, l := range c.Lists {
+			lists = append(lists, &v1.SrPolicyTransport{Weight: l.Weight, Segments: addrStrings(l.Segments), SegmentMeta: segmentMetaToProto(l.SegmentMeta), Installed: l.Installed, Reason: l.Reason})
+		}
 		cands = append(cands, &v1.SrPolicyCandidate{
+			Lists:               lists,
 			Origin:              originToProto(c.Origin),
 			Distinguisher:       c.Distinguisher,
 			Preference:          c.Preference,
@@ -663,11 +715,16 @@ func snapshotToProto(snap *apply.SRPolicySnapshot) *v1.SrPolicyEntry {
 			InvalidSegmentLists: invalidSegmentListStrings(c.InvalidSegmentLists),
 		})
 	}
+	var retained []*v1.SrPolicyTransport
+	for _, l := range snap.Retained {
+		retained = append(retained, &v1.SrPolicyTransport{Segments: addrStrings(l.Segments), Weight: l.Weight, Installed: true})
+	}
 	return &v1.SrPolicyEntry{
-		Color:      snap.Color,
-		Endpoint:   snap.Endpoint.String(),
-		PolicyId:   snap.PolicyID,
-		Candidates: cands,
+		RetainedLists: retained,
+		Color:         snap.Color,
+		Endpoint:      snap.Endpoint.String(),
+		PolicyId:      snap.PolicyID,
+		Candidates:    cands,
 	}
 }
 

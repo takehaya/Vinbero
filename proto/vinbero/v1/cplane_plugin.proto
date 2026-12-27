@@ -555,13 +555,14 @@ enum PluginCSIDFlavor {
 
 message PluginSegmentList {
   repeated string segments = 1;
+  uint32 weight = 2;
 }
 
 message PluginSrPolicyCandidate {
   uint32 color = 1;
   string endpoint = 2;
   uint32 preference = 3;
-  // Exactly one list of 1..9 IPv6 SIDs.
+  // One or more weighted lists, each with 1..9 IPv6 SIDs.
   repeated PluginSegmentList lists = 4;
 }
 
@@ -772,7 +773,8 @@ message PluginQueryResult {
   string origin = 5;
   uint32 distinguisher = 6;
   uint32 preference = 7;
-  repeated string segments = 8;
+  repeated string segments = 8; // First installed list for older guests.
+  repeated PluginSegmentList lists = 9; // Installed lists in candidate order.
 }
 
 message PluginMapRow {

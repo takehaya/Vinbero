@@ -220,6 +220,17 @@ func TestSRPolicyFeatureAndWire(t *testing.T) {
 	if got.Endpoint != e.Endpoint || got.Preference != 90 || got.Color != 11 || len(got.Lists) != 1 || got.Lists[0].Segments[1] != "fd00::2" {
 		t.Fatal(got)
 	}
+	e.Lists = []cplane.SegmentList{{Weight: 1, Segments: e.Segments}, {Weight: 3, Segments: []string{"fd00::3"}}}
+	e.Segments = nil
+	if err := c.ApplySRPolicies([]cplane.SRPolicyCandidate{e}); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Unmarshal(h.chunks[len(h.chunks)-1], &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if ls := chunk.SrPolicies[0].Lists; len(ls) != 2 || ls[0].Weight != 1 || ls[1].Weight != 3 {
+		t.Fatal(ls)
+	}
 }
 
 func TestPublishFeatureAndWire(t *testing.T) {

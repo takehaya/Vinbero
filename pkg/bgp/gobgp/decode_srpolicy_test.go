@@ -300,10 +300,7 @@ func TestDecodeSRPolicy_RejectsNonIPv6SID(t *testing.T) {
 	}
 }
 
-// The single-list view is the FIRST list, not an arbitrary one: it is what
-// gets programmed today, so which list it names is observable. The other
-// lists are no longer discarded (see the weighted tests below) -- this pins
-// only which one leads.
+// The compatibility field names the first decoded list.
 func TestDecodeSRPolicy_FirstSegmentListLeads(t *testing.T) {
 	p := srPolicyPath(t, 1, 100, "2001:db8::2",
 		&gobgppkt.TunnelEncapSubTLVSRSegmentList{
@@ -413,8 +410,6 @@ func TestDecodeSRPolicy_MultipleWeightedSegmentLists(t *testing.T) {
 	if len(cp.SegmentLists[1].Segments) != 2 {
 		t.Errorf("second list segments = %v", cp.SegmentLists[1].Segments)
 	}
-	// The single-list view stays the first list, which is what is programmed
-	// until the data plane selects over the set.
 	if len(cp.SegmentList) != 1 || cp.SegmentList[0].String() != "fd00:1::1" {
 		t.Errorf("SegmentList = %v, want the first list", cp.SegmentList)
 	}
@@ -491,7 +486,7 @@ func TestDecodeSRPolicy_EmptyListIsNotUsable(t *testing.T) {
 // the advertiser withdrawing that list from the ECMP set. It is NOT the same
 // as omitting the Weight sub-TLV, where the default of 1 applies. Reading an
 // explicit 0 as the default would put a list the sender disabled back into
-// service -- and if it came first, that is the list actually programmed.
+// service.
 func TestDecodeSRPolicy_ExplicitZeroWeightInvalidatesTheList(t *testing.T) {
 	t.Run("zero-weight list is dropped", func(t *testing.T) {
 		p := srPolicyPath(t, 1, 100, "2001:db8::2",

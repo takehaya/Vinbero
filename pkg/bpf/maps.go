@@ -2,11 +2,13 @@ package bpf
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"math/bits"
 	"net"
 	"net/netip"
 	"slices"
@@ -190,6 +192,12 @@ type MapOperator interface {
 
 // MapOperations provides operations for BPF maps
 type MapOperations struct {
+	// Only this writer mutates the policy trie. Its final physical slot
+	// stays empty for gap-free replacement on older kernels (lpm_full.go).
+	policyMu       sync.Mutex
+	policyCount    int
+	policyCountErr error
+
 	objs *BpfObjects
 	// encapHook receives the outer destinations of every write that can
 	// add an encapsulation (SetEncapChangeHook); nil disables it.
@@ -377,7 +385,7 @@ func NewMapOperations(objs *BpfObjects) *MapOperations {
 	}
 	alloc := newIndexAllocator(auxMax)
 	alloc.ownerMap = newAuxOwnerMap(objs.AuxOwnerMap)
-	return &MapOperations{
+	ops := &MapOperations{
 		objs:              objs,
 		auxAlloc:          alloc,
 		sidFunctionOwners: newEntryOwnerMap(objs.SidFunctionOwnerMap),
@@ -390,6 +398,10 @@ func NewMapOperations(objs *BpfObjects) *MapOperations {
 		bdPeerOwners:      newEntryOwnerMap(objs.BdPeerOwnerMap),
 		sidHolds:          make(map[LpmKeyV6]time.Time),
 	}
+	if mp := objs.SrPolicyListsMap; mp != nil {
+		ops.policyCount, ops.policyCountErr = countMapKeys(mp, int(mp.KeySize()), uint64(mp.MaxEntries()))
+	}
+	return ops
 }
 
 // checkEntryOwner validates that caller is allowed to write or delete the
@@ -3118,20 +3130,154 @@ func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) 
 	return m.UpsertSRPolicyWithFold(policyID, transport, PolicyFold{})
 }
 
+// PolicyList is one packed transport and its relative share of flows.
+type PolicyList struct {
+	Segments []netip.Addr
+	Fold     PolicyFold
+	Weight   uint32
+}
+
+func policyMapKey(id uint32) BpfSrPolicyKey { return BpfSrPolicyKey{Prefixlen: 32, Id: id} }
+
+const MaxPolicyLists = len(BpfSrPolicyLists{}.Lists)
+
+// PolicyWriteError reports a partial publication. Installed counts the
+// requested lists now forwarding. Zero means only trie cleanup remains.
+type PolicyWriteError struct {
+	Installed int
+	Err       error
+}
+
+func (e *PolicyWriteError) Error() string { return e.Err.Error() }
+func (e *PolicyWriteError) Unwrap() error { return e.Err }
+
 // Use one sequence across policy IDs because a preallocated element can
 // move between keys. Start a new daemon above recent pinned publications.
 var policySerial = uint64(time.Now().UnixNano())
 
-// UpsertSRPolicyWithFold writes the transport and its fold boundary together.
-// The three reserved bytes are zero on older maps and ignored by older readers.
 func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []netip.Addr, fold PolicyFold) error {
-	defer m.encapWrote(firstAddr(transport)...)
-	// policy_id 0 is the "no steering" sentinel in the headend entry, so the
-	// XDP program never looks it up; an sr_policy_map[0] entry would be dead.
-	// Reject it to catch a caller that handed out 0 (e.g. an exhausted id).
+	return m.UpsertSRPolicyLists(policyID, []PolicyList{{Segments: transport, Fold: fold, Weight: 1}})
+}
+
+// UpsertSRPolicyLists publishes all lists and their hash intervals together.
+func (m *MapOperations) UpsertSRPolicyLists(policyID uint32, lists []PolicyList) error {
 	if policyID == 0 {
 		return fmt.Errorf("sr_policy: policy_id 0 is reserved (no steering)")
 	}
+	if len(lists) == 0 || len(lists) > MaxPolicyLists {
+		return fmt.Errorf("sr_policy %d: invalid list count %d", policyID, len(lists))
+	}
+	var first BpfSrPolicyValue
+	if err := encodePolicyList(&first, policyID, lists[0]); err != nil {
+		return err
+	}
+	var set *BpfSrPolicyLists
+	if len(lists) > 1 {
+		var err error
+		set, err = policyIntervals(policyID, slices.Clone(lists))
+		if err != nil {
+			return err
+		}
+	}
+	dsts := make([]netip.Addr, len(lists))
+	for i, l := range lists {
+		dsts[i] = l.Segments[0]
+	}
+	defer m.encapWrote(dsts...)
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	var refused error
+	var old BpfSrPolicyValue
+	if set != nil {
+		// A previous marker makes the trie write visible immediately.
+		// Establish that before changing either map.
+		if err := m.objs.SrPolicyMap.Lookup(policyID, &old); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("lookup sr_policy_map[%d]: %w", policyID, err)
+		}
+		refused = m.putPolicyLocked(policyMapKey(policyID), set)
+		if refused == nil {
+			first.Segs[MaxSegments-1][0] = 1
+		}
+	}
+	if err := m.objs.SrPolicyMap.Put(policyID, &first); err != nil {
+		err = fmt.Errorf("put sr_policy_map[%d]: %w", policyID, err)
+		if set != nil && refused == nil {
+			if old.Segs[MaxSegments-1][0] != 0 {
+				return &PolicyWriteError{len(lists), err}
+			}
+			if cleanup := m.deletePolicyListsLocked(policyID); cleanup != nil {
+				return &PolicyWriteError{0, errors.Join(err, cleanup)}
+			}
+		}
+		return err
+	}
+	if set != nil && refused == nil {
+		return nil
+	}
+	if err := errors.Join(refused, m.deletePolicyListsLocked(policyID)); err != nil {
+		return &PolicyWriteError{1, fmt.Errorf("sr_policy_lists_map[%d]: %w", policyID, err)}
+	}
+	return nil
+}
+
+// Sort only the trie copy so reordering the input does not move flows.
+func policyIntervals(policyID uint32, lists []PolicyList) (*BpfSrPolicyLists, error) {
+	slices.SortFunc(lists, func(a, b PolicyList) int {
+		return cmp.Or(slices.CompareFunc(a.Segments, b.Segments, netip.Addr.Compare),
+			cmp.Compare(a.Fold.Offset, b.Fold.Offset), cmp.Compare(a.Fold.KindCSID, b.Fold.KindCSID),
+			cmp.Compare(a.Fold.BlockLen, b.Fold.BlockLen), cmp.Compare(a.Fold.BlockIndex, b.Fold.BlockIndex), cmp.Compare(a.Weight, b.Weight))
+	})
+	set := &BpfSrPolicyLists{Count: uint32(len(lists))}
+	var total, sum uint64
+	for i, l := range lists {
+		if err := encodePolicyList(&set.Lists[i], policyID, l); err != nil {
+			return nil, err
+		}
+		total += uint64(max(1, l.Weight))
+	}
+	// Hash zero is reserved. Divide 1..MaxUint32, leaving at least one
+	// reachable hash for every positive share even with extreme weights.
+	var prev uint32
+	for i := range set.Cutoff {
+		set.Cutoff[i] = math.MaxUint32
+		if i+1 < len(lists) {
+			sum += uint64(max(1, lists[i].Weight))
+			hi, lo := bits.Mul64(sum, math.MaxUint32)
+			q, _ := bits.Div64(hi, lo, total)
+			remaining := uint32(len(lists) - i - 1)
+			prev = min(max(prev+1, uint32(q)), math.MaxUint32-remaining)
+			set.Cutoff[i] = prev
+		}
+	}
+	return set, nil
+}
+
+func (m *MapOperations) putPolicyLocked(key BpfSrPolicyKey, set *BpfSrPolicyLists) error {
+	mp := m.objs.SrPolicyListsMap
+	if m.policyCountErr != nil {
+		m.policyCount, m.policyCountErr = countMapKeys(mp, int(mp.KeySize()), uint64(mp.MaxEntries()))
+		if m.policyCountErr != nil {
+			return m.policyCountErr
+		}
+	}
+	old, err := mp.LookupBytes(key)
+	if err != nil {
+		return err
+	}
+	if old == nil && m.policyCount >= int(mp.MaxEntries()-1) {
+		return unix.ENOSPC
+	}
+	if err = mp.Put(key, set); err != nil {
+		return err
+	}
+	if old == nil {
+		m.policyCount++
+	}
+	return nil
+}
+
+func encodePolicyList(val *BpfSrPolicyValue, policyID uint32, l PolicyList) error {
+	transport, fold := l.Segments, l.Fold
 	// Cap at MaxSegments-1: the XDP headend composes the route's service SID
 	// onto the tail, so a transport of MaxSegments would always overflow the
 	// SRH and silently fall back. Reject it at write time instead.
@@ -3139,7 +3285,6 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 		return fmt.Errorf("sr_policy %d: transport length %d out of range 1..%d",
 			policyID, len(transport), MaxSegments-1)
 	}
-	var val BpfSrPolicyValue
 	val.Len = uint8(len(transport))
 	val.FoldOff, val.FoldKindCsid, val.FoldBlockLen = fold.Offset, fold.KindCSID, fold.BlockLen
 	if fold.KindCSID&FoldReplace != 0 {
@@ -3164,9 +3309,6 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 	if fold.Offset != 0 {
 		binary.NativeEndian.PutUint64(val.Segs[MaxSegments-1][4:12], atomic.AddUint64(&policySerial, 1))
 	}
-	if err := m.objs.SrPolicyMap.Put(policyID, &val); err != nil {
-		return fmt.Errorf("put sr_policy_map[%d]: %w", policyID, err)
-	}
 	return nil
 }
 
@@ -3174,8 +3316,24 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 // then miss the lookup in XDP and fall back to their bare service SID.
 // A missing entry is not an error (idempotent withdraw).
 func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
-	if err := m.objs.SrPolicyMap.Delete(policyID); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if _, err := deleteMapKeyExisted(m.objs.SrPolicyMap, policyID); err != nil {
 		return fmt.Errorf("delete sr_policy_map[%d]: %w", policyID, err)
+	}
+	if err := m.deletePolicyListsLocked(policyID); err != nil {
+		return &PolicyWriteError{0, err}
+	}
+	return nil
+}
+
+func (m *MapOperations) deletePolicyListsLocked(policyID uint32) error {
+	existed, err := deleteMapKeyExisted(m.objs.SrPolicyListsMap, policyMapKey(policyID))
+	if existed {
+		m.policyCount--
+	}
+	if err != nil {
+		return fmt.Errorf("delete sr_policy_lists_map[%d]: %w", policyID, err)
 	}
 	return nil
 }
@@ -3195,7 +3353,7 @@ func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
 //
 // Both sources matter. The headend maps and the ECMP paths give the ids
 // that are actually referenced, which is the correctness requirement:
-// reassigning one of them mis-steers live traffic. sr_policy_map adds the
+// reassigning one of them mis-steers live traffic. The two policy maps add the
 // ids that hold an installed transport list, so a new policy does not
 // overwrite a surviving one that no entry happens to reference yet.
 func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
@@ -3206,29 +3364,22 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 		}
 	}
 
-	var policyID uint32
-	var val BpfSrPolicyValue
-	iter := m.objs.SrPolicyMap.Iterate()
-	for iter.Next(&policyID, &val) {
-		raise(policyID)
-	}
-	if err := iter.Err(); err != nil {
-		return highest, fmt.Errorf("iterate sr_policy_map: %w", err)
-	}
+	// Even a partial maximum must account for live references when a
+	// policy map cannot be read.
+	policyErr := m.eachPolicyID(raise)
 
 	// Iterate the maps directly rather than through ListHeadendV*: this
 	// runs at startup against maps that may be large and pinned, and only
 	// one number is wanted, so materializing every entry into a
 	// string-keyed map would be pure waste. Every VRF's entries count.
-	if err := m.eachSRPolicyRef(raise); err != nil {
-		return highest, err
-	}
-	return highest, nil
+	refErr := m.eachSRPolicyRef(raise)
+	return highest, errors.Join(policyErr, refErr)
 }
 
 // eachSRPolicyRef calls f with the policy_id of every entry of headend_v4/v6_map
 // (every VRF) and ecmp_path_map, 0 included.
 func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
+	var errs []error
 	var entry HeadendEntry
 	var k4 HeadendV4Key
 	iter := m.objs.HeadendV4Map.Iterate()
@@ -3236,7 +3387,7 @@ func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate headend v4 map: %w", err)
+		errs = append(errs, fmt.Errorf("iterate headend v4 map: %w", err))
 	}
 	var k6 HeadendV6Key
 	iter = m.objs.HeadendV6Map.Iterate()
@@ -3244,7 +3395,7 @@ func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate headend v6 map: %w", err)
+		errs = append(errs, fmt.Errorf("iterate headend v6 map: %w", err))
 	}
 	var pk EcmpPathKey
 	iter = m.objs.EcmpPathMap.Iterate()
@@ -3252,24 +3403,40 @@ func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate ecmp path map: %w", err)
+		errs = append(errs, fmt.Errorf("iterate ecmp path map: %w", err))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
-// ListSRPolicyIDs returns every policy_id currently stored in sr_policy_map.
+// ListSRPolicyIDs includes orphan trie rows so the restart sweep removes them.
+// On error it returns all IDs collected from either map.
 func (m *MapOperations) ListSRPolicyIDs() ([]uint32, error) {
-	var ids []uint32
-	var policyID uint32
-	var val BpfSrPolicyValue
-	iter := m.objs.SrPolicyMap.Iterate()
-	for iter.Next(&policyID, &val) {
-		ids = append(ids, policyID)
+	ids := map[uint32]struct{}{}
+	err := m.eachPolicyID(func(id uint32) { ids[id] = struct{}{} })
+	return slices.Collect(maps.Keys(ids)), err
+}
+
+func (m *MapOperations) eachPolicyID(f func(uint32)) error {
+	var errs []error
+	var id uint32
+	var row BpfSrPolicyValue
+	it := m.objs.SrPolicyMap.Iterate()
+	for it.Next(&id, &row) {
+		f(id)
 	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("iterate sr_policy_map: %w", err)
+	if err := it.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("iterate sr_policy_map: %w", err))
 	}
-	return ids, nil
+	var key BpfSrPolicyKey
+	var set BpfSrPolicyLists
+	it = m.objs.SrPolicyListsMap.Iterate()
+	for it.Next(&key, &set) {
+		f(key.Id)
+	}
+	if err := it.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("iterate sr_policy_lists_map: %w", err))
+	}
+	return errors.Join(errs...)
 }
 
 // ReferencedSRPolicyIDs returns every non-zero policy_id a headend entry

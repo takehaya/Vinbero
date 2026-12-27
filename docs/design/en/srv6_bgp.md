@@ -388,7 +388,13 @@ When a received VPN route carries a color, {color, endpoint} is built from that 
 
 An opaque number called policy_id sits between routes and SR Policies, so neither points at the other directly. One policy_id is allocated per {color, endpoint} and written on the route side (in the encap entry). The list of transport segments lives in an eBPF hash keyed by policy_id (sr_policy_map). The mapping between {color, endpoint} and policy_id, and the set of candidates, are held by the in-process SR Policy table (an in-memory map keyed by {color, endpoint}).
 
-Thanks to this indirection, a change in an SR Policy's content only rewrites one table, and the change reaches every route pointing at that policy_id at once. Route-side entries are left alone.
+Each `sr_policy_map` hash entry holds the first installed list in input order. Byte 0 of the unused tenth slot marks a policy with several lists.
+For [weighted selection](ecmp.md#weighted-segment-lists-in-sr-policy), vinberod writes the complete set to `sr_policy_lists_map` before setting the marker.
+This LPM trie uses only /32 keys. A packet reads the weights, SIDs and packing information from the same trie node.
+If the trie refuses the write, vinberod installs the first list without the marker and retries the others.
+For one list or a withdrawal, it updates or removes the hash entry before deleting the trie entry. Routes keep the same policy ID.
+Both maps are pinned when pinning is enabled. Existing hash pins work with an empty trie, and older versions ignore the marker.
+Before downgrading, convert operator policies that use `lists` to the single-list form. Older versions reject `state.json` containing that field.
 
 ```mermaid
 flowchart LR
@@ -408,7 +414,12 @@ Routes and SR Policies may arrive in either order. If the route comes first, a p
 
 A policy_id is reference-counted by the number of routes pointing at it. A {color, endpoint} with no routes and no candidates left is removed from the table, and its freed number goes back to a free list (a slice) for reuse by the next {color, endpoint}.
 
-When sr_policy_map refuses a write (when it is full, for example), the SR Policy stays in the table and the routes keep what the map holds: the earlier transport, or no entry, which sends them straight to the service SID. A failed removal likewise leaves the old transport in place. The applier writes or removes the entry again in the retry of tracked state described above, without another advertisement of the policy. When the removal of another SR Policy's entry, or of the previous run's entries by the graceful restart sweep, frees room while a write that found sr_policy_map full waits, that retry runs at once, as it does for ECMP groups, even within the 5 minutes after retries stopped. `SrPolicyCreate` still succeeds for a local SR Policy whose write was refused. `SrPolicyList` (`vinbero sr-policy list`) marks as active only the candidate whose transport is in sr_policy_map: a policy whose first write was refused shows no active candidate, and while the write of a newly selected candidate is refused, the candidate whose transport the map still holds stays active. Under graceful restart, the transport the previous run left under the policy's policy_id stays until the sweep, like the other entries of the previous run; no candidate is shown active for it meanwhile, because this run has not written it. Once the sweep has removed it, the routes go straight to the service SID, the way their probes go, until the write goes through.
+The applier retries unfinished writes and removals without waiting for another advertisement.
+If the hash write fails, forwarding continues with the previous hash entry, or the bare service SID if there is none.
+An existing marker already selects a successfully replaced trie entry, even if the hash update fails.
+Once the marker or hash entry is gone, a failed trie deletion leaves an unused row. The next update, withdrawal or restart sweep cleans it up.
+`SrPolicyCreate` accepts local policies waiting for a write. `vinbero sr-policy list` shows which lists are forwarding.
+During graceful restart, entries from the previous run can still forward before the sweep without any candidate appearing active.
 
 ### Composition at forwarding time
 
@@ -418,14 +429,14 @@ Routes or policies retained in pinned maps without folding information still use
 On downgrade the older headend ignores the extra information.
 
 A policy with space for a service SID carries a serial number in bytes 4 through 11 of the unused tenth slot.
-Only a potential match needs two more lookups to check that serial around the copy.
+On the hash path, only a potential match needs two more lookups to check that serial around the copy.
 A classic End SID can have the same free bytes as a NEXT container, so the headend must pair the packing information with the right transport.
 If the serial is missing or changes, or the copied block or free space fails validation, XDP sends the service SID as a separate entry.
 A missing policy still sends the packet straight to the service SID.
 
 The policy list shown by `vinbero sr-policy list` keeps the original SIDs.
 On the wire, the [C-SID packer](usid.md) may fit more of them into one transport entry after an upgrade.
-A policy update writes the transport and the free space in its last container to `sr_policy_map` together, without rewriting routes.
+Each transport is written together with the free space in its last container, without rewriting routes.
 Older readers ignore the three reserved bytes, and older writers leave them zero.
 For the effect on liveness probes, see [ECMP](ecmp.md).
 
