@@ -23,6 +23,8 @@ WASM と native の共通化は処理本体を二重に保守しないための�
    し、plugin の slot を指す dispatch entry を書き、address を event で
    plugin に返します。名前は plugin が付け、値は host が選びます。記憶を
    失って戻ってきた plugin が同じ名前を宣言すると同じ address が返ります。
+   plugin store が有効なら、同じ宣言で後の名前の適用に失敗しても、host は先に
+   dispatch entry を書き込んだ SID の新しい address を通知します。
    host が address を伝えたと数えるのは、plugin に event を渡した時点です。満杯の queue が受け付けなかった
    event や replay 中の hold から捨てた event は、宣言し直さなくても次の配送の前か worker の再試行 timer で
    送り直すので、SID を一度だけ宣言する plugin も address を知ります。同じ event を二度受けることがあります。
@@ -398,10 +400,15 @@ entry と値が変わった entry を書き、無くなった entry を消し、
 から見た結果は全量の apply と同じです。headend v4/v6 の宣言と composition の
 headend が対象です。composition の MUP uplink と EVPN の service map は別の
 apply で、この記録は使いません。これらの apply は毎回 map から owner の entry
-を読みます。宣言どおりの値をすでに持つ MAC の FDB entry は書き直さず、endpoint
-の gate は、その後ろの uplink がいくつあっても 1 回の apply で 1 回だけ書きます。
+を読みます。宣言どおりの値をすでに持つ MAC の FDB entry は書き直しません。
+同じ endpoint の gate をいくつの uplink が共有していても、書き込み時に gate を確保するのは 1 回です。
 uplink と peer は毎回書き直します。そのため、owner の知らないところで map の
 entry が変わっても、map まで進む次の apply で元に戻ります。
+
+map が満杯で gate または uplink の書き込みが `ENOSPC` か `E2BIG` を返すと、今回の apply ではそこで MUP uplink の書き込みを打ち切ります。
+それ以外のエラーなら、gate を書けなかったときはその後ろの uplink を、uplink を書けなかったときはその 1 件だけを飛ばして続けます。
+書き込みに失敗した場合は、apply の最後に、owner がどの uplink にも使っていない gate への参照を外します。
+既存の uplink の更新に失敗した場合は、その gate を残します。
 
 composition は、宣言 (revision を除く) が前回 apply に成功したものと byte
 単位で同じで、そこから導いた値も同じなら、composition としての正規化と検査
@@ -939,6 +946,8 @@ keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ご
 
 input policy を持つ plugin を、動いている間に同じ名前で登録し直すと、host は
 replay の間も出力を残せます。どの出力を残すかは、何が変わったかで決まります。
+host は input grant の route target を wire 上の値で比べます。たとえば `1.0:7` と
+`65536:7` は同じ値ですが、`0.65000:7` と `65000:7` は AS の型が違うので別の値です。
 
 - 設定 (byte 単位)、input policy、family、behavior、capability、scope、制限がすべて同じで、
   前の instance が入力の処理と宣言の適用を終えていれば、新しい instance は group とその
@@ -970,8 +979,10 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
   すぐに消したいときは、登録を解除してから登録します。
 - 期限は出力ごとに決まります。group が headend を引き継ぐのは、host が group 全体を適用したときです。
   一部しか書き込めなかった場合、再試行までに headend が最後に group 全体を適用したときの値に戻ることがあります。
-  host は再試行を待つ最新の宣言と、headend なら group の記録、MUP uplink や EVPN の peer と MAC なら
+  host は適用待ちの最新の宣言と、headend なら group の記録、MUP uplink や EVPN の peer と MAC なら
   map の値を比べます。期限が来ると、値が一致する出力だけを残し、1 秒後に再び確かめます。
+  replay 中に commit した composition も、host が適用するか、差し替えるか、破棄するまで比較の対象です。
+  snapshot の読み取りに失敗したり、host が公開を拒んだりすると、その replay での宣言は比較の対象から外れます。
   宣言から値を決められない場合は削除します。1 つの group だけで `max_headend_entries` を超える
   場合も、その宣言が適用されることはないので削除します。
   BGP の withdraw に失敗しても期限は延びないため、引き継いだ転送を削除した後も経路の広告が残ることがあります。
@@ -1882,6 +1893,8 @@ MUP と EVPN の context input envelope には grants を入れていません�
 運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
 上限 (input policy の `max_paths`。既定 4096、最大 65536)、WASM の instance の call timeout と
 operator の payload です。
+正の call timeout は envelope にも plugin store にもミリ秒単位で記録します。
+1 ミリ秒未満の端数は切り捨て、最小値は 1 ミリ秒です。0 を指定すると host の既定値を使います。
 grants は context 登録の plugin も同じ関数で読めるので、envelope には
 繰り返し入れません。
 ただし context ごとに、MUP の出力の scope (`PluginInputContext.mup_output`) も入れます。context が

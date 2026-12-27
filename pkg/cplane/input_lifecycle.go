@@ -12,8 +12,9 @@ func (p *PluginOps) holdInputReplay() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.strictInputs {
+		// Only beginInputReplay starts the new batch. A hold must not
+		// revive a refused batch still in staged at takeover expiry.
 		p.inputReady = false
-		p.inputReplaying = true
 	}
 }
 
@@ -73,6 +74,8 @@ func (p *PluginOps) finishInputReplay() error {
 func (p *PluginOps) markInputReady() (uint64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// A refused replay no longer protects its staged composition at expiry.
+	p.inputReplaying = false
 	if p.inputFault != "" || p.inputCleanupPending {
 		return 0, fmt.Errorf("input incomplete: %s", p.inputFault)
 	}
@@ -87,7 +90,6 @@ func (p *PluginOps) markInputReady() (uint64, error) {
 		p.numberStagedLocked()
 	}
 	p.inputReady = true
-	p.inputReplaying = false
 	p.inputCleanedStrictly = false
 	if p.groups.sources == nil {
 		p.noteRecoveredLocked(time.Now())

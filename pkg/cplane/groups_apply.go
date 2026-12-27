@@ -233,7 +233,7 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	p.groups.unchecked, old.groups.unchecked = old.groups.unchecked, nil
 	p.carryRestoredLocked(old)
 	p.groups.sources.adopt(p.groups.groups)
-	if p.groups.sources != nil && len(p.groups.keyed()) > 0 {
+	if p.groups.sources != nil && p.groups.hasKeyed() {
 		// The groups come whole, with their repair: a successor that
 		// declares only on change would otherwise never schedule it.
 		p.groupsRepairAt = time.Now().Add(p.groupsRepairEvery)
@@ -876,7 +876,7 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 	}
 	p.groups.unsure, p.groups.settleAfter, p.groups.settleErr = false, time.Time{}, nil
 	p.groups.unsureCompositionSeq = 0
-	if p.groups.sources != nil && p.groupsRepairAt.IsZero() && len(p.groups.keyed()) > 0 {
+	if p.groups.sources != nil && p.groupsRepairAt.IsZero() && p.groups.hasKeyed() {
 		// The sweeper schedules the repair (repairGroups).
 		p.groups.sources.wake()
 	}
@@ -920,7 +920,7 @@ func (p *PluginOps) repairGroups(now time.Time) time.Duration {
 	p.mu.Lock()
 	live := p.groupsLiveLocked()
 	p.mu.Unlock()
-	if len(p.groups.keyed()) == 0 {
+	if !p.groups.hasKeyed() {
 		p.groupsRepairAt = time.Time{}
 		return 0
 	}

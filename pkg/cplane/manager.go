@@ -929,7 +929,7 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 	if old == nil || old.isDead() || old.reg.Input == nil || reg.Input == nil {
 		return false
 	}
-	return proto.Equal(old.reg.Input, reg.Input) &&
+	return sameInputPolicy(old.reg.Input, reg.Input) &&
 		reflect.DeepEqual(old.reg.Families, reg.Families) &&
 		reflect.DeepEqual(old.reg.Behaviors, reg.Behaviors) &&
 		reflect.DeepEqual(old.reg.Capabilities, reg.Capabilities) &&
@@ -2700,6 +2700,13 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 		p.worker.submitBarrier(func() {
 			if replayOK && p.worker.snapshotCurrent(epoch) {
 				m.publish(p, inst)
+			}
+			// Even a replacement can have staged output from this replay.
+			// The next start marker cannot overtake this barrier.
+			if p.ops.strictInputs {
+				p.ops.mu.Lock()
+				p.ops.inputReplaying = false
+				p.ops.mu.Unlock()
 			}
 		})
 		// A replay whose hold overflowed is not published and owes the
