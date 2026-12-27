@@ -23,6 +23,8 @@ WASM と native の共通化は処理本体を二重に保守しないための�
    し、plugin の slot を指す dispatch entry を書き、address を event で
    plugin に返します。名前は plugin が付け、値は host が選びます。記憶を
    失って戻ってきた plugin が同じ名前を宣言すると同じ address が返ります。
+   plugin store が有効なら、同じ宣言で後の名前の適用に失敗しても、host は先に
+   dispatch entry を書き込んだ SID の新しい address を通知します。
    host が address を伝えたと数えるのは、plugin に event を渡した時点です。満杯の queue が受け付けなかった
    event や replay 中の hold から捨てた event は、宣言し直さなくても次の配送の前か worker の再試行 timer で
    送り直すので、SID を一度だけ宣言する plugin も address を知ります。同じ event を二度受けることがあります。

@@ -170,8 +170,8 @@ type PluginOps struct {
 	// The notices of this instance's local SIDs (localsid_notice.go),
 	// guarded by mu. notifiedSIDs is what the instance was handed,
 	// queuedSIDs what is on its way to it, both by name with the address
-	// and SID structure; liveSIDs is the set the last applied declaration
-	// resolved to. noticeOwed is set when a live allocation is in neither,
+	// and SID structure; liveSIDs tracks confirmed allocations,
+	// including partial installs. noticeOwed is set when a live allocation is in neither,
 	// because its notice could not be queued or was lost, and noticeEpoch
 	// changes with the instance, so a notice the previous one queued
 	// records nothing for the next.
@@ -1360,8 +1360,17 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
+	before := p.localSIDs.installs.Load()
 	allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
 	if err != nil {
+		if p.localSIDs.inventory != nil {
+			p.noticePartialLocalSIDs(txn.sids)
+			// SID waits have no timer. Recheck after queuing the refused set
+			// so routes through addresses being released stay off the wire.
+			if p.waiting.Load() > 0 && p.localSIDs.installs.Load() != before {
+				p.edits.markRoutes()
+			}
+		}
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	p.logger.Info("plugin local SID set applied",
