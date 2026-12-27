@@ -597,7 +597,9 @@ func (s *modelState) letGo(key string) {
 }
 
 func (s *modelState) anyFailWd() bool {
-	for key := range s.wire {
+	// A failed earlier withdrawal can leave paths that the current
+	// declaration no longer names. Cleanup has to remove those too.
+	for key := range s.liveBefore {
 		if s.failWd[keyPrefix(key)] {
 			return true
 		}
@@ -1616,11 +1618,27 @@ func checkOrder(calls []modelCall, before, s *modelState, prevWire map[string]st
 		if c.op != "withdraw" || c.fail || (before.fromComp != s.fromComp && s.failFwd) {
 			continue
 		}
-		if sid := prevWire[c.key]; sid != "" && before.wire[c.key] == sid && s.wire[c.key] == sid {
-
+		if sid := prevWire[c.key]; sid != "" && before.wire[c.key] == sid && s.wire[c.key] == sid && !s.partialRelease(sid, calls) {
 			add("unchanged route withdrawn", "%s %s withdrawn though it stays", c.key, sid)
 		}
 	}
+}
+
+// A release can withdraw one reference before another withdrawal
+// fails. The address stays allocated, but those paths were requested
+// to leave. Retained SIDs still have the no-withdrawal guarantee.
+func (s *modelState) partialRelease(sid string, calls []modelCall) bool {
+	if s.heldSIDs == nil || !slices.ContainsFunc(calls, func(c modelCall) bool {
+		return c.op == "withdraw" && c.fail && s.liveBefore[c.key] == sid
+	}) {
+		return false
+	}
+	for name, addr := range s.sids {
+		if addr.String() == sid {
+			return !slices.ContainsFunc(s.heldSIDs.sids, func(d LocalSID) bool { return d.Name == name })
+		}
+	}
+	return false
 }
 
 // anyFailed reports whether one of calls failed, which stops an apply.
@@ -1808,6 +1826,12 @@ var modelSequences = []struct {
 	strict bool
 	events string
 }{
+	{"a binding edit completes forwarding after the last withdrawal succeeds", true,
+		"compose C1 -> vpn-a old RD -> vpn-b shares vpn-a's RD -> withdraw of 10.1 fails -> compose C2 -> failures stop -> vpn-a new RD"},
+	{"a partial withdrawal retains the SID until the last reference leaves", true,
+		"advertise A1 -> the producer without a lease lets go -> compose via a -> withdraw of 10.1 fails -> advertise A2 -> local SIDs s1 s2 -> withdraw of 10.1 fails -> local SIDs s2"},
+	{"input cleanup includes a withdrawal the preceding declaration still owes", true,
+		"failures stop -> compose C1 forwarding only -> compose C1 -> withdraw of 10.1 fails -> compose via a -> compose a taken headend -> local SIDs s1 s2 -> input fails"},
 	{"a withdrawal that fails after a partial forwarding write still has a retry", true,
 		"compose via a -> advertise A1 -> forwarding fails -> withdraw of 10.1 fails -> compose C1 forwarding only"},
 	{"a route at a SID that drained in the generation before goes at the deadline and stays off", false,

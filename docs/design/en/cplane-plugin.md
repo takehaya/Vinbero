@@ -2300,8 +2300,10 @@ Refresh, for example from another plugin's `unregister`.
   routes, so the later of the two staged sets applies first, and once it is applied the earlier one finds the routes taken:
   an earlier ADVERTISE is not applied, and an earlier composition writes only its forwarding. The
   routes that leave are thus withdrawn before that composition removes the forwarding they lead
-  to. If the later set is refused, the earlier one states the routes, and the later one replaces
-  them when its retry applies it. A retry of held sets goes in the same order.
+  to. If the host refuses the later set, it applies the earlier one in its original commit order,
+  before any SID release that followed it. An earlier composition can finish advertising the
+  paths it declared at publication even if a withdrawal or a forwarding write needs a retry.
+  The later set replaces those routes when its retry succeeds. Retries follow the same order.
 - Changes and deletions of a local SID happen after the withdraw of the advertisements that refer to
   it succeeds. Ordinary commits, publication, retries and narrowing of authorization use the same
   processing. If the withdraw fails, the SID is kept. Whether to advertise after the change is

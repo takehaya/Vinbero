@@ -137,6 +137,7 @@ type routePass struct {
 	held, want []AdvertisedRoute
 	suppressed int
 	pruneOnly  bool
+	fallback   map[string]AdvertisedRoute
 }
 
 // Derive all differences under applyMu. Never treat a filtered set of
@@ -203,14 +204,37 @@ func (a *routePass) derive() error {
 			declared = p.declaredLiveLocked(a.held)
 		}
 	}
-	// The earlier composition states its routes if publication refused
-	// a later ADVERTISE. Only subsequent edits are withdrawal-only.
-	a.pruneOnly = (p.newerAdvertiseHeldLocked() && !(a.mode == applyComposition && a.barrier())) || (a.mode == sidChange && p.newerAdvertiseCommittedLocked())
 	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held)
 	a.want = onePerKey(keep, a.held)
+	a.restrictDuringHold()
 	a.suppressed = len(capped) + len(keep) - len(a.want)
 	p.advertiseWaitReason = errors.Join(waits...)
 	return joinBounded(errs)
+}
+
+// Once the later statement is refused, the earlier composition can
+// finish advertising the paths it stated. Include even successful paths
+// in this scope. An edit may narrow it but cannot add a replacement.
+func (a *routePass) restrictDuringHold() {
+	p := a.p
+	held := p.newerAdvertiseHeldLocked()
+	if held == nil {
+		a.pruneOnly = a.mode == sidChange && p.newerAdvertiseCommittedLocked()
+		return
+	}
+	a.pruneOnly = true
+	initial := a.mode == applyComposition && a.barrier()
+	if !initial && len(held.fallback) == 0 {
+		return
+	}
+	a.fallback = make(map[string]AdvertisedRoute)
+	for _, r := range a.want {
+		k := r.key()
+		if initial || sameRoute(held.fallback[k], r) {
+			a.fallback[k] = r
+		}
+	}
+	held.fallback = a.fallback
 }
 
 func (a *routePass) barrier() bool {
@@ -257,10 +281,7 @@ func (a *routePass) apply(ctx context.Context, fwdErr error) (int, error) {
 			stuck, withdrawErr = a.withdraw(ctx)
 		}
 	}
-	var advErr error
-	if !a.pruneOnly && !a.barrier() {
-		advErr = a.advertise(ctx, stuck)
-	}
+	advErr := a.advertise(ctx, stuck)
 	n := 0
 	if len(a.held) != 0 {
 		n = withdrawnPrefixes(a.held, p.advertise.routes(p.owner))
@@ -296,18 +317,23 @@ func (p *PluginOps) applyForwardingLocked(err error) error {
 
 func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error {
 	p := a.p
+	blocked := a.barrier()
 	var errs []error
 	var changes []string
 	updates := map[string]AdvertisedRoute{}
 	for _, r := range a.want {
 		k := r.key()
 		h, live := p.advertise.liveRoute(p.owner, k)
-		if (live && sameRoute(h, r)) || (len(stuck) > 0 && (stuck[r.id()] || live && stuck[h.id()])) || p.deferPathLocked(r) {
+		if (live && sameRoute(h, r)) || (len(stuck) > 0 && (stuck[r.id()] || live && stuck[h.id()])) {
 			continue
 		}
+		// A hold postpones the update but does not cancel its delay.
 		d := a.previous[k]
 		if !d.withdraw && d.err != nil {
 			p.keepDelayLocked(k, d)
+		}
+		if _, allowed := a.fallback[k]; blocked || a.pruneOnly && !allowed || p.deferPathLocked(r) {
+			continue
 		}
 		if !d.withdraw && (p.routeWake != nil || a.mode == sidChange) && time.Now().Before(d.next) {
 			errs = append(errs, d.err)

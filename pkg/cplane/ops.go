@@ -238,6 +238,10 @@ type PluginOps struct {
 
 // applyTxn is one open desired-set declaration.
 type applyTxn struct {
+	// A refused ADVERTISE can share publication with an earlier
+	// composition. Only the paths authorized then may finish during
+	// this hold, even if bindings change. Protected by applyMu.
+	fallback    map[string]AdvertisedRoute
 	inherited   time.Time // first registration that kept this work
 	composition *v1.PluginApplyChunk
 	inputEpoch  uint64
@@ -794,7 +798,7 @@ func (p *PluginOps) Publish() error {
 	// set the plugin had already replaced.
 	var firstErr error
 	release := p.prepareSIDBatch(staged)
-	for _, txn := range staged {
+	for i, txn := range staged {
 		err := p.applySuperseding(txn)
 		if txn == release {
 			p.finishSIDBatch()
@@ -809,6 +813,9 @@ func (p *PluginOps) Publish() error {
 				firstErr = err
 			}
 			p.holdRefused(txn)
+			if statesRoutes(txn.kind) {
+				commitOrder(staged[i+1:])
+			}
 		}
 	}
 	if err := p.applyPendingGroups(); err != nil && firstErr == nil {
@@ -867,6 +874,13 @@ func applyOrder(txns []*applyTxn) []*applyTxn {
 
 func statesRoutes(kind v1.PluginApplyKind) bool {
 	return kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
+}
+
+// If the newer route statement was refused, put the earlier one back
+// before any SID release that followed it. Each batch holds at most
+// one transaction per kind.
+func commitOrder(txns []*applyTxn) {
+	slices.SortFunc(txns, func(a, b *applyTxn) int { return cmp.Compare(a.seq, b.seq) })
 }
 
 // A route can move off a SID before a later set releases it. Do
@@ -997,7 +1011,7 @@ func (p *PluginOps) RetryPending() {
 	for _, txn := range pending {
 		held = append(held, txn)
 	}
-	slices.SortFunc(held, func(a, b *applyTxn) int { return cmp.Compare(a.seq, b.seq) })
+	commitOrder(held)
 	// Still to be applied while they are retried, as held ones are
 	// (newerAdvertiseCommittedLocked).
 	p.retrying = pending
@@ -1009,7 +1023,7 @@ func (p *PluginOps) RetryPending() {
 	}()
 	held = applyOrder(held)
 	release := p.prepareSIDBatch(held)
-	for _, txn := range held {
+	for i, txn := range held {
 		err := p.retryHeld(txn)
 		if txn == release {
 			p.finishSIDBatch()
@@ -1019,6 +1033,9 @@ func (p *PluginOps) RetryPending() {
 			continue
 		}
 		if err != nil {
+			if statesRoutes(txn.kind) {
+				commitOrder(held[i+1:])
+			}
 			// Said once at a level an operator watches, then quietly.
 			// A declaration naming something that does not exist retries
 			// forever; the first line is what connects the missing thing
@@ -1380,21 +1397,21 @@ func (p *PluginOps) afterSIDChangeLocked() {
 	}
 }
 
-// newerAdvertiseHeldLocked reports whether an ADVERTISE declaration committed
+// newerAdvertiseHeldLocked returns an ADVERTISE declaration committed
 // after the kept one is held for retry (holdRefused), refused at the
 // publication, or being retried. A binding edit then only withdraws: the
 // held one may leave out what the kept one declares, for as long as it is
 // refused. Called with applyMu held; it takes p.mu.
-func (p *PluginOps) newerAdvertiseHeldLocked() bool {
+func (p *PluginOps) newerAdvertiseHeldLocked() *applyTxn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE
 	for _, held := range []*applyTxn{p.pending[kind], p.retrying[kind]} {
 		if held != nil && held.seq > p.advertiseDeclSeq {
-			return true
+			return held
 		}
 	}
-	return false
+	return nil
 }
 
 // newerAdvertiseCommittedLocked reports whether an ADVERTISE declaration

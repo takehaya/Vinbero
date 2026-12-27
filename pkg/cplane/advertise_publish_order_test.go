@@ -76,3 +76,44 @@ func TestALeavingSIDDoesNotAdvertiseFromADeclarationANewerHeldOneReplaces(t *tes
 		}
 	}
 }
+
+// Refusing the last route statement must not move the previous one past
+// a SID release committed between them.
+func TestRefusedStatementKeepsTheMoveBeforeSIDRelease(t *testing.T) {
+	move := mRoute{mP1, mVRFA, "s2"}
+	for _, tc := range []struct {
+		name           string
+		first, refused mDecl
+	}{
+		{"advertise", advertiseDecl(move), declCOut},
+		{"composition", compositionDecl([]string{"10.0.0.1/32"}, move), declAOut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newModelWorld(t, true)
+			if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); err != nil {
+				t.Fatal(err)
+			}
+			w.log.take()
+			w.p.beginInputReplay()
+			for _, d := range []mDecl{tc.first, localSIDDecl(mSIDsBoth[1:]), tc.refused} {
+				if err := w.commit(d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.m.publish(w.pl, nil)
+			if w.p.pending[tc.refused.kind] == nil || w.fix.set.OwnsSID(w.owner(), w.addr["s1"]) {
+				t.Fatal("expected a held route statement and a released SID")
+			}
+			key := wireKey(mRDA, mP1)
+			calls := w.log.take()
+			for _, c := range calls {
+				if c.op == "withdraw" && c.key == key {
+					t.Fatalf("route withdrawn during the move to s2: %+v", calls)
+				}
+			}
+			if got := w.wireOf()[key]; got != w.addr["s2"].String() {
+				t.Fatalf("after publication %s is on %q, want s2", key, got)
+			}
+		})
+	}
+}

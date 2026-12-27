@@ -197,3 +197,73 @@ func TestOwnerTwoBindingEdits(t *testing.T) {
 		t.Fatalf("wire=%v declared=%d waiting=%d pending=%d retry=%v calls=%v", w.wireOf(), len(w.p.advertiseDecl), w.p.waiting.Load(), w.p.PendingDeclarations(), w.p.edits.scheduled(), w.log.take())
 	}
 }
+
+func TestHeldReplayKeepsTheBGPDelay(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	w.wire.failAdv[mP1] = true
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	w.log.take()
+	holdInvalidAdvertisement(t, w)
+	w.setRD(mVRFB, mRDA)
+	w.p.beginInputReplay()
+	w.m.publish(w.pl, nil)
+	w.p.RetryPending()
+	if calls := w.log.take(); len(calls) != 0 {
+		t.Fatalf("retried before the failed route's deadline: %+v", calls)
+	}
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if got := w.wireOf()[wireKey(mRDA, mP1)]; got != w.addr["s1"].String() {
+		t.Fatalf("after recovery: %v", w.wireOf())
+	}
+}
+
+// A refused ADVERTISE lets the earlier composition state its routes.
+// A delay applying that composition must not revoke this permission.
+// A later binding edit still cannot originate a replacement path.
+func TestEarlierCompositionFinishesDuringAHold(t *testing.T) {
+	for _, fail := range []string{"withdraw", "advertise"} {
+		t.Run(fail, func(t *testing.T) {
+			w := newModelWorld(t, true)
+			w.p.routeWake = make(chan struct{}, 1)
+			if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})); err != nil {
+				t.Fatal(err)
+			}
+			w.wire.failWd[mP1] = fail == "withdraw"
+			w.wire.failAdv[mP2] = fail == "advertise"
+			w.p.beginInputReplay()
+			for _, d := range []mDecl{compositionDecl([]string{mP2}, mRoute{mP2, mVRFA, "s2"}), declAOut} {
+				if err := w.commit(d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.m.publish(w.pl, nil)
+			if w.p.pending[declAOut.kind] == nil || w.wireOf()[wireKey(mRDA, mP2)] != "" {
+				t.Fatalf("expected a held statement and a waiting route: %v", w.wireOf())
+			}
+			w.heal()
+			w.setRD(mVRFB, mRDA)
+			allowRouteRetry(w.p)
+			w.p.RetryPending()
+			if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDA, mP2)] != w.addr["s2"].String() {
+				t.Fatalf("after recovery: %v, calls %+v", got, w.log.take())
+			}
+			w.setRD(mVRFA, mRDA2)
+			allowRouteRetry(w.p)
+			w.p.RetryPending()
+			if len(w.wireOf()) != 0 {
+				t.Fatalf("advertised changed binding during a hold: %v", w.wireOf())
+			}
+			w.p.beginInputReplay()
+			w.m.publish(w.pl, nil)
+			w.p.RetryPending()
+			if got := w.wireOf()[wireKey(mRDA2, mP2)]; got != w.addr["s2"].String() {
+				t.Fatalf("after replay: %v", w.wireOf())
+			}
+		})
+	}
+}

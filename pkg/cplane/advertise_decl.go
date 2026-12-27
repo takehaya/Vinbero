@@ -219,7 +219,7 @@ func (p *PluginOps) filterRoutesLocked(keep func(AdvertisedRoute) bool) {
 }
 
 func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, error) {
-	return p.reconcileAdvertisedLocked(ctx, standingRoutes)
+	return p.reconcileAdvertisedLocked(ctx, retryOwner)
 }
 
 // The worker checks one deadline before taking the shared lock. A lease
