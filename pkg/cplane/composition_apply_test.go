@@ -302,3 +302,48 @@ func TestForwardingRetryKeepsTheOldRouteUntilWithdrawalSucceeds(t *testing.T) {
 		t.Fatal("did not finish the withdrawal")
 	}
 }
+
+func TestCompositionServiceAdditionKeepsTheOldPath(t *testing.T) {
+	for _, add := range []string{"uplink", "peer", "MAC"} {
+		t.Run(add, func(t *testing.T) {
+			w := newModelWorld(t, true)
+			w.p.guard.scope.HeadendPrefixes = append(w.p.guard.scope.HeadendPrefixes, netip.MustParsePrefix("192.0.2.0/24"))
+			for rev, sid := range []string{"s1", "s2", "s1"} {
+				c := desiredComposition(uint64(rev + 1))
+				c.ForwardingHeadends = nil
+				switch add {
+				case "uplink":
+					if rev != 1 {
+						c.MupUplinks = nil
+					}
+				case "peer":
+					if rev != 1 {
+						c.EvpnForwards = nil
+					}
+				case "MAC":
+					if rev == 1 {
+						extra := desiredComposition(1).EvpnForwards[0]
+						extra.Mac = "02:00:00:00:00:02"
+						c.EvpnForwards = append(c.EvpnForwards, extra)
+					}
+				}
+				c.BgpAdvertisements = append(c.BgpAdvertisements, w.rawRoute(mRoute{mP1, mVRFA, sid}), w.rawRoute(mRoute{mP2, mVRFA, "s1"}))
+				if err := putComposition(w.p, c); err != nil {
+					t.Fatal(err)
+				}
+				var withdrawn []string
+				for _, call := range w.log.take() {
+					if call.op == "withdraw" {
+						withdrawn = append(withdrawn, call.key)
+					}
+				}
+				if rev < 2 && len(withdrawn) != 0 {
+					t.Fatalf("addition withdrew %v", withdrawn)
+				}
+				if rev == 2 && (len(withdrawn) != 1 || withdrawn[0] != wireKey(mRDA, mP1)) {
+					t.Fatalf("removal withdrew %v, want only the changed path", withdrawn)
+				}
+			}
+		})
+	}
+}

@@ -191,7 +191,40 @@ func (p *PluginOps) replacesForwardingLocked(g *groupTxn, d compositionDesired) 
 	if p.forward == nil || p.forwardPending.Load() || p.forward.abandoned {
 		return true
 	}
-	return !reflect.DeepEqual(p.forward.desired.uplinks, d.uplinks) || !reflect.DeepEqual(p.forward.desired.peers, d.peers)
+	return !d.keepsServices(p.forward.desired)
+}
+
+// Compare the entries the maps store. A peer can be declared once per
+// MAC, and adding a MAC need not change the peer or any existing FDB entry.
+func (d compositionDesired) keepsServices(old compositionDesired) bool {
+	uplinks := make(map[uplinkDesired]bool, len(d.uplinks))
+	for _, u := range d.uplinks {
+		uplinks[u] = true
+	}
+	for _, u := range old.uplinks {
+		if !uplinks[u] {
+			return false
+		}
+	}
+	peers, macs, err := collectDesiredEVPN(d.peers)
+	if err != nil {
+		return false
+	}
+	installed, fdb, err := collectDesiredEVPN(old.peers)
+	if err != nil {
+		return false
+	}
+	for key, p := range installed {
+		if next, ok := peers[key]; !ok || next.entry != p.entry {
+			return false
+		}
+	}
+	for key, peer := range fdb {
+		if macs[key] != peer {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *PluginOps) forwardingAppliedLocked(goal *forwardingGoal) {
