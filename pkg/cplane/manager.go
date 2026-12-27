@@ -158,6 +158,7 @@ type Manager struct {
 	snapshots              SnapshotSource
 	claims                 BehaviorClaims
 	headend                *headend.Reconciler
+	headendHolds           map[bpf.OwnerTag]*headendHold // guarded by applyMu
 	quotas                 Quotas
 	store                  *Store
 	leases                 *Leases
@@ -252,6 +253,7 @@ type Manager struct {
 	// restartDecided: graceful restart's synchronization decided, or it is
 	// off. Guarded by mu.
 	restartDecided bool
+	restartAt      time.Time
 	// beforeLateLoss, when set, runs in the late escalation before the
 	// generation it read as current is marked lost. Tests only.
 	beforeLateLoss func(current *plugin)
@@ -509,6 +511,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		snapshots:        snapshots,
 		claims:           cfg.Claims,
 		headend:          reconciler,
+		headendHolds:     make(map[bpf.OwnerTag]*headendHold),
 		quotas:           cfg.Quotas.withDefaults(),
 		limits:           cfg.DefaultLimits,
 		store:            cfg.Store,
@@ -1348,11 +1351,13 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	if m.isFlushPending(reg.Name) {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
+	restore := false
 	if old == nil && p.firstStart {
 		// Until graceful restart's decision the EVPN entries the earlier
 		// run left stay, whichever way the rest of the owner's state is
 		// taken over below.
 		if m.awaitsRestartDecision() {
+			restore = !p.ops.strictInputs
 			p.ops.keepRestoredEVPN(true)
 			defer m.endKeepRestoredEVPN(p)
 		}
@@ -1366,11 +1371,14 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		}
 		return m.flushPendingOwner(ctx, reg, p)
 	}
-	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
+	if removed, err := p.ops.pruneOutOfScope(ctx, restore, p.worker); err != nil {
 		return m.failPrune(ctx, reg, p, removed, err)
 	} else if removed > 0 {
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
+	}
+	if !restore && p.ops.headendSweeper != nil {
+		m.settleRestartDecision(p)
 	}
 	if p.ops.pruneFlushesOwner() {
 		m.ownerFlushed(reg.Name)
@@ -1421,8 +1429,14 @@ func (m *Manager) endKeepRestoredEVPN(p *plugin) {
 // settleRestartDecision makes the restart's decision for p if it was made
 // while p was taking over, when RestartDecided could miss what p holds.
 func (m *Manager) settleRestartDecision(p *plugin) {
-	if !m.awaitsRestartDecision() {
-		p.ops.decideRestored(time.Now())
+	m.mu.Lock()
+	decided, at := m.restartDecided, m.restartAt
+	m.mu.Unlock()
+	if decided {
+		if at.IsZero() {
+			at = time.Now()
+		}
+		p.ops.decideRestored(at)
 	}
 }
 
@@ -1910,6 +1924,9 @@ func (m *Manager) Forget(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
+	m.applyMu.Lock()
+	delete(m.headendHolds, bpf.OwnerPluginBundle(name))
+	m.applyMu.Unlock()
 	// A refresh sends routes that did not change again too, so there is none
 	// for a plugin that kept no route away from the built-in appliers.
 	m.releaseReservations(name, slices.ContainsFunc(record.input.GetContexts(), contextDelegates))
@@ -1981,6 +1998,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 	if err != nil {
 		return nil, err
 	}
+	ops.headendHolds = m.headendHolds
 	var sources *sourceTracker
 	if policy != nil {
 		sources = newSourceTracker(policy, ops.logger)
@@ -2235,6 +2253,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// now, before a successor can take the groups over.
 		p.input.sweeper.close()
 		p.ops.settleCondemned()
+	}
+	if p.ops.headendSweeper != nil {
+		p.ops.headendSweeper.close()
 	}
 	if err := p.inst.Close(ctx); err != nil {
 		m.logger.Warn("closing plugin instance", zap.String("plugin", p.name), zap.Error(err))
@@ -2700,9 +2721,7 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 	p.snapshotRetryAt = time.Time{}
 	m.mu.Unlock()
 	readOK = true
-	p.worker.submitCompletion(m.endOfReplayBatch(ReplaySourceBGP), func() {
-		replayOK = true
-	})
+	p.worker.enqueueBlocking(delivery{batch: m.endOfReplayBatch(ReplaySourceBGP), replayEnd: epoch, complete: func() { replayOK = true }})
 	p.counters.addSnapshot()
 	m.logger.Info("replayed the rib to a plugin",
 		zap.String("plugin", p.name), zap.Int("routes", count))

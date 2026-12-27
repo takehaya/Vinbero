@@ -303,11 +303,14 @@ func (p *PluginOps) undeclaredSIDs(kept bool) []AllocatedSID {
 func (p *PluginOps) decideRestored(now time.Time) bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	held := len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
+	held := p.headendReplay != nil || len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.restoredState.decided {
 		p.decideRestoredLocked(now)
+	}
+	if p.headendReplay != nil {
+		p.headendSweeper.wake()
 	}
 	if (held || len(p.groups.left) > 0) && p.groups.sources != nil {
 		p.groups.sources.wake()
@@ -318,6 +321,11 @@ func (p *PluginOps) decideRestored(now time.Time) bool {
 // decideRestoredLocked: the caller holds p.mu.
 func (p *PluginOps) decideRestoredLocked(now time.Time) {
 	p.restoredState.decided, p.restoredState.epoch, p.restoredState.at = true, p.inputEpoch, now
+	if p.headendReplay != nil {
+		p.headendReplay.mu.Lock()
+		p.restoredState.epoch = p.headendReplay.snapshotEpoch
+		p.headendReplay.mu.Unlock()
+	}
 }
 
 // leftOutputs is which outputs that the plugin has not declared itself the
@@ -376,28 +384,32 @@ func (s *groupStore) heldPastSweep(key string, sweepRestored, compositionPending
 // is read under applyMu: a wait for another plugin's apply must not move the
 // bound.
 func (p *PluginOps) expireRestored() time.Duration {
-	if p.groups.sources == nil {
-		return 0
-	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	now := time.Now()
+	h := p.headendHolds[p.owner]
+	if p.groups.sources == nil && h == nil {
+		return 0
+	}
 	keys := p.groups.restored()
 	unadoptedSIDs := len(p.undeclaredSIDs(false)) > 0
 	evpn := p.services.holdsRestoredEVPN(p.owner)
 	p.mu.Lock()
-	st, removes := p.restoredState, p.gen.removesOwnerState()
+	st, gen := p.restoredState, p.gen
 	p.mu.Unlock()
-	if (len(keys) == 0 && !unadoptedSIDs && !evpn && len(p.groups.left) == 0) || !st.decided {
+	if (h == nil && len(keys) == 0 && !unadoptedSIDs && !evpn && len(p.groups.left) == 0) || !st.decided {
 		return 0
 	}
-	if !removes {
+	if !gen.removesOwnerState() && !(h != nil && gen == genDeadKept) {
 		// It does not hold the owner yet: the predecessor's headends may
 		// still lead to the SIDs.
 		return restoredRetryEvery
 	}
 	if wait := st.at.Add(p.restoredHold()).Sub(now); wait > 0 {
 		return wait
+	}
+	if h != nil {
+		return p.expireHeadendsLocked(h)
 	}
 	// From here on a lost input keeps none of it (keepsLeftLocked).
 	p.groups.left = nil
@@ -573,21 +585,24 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 }
 
 // RestartDecided is graceful restart's decision: every plugin holding
-// restored groups or restored EVPN entries is owed a replay, whose complete
+// restored headends, groups or EVPN entries is owed a replay, whose complete
 // declaration removes those it does not take over, and they go at the latest
 // once the hold after the decision is over (restoredHold). A plugin in a
 // replay gets another after it.
 func (m *Manager) RestartDecided() {
 	m.mu.Lock()
+	if !m.restartDecided {
+		m.restartAt = time.Now()
+	}
 	m.restartDecided = true
+	now := m.restartAt
 	plugins := make([]*plugin, 0, len(m.plugins))
 	for _, p := range m.plugins {
 		plugins = append(plugins, p)
 	}
 	m.mu.Unlock()
-	now := time.Now()
 	for _, p := range plugins {
-		if p.isDead() || !p.ops.decideRestored(now) {
+		if !p.ops.decideRestored(now) || p.isDead() {
 			continue
 		}
 		p.worker.owe()

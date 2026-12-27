@@ -303,6 +303,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 		p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
 		return nil
 	}
+	delete(p.headendHolds, p.owner)
 	var errs []error
 	// Forgotten even if the withdrawal fails part way: what it left is
 	// withdrawn by the retry, and nothing may advertise from the

@@ -404,9 +404,8 @@ in the listing, and rewrites every declared entry. On success it rebuilds the re
 
 - When there is no record. This is the first declaration right after the daemon starts
   (including a restart that took over pinned maps) and after a plugin instance starts
-  (registration, upgrade, restart from a trap, restore). However, for a plugin whose
-  headend was taken over as restored groups at restore, the entries in the map become the
-  record as they are
+  (registration, upgrade, restart from a trap, restore). When the host keeps pinned headends during graceful restart or adopts
+  them as restored groups, the entries in the map become the initial record
   ([Daemon restart and restored groups](#daemon-restart-and-restored-groups)).
 - When 30 seconds or more have passed since the family's last full apply.
 - When the previous apply failed after it had started changing the map.
@@ -1014,6 +1013,25 @@ declaration again before the next event of the second plugin, and otherwise ever
 destination has no entry in between.
 
 ### Daemon restart and restored groups
+
+With graceful restart enabled, a plugin without an input policy keeps forwarding through its pinned `HEADEND_V4` and `HEADEND_V6` entries in scope, even if it first declares an empty set before BGP neighbors are added.
+The host installs new keys immediately and defers changes to the restored keys, including deletions.
+The plugin keeps their leases across traps and re-registration.
+Narrowing the scope removes entries outside it immediately, and unregistering removes them all.
+The quota counts the plugin's declaration, so the maps can temporarily hold more entries than the quota.
+
+Once synchronization settles, the host replays the routes.
+For each address family, the host ends the hold and applies the first complete declaration from a replay begun after settlement.
+A declaration made while routes are still queued is incomplete.
+If no complete declaration arrives within 5 seconds of settlement, the host applies the last accepted set for that family.
+The deadline still applies if a replacement plugin stops before taking over.
+A route withdrawn during the outage can therefore keep forwarding to its old destination for up to 5 seconds after settlement.
+With graceful restart disabled, the first declaration takes effect immediately.
+
+If a quota, map capacity limit, lease or ownership conflict prevents additions, the host still removes omitted entries outside the hold.
+Once the hold ends, this also applies to the restored entries.
+If the hold times out after such a refusal, the host removes the held entries and keeps the surviving entries outside the hold.
+Neither the deadline nor a declaration of the other family installs refused values.
 
 When restoring a plugin with an input policy, the host used to delete all of the owner's
 outputs before the replay. For a plugin that declared groups with keys in the previous run,

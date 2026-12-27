@@ -390,8 +390,8 @@ entry を書き直します。成功したら記録を作り直します。
 
 - 記録が無いとき。daemon の起動直後 (pinned map を引き継いだ再起動を含む)
   と、plugin の instance の開始 (登録、upgrade、trap からの再起動、restore)
-  の後の最初の宣言です。ただし、restore で headend を復元した group にした
-  plugin では、map にある entry をそのまま記録にします
+  の後の最初の宣言です。ただし、graceful restart で pin した headend を残す場合や、
+  headend を復元した group として引き継ぐ場合は、map にある entry をそのまま最初の記録にします
   ([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。
 - その family の最後の全量 apply から 30 秒以上たったとき。
 - 直前の apply が map を変え始めた後で失敗したとき。
@@ -981,6 +981,25 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
 再試行します。その間、宛先の entry はありません。
 
 ### daemon の再起動と復元した group
+
+graceful restart が有効なら、input policy を持たない plugin が BGP の neighbor を足す前に空の集合を宣言しても、pin した `HEADEND_V4` と `HEADEND_V6` のうち scope に入る entry は転送を続けます。
+host は新しい key をすぐに書き、復元した key の変更と削除を保留します。
+trap で instance が入れ替わっても、同じ名前で登録し直しても、plugin は保留中の key の lease を持ち続けます。
+scope を狭めると範囲外の entry はすぐに消え、登録を解除するとすべて消えます。
+quota には plugin が宣言した分だけを数えるので、map の entry 数が一時的に quota を超えることがあります。
+
+graceful restart の同期が決まると、host は経路を replay します。
+同期が決まった後に始まる replay で最初の完全な宣言が届くと、host はその family の保留を解いて宣言を適用します。
+queue に経路が残っている間の宣言は、完全な宣言として扱いません。
+同期が決まってから 5 秒以内に完全な宣言が届かなければ、その family で最後に受け付けた宣言を適用します。
+登録し直した plugin が引継ぎの前に停止しても、この期限は変わりません。
+このため、停止中に経路が消えていても、同期が決まってから最大 5 秒は以前の宛先へ転送し続けることがあります。
+graceful restart が無効なら、最初の宣言をすぐに反映します。
+
+quota、map の容量、所有者や lease の衝突で追加できなくても、保留中のものを除き、宣言から外れた entry は削除します。
+保留が解けると、復元した entry も削除の対象になります。
+こうした理由で宣言を拒否したまま期限が来ると、host は保留中の entry をすべて消し、保留の対象外で残っている entry はそのままにします。
+期限が来ても、別の family の宣言が届いても、拒否した値は書き込みません。
 
 input policy を持つ plugin を restore するとき、host は replay の前に owner
 の出力をすべて消していました。前回の run で key を持つ group を宣言した plugin

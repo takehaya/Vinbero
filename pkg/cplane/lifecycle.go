@@ -352,11 +352,14 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugin) error {
 	m.finishDiedTakingOver(p)
 	if p.ops.generation() == genDeadKept {
-		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
+		if removed, err := p.ops.pruneOutOfScope(ctx, false, p.worker); err != nil {
 			return m.failPrune(ctx, reg, p, removed, err)
 		} else if removed > 0 {
 			m.logger.Info("removed the state outside a stopped plugin's new capabilities or scope",
 				zap.String("plugin", reg.Name), zap.Int("removed", removed))
+		}
+		if p.ops.headendSweeper != nil {
+			m.settleRestartDecision(p)
 		}
 		m.reconcileOwedBindings(ctx, p)
 	}
