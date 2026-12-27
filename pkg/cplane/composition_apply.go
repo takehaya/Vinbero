@@ -179,8 +179,9 @@ func (p *PluginOps) replacesForwardingLocked(g *groupTxn, d compositionDesired) 
 			}
 		}
 	}
-	// After a partial write the previous goal need not describe the maps.
-	if p.groups.unsure || p.serviceEntries < 0 {
+	// Takeover invalidates the cached count even for empty maps.
+	// If the inventory cannot be read, assume a replacement.
+	if p.groups.unsure || p.countServicesLocked() != nil {
 		return true
 	}
 	if p.serviceEntries == 0 {
@@ -357,7 +358,7 @@ func (p *PluginOps) refreshForwardingLocked() error {
 }
 
 // A partial service write or a restored inventory invalidates the count.
-// Refresh it once before the next independent headend or group apply.
+// Refresh it before deciding what a composition replaces or checking quota.
 func (p *PluginOps) countServicesLocked() error {
 	if p.serviceEntries >= 0 {
 		return nil
