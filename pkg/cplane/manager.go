@@ -783,6 +783,9 @@ var ErrGrantHeld = errors.New("scope grant is held by another plugin")
 // name again is an upgrade and does not conflict with itself. Called with
 // registerMu held.
 func (m *Manager) checkGrantsExclusive(name string, scope Scope) error {
+	if err := m.checkLivePrefixes(name, scope.AdvertisePrefixes); err != nil {
+		return err
+	}
 	if err := m.checkAdvertisementSpace(scope.AdvertisePrefixes); err != nil {
 		return err
 	}

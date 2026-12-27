@@ -3,6 +3,7 @@ package netlinkwatch
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
@@ -10,6 +11,21 @@ import (
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
+
+// ObservedRoutes uses the same primed socket for observation snapshots
+// and the device checks shared with the local-prefix watcher.
+func ObservedRoutes(family int, table uint32) ([]netlink.Route, error) {
+	return listTable(family, table)
+}
+
+// ObservedLinkRoutes checks one device after silent kernel removals.
+func ObservedLinkRoutes(table uint32, index int) ([]netlink.Route, error) {
+	routes, err := listLinkRoutes(unix.AF_UNSPEC, table, index)
+	if errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	return routes, err
+}
 
 // dumpTableRoutes lists the routes of one routing table, of family
 // (AF_INET, AF_INET6, or AF_UNSPEC for both), as netlinksub.ListTableRoutes
@@ -86,7 +102,7 @@ func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, fn f
 			parseErr = err
 			return false
 		}
-		if ok && (ifindex == 0 || r.LinkIndex == ifindex) {
+		if ok && (ifindex == 0 || r.LinkIndex == ifindex || len(r.MultiPath) > 0 && slices.Contains(routeLinks(&r), ifindex)) {
 			fn(&r)
 		}
 		return true

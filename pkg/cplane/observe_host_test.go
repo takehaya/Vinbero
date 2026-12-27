@@ -7,13 +7,17 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -21,6 +25,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/native"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 	hostview "github.com/takehaya/vinbero/sdk/go/cplane/observe"
 )
@@ -334,5 +339,219 @@ func TestObservationFairReplay(t *testing.T) {
 	}
 	if o.worker.owesReplay() {
 		t.Fatal("BGP loss on topic overflow")
+	}
+}
+
+func TestLivePrefixStillHeld(t *testing.T) {
+	ops, set, b := advertiseOps(t, NewLeases())
+	ops.guard = NewGuard(Scope{AdvertisePrefixes: []string{anycastPrefix}}, testLocators(), b)
+	if err := declareAdvertise(t, ops, &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: anycastPrefix, NextHop: "2001:db8::1"}); err != nil {
+		t.Fatal(err)
+	}
+	set.adv.(*fakeAdvertiser).failWithdraw = anycastPrefix
+	if set.WithdrawOwner(t.Context(), ownerA) == nil {
+		t.Fatal("expected failed withdrawal")
+	}
+	m := Manager{advertise: set, localSIDs: &LocalSIDSet{}}
+	larger := netip.MustParsePrefix("2001:db8:10::/64")
+	if err := m.checkGrantsExclusive("other", Scope{AdvertisePrefixes: []string{larger.String()}}); !errors.Is(err, ErrGrantHeld) {
+		t.Errorf("allowed overlapping prefix: %v", err)
+	}
+	if err := m.WithLocator(larger, func() error { return nil }); !errors.Is(err, ErrGrantHeld) {
+		t.Errorf("allowed overlapping locator: %v", err)
+	}
+	set.adv.(*fakeAdvertiser).failWithdraw = ""
+	if err := set.WithdrawOwner(t.Context(), ownerA); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.WithLocator(larger, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObservedAliases(t *testing.T) {
+	feed := NewHostFeed(nil)
+	o := observeForTest(nil)
+	_, dst, _ := net.ParseCIDR("2001:db8:20::/64")
+	p := netip.MustParsePrefix(dst.String())
+	const key = "global:2001:db8:20::/64"
+	route := netlink.Route{Dst: dst, Family: unix.AF_INET6, Table: unix.RT_TABLE_MAIN, Priority: 100, Type: unix.RTN_UNICAST}
+	h1 := &netlink.NexthopInfo{LinkIndex: 1, Gw: net.ParseIP("fe80::1")}
+	h2 := &netlink.NexthopInfo{LinkIndex: 2, Gw: net.ParseIP("fe80::2")}
+	route.MultiPath = []*netlink.NexthopInfo{h1, h2}
+	feed.Routes = func(int, uint32) ([]netlink.Route, error) { return []netlink.Route{route}, nil }
+	w := &hostWatch{hostFilter: &hostFilter{routes: map[string]map[netip.Prefix]string{"global": {p: key}}}, feed: feed, t: &observationTopic{name: "route"}, ctx: t.Context(), o: o}
+	feed.routes.Store(w, struct{}{})
+	w.resyncLocked()
+	until := time.Now().Add(3 * time.Second)
+	for {
+		o.mu.Lock()
+		done := !w.loading
+		o.mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("dump stuck")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	single := route
+	single.MultiPath, single.Gw, single.LinkIndex = nil, h2.Gw, h2.LinkIndex
+	feed.Route(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: single})
+	s, err := hostview.DecodeRoute(w.view.values[key])
+	if err != nil || s.Nexthop != "fe80::1" {
+		t.Errorf("surviving leg missing: %+v, %v", s, err)
+	}
+	single.LinkIndex, single.Gw = h1.LinkIndex, h1.Gw
+	feed.Route(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: single})
+	if _, ok := w.view.values[key]; ok {
+		t.Fatal("last leg remained")
+	}
+	single.Gw = nil
+	feed.Route(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: single})
+	single.Src = net.ParseIP("2001:db8::1")
+	feed.Route(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: single})
+	feed.Route(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: single})
+	if _, ok := w.view.values[key]; !ok {
+		t.Fatal("deleting an alias removed its sibling")
+	}
+}
+
+func TestUnrelatedLinksDuringDump(t *testing.T) {
+	feed := NewHostFeed(nil)
+	for _, listeners := range []*sync.Map{&feed.links, &feed.routes} {
+		w := &hostWatch{hostFilter: &hostFilter{keys: map[string]bool{"svc0": true}}, ctx: t.Context(), o: observeForTest(nil), loading: true}
+		listeners.Store(w, struct{}{})
+		for i := 1; i <= observationDepth+1; i++ {
+			feed.Link(netlink.LinkAttrs{Index: i, Name: fmt.Sprintf("eth%d", i)}, false)
+		}
+		if w.again || len(w.journal) != 0 {
+			t.Errorf("unrelated link notifications disrupted the snapshot")
+		}
+	}
+}
+
+// The kernel builds the first page of a route dump before the first
+// receive. A fresh, unprimed socket can miss even the following route.
+func TestObservedLargeFirstRoute(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs a network namespace")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	old, err := netns.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	ns, err := netns.New()
+	if err != nil {
+		t.Skip(err)
+	}
+	defer func() { _ = ns.Close() }()
+	defer func() { _ = netns.Set(old) }()
+	l := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "obs0"}}
+	if err := netlink.LinkAdd(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := netlink.ParseAddr("10.50.0.1/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.AddrAdd(l, addr); err != nil {
+		t.Fatal(err)
+	}
+	_, dst, _ := net.ParseCIDR("1.0.0.0/8")
+	big := netlink.Route{Table: 100, Dst: dst, Protocol: unix.RTPROT_STATIC}
+	for i := range 600 {
+		big.MultiPath = append(big.MultiPath, &netlink.NexthopInfo{LinkIndex: l.Index, Gw: net.IPv4(10, 50, byte(i/200+1), byte(i%200+2))})
+	}
+	if err := netlink.RouteAdd(&big); err != nil {
+		t.Fatal(err)
+	}
+	_, small, _ := net.ParseCIDR("200.0.0.0/24")
+	if err := netlink.RouteAdd(&netlink.Route{Table: 100, Dst: small, LinkIndex: l.Index, Protocol: unix.RTPROT_STATIC}); err != nil {
+		t.Fatal(err)
+	}
+	routes, err := NewHostFeed(nil).Routes(unix.AF_UNSPEC, 100)
+	if err != nil || len(routes) != 2 {
+		t.Fatalf("got %d routes, %v", len(routes), err)
+	}
+	// The last IPv4 address disappears without a DELROUTE for the
+	// gateway route. Exercise the actual socket and device check.
+	f := NewHostFeed(nil)
+	o := observeForTest(nil)
+	const key = "blue:200.0.0.0/24"
+	v := &hostView{values: map[string][]byte{}, candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]bool{}}
+	w := &hostWatch{ctx: t.Context(), o: o, view: v, tables: map[uint32]map[netip.Prefix][]string{101: {netip.MustParsePrefix(small.String()): {key}}}}
+	f.routes.Store(w, struct{}{})
+	watcher, stop, err := netlinkwatch.StartLocalPrefixWatcher(t.Context(), zap.NewNop(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	watcher.SetObserver(&netlinkwatch.KernelObserver{Active: func() bool { return true }, Route: f.Route, Link: f.Link, Prune: f.Prune, Resync: func(bool) { t.Error("unexpected resync") }})
+	wait := func(want bool) {
+		t.Helper()
+		until := time.Now().Add(5 * time.Second)
+		for time.Now().Before(until) {
+			o.mu.Lock()
+			_, present := v.values[key]
+			o.mu.Unlock()
+			if present == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("route presence did not reach %v", want)
+	}
+	gw := &netlink.Route{Table: 101, Dst: small, Gw: net.IPv4(10, 50, 0, 2), LinkIndex: l.Index, Protocol: unix.RTPROT_STATIC}
+	if err := netlink.RouteAdd(gw); err != nil {
+		t.Fatal(err)
+	}
+	wait(true)
+	if err := netlink.AddrDel(l, addr); err != nil {
+		t.Fatal(err)
+	}
+	wait(false)
+}
+
+func TestObservedSilentPrune(t *testing.T) {
+	f := NewHostFeed(nil)
+	_, dst, _ := net.ParseCIDR("192.0.2.0/24")
+	r := netlink.Route{Table: 100, Dst: dst, Family: unix.AF_INET, Type: unix.RTN_UNICAST, LinkIndex: 8}
+	const key = "blue:192.0.2.0/24"
+	view := &hostView{values: map[string][]byte{}, candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]bool{}}
+	view.route(key, r, false)
+	p := netip.MustParsePrefix(dst.String())
+	w := &hostWatch{ctx: t.Context(), o: observeForTest(nil), view: view, tables: map[uint32]map[netip.Prefix][]string{100: {p: {key}}}}
+	f.routes.Store(w, struct{}{})
+	var checks int
+	f.LinkRoutes = func(table uint32, index int) ([]netlink.Route, error) {
+		if table != 100 || index != 8 {
+			t.Fatalf("unrelated device check: %d, %d", table, index)
+		}
+		checks++
+		switch checks {
+		case 1:
+			return []netlink.Route{r}, nil
+		case 2:
+			f.Route(netlink.RouteUpdate{Route: r, Type: unix.RTM_NEWROUTE})
+		}
+		return nil, nil
+	}
+	f.Prune(9)
+	f.Prune(8)
+	f.Prune(8)
+	if _, ok := view.values[key]; !ok {
+		t.Fatal("device check erased a live route")
+	}
+	f.Prune(8)
+	if _, ok := view.values[key]; ok || checks != 3 {
+		t.Fatal("missed silent loss")
 	}
 }

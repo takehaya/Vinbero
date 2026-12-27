@@ -2,11 +2,13 @@ package cplane
 
 import (
 	"fmt"
+	"iter"
 	"net/netip"
 	"slices"
 
 	"github.com/gaissmai/bart"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 )
 
@@ -78,10 +80,37 @@ func (h heldGrants) conflictingPrefix(prefixes []string) error {
 func (m *Manager) WithLocator(prefix netip.Prefix, add func() error) error {
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
+	if err := m.checkLivePrefixes("", []string{prefix.String()}); err != nil {
+		return err
+	}
 	for _, h := range m.heldGrantsExcept("") {
 		if err := h.conflictingPrefix([]string{prefix.String()}); err != nil {
 			return err
 		}
 	}
 	return add()
+}
+
+func (m *Manager) checkLivePrefixes(name string, grants []string) error {
+	a := m.advertise
+	if a == nil || len(grants) == 0 {
+		return nil
+	}
+	self := bpf.OwnerPluginBundle(name)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, raw := range grants {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return err
+		}
+		for _, covers := range []iter.Seq2[netip.Prefix, bpf.OwnerTag]{a.explicit.Supernets(p), a.explicit.Subnets(p)} {
+			for q, owner := range covers {
+				if name == "" || owner != self {
+					return fmt.Errorf("cplane: %w: %s overlaps live %s of %q", ErrGrantHeld, p, q, owner)
+				}
+			}
+		}
+	}
+	return nil
 }

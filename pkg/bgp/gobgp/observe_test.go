@@ -35,3 +35,21 @@ func TestObservePeer(t *testing.T) {
 		t.Fatalf("peer updates: %+v", seen)
 	}
 }
+
+func TestObservedPeerDeletionAndIdle(t *testing.T) {
+	const addr = "192.0.2.2"
+	s := &Session{staticPeers: map[string]struct{}{addr: {}}}
+	var state string
+	s.SetPeerObserver(func() bool { return true }, func(_ string, status func() bgp.PeerStatus) { state = status().SessionState })
+	event := &apiutil.WatchEventMessage_PeerEvent{Type: apiutil.PEER_EVENT_STATE, Peer: apiutil.Peer{State: apiutil.PeerState{NeighborAddress: netip.MustParseAddr(addr), SessionState: gobgppkt.BGP_FSM_IDLE}}}
+	s.observePeer(event)
+	if state != "idle" {
+		t.Fatal("configured idle peer missing")
+	}
+	delete(s.staticPeers, addr)
+	s.forgetObservedPeer(addr)
+	s.observePeer(event)
+	if state != "" {
+		t.Fatal("late IDLE restored deleted peer")
+	}
+}

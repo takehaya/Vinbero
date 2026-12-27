@@ -27,6 +27,16 @@ func (s *Session) observePeer(ev *apiutil.WatchEventMessage_PeerEvent) {
 		return
 	}
 	addr := canonicalPeerAddr(ev.Peer.State.NeighborAddress.String())
+	// GoBGP queues a final IDLE asynchronously when removing a peer.
+	// Serialize its delivery with the removal of the static peer record.
+	if ev.Peer.State.SessionState == gobgppkt.BGP_FSM_IDLE {
+		s.dynMu.Lock()
+		defer s.dynMu.Unlock()
+		if _, configured := s.staticPeers[addr]; !configured {
+			s.forgetObservedPeer(addr)
+			return
+		}
+	}
 	fn.deliver(addr, func() bgp.PeerStatus {
 		ps := ev.Peer.State
 		p := bgp.PeerStatus{Neighbor: addr, SessionState: strings.ToLower(strings.TrimPrefix(ps.SessionState.String(), "BGP_FSM_"))}

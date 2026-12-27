@@ -41,3 +41,14 @@ func TestObserveKernelBeforeLocalFilter(t *testing.T) {
 		t.Fatalf("links %v, routes %v", links, routes)
 	}
 }
+
+func TestObserverChecksAddressLoss(t *testing.T) {
+	var w LocalPrefixWatcher
+	w.SetObserver(&KernelObserver{Active: func() bool { return true }})
+	w.apply([]localQueued{{addrGone: 8}, {checkLink: 6}}, false)
+	for _, index := range []int{8, 6} {
+		if _, ok := w.pendingLinks[index]; !ok {
+			t.Errorf("skipped device check for observer on link %d", index)
+		}
+	}
+}

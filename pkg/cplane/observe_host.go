@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
-	"github.com/takehaya/vinbero/pkg/netlinksub"
+	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
@@ -25,6 +25,7 @@ type HostFeed struct {
 	kernel, peerCount    atomic.Int32
 	Links                func() ([]netlink.Link, error)
 	Routes               func(int, uint32) ([]netlink.Route, error)
+	LinkRoutes           func(uint32, int) ([]netlink.Route, error)
 	Table                func(string) uint32
 	Peers                func(context.Context, func(bgp.PeerStatus)) error
 	links, routes, peers sync.Map // *hostWatch -> struct{}
@@ -35,9 +36,12 @@ func (f *HostFeed) KernelActive() bool { return f.kernel.Load() > 0 }
 func (f *HostFeed) PeerActive() bool { return f.peerCount.Load() > 0 }
 
 func NewHostFeed(v *vrf.Manager) *HostFeed {
-	return &HostFeed{Links: netlink.LinkList, Routes: netlinksub.ListTableRoutesNoEncap, Table: func(name string) uint32 {
+	return &HostFeed{Links: netlink.LinkList, Routes: netlinkwatch.ObservedRoutes, LinkRoutes: netlinkwatch.ObservedLinkRoutes, Table: func(name string) uint32 {
 		if name == vrf.GlobalVRFName {
 			return unix.RT_TABLE_MAIN
+		}
+		if v == nil {
+			return 0
 		}
 		if x, ok := v.Get(name); ok && x.Device != nil {
 			return x.Device.TableID
@@ -135,6 +139,7 @@ type hostWatch struct {
 
 	// Under o.mu. A new dump supersedes a partial or overrun one.
 	loading, again bool
+	touched        map[int]bool
 	journal        []func(*hostView)
 	view           *hostView
 	tables         map[uint32]map[netip.Prefix][]string
@@ -144,7 +149,7 @@ type hostView struct {
 	topic      *observationTopic // nil while building
 	values     map[string][]byte
 	links      map[int]string
-	candidates map[string]map[int]netlink.Route
+	candidates map[string]map[routeID]*netlink.Route
 	byLink     map[int]map[routeMetric]bool
 }
 
@@ -177,17 +182,28 @@ func (w *hostWatch) reload() {
 	defer w.o.worker.settle()
 	for w.ctx.Err() == nil {
 		w.o.mu.Lock()
-		w.journal, w.tables = nil, nil
+		w.journal, w.tables, w.touched = nil, nil, nil
 		w.again = false
 		w.o.mu.Unlock()
-		v := &hostView{values: map[string][]byte{}, links: map[int]string{}, candidates: map[string]map[int]netlink.Route{}, byLink: map[int]map[routeMetric]bool{}}
+		v := &hostView{values: map[string][]byte{}, links: map[int]string{}, candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]bool{}}
 		err := w.snapshot(v)
 		w.o.mu.Lock()
 		if err == nil && !w.again && w.ctx.Err() == nil {
 			for _, apply := range w.journal {
 				apply(v)
 			}
-			w.loading, w.journal = false, nil
+			for index := range w.touched {
+				if name := v.links[index]; name != "" {
+					delete(v.links, index)
+					v.set(name, nil)
+				}
+				if len(v.byLink[index]) > 0 {
+					w.again = true
+				}
+			}
+		}
+		if err == nil && !w.again && w.ctx.Err() == nil {
+			w.loading, w.journal, w.touched = false, nil, nil
 			w.view, v.topic, w.t.current = v, w.t, v.values
 			w.t.reset()
 			w.o.signalLocked()

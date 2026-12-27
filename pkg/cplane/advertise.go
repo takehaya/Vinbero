@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gaissmai/bart"
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -159,6 +160,8 @@ type AdvertiseSet struct {
 	// originated and not withdrawn.
 	live    map[bpf.OwnerTag]map[string]AdvertisedRoute
 	intents map[bpf.OwnerTag]*routeIntent
+	// Explicit grants can shrink before a withdrawal succeeds.
+	explicit bart.Table[bpf.OwnerTag]
 
 	// producerMu guards the per-owner advertiser views, which are built on
 	// first use and kept because the session tracks paths by the name they
@@ -226,6 +229,9 @@ func (a *AdvertiseSet) withdrawOne(ctx context.Context, owner bpf.OwnerTag, k st
 	}
 	a.mu.Lock()
 	delete(a.live[owner], k)
+	if r.Family == bgp.FamilyIPv6Unicast && r.locatorGrant == "" {
+		a.explicit.Delete(netip.MustParsePrefix(r.Prefix))
+	}
 	a.mu.Unlock()
 	if a.leases != nil {
 		a.leases.Release(LeaseAdvertise, k, owner)
@@ -279,6 +285,9 @@ func (a *AdvertiseSet) originateOne(ctx context.Context, adv Advertiser, owner b
 	}
 	a.mu.Lock()
 	current[k] = route
+	if route.Family == bgp.FamilyIPv6Unicast && route.locatorGrant == "" {
+		a.explicit.Insert(netip.MustParsePrefix(route.Prefix), owner)
+	}
 	a.mu.Unlock()
 	return nil
 }

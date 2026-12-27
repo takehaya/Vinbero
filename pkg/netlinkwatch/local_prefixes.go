@@ -223,6 +223,7 @@ type KernelObserver struct {
 	Route  func(netlink.RouteUpdate)
 	Link   func(netlink.LinkAttrs, bool)
 	Resync func(bool)
+	Prune  func(int)
 }
 
 func (w *LocalPrefixWatcher) SetObserver(o *KernelObserver) { w.observer.Store(o) }
@@ -445,7 +446,7 @@ func (w *LocalPrefixWatcher) run(ctx context.Context) {
 }
 
 func (w *LocalPrefixWatcher) scheduleLink(index int) {
-	if len(w.byLink[index]) == 0 {
+	if o := w.observer.Load(); len(w.byLink[index]) == 0 && (o == nil || !o.Active()) {
 		return
 	}
 	if w.pendingLinks == nil {
@@ -473,7 +474,7 @@ func (w *LocalPrefixWatcher) apply(q []localQueued, missed bool) {
 			for index := range w.bySource[item.source] {
 				w.scheduleLink(index)
 			}
-			if w.connected4[item.addrGone] > 0 {
+			if o := w.observer.Load(); w.connected4[item.addrGone] > 0 || o != nil && o.Active() {
 				w.scheduleLink(item.addrGone)
 			}
 		default:
@@ -559,6 +560,9 @@ func listTable(family int, table uint32) ([]netlink.Route, error) {
 // holds one, and drops the held ones the kernel no longer has. A device
 // deleted meanwhile, or a table gone with its VRF device, has none left.
 func (w *LocalPrefixWatcher) relistLink(ifindex int) {
+	if o := w.observer.Load(); o != nil && o.Active() && o.Prune != nil {
+		o.Prune(ifindex)
+	}
 	for table := range w.byLink[ifindex] {
 		present := make(map[heldRoute]struct{})
 		for _, family := range []int{unix.AF_INET, unix.AF_INET6} {

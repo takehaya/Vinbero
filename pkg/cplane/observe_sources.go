@@ -70,20 +70,28 @@ func (w *hostWatch) link(v *hostView, a *netlink.LinkAttrs, removed bool) {
 
 func (f *HostFeed) Link(a netlink.LinkAttrs, removed bool) {
 	eachWatch(&f.links, func(w *hostWatch) {
-		if w.loading || w.keys[a.Name] || w.view.links[a.Index] != "" {
+		if w.loading && !w.keys[a.Name] {
+			w.touch(a.Index)
+			return
+		}
+		if w.keys[a.Name] || !w.loading && w.view.links[a.Index] != "" {
+			delete(w.touched, a.Index)
 			w.applyLocked(func(v *hostView) { w.link(v, &a, removed) })
 		}
 	})
 	if removed || a.RawFlags&unix.IFF_UP == 0 {
 		eachWatch(&f.routes, func(w *hostWatch) {
-			w.applyLocked(func(v *hostView) {
-				for k := range v.byLink[a.Index] {
-					r := v.candidates[k.key][k.metric]
-					if removed || r.Family == unix.AF_INET {
-						v.route(k.key, r, true)
-					}
+			if w.loading {
+				w.touch(a.Index)
+				return
+			}
+			for k := range w.view.byLink[a.Index] {
+				r := w.view.candidates[k.key][k.id]
+				if removed || r.Family == unix.AF_INET {
+					w.view.route(k.key, *r, true)
 				}
-			})
+			}
+			w.o.signalLocked()
 		})
 	}
 }
@@ -98,41 +106,69 @@ func routeNetwork(r netlink.Route) netip.Prefix {
 
 // Keep the other metrics for this prefix so a deletion can reveal the
 // fallback without a table dump. A link deletion may omit DELROUTE.
+type routeID struct {
+	link, metric, tos int
+	src, gw           string
+	protocol          netlink.RouteProtocol
+}
+
+func routeIdentity(r netlink.Route) routeID {
+	return routeID{r.LinkIndex, r.Priority, r.Tos, r.Src.String(), r.Gw.String(), r.Protocol}
+}
+
 type routeMetric struct {
-	key    string
-	metric int
+	key string
+	id  routeID
+}
+
+func (v *hostView) drop(key string, id routeID) {
+	delete(v.candidates[key], id)
+	delete(v.byLink[id.link], routeMetric{key, id})
+	if len(v.byLink[id.link]) == 0 {
+		delete(v.byLink, id.link)
+	}
+}
+
+// IPv6 DELROUTE can name one leg of a multipath NEWROUTE.
+func eachLeg(r netlink.Route, visit func(netlink.Route)) {
+	if len(r.MultiPath) == 0 {
+		visit(r)
+		return
+	}
+	legs := r.MultiPath
+	r.MultiPath = nil
+	for _, leg := range legs {
+		r.LinkIndex, r.Gw = leg.LinkIndex, leg.Gw
+		visit(r)
+	}
 }
 
 func (v *hostView) route(key string, r netlink.Route, removed bool) {
 	routes := v.candidates[key]
 	if routes == nil {
-		routes = map[int]netlink.Route{}
+		routes = map[routeID]*netlink.Route{}
 		v.candidates[key] = routes
 	}
-	k := routeMetric{key, r.Priority}
-	if old, ok := routes[r.Priority]; ok {
-		delete(v.byLink[old.LinkIndex], k)
-		if len(v.byLink[old.LinkIndex]) == 0 {
-			delete(v.byLink, old.LinkIndex)
+	eachLeg(r, func(leg netlink.Route) {
+		id := routeIdentity(leg)
+		if removed || leg.Type != unix.RTN_UNICAST {
+			v.drop(key, id)
+			return
 		}
-	}
-	if removed || r.Type != unix.RTN_UNICAST {
-		delete(routes, r.Priority)
-	} else {
-		routes[r.Priority] = r
-		if v.byLink[r.LinkIndex] == nil {
-			v.byLink[r.LinkIndex] = map[routeMetric]bool{}
+		routes[id] = &leg
+		if v.byLink[leg.LinkIndex] == nil {
+			v.byLink[leg.LinkIndex] = map[routeMetric]bool{}
 		}
-		v.byLink[r.LinkIndex][k] = true
-	}
+		v.byLink[leg.LinkIndex][routeMetric{key, id}] = true
+	})
 	var best *v1.PluginKernelRoute
-	for metric, x := range routes {
-		if best != nil && uint32(metric) >= best.Metric {
-			continue
-		}
-		best = &v1.PluginKernelRoute{Protocol: uint32(x.Protocol), Metric: uint32(metric)}
+	for _, x := range routes {
+		metric, gw := uint32(x.Priority), ""
 		if len(x.Gw) != 0 {
-			best.Nexthop = x.Gw.String()
+			gw = x.Gw.String()
+		}
+		if best == nil || metric < best.Metric || metric == best.Metric && (gw < best.Nexthop || gw == best.Nexthop && uint32(x.Protocol) < best.Protocol) {
+			best = &v1.PluginKernelRoute{Protocol: uint32(x.Protocol), Metric: metric, Nexthop: gw}
 		}
 	}
 	if best == nil {
@@ -149,7 +185,16 @@ func (f *HostFeed) Route(u netlink.RouteUpdate) {
 			return
 		}
 		for _, key := range keys[routeNetwork(u.Route)] {
-			w.applyLocked(func(v *hostView) { v.route(key, u.Route, u.Type == unix.RTM_DELROUTE) })
+			w.applyLocked(func(v *hostView) {
+				if u.Type == unix.RTM_NEWROUTE && u.NlFlags&unix.NLM_F_REPLACE != 0 {
+					for id := range v.candidates[key] {
+						if id.metric == u.Priority && id.tos == u.Tos {
+							v.drop(key, id)
+						}
+					}
+				}
+				v.route(key, u.Route, u.Type == unix.RTM_DELROUTE)
+			})
 		}
 	})
 }
@@ -174,4 +219,70 @@ func (f *HostFeed) Peer(addr string, status func() bgp.PeerStatus) {
 			w.applyLocked(func(v *hostView) { v.peer(p) })
 		}
 	})
+}
+
+// During a dump the previous name of an interface may still be unknown.
+// Keep only its index, then check it against just the granted snapshot.
+func (w *hostWatch) touch(index int) {
+	if w.touched == nil {
+		w.touched = map[int]bool{}
+	}
+	if len(w.touched) >= 65536 {
+		w.again = true
+		return
+	}
+	w.touched[index] = true
+}
+
+// Prune runs on the local-prefix watcher's coalesced device check. A
+// disappearance removes only the exact candidate present before listing.
+// A concurrent NEWROUTE always installs a new pointer.
+func (f *HostFeed) Prune(index int) {
+	type check struct {
+		w *hostWatch
+		k routeMetric
+		r *netlink.Route
+	}
+	byTable := map[uint32][]check{}
+	eachWatch(&f.routes, func(w *hostWatch) {
+		if w.loading {
+			w.touch(index)
+			return
+		}
+		for k := range w.view.byLink[index] {
+			r := w.view.candidates[k.key][k.id]
+			table := uint32(r.Table)
+			byTable[table] = append(byTable[table], check{w, k, r})
+		}
+	})
+	for id, checks := range byTable {
+		routes, err := f.LinkRoutes(id, index)
+		if err != nil {
+			f.ResyncKernel(false)
+			return
+		}
+		seen := map[netip.Prefix]map[routeID]bool{}
+		for _, c := range checks {
+			seen[routeNetwork(*c.r)] = map[routeID]bool{}
+		}
+		for _, r := range routes {
+			if ids := seen[routeNetwork(r)]; ids != nil {
+				eachLeg(r, func(leg netlink.Route) { ids[routeIdentity(leg)] = true })
+			}
+		}
+		for _, c := range checks {
+			if seen[routeNetwork(*c.r)][c.k.id] {
+				continue
+			}
+			w := c.w
+			w.o.mu.Lock()
+			if w.loading {
+				w.touch(index)
+			} else if w.ctx.Err() == nil && w.view.candidates[c.k.key][c.k.id] == c.r {
+				w.view.route(c.k.key, *c.r, true)
+				w.o.signalLocked()
+			}
+			w.o.mu.Unlock()
+		}
+	}
 }

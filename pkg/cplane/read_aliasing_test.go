@@ -131,6 +131,7 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFak
 	f := newServiceFake()
 	m, err := NewManager(ManagerConfig{
 		AllowNative: true, Source: src, Headend: f, ForwardingMaps: f, Claims: newFakeClaims(),
+		HostFeed:           NewHostFeed(nil),
 		ResolveMUPInstance: func(string) (uint32, error) { return 7, nil },
 		ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return "tenant", 0, true },
 	})
@@ -152,6 +153,8 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFak
 	reg.Scope.PrefixSIDSubSubTLVs = []uint32{200}
 	reg.Scope.LargeCommunityAdmins = []uint32{65000}
 	reg.Scope.OpaqueFamilies = []string{"custom"}
+	reg.Scope.AdvertisePrefixes = []string{anycastPrefix}
+	reg.Scope.Observe = []string{"link:svc0"}
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}
