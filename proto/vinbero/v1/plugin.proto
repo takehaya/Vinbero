@@ -407,7 +407,7 @@ message CplanePluginStat {
   uint32 suppressed_routes = 34;
   uint32 publications = 51;
   string publication_state = 52;
-  int32 max_publications = 53;
+  int64 max_publications = 53;
 }
 
 // UnrestoredCplanePlugin is a plugin the store held that would not start.

@@ -231,7 +231,7 @@ func (s *PluginServer) CplanePluginStats(
 			AdvertisedRoutes:  uint32(st.AdvertisedRoutes),
 			LocalSids:         uint32(st.LocalSIDs),
 			MaxHeadendEntries: uint32(st.Quotas.MaxHeadendEntries),
-			MaxPublications:   int32(st.Quotas.MaxPublications), PublicationState: st.PublicationState, Publications: uint32(st.Publications),
+			MaxPublications:   int64(st.Quotas.MaxPublications), PublicationState: st.PublicationState, Publications: uint32(st.Publications),
 			MaxAdvertisedRoutes: uint32(st.Quotas.MaxAdvertisedRoutes),
 			MaxLocalSids:        uint32(st.Quotas.MaxLocalSIDs),
 			Since:               timestamppb.New(st.Since),

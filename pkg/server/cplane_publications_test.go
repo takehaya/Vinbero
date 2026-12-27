@@ -3,15 +3,36 @@ package server
 import (
 	"fmt"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"github.com/takehaya/vinbero/pkg/cplane"
 )
 
 type publicationManager struct{ fakeCplane }
+
+func (*publicationManager) Stats() []cplane.PluginStats {
+	limit := int64(1<<32 + 1)
+	return []cplane.PluginStats{{Name: "source", Quotas: cplane.Quotas{MaxPublications: int(limit)}}}
+}
+
+func TestPublishStatsQuota(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("requires a quota wider than 32 bits")
+	}
+	s := &PluginServer{cplane: &publicationManager{}}
+	res, err := s.CplanePluginStats(t.Context(), connect.NewRequest(&v1.CplanePluginStatsRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := int64(res.Msg.Plugins[0].MaxPublications); got != 1<<32+1 {
+		t.Fatalf("publication quota narrowed to %d", got)
+	}
+}
 
 func (*fakeCplane) Publications(string) (string, map[string]string) { return "absent", nil }
 func (*publicationManager) Publications(name string) (string, map[string]string) {
