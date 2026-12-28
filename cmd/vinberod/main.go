@@ -144,6 +144,9 @@ func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
 	if bc.evpnExporter != nil {
 		evpn = bc.evpnExporter
 	}
+	if bc.applier != nil {
+		srv.SetImportMetricsSource(bc.applier)
+	}
 	srv.SetBGPMetricsSources(peers, l3, evpn)
 }
 
@@ -473,6 +476,7 @@ func initEVPNExporter(
 // graceful restart keeps the earlier run's forwarding state.
 func applierOptions(cfg *config.Config, headendReconciler *headend.Reconciler, resMgr *netresource.ResourceManager) []apply.Option {
 	opts := []apply.Option{
+		apply.WithImportStats(),
 		apply.WithHeadendWriter(headendReconciler),
 		// A plugin's claimed behaviors never reach the applier, so the
 		// behaviors it recognizes are Vinbero's own and the NEXT-CSID

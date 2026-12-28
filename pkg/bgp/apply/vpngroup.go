@@ -209,6 +209,7 @@ type ecmpOps interface {
 // srPolicyTable it references is separately mutex-guarded for the
 // concurrent RPC path.
 type vpnGroupTable struct {
+	stats *ImportStats // guarded by vpnMu
 	dests map[vpnDestKey]*vpnDest
 	// placed is, for each received path, the VRFs whose destination holds
 	// it, in ascending order. stuck indexes the records kept only because
@@ -604,8 +605,14 @@ func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDe
 		t.logger.Warn("path table full for prefix; dropping the path that comes last",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", lastKey.source.String()),
 			zap.String("sid", last.sid), zap.Int("limit", maxPathsPerDest))
+		if t.stats != nil {
+			t.stats.path(dk.family, lastKey, last, -1)
+		}
 		delete(d.paths, lastKey)
 		evicted = &vpnEvicted{key: lastKey, path: last}
+	}
+	if t.stats != nil {
+		t.stats.path(dk.family, pk, p, 1)
 	}
 	d.paths[pk] = p
 	return d, evicted, true
@@ -779,6 +786,9 @@ func (t *vpnGroupTable) remove(dk vpnDestKey, pk vpnPathKey) (*vpnDest, *vpnPath
 		return nil, nil
 	}
 	old := d.paths[pk]
+	if t.stats != nil && old != nil {
+		t.stats.path(dk.family, pk, old, -1)
+	}
 	delete(d.paths, pk)
 	return d, old
 }

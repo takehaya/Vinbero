@@ -951,3 +951,18 @@ body の時間切れはその要求だけが失敗し、接続は残ります。
 - BGP / Exporter: `vinbero_bgp_enabled`、`vinbero_bgp_peer_established{neighbor,peer_asn}`、`vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`、`vinbero_bgp_export_prefixes{vrf}`、`vinbero_bgp_export_limit_reached{vrf}`、`vinbero_bgp_underlay_export_prefixes`、`vinbero_bgp_underlay_export_limit_reached`、`vinbero_bgp_evpn_export_macs{bd_id,vrf}`、`vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`、`vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`、`vinbero_bgp_evpn_export_ethernet_segments`
 - Prober / Control-plane plugin / スクレイプ状態: `vinbero_prober_enabled`、`vinbero_prober_path_up{group_id,path_index,dst}`、`vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`、`vinbero_prober_path_transitions_total{group_id,path_index,dst}`、`vinbero_prober_path_miss_streak{group_id,path_index,dst}`、`vinbero_cplane_plugin_*`、`vinbero_scrape_success{subsystem}`
 - Go / Process ランタイム: `go_*`、`process_open_fds`、`process_resident_memory_bytes` 等 (`prometheus/client_golang` 標準 Collector)
+
+次の指標で BGP session と経路の取り込みを確認できます。VPN の経路表では、同じ path を 2 つの VRF に取り込むと 2 件と数えます。予備の path やデータプレーンへの書き込み待ちの path も含むので、複数の path が 1 つの転送エントリを共有する場合でも取り込み状況を確認できます。
+
+| 指標 | 確認すること |
+| --- | --- |
+| `vinbero_bgp_bfd_session_up{neighbor}` | BFD を有効にした neighbor で 0 が続いたら通知します。BFD session が up なら 1 です。 |
+| `vinbero_bgp_bfd_session_state_info{neighbor,state}` | 自側の現在の状態が 1 になります。`init` のまま進まない session を探せます。 |
+| `vinbero_bgp_peer_received_paths{neighbor,peer_asn,family}` | import policy 適用前の Adj-RIB-In の path 数が急減していないか確認します。Add-Paths では 1 prefix に複数の path が届きます。Established 以外では GoBGP は 0 を返します。 |
+| `vinbero_bgp_gr_active{neighbor,peer_asn,family}` | graceful restart の helper が GR または LLGR の間は 1 です。復旧にかかる時間を確認できます。 |
+| `vinbero_bgp_gr_phase_info{neighbor,peer_asn,family,phase}` | helper の現在の段階が 1 になります。`stale` から `idle` に戻る前に `llgr_stale` に移ったかが分かります。 |
+| `vinbero_bgp_llgr_stale_vpn_paths{family}` | 復旧後も VPN の経路表に残る stale path を `vpnv4`、`vpnv6`、`evpn` 別に確認します。RT5 は gateway の stale 状態も引き継ぎます。 |
+| `vinbero_bgp_evpn_rt5_paths` | import route target の変更後に VPN の経路表にある RT5 の path 数を確認します。 |
+| `vinbero_bgp_evpn_rt5_pending_gateway_paths` | 増え続ける場合は、取り込み先のどの VRF にも gateway に一致する RT2 がない RT5 が増えています。受信した path ごとに 1 件と数えます。 |
+| `vinbero_bgp_evpn_irb_host_paths` | IRB で VPN の経路表に取り込んだ RT2 のホスト経路の path 数を確認します。 |
+| `vinbero_bgp_evpn_irb_svi_neighbors` | applier が設定済みと記録している SVI の neighbour 数です。転送できないときはカーネルの neighbour table と照合します。 |

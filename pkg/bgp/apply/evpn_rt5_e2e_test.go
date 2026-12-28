@@ -68,7 +68,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("bind vrf-other: %v", err)
 	}
-	applier := apply.NewApplier(dp, locs, vrfMgr, apply.NewFakeFib(), "LOC2", asn, zap.NewNop())
+	applier := apply.NewApplier(dp, locs, vrfMgr, apply.NewFakeFib(), "LOC2", asn, zap.NewNop(), apply.WithImportStats())
 	applier.ApplyLocalSRPolicy(bgp.SRPolicy{
 		Color:    100,
 		Endpoint: netip.MustParseAddr(pe1NH),
@@ -260,9 +260,25 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 		return ok
 	})
 
+	checkImports := func(want uint64) {
+		waitCond(t, 10*time.Second, "EVPN peer and applier path counts", func() bool {
+			peers, err := pe2.Peers(ctx)
+			if err != nil || len(peers) != 1 || applier.ImportStats().RT5 != int(want) {
+				return false
+			}
+			for _, f := range peers[0].Families {
+				if f.Family == bgp.FamilyEVPN {
+					return f.Received == want && f.RestartPhase == "idle"
+				}
+			}
+			return false
+		})
+	}
+	checkImports(2)
 	// 5. Restart persistence: reload state.json into fresh ResourceManager + PE1
 	// session + BgpRouteServer and verify Restore re-advertises both RT5 prefixes.
 	_ = pe1.Stop(ctx)
+	checkImports(0)
 	resMgr2, err := netresource.NewResourceManager(statePath, zap.NewNop())
 	if err != nil {
 		t.Fatalf("reload ResourceManager: %v", err)

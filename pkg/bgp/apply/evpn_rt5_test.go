@@ -120,7 +120,14 @@ func TestApplier_EVPNRT5_GWIPOverlayIndexResolution(t *testing.T) {
 		t.Fatalf("Bind: %v", err)
 	}
 	vrfID, _ := vm.VRF().IDForName("evi-100")
-	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithImportStats())
+	check := func(rt5, waiting, hosts, stale int) {
+		t.Helper()
+		got := a.ImportStats()
+		if got.RT5 != rt5 || got.WaitingRT5 != waiting || got.IRBHosts != hosts || got.StaleEVPN != stale {
+			t.Fatalf("stats=%+v, want RT5=%d waiting=%d hosts=%d stale=%d", got, rt5, waiting, hosts, stale)
+		}
+	}
 
 	// RT5 with GW-IP 10.0.0.1 and NO direct SID arrives before RT2 -> pending, not installed.
 	rt5 := bgp.RouteEvent{
@@ -136,6 +143,8 @@ func TestApplier_EVPNRT5_GWIPOverlayIndexResolution(t *testing.T) {
 		},
 	}
 	a.Apply(rt5)
+	a.Apply(rt5)
+	check(0, 1, 0, 0)
 	key := fmt.Sprintf("vrf %d 10.88.0.0/24", vrfID)
 	if fh.v4created[key] != nil {
 		t.Fatal("GW-IP RT5 installed before matching RT2 arrived")
@@ -176,6 +185,10 @@ func TestApplier_EVPNRT5_GWIPOverlayIndexResolution(t *testing.T) {
 		},
 	}
 	a.Apply(rt2Match)
+	check(1, 0, 0, 0)
+	rt5.LLGRStale = true
+	a.Apply(rt5)
+	check(1, 0, 0, 1)
 	tr := fh.v4created[key]
 	if tr == nil || netip.AddrFrom16(tr.DstAddr) != netip.MustParseAddr("fd00:1:1:d4::") {
 		t.Fatalf("GW-IP RT5 did not resolve via matching RT2: trigger=%+v", tr)
@@ -185,6 +198,7 @@ func TestApplier_EVPNRT5_GWIPOverlayIndexResolution(t *testing.T) {
 	rt2Wd := rt2Match
 	rt2Wd.IsWithdraw = true
 	a.Apply(rt2Wd)
+	check(0, 1, 0, 0)
 	if fh.v4created[key] != nil {
 		t.Fatal("GW-IP RT5 survived after its backing RT2 was withdrawn")
 	}
@@ -196,6 +210,7 @@ func TestApplier_EVPNRT5_GWIPOverlayIndexResolution(t *testing.T) {
 	rt5Wd := rt5
 	rt5Wd.IsWithdraw = true
 	a.Apply(rt5Wd)
+	check(0, 0, 0, 0)
 	if len(a.rt5GW.pending) != 0 {
 		t.Fatalf("pending count = %d after RT5 withdraw, want 0", len(a.rt5GW.pending))
 	}
@@ -636,7 +651,7 @@ func TestEVPNRT5_RefusedAndEvictedAtPathBoundReplaysEVPN(t *testing.T) {
 			t.Fatalf("Bind: %v", err)
 		}
 		vrfID, _ := vm.VRF().IDForName("vrf-paths")
-		a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithImportStats())
 		var replays [][]bgp.Family
 		a.SetCapacityRetry(func(f []bgp.Family) { replays = append(replays, slices.Clone(f)) })
 		return a, fh, vrfID, &replays
@@ -680,8 +695,14 @@ func TestEVPNRT5_RefusedAndEvictedAtPathBoundReplaysEVPN(t *testing.T) {
 		}
 		rt5 := evpnRT5Event(pfx, "65000:900", "fd00:8::1", "fd00::2", []string{"65000:200"}, false)
 		a.Apply(rt5)
+		if n := a.ImportStats().RT5; n != 1 {
+			t.Fatalf("RT5 paths before eviction = %d", n)
+		}
 		// Better VPNv4 path evicts the EVPN RT5 path.
 		a.Apply(vpnPathEv(maxPathsPerDest, "fd00:1::00ff", false))
+		if n := a.ImportStats().RT5; n != 0 {
+			t.Fatalf("RT5 paths after eviction = %d", n)
+		}
 		// Moving a tracked VPNv4 path to a worse SID triggers roomAfterMove -> replays evpn.
 		a.Apply(vpnPathEv(0, "fd00:9::1", false))
 		if len(*replays) != 1 || !slices.Equal((*replays)[0], []bgp.Family{bgp.FamilyEVPN}) {

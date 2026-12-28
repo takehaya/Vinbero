@@ -36,6 +36,7 @@ type rt5PendingEntry struct {
 	color     uint32
 	nextHop   string
 	llgrStale bool
+	waiting   bool // counted in WaitingRT5 while no VRF resolves the gateway
 }
 
 type rt5RT2Key struct {
@@ -92,25 +93,26 @@ func (s *rt5GWState) awaited(ip string) bool {
 	return len(s.pendingByGW[ip]) > 0
 }
 
-func (s *rt5GWState) upsertPending(rk vpnRouteKey, entry rt5PendingEntry) bool {
+func (s *rt5GWState) upsertPending(rk vpnRouteKey, entry rt5PendingEntry) *rt5PendingEntry {
 	if old, exists := s.pending[rk]; exists {
+		entry.waiting = old.waiting
 		if old.gwIP != entry.gwIP {
 			s.unlinkPendingGW(old.gwIP, rk)
 		}
 	} else if len(s.pending) >= maxRT5PendingGW {
 		s.pendingRefused = true
-		return false
+		return nil
 	}
 	cp := entry
 	s.pending[rk] = &cp
 	s.linkPendingGW(entry.gwIP, rk)
-	return true
+	return &cp
 }
 
-func (s *rt5GWState) deletePending(rk vpnRouteKey) {
+func (s *rt5GWState) deletePending(rk vpnRouteKey) *rt5PendingEntry {
 	old, ok := s.pending[rk]
 	if !ok {
-		return
+		return nil
 	}
 	s.unlinkPendingGW(old.gwIP, rk)
 	delete(s.pending, rk)
@@ -118,6 +120,7 @@ func (s *rt5GWState) deletePending(rk vpnRouteKey) {
 		s.pendingRefused = false
 		s.replayOwed = true
 	}
+	return old
 }
 
 // linkPendingGW records that rk waits for gwIP. The RT2 paths of an IP that
@@ -336,7 +339,9 @@ func (a *Applier) logRT5Diagnostic(r *bgp.EVPNRoute, prefix string, diag vpnDiag
 }
 
 func (a *Applier) deleteRT5PendingLocked(rk vpnRouteKey) {
-	a.rt5GW.deletePending(rk)
+	if p := a.rt5GW.deletePending(rk); p != nil && p.waiting {
+		a.vpnGroups.stats.WaitingRT5--
+	}
 }
 
 func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32, llgrStale bool) {
@@ -421,7 +426,8 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 		llgrStale: llgrStale,
 	}
 	wasRefused := a.rt5GW.pendingRefused
-	if !a.rt5GW.upsertPending(rk, pending) {
+	stored := a.rt5GW.upsertPending(rk, pending)
+	if stored == nil {
 		a.removeVPNRoute(rk, nil)
 		if !wasRefused {
 			a.logger.Warn("EVPN RT5 GW-IP pending table full; dropping routes until there is room",
@@ -429,11 +435,12 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 		}
 		return
 	}
-	a.reconcilePendingRT5Locked(rk, &pending, a.resolveGWByVRFLocked(gwStr))
+	a.reconcilePendingRT5Locked(rk, stored, a.resolveGWByVRFLocked(gwStr))
 }
 
 func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry, bestByVRF map[uint32]rt5GWTarget) {
 	if len(bestByVRF) == 0 {
+		a.setGatewayWaitLocked(p, true)
 		a.removeVPNRoute(rk, nil)
 		return
 	}
@@ -457,11 +464,24 @@ func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry, 
 		resolvedVRFs = append(resolvedVRFs, vrfID)
 		perVRF[vrfID] = path
 	}
+	a.setGatewayWaitLocked(p, len(resolvedVRFs) == 0)
 	if len(resolvedVRFs) == 0 {
 		a.removeVPNRoute(rk, nil)
 		return
 	}
 	a.placeVPNRoutePerVRF(rk, resolvedVRFs, perVRF)
+}
+
+func (a *Applier) setGatewayWaitLocked(p *rt5PendingEntry, waiting bool) {
+	if a.vpnGroups.stats == nil || p.waiting == waiting {
+		return
+	}
+	p.waiting = waiting
+	if waiting {
+		a.vpnGroups.stats.WaitingRT5++
+	} else {
+		a.vpnGroups.stats.WaitingRT5--
+	}
 }
 
 func (a *Applier) reconcilePendingForGWLocked(gwIP string) {

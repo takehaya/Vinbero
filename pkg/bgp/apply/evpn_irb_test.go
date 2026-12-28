@@ -59,6 +59,7 @@ func setupIRBApplier(t *testing.T) (*Applier, *fakeHeadend, *vrfbgp.Manager, uin
 
 func TestApplier_EVPNIRB_DualStackAndMACMoveAndColor(t *testing.T) {
 	a, fh, vm, l3ID := setupIRBApplier(t)
+	WithImportStats()(a)
 	eviID, _ := vm.VRF().IDForName("evi-100")
 	src1 := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
 	src2 := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.2")}
@@ -100,6 +101,9 @@ func TestApplier_EVPNIRB_DualStackAndMACMoveAndColor(t *testing.T) {
 	a.Apply(rt2V4)
 	a.Apply(rt2V6)
 
+	if n := a.ImportStats().IRBHosts; n != 2 {
+		t.Fatalf("IRB hosts = %d, want 2", n)
+	}
 	// L3 host routes installed ONLY in tenant-a (not bridge-only evi-100).
 	kV4 := fmt.Sprintf("vrf %d 10.10.0.10/32", l3ID)
 	kV6 := fmt.Sprintf("vrf %d 2001:db8:10::10/128", l3ID)
@@ -165,6 +169,13 @@ func TestApplier_EVPNIRB_DualStackAndMACMoveAndColor(t *testing.T) {
 	}
 	if len(fh.v4created) != 1 || len(fh.v6created) != 1 {
 		t.Fatalf("unusable host IPs installed: v4=%d v6=%d", len(fh.v4created), len(fh.v6created))
+	}
+	rt2Moved.IsWithdraw = true
+	rt2V6.IsWithdraw = true
+	a.Apply(rt2Moved)
+	a.Apply(rt2V6)
+	if n := a.ImportStats().IRBHosts; n != 0 {
+		t.Fatalf("IRB hosts after withdrawal = %d", n)
 	}
 }
 
@@ -526,7 +537,7 @@ func TestApplier_EVPNIRB_SVINeighborLifecycleAndTieBreak(t *testing.T) {
 	// Simulate an operator manual permanent neighbor (must never be touched by Clear/CleanupFIB).
 	neighOps.manual[fakeIRBNeighKey{50, netip.MustParseAddr("10.10.0.250")}] = net.HardwareAddr{0x02, 0x99, 0x99, 0x99, 0x99, 0x99}
 
-	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithIRBNeighOps(neighOps))
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithIRBNeighOps(neighOps), WithImportStats())
 	src1 := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
 	src2 := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.2")}
 
@@ -557,6 +568,9 @@ func TestApplier_EVPNIRB_SVINeighborLifecycleAndTieBreak(t *testing.T) {
 		},
 	}
 	a.Apply(rt2V6)
+	if n := a.ImportStats().SVINeighbors; n != 2 {
+		t.Fatalf("SVI neighbours = %d, want 2", n)
+	}
 	if got, ok := neighOps.get(50, "2001:db8:10::10"); !ok || got != "02:aa:bb:cc:dd:01" {
 		t.Fatalf("SVI IPv6 neigh = (%q, %v), want 02:aa:bb:cc:dd:01", got, ok)
 	}
@@ -666,6 +680,9 @@ func TestApplier_EVPNIRB_SVINeighborLifecycleAndTieBreak(t *testing.T) {
 
 	// 6. ClearIRBNeighborsForBD removes all learned permanent entries and preserves active contribs for SyncIRBNeighborsForBD.
 	a.ClearIRBNeighborsForBD(100, 50)
+	if n := a.ImportStats().SVINeighbors; n != 0 {
+		t.Fatalf("SVI neighbours after cleanup = %d", n)
+	}
 	if len(neighOps.entries) != 0 {
 		t.Fatalf("ClearIRBNeighborsForBD left entries: %+v", neighOps.entries)
 	}

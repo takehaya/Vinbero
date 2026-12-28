@@ -497,6 +497,17 @@ func handleLiveHelperCmd(sess *Session, cmd liveHelperCmd) liveHelperResp {
 			return liveHelperResp{Err: err.Error()}
 		}
 		return liveHelperResp{BfdPeers: list}
+	case "metrics_bfd":
+		peers, err := sess.Peers(ctx)
+		if err != nil {
+			return liveHelperResp{Err: err.Error()}
+		}
+		for _, p := range peers {
+			if p.Bfd != nil {
+				return liveHelperResp{BfdPeers: []bgp.BfdPeerState{*p.Bfd}}
+			}
+		}
+		return liveHelperResp{Err: "missing BFD state"}
 	case "restore_runtime_peers":
 		resMgr, err := netresource.NewResourceManager(cmd.StatePath, zap.NewNop())
 		if err != nil {
@@ -861,6 +872,10 @@ func TestLivePeerAuthAndBFD(t *testing.T) {
 		waitHelperBfdState(t, sp1, "10.200.1.2", "up", 8*time.Second)
 		waitHelperBfdState(t, sp2, "10.200.1.1", "up", 5*time.Second)
 
+		before := sp1.mustCall(t, liveHelperCmd{Op: "metrics_bfd"}).BfdPeers[0]
+		if before.SessionState != "up" {
+			t.Fatalf("BFD before failure: %+v", before)
+		}
 		// Tear down the veth link and measure BGP teardown latency (HoldTime is 90s; BFD must drop BGP in <= 500ms).
 		downStart := time.Now()
 		runIP(t, "-n", ns2, "link", "set", veth2, "down")
@@ -882,6 +897,10 @@ func TestLivePeerAuthAndBFD(t *testing.T) {
 		}
 		t.Logf("BFD detected veth link-down and tore down BGP in %s (threshold <= 500ms)", elapsed)
 
+		after := sp1.mustCall(t, liveHelperCmd{Op: "metrics_bfd"}).BfdPeers[0]
+		if after.SessionState != "down" {
+			t.Fatalf("BFD transition: %+v -> %+v", before, after)
+		}
 		// Bring link back up for runtime_bgp_peers restore test.
 		runIP(t, "-n", ns2, "link", "set", veth2, "up")
 		sp1.close()

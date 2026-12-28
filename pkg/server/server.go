@@ -102,6 +102,7 @@ type Server struct {
 	onClaimedSID   func(netip.Addr)
 
 	// Optional read-only observability sources exposed on /metrics.
+	importsSrc    metrics.ImportSource
 	bgpPeersSrc   metrics.BGPPeerSource
 	l3ExportSrc   metrics.L3ExportSource
 	evpnExportSrc metrics.EVPNExportSource
@@ -252,6 +253,9 @@ func (s *Server) SetL2Circuits(c *vinbero.L2Circuits) {
 func (s *Server) SetCplaneManager(m CplaneManager) {
 	s.cplaneMgr = m
 }
+
+// SetImportMetricsSource connects the route applier before Setup.
+func (s *Server) SetImportMetricsSource(src metrics.ImportSource) { s.importsSrc = src }
 
 // SetBGPMetricsSources hands the server optional read-only BGP and exporter
 // sources exposed on the Prometheus /metrics endpoint. Call before Setup.
@@ -628,6 +632,7 @@ func (s *Server) Setup() {
 func (s *Server) metricsSources(pluginServer *PluginServer) metrics.Sources {
 	src := metrics.Sources{
 		StatsEnabled: s.cfg != nil && s.cfg.Setting.EnableStats,
+		Imports:      s.importsSrc,
 		BGPPeers:     s.bgpPeersSrc,
 		L3Export:     s.l3ExportSrc,
 		EVPNExport:   s.evpnExportSrc,
