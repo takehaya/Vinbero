@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.2.1](https://github.com/takehaya/Vinbero/compare/v0.2.0...v0.2.1) (2026-12-28)
+
+
+### 🎉 Features
+
+* **metrics:** expose BFD, BGP restart and EVPN import state ([f7385fc](https://github.com/takehaya/Vinbero/commit/f7385fcc5af76c87c113b597d51e786858175cb7))
+* **metrics:** expose BFD, BGP restart and EVPN import state ([9b7a5d3](https://github.com/takehaya/Vinbero/commit/9b7a5d3506a9c23e76917253a963689ab8e5894a))
+
+
+### 🐛 Bug Fixes
+
+* **bgp:** keep peer configuration snapshots stable on session down ([2a19278](https://github.com/takehaya/Vinbero/commit/2a19278c25952650dec40daa2fd94495877f1a97))
+* **bgp:** keep peer configuration snapshots stable on session down ([f8d1057](https://github.com/takehaya/Vinbero/commit/f8d10574c3394f7a40f046779741523376e3de4a))
+* **bgp:** let route dispatch continue during the End-of-RIB sweep ([7e81161](https://github.com/takehaya/Vinbero/commit/7e811614346c7ad7d91f33ed6048a7b6d33468ab))
+* **bgp:** use the IPv4 router ID for the RT3 PMSI tunnel identifier ([2db376b](https://github.com/takehaya/Vinbero/commit/2db376bf5d5956a7e8d7bfe767a686d5561b7c51))
+* **cni:** keep the outage deadline when DELs report failures out of order ([b33d639](https://github.com/takehaya/Vinbero/commit/b33d639d475ac6ec624739c230e313772e58497d))
+* **cni:** keep the outage deadline when DELs report failures out of order ([077bd4e](https://github.com/takehaya/Vinbero/commit/077bd4e6b2fb82292e5d9266667fd255f924f5bf))
+* **metrics:** emit one series per enabled peer family ([b9d9bb8](https://github.com/takehaya/Vinbero/commit/b9d9bb815f351bc00a7259e53a09f99105fa20b2))
+* **metrics:** omit the unpopulated GoBGP BFD failure counter ([dca7650](https://github.com/takehaya/Vinbero/commit/dca7650d93ea398bcddfec07d2d84a6d6ff59ddf))
+* move the restart sweep off route dispatch, guard SID creation and warn on unusable local segments ([252b17d](https://github.com/takehaya/Vinbero/commit/252b17d4231145b1870589f137757461b7ee8a93))
+* **server:** serialize SID creation with VRF deletion and bridge detach ([2bc1a8f](https://github.com/takehaya/Vinbero/commit/2bc1a8f87c6adde9faedceef90ec1a44a21db9fe))
+* **server:** warn when a local SR Policy starts with an unusable segment ([e362941](https://github.com/takehaya/Vinbero/commit/e362941029a4c89789a803c36a23539518fbafde))
+
+
+### ⚡ Performance Improvements
+
+* **metrics:** reuse the gateway entries returned by RT5 updates ([0ccd558](https://github.com/takehaya/Vinbero/commit/0ccd55877ce60277c8c7129ebe53fe48acb484de))
+
+
+### 📝 Documentation
+
+* **bgp:** clarify which FRR versions need an IPv4 PMSI identifier ([7b55e41](https://github.com/takehaya/Vinbero/commit/7b55e415651c82bf0381e74fab71545ed99af3fa))
+
+
+### 🔧 Miscellaneous Chores
+
+* **deps:** pin the tagged gobgp fork v4.11.0-mup-draft01.5 ([7d1119f](https://github.com/takehaya/Vinbero/commit/7d1119fd9ad939cb62ae26217276f2c600c5e7cd))
+
 ## [0.2.0](https://github.com/takehaya/Vinbero/compare/v0.1.1...v0.2.0) (2026-12-28)
 
 You can now use overlapping customer prefixes on the same router, steer traffic through compressed SRv6 paths and route between EVPN subnets.
