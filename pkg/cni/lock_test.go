@@ -42,43 +42,70 @@ func (c *inside) enter() {
 
 func (c *inside) leave() { c.now.Add(-1) }
 
-// Pods on one node do not wait for each other's IPAM and vinberod calls:
-// N ADDs whose per-pod RPCs take 100 ms each end in far less than N times
-// that, and so do their DELs.
+// holdCalls runs n commands and keeps each inside its first matching
+// call until all have arrived and meanwhile has finished. The timeout
+// breaks a deadlock if the commands serialize.
+func holdCalls(t *testing.T, r *recorder, prefix string, reply error, n int, command func(int), meanwhile func()) {
+	t.Helper()
+	entered := make(chan struct{}, n)
+	release := make(chan struct{})
+	r.before = func(call string) error {
+		if !strings.HasPrefix(call, prefix) {
+			return nil
+		}
+		select {
+		case entered <- struct{}{}:
+			<-release
+		case <-release:
+		}
+		return reply
+	}
+	var wg sync.WaitGroup
+	defer func() {
+		close(release)
+		wg.Wait()
+		r.before = nil
+	}()
+	timeout := time.After(10 * time.Second)
+	for i := range n {
+		// Start each command while the previous ones are blocked. For
+		// concurrent DELs this puts later commands in the first outage.
+		wg.Go(func() { command(i) })
+		select {
+		case <-entered:
+		case <-timeout:
+			t.Fatalf("%d of %d commands reached %q together", i, n, prefix)
+		}
+	}
+	if meanwhile != nil {
+		done := make(chan struct{})
+		wg.Go(func() { defer close(done); meanwhile() })
+		select {
+		case <-done:
+		case <-timeout:
+			t.Errorf("another command blocked behind %q", prefix)
+		}
+	}
+}
+
+// Independent pods can all be in their per-pod RPCs at once.
 func TestIndependentPodsRunAtOnce(t *testing.T) {
 	p, r, _ := newTestPlugin(t, "10.100.1.5/24")
 	const n = 8
-	r.slow = map[string]time.Duration{"rpc ac-add": 100 * time.Millisecond, "rpc ac-remove": 100 * time.Millisecond}
 	args := make([]*skel.CmdArgs, n)
 	for i := range args {
 		args[i] = testArgs(fmt.Sprintf("c%d", i), "tenant-a", 100, "")
 	}
-	for _, cmd := range []string{"ADD", "DEL"} {
-		start := time.Now()
-		var failed atomic.Int32
-		fns := make([]func(), n)
-		for i := range fns {
-			a := args[i]
-			fns[i] = func() {
-				var err error
-				if cmd == "ADD" {
-					_, err = p.Add(a)
-				} else {
-					err = p.Del(a)
-				}
-				if err != nil {
-					failed.Add(1)
-				}
-			}
+	holdCalls(t, r, "rpc ac-add ", nil, n, func(i int) {
+		if _, err := p.Add(args[i]); err != nil {
+			t.Errorf("ADD %d: %v", i, err)
 		}
-		runAll(fns...)
-		if took := time.Since(start); took > n*100*time.Millisecond/2 {
-			t.Errorf("%d %ss took %v; one at a time would take %v", n, cmd, took, n*100*time.Millisecond)
+	}, nil)
+	holdCalls(t, r, "rpc ac-remove ", nil, n, func(i int) {
+		if err := p.Del(args[i]); err != nil {
+			t.Errorf("DEL %d: %v", i, err)
 		}
-		if failed.Load() != 0 {
-			t.Errorf("%d %ss failed", failed.Load(), cmd)
-		}
-	}
+	}, nil)
 }
 
 // bindingDaemon checks for a binding and makes one in two steps, as
@@ -146,37 +173,29 @@ func TestHungDaemonHoldsADDsAtOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			const n = 8
-			r.hangFor = 300 * time.Millisecond
-			r.hangOnly = map[string]bool{"vrf-show": true, "bd-verify": true}
-			var delTook time.Duration
-			fns := []func(){func() {
-				time.Sleep(50 * time.Millisecond) // while the ADDs wait
-				t0 := time.Now()
-				if err := p.Del(gone); err != nil {
-					t.Errorf("DEL: %v", err)
-				}
-				(&Store{Dir: dir}).unreachableSince(t0, t0)
-				delTook = time.Since(t0)
-			}}
-			for i := range n {
+			rpc := "rpc vrf-show "
+			if mode == ModeL2 {
+				rpc = "rpc bd-verify "
+			}
+			holdCalls(t, r, rpc, context.DeadlineExceeded, n, func(i int) {
 				a := testArgs(fmt.Sprintf("c%d", i), "tenant-a", 100, "")
 				if mode == ModeL2 {
 					a = testArgsL2(a.ContainerID, "")
 				}
-				fns = append(fns, func() {
-					if _, err := p.Add(a); !daemonUnreachable(err) {
-						t.Errorf("ADD against a hung vinberod = %v", err)
-					}
-				})
-			}
-			start := time.Now()
-			runAll(fns...)
-			if took := time.Since(start); took > n*r.hangFor/2 {
-				t.Errorf("%d ADDs took %v; one after the other would take %v", n, took, n*r.hangFor)
-			}
-			if delTook > r.hangFor/2 {
-				t.Errorf("another pod's DEL and the outage marker took %v while the ADDs waited", delTook)
-			}
+				if _, err := p.Add(a); !daemonUnreachable(err) {
+					t.Errorf("ADD against a hung vinberod = %v", err)
+				}
+			}, func() {
+				if err := p.Del(gone); err != nil {
+					t.Errorf("DEL: %v", err)
+				}
+				store := &Store{Dir: dir}
+				now := time.Now()
+				store.unreachableSince(now, now)
+				if _, last, ok := store.readOutage(); !ok || !last.Equal(now) {
+					t.Error("outage marker not written while ADDs waited")
+				}
+			})
 		})
 	}
 }
@@ -297,11 +316,36 @@ func TestSweepLeavesAnAttachmentInProgress(t *testing.T) {
 	}
 }
 
+// On the first retry of each DEL, record the deadline waitForDaemon
+// passed to the RPC. Keep the retry open until every DEL has reached it.
+type retryDaemon struct {
+	*fakeDaemon
+	mu        sync.Mutex
+	seen      map[string]bool
+	deadlines map[string]time.Time
+}
+
+func (d *retryDaemon) DetachDevice(ctx context.Context, ifname string) error {
+	d.mu.Lock()
+	retry := d.seen[ifname]
+	d.seen[ifname] = true
+	if retry {
+		d.deadlines[ifname], _ = ctx.Deadline()
+	}
+	d.mu.Unlock()
+	if retry {
+		if err := d.r.do("retry detach %s", ifname); err != nil {
+			return err
+		}
+	}
+	return d.fakeDaemon.DetachDevice(ctx, ifname)
+}
+
 // DELs vinberod does not answer for, run at once, share the outage's
 // deadline, and another pod's command does not wait behind them.
 func TestConcurrentDelsShareTheOutage(t *testing.T) {
-	shortWait(t, 600*time.Millisecond)
-	p, r, _ := newTestPlugin(t, "10.100.1.5/24")
+	shortWait(t, 30*time.Second)
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
 	const n = 6
 	args := make([]*skel.CmdArgs, n)
 	for i := range args {
@@ -310,30 +354,28 @@ func TestConcurrentDelsShareTheOutage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r.locked(func() { r.down = true })
-	start := time.Now()
-	var addTook time.Duration
-	fns := make([]func(), 0, n+1)
-	for _, a := range args {
-		fns = append(fns, func() {
-			if err := p.Del(a); err != nil {
-				t.Errorf("DEL %s: %v", a.ContainerID, err)
+	d := &retryDaemon{fakeDaemon: p.Daemon("").(*fakeDaemon), seen: map[string]bool{}, deadlines: map[string]time.Time{}}
+	p.Daemon = func(string) Daemon { return d }
+	r.down = true
+	holdCalls(t, r, "retry detach ", nil, n, func(i int) {
+		if err := p.Del(args[i]); err != nil {
+			t.Errorf("DEL %s: %v", args[i].ContainerID, err)
+		}
+	}, func() {
+		start, _, ok := (&Store{Dir: dir}).readOutage()
+		if !ok {
+			t.Error("no outage recorded")
+		}
+		for host, deadline := range d.deadlines {
+			if !deadline.Equal(start.Add(daemonWait)) {
+				t.Errorf("%s retry deadline %v, want %v", host, deadline, start.Add(daemonWait))
 			}
-		})
-	}
-	fns = append(fns, func() {
-		time.Sleep(100 * time.Millisecond) // while the DELs wait
-		t0 := time.Now()
-		_, _ = p.Add(testArgs("new", "tenant-a", 100, ""))
-		addTook = time.Since(t0)
+		}
+		if _, err := p.Add(testArgs("new", "tenant-a", 100, "")); !daemonUnreachable(err) {
+			t.Errorf("ADD during outage: %v", err)
+		}
+		r.locked(func() { r.down = false })
 	})
-	runAll(fns...)
-	if took := time.Since(start); took > 2*daemonWait {
-		t.Errorf("%d DELs took %v; they share one deadline of %v", n, took, daemonWait)
-	}
-	if addTook > 300*time.Millisecond {
-		t.Errorf("another pod's ADD took %v while the DELs waited", addTook)
-	}
 }
 
 // Commands that keep taking and ending one attachment, each removing its
