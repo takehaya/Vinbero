@@ -2,41 +2,29 @@
 
 ## [0.2.1](https://github.com/takehaya/Vinbero/compare/v0.2.0...v0.2.1) (2026-12-28)
 
+Upgrade if your EVPN peers run FRR before 10.7: 0.2.0 sends them a route that closes the BGP session.
+Data plane programs, map layouts, API, plugin SDK and state file are the same as in 0.2.0. Replace the binaries and restart `vinberod`.
 
-### 🎉 Features
+### Fixes
 
-* **metrics:** expose BFD, BGP restart and EVPN import state ([f7385fc](https://github.com/takehaya/Vinbero/commit/f7385fcc5af76c87c113b597d51e786858175cb7))
-* **metrics:** expose BFD, BGP restart and EVPN import state ([9b7a5d3](https://github.com/takehaya/Vinbero/commit/9b7a5d3506a9c23e76917253a963689ab8e5894a))
+- **EVPN with FRR before 10.7.** Type 3 routes now carry the IPv4 BGP router ID as tunnel identifier.
+  These FRR versions accept only a four-byte value and close an internal BGP session on the IPv6 address that 0.2.0 sends.
+  The router ID does not need to be reachable for flooding between Vinbero PEs, which use the service SID. ([#746](https://github.com/takehaya/Vinbero/pull/746))
+- **BGP sessions that go down.** The embedded GoBGP no longer changes a peer's configuration while another part of the daemon reads it. ([#752](https://github.com/takehaya/Vinbero/pull/752))
+- **Graceful restart.** New routes no longer wait while `vinberod` removes what the earlier run left behind. ([#747](https://github.com/takehaya/Vinbero/pull/747))
+- **SIDs and VRF deletion.** A SID created while its VRF is deleted or its bridge detached can no longer point to a device that is gone. ([#747](https://github.com/takehaya/Vinbero/pull/747))
+- **CNI while `vinberod` is down.** Deleting several pods at once no longer restarts the wait of about 10 seconds for the pods after them. ([#751](https://github.com/takehaya/Vinbero/pull/751))
 
+### New metrics
 
-### 🐛 Bug Fixes
+`/metrics` now shows BFD session state, received paths per neighbor and family, graceful restart phase, stale VPN paths, EVPN Type 5 paths and those waiting for a gateway, IRB host paths and SVI neighbors.
+The [configuration guide](https://github.com/takehaya/Vinbero/blob/v0.2.1/docs/design/en/configuration.md#http-limits-and-metrics) lists each metric with what to check. ([#748](https://github.com/takehaya/Vinbero/pull/748))
 
-* **bgp:** keep peer configuration snapshots stable on session down ([2a19278](https://github.com/takehaya/Vinbero/commit/2a19278c25952650dec40daa2fd94495877f1a97))
-* **bgp:** keep peer configuration snapshots stable on session down ([f8d1057](https://github.com/takehaya/Vinbero/commit/f8d10574c3394f7a40f046779741523376e3de4a))
-* **bgp:** let route dispatch continue during the End-of-RIB sweep ([7e81161](https://github.com/takehaya/Vinbero/commit/7e811614346c7ad7d91f33ed6048a7b6d33468ab))
-* **bgp:** use the IPv4 router ID for the RT3 PMSI tunnel identifier ([2db376b](https://github.com/takehaya/Vinbero/commit/2db376bf5d5956a7e8d7bfe767a686d5561b7c51))
-* **cni:** keep the outage deadline when DELs report failures out of order ([b33d639](https://github.com/takehaya/Vinbero/commit/b33d639d475ac6ec624739c230e313772e58497d))
-* **cni:** keep the outage deadline when DELs report failures out of order ([077bd4e](https://github.com/takehaya/Vinbero/commit/077bd4e6b2fb82292e5d9266667fd255f924f5bf))
-* **metrics:** emit one series per enabled peer family ([b9d9bb8](https://github.com/takehaya/Vinbero/commit/b9d9bb815f351bc00a7259e53a09f99105fa20b2))
-* **metrics:** omit the unpopulated GoBGP BFD failure counter ([dca7650](https://github.com/takehaya/Vinbero/commit/dca7650d93ea398bcddfec07d2d84a6d6ff59ddf))
-* move the restart sweep off route dispatch, guard SID creation and warn on unusable local segments ([252b17d](https://github.com/takehaya/Vinbero/commit/252b17d4231145b1870589f137757461b7ee8a93))
-* **server:** serialize SID creation with VRF deletion and bridge detach ([2bc1a8f](https://github.com/takehaya/Vinbero/commit/2bc1a8f87c6adde9faedceef90ec1a44a21db9fe))
-* **server:** warn when a local SR Policy starts with an unusable segment ([e362941](https://github.com/takehaya/Vinbero/commit/e362941029a4c89789a803c36a23539518fbafde))
+### Other changes
 
-
-### ⚡ Performance Improvements
-
-* **metrics:** reuse the gateway entries returned by RT5 updates ([0ccd558](https://github.com/takehaya/Vinbero/commit/0ccd55877ce60277c8c7129ebe53fe48acb484de))
-
-
-### 📝 Documentation
-
-* **bgp:** clarify which FRR versions need an IPv4 PMSI identifier ([7b55e41](https://github.com/takehaya/Vinbero/commit/7b55e415651c82bf0381e74fab71545ed99af3fa))
-
-
-### 🔧 Miscellaneous Chores
-
-* **deps:** pin the tagged gobgp fork v4.11.0-mup-draft01.5 ([7d1119f](https://github.com/takehaya/Vinbero/commit/7d1119fd9ad939cb62ae26217276f2c600c5e7cd))
+- `vinberod` logs a warning when the first segment of a local SR Policy cannot be an SRv6 node. The policy is still accepted. ([#747](https://github.com/takehaya/Vinbero/pull/747))
+- An interoperability test covers EVPN IRB through an FRR route reflector while `vinberod` is killed and restarted.
+  FRR releases through 10.7.1 drop the SRv6 service SID when they reflect EVPN routes, so the test runs FRR's development version. ([#746](https://github.com/takehaya/Vinbero/pull/746))
 
 ## [0.2.0](https://github.com/takehaya/Vinbero/compare/v0.1.1...v0.2.0) (2026-12-28)
 
