@@ -19,6 +19,7 @@ import (
 // localSink is a fake of the local prefix maps that records what the
 // watcher writes, as "vrf prefix".
 type localSink struct {
+	onPut  func()
 	mu     sync.Mutex
 	set    map[string]struct{}
 	puts   map[string]int
@@ -32,6 +33,9 @@ func newLocalSink() *localSink {
 func (s *localSink) PutLocalPrefix(vrf uint32, prefix netip.Prefix) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.onPut != nil {
+		s.onPut()
+	}
 	key := fmt.Sprintf("%d %s", vrf, prefix)
 	s.set[key] = struct{}{}
 	s.puts[key]++
@@ -158,6 +162,9 @@ func TestLocalPrefixWatcherFollowsTables(t *testing.T) {
 	addAddr(t, d0, "2001:db8:77::1/64")
 
 	sink := newLocalSink()
+	// The first map write comes after the table dumps, before the worker
+	// drains the subscription. Only a queued event can supply this address.
+	sink.onPut = sync.OnceFunc(func() { addAddr(t, d0, "2001:db8:77::2/64") })
 	w, stop, err := StartLocalPrefixWatcher(context.Background(), zap.NewNop(), sink,
 		map[uint32][]uint32{unix.RT_TABLE_MAIN: {0}, unix.RT_TABLE_LOCAL: {0}})
 	if err != nil {
@@ -167,11 +174,14 @@ func TestLocalPrefixWatcherFollowsTables(t *testing.T) {
 
 	// Present at the start: written before the start returns.
 	for _, k := range []string{"0 10.77.0.0/24", "0 10.77.0.1/32", "0 10.77.0.255/32",
-		"0 2001:db8:77::/64", "0 2001:db8:77::1/128", "0 127.0.0.1/32"} {
+		"0 2001:db8:77::/64", "0 127.0.0.1/32"} {
 		if !sink.has(k) {
 			t.Fatalf("%q not written by the start; written: %v", k, sink.dump())
 		}
 	}
+	// Even with NODAD, the kernel can install the local /128 after
+	// AddrAdd returns. The first address may arrive by either path.
+	waitLocal(t, sink, true, "0 2001:db8:77::1/128", "0 2001:db8:77::2/128")
 	if n := w.listings.Load(); n != 1 {
 		t.Fatalf("%d listings of every table at the start, want 1", n)
 	}
