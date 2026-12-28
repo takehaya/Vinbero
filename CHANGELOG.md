@@ -2,497 +2,164 @@
 
 ## [0.2.0](https://github.com/takehaya/Vinbero/compare/v0.1.1...v0.2.0) (2026-12-28)
 
+You can now use overlapping customer prefixes on the same router, steer traffic through compressed SRv6 paths and route between EVPN subnets.
+The daemon can keep forwarding during planned restarts and restore routes and peers that you added at runtime.
 
-### 🎉 Features
+### Before you upgrade from 0.1.1
 
-* **cplane,sdk:** let a plugin consume a NEXT-C-SID in a uSID container ([71a05a2](https://github.com/takehaya/Vinbero/commit/71a05a26318b7a8f0ee9ffc09cfd4bab6b45e323))
-* **cplane:** allow XDP programs to update controller-managed maps ([9a9ca6b](https://github.com/takehaya/Vinbero/commit/9a9ca6b5aaf2334544ed6233256b14f381a0d045))
-* **cplane:** compute SR Policy candidates from BGP-LS intents in srpce ([b6d5ed8](https://github.com/takehaya/Vinbero/commit/b6d5ed8ff032d54a96b43dadaa532d782827f47f))
-* **cplane:** compute SR Policy candidates from BGP-LS intents in srpce ([70e87a6](https://github.com/takehaya/Vinbero/commit/70e87a633ba32619299feb4b3c08e0f3242b2c72))
-* **cplane:** declare weighted and standby paths with probes for a headend ([3291fc8](https://github.com/takehaya/Vinbero/commit/3291fc897774ce106f7c4d6cc8e91893c353585d))
-* **cplane:** deliver BGP-LS paths to plugins with an explicit peer grant ([087ba19](https://github.com/takehaya/Vinbero/commit/087ba19b33bcc67579b03f4e0cb1a2314fa66379))
-* **cplane:** deliver BGP-LS routes to plugins with an explicit peer grant ([4cc368f](https://github.com/takehaya/Vinbero/commit/4cc368fe24e50c2fc3d5aada1e4012ee25d0b892))
-* **cplane:** let a controller populate the private maps of its XDP program ([2e319d1](https://github.com/takehaya/Vinbero/commit/2e319d152ec3ec72f47dc9c1f8dee8b0273f23da))
-* **cplane:** let a controller populate the private maps of its XDP program ([15732f3](https://github.com/takehaya/Vinbero/commit/15732f382ab15c2e0a134b374cf9e6cc2edc1272))
-* **cplane:** let controllers query maps, slot counters and active SR Policies ([234e3bb](https://github.com/takehaya/Vinbero/commit/234e3bb5f0d130145740bbae12797e02c18962d2))
-* **cplane:** let controllers query maps, slot counters and active SR Policies ([8b8453a](https://github.com/takehaya/Vinbero/commit/8b8453a41f151704293b527e720bf2dc39e0504e))
-* **cplane:** let one reader observe host state and plugin publications ([fbb30c4](https://github.com/takehaya/Vinbero/commit/fbb30c42dc618858cee04757a6ea3d4bf540ad01))
-* **cplane:** let plugins declare SR Policy candidates for colored VPN routes ([b886a55](https://github.com/takehaya/Vinbero/commit/b886a5542477079f73b316c10c97f9fd93a12106))
-* **cplane:** let plugins declare SR Policy candidates for colored VPN routes ([d0ebb84](https://github.com/takehaya/Vinbero/commit/d0ebb845ca235324534d9b79f753f3f99eb7a45d))
-* **cplane:** let plugins observe host state and announce granted IPv6 prefixes ([43a8471](https://github.com/takehaya/Vinbero/commit/43a8471671148b3f2613a1657397426b23b4deea))
-* **cplane:** let plugins publish values to operators and subscribed plugins ([c4c57d5](https://github.com/takehaya/Vinbero/commit/c4c57d57cc31f2ceda5cafc3fdda8a6900e2ba1c))
-* **cplane:** let plugins publish values to operators and subscribed plugins ([d546483](https://github.com/takehaya/Vinbero/commit/d546483c25f6091737b6e4614c23d3edd23e9d64))
-* **cplane:** merge private XDP map grants with host observations ([ea3758f](https://github.com/takehaya/Vinbero/commit/ea3758f6b08d099fc4ffedf20e6b1089dc5cd208))
-* **cplane:** observe links, kernel routes and BGP peers and advertise granted IPv6 prefixes ([48887c2](https://github.com/takehaya/Vinbero/commit/48887c26072b2424dc781b7e3d609da072b3ec3d))
-* **cplane:** return installed SR Policy lists and weights to query clients ([0ef4ff1](https://github.com/takehaya/Vinbero/commit/0ef4ff1c69cf4e00d5ca8d42ad3bd735c6f80a00))
-* **cplane:** support weighted and standby paths with probes per headend ([550fa7e](https://github.com/takehaya/Vinbero/commit/550fa7e083cd5522990bbc555aa8d63886bb704b))
-* **cplane:** tell plugins which declarations still need work ([a9e352c](https://github.com/takehaya/Vinbero/commit/a9e352ca3253529d89ceb356d285471fb258b297))
-* **cplane:** tell plugins which declarations still need work ([fb5069f](https://github.com/takehaya/Vinbero/commit/fb5069f91c10c1bb2ad91e4aefe89000bc14d8d2))
-* merge seven reviewed changes to compressed SIDs, EVPN and the guides ([b2ba691](https://github.com/takehaya/Vinbero/commit/b2ba691ac9df490264aa2abda3d1f5010d2f5f28))
-* **srpolicy:** apply and report weighted transports from BGP, operators and plugins ([d6072f6](https://github.com/takehaya/Vinbero/commit/d6072f6541399f323a4d9794b019759f72a522ee))
-* **srpolicy:** select weighted transports from one immutable policy lookup ([f77e2dc](https://github.com/takehaya/Vinbero/commit/f77e2dcfa75ac5bf5d86029fac90f0b95b08f7db))
-* **srpolicy:** spread flows over weighted segment lists ([dbe9993](https://github.com/takehaya/Vinbero/commit/dbe9993789dc582dc0d10e5b86ff7bd7f02e7747))
+- **Plan an outage even with pinning off.**
+  Drain traffic and record map entries, plugin registrations and runtime configuration. Save the 0.1.1 configuration and plugin objects for rollback.
+  Stop vinberod and back up `settings.state_path` (normally `/var/lib/vinbero/state.json`). Leave it in place to restore VRFs and bridges.
+  With `settings.pin_maps.enabled: true`, [rebuild the pinned maps](https://github.com/takehaya/Vinbero/blob/v0.2.0/docs/design/en/persistence.md#rebuilding-pinned-maps) with 0.2.0. Even empty 0.1.1 pins are incompatible as a set.
+  The error may name map flags first. Automatic migration cannot add the VRF ID to IPv4 and IPv6 headend keys.
+  With pinning off, start 0.2.0 directly. In both cases, replay manually installed SIDs, headends, peers, VLAN and static FDB entries.
+- **Separate instances before starting either version.**
+  Give each daemon its own `settings.state_path` and `settings.pin_maps.path`.
+  Another 0.2.0 instance using the same paths can fail to acquire the locks. Even with pinning off, a successful start removes old control pins at that path.
+- **Rebuild XDP plugins that declare the old headend maps.**
+  The standard SDK 4 headers included both declarations, even for programs that never looked up a headend.
+  Registration rejects the old key types or sizes. Recompile with SDK 8 and repeat `vinbero plugin register`.
+  Use `headend_v4_key` or `headend_v6_key` with a big-endian VRF ID and add 32 to the prefix length.
+  The IPv4 and IPv6 keys now occupy 12 and 24 bytes respectively. For full lookups use prefix lengths 64 and 160.
+  Zero-initialize `struct headend_entry`, test `flags & HEADEND_FLAG_FLOOD_EXCLUDE` and check padding in structures embedding `headend_entry`, `sid_aux_entry`, `service_ingress_entry` or `tailcall_ctx`. These types now require four-byte alignment.
+  Custom objects that omit the old declarations can still register if their maps and programs pass validation. The loader matches shared map flags to the running daemon.
+  Use an XDP program section such as `SEC("xdp")`. Remove initial contents for shared maps, calls to `bpf_xdp_adjust_meta` and tail calls between endpoint and headend slots.
+  Remove writes to read-only maps, including the now shared `sr_policy_map`. Even `settings.validate.ro_enforce: warn` cannot override kernel protection.
+- **Check which interfaces carry SRv6.**
+  Only the global VRF looks up local SIDs. Keep the SRv6 uplink in VRF 0 or map it explicitly with `vinbero vrf ac-add --vrf global --interface PORT`.
+  On a port with an untagged tenant circuit, an unmatched VLAN can no longer fall through to the global XDP headend.
+  Map each tag explicitly with `vinbero vrf ac-add --vrf NAME --interface PORT --vlan ID`.
+- **Check EVPN imports before connecting peers.**
+  With no EVPN route targets on any binding, received Type 5 prefixes and eligible Type 2 host routes now enter the global VRF.
+  Set the intended import targets under `bgp.vrf_bindings[].families.evpn`. Even an export-only EVPN target ends the global fallback.
+  For multihoming, automatic Type 4 routes now use the segment's `--local-pe` address as originator and next hop.
+  If it differs from `bgp.global.next_hop`, check the designated forwarder on every PE after the upgrade.
+- **Move manual headends into the correct VRF.**
+  VRF membership alone does not select a tenant headend. For untagged tenant ingress, run `vinbero vrf ac-add --vrf NAME --interface PORT`.
+  Tenant traffic no longer matches global headends. Add `--vrf NAME` to `vinbero hv4 create` or `vinbero hv6 create`.
+  A more specific connected prefix or local address takes precedence over an aggregate. Install an exact operator entry to override it.
+- **Check VRF routing.**
+  Kernel tables 253–255 in configuration or saved VRF records stop startup. Move those VRFs to dedicated tables before upgrading and update `vrfs.entries[].table_id`.
+  Omit `enable_l3mdev_rule` entirely on entries without a table, even if you previously set it to false.
+  On kernels with table-specific FIB lookup, managed VRFs normally get an unreachable default. Misses can stop reaching the main table.
+  Set `vrfs.entries[].no_unreachable_default: true` if you need that fallback.
+  With a device and attachment circuits, vinberod now restores missing l3mdev rules unless you set `enable_l3mdev_rule: false`.
+- **Check what comes back after a restart.**
+  BGP still requires `--bgp-enabled`. Under `bgp.global`, `auto_advertise` for redistributed prefixes and `evpn_auto_advertise` for local EVPN routes still default to false.
+  With BGP enabled, vinberod now restores saved manual announcements before connecting peers, independently of those switches.
+  To retire a route, use its matching withdrawal command before shutdown, such as `vinbero bgp withdraw`, `vinbero mup delete` or `vinbero sr-policy delete`.
+- **Check reflected SR Policies.**
+  Advertisements without route targets now carry `NO_ADVERTISE`, so a route reflector will not relay them.
+  On `vinbero bgp advertise-sr-policy` or `vinbero sr-policy create --advertise`, repeat `--route-target` with each intended headend's IPv4 BGP identifier. Receivers ignore targeted policies that exclude them.
+- **Check your YAML.**
+  All 18 sample files from 0.1.1 load. Unknown keys, duplicate bindings for one VRF and invalid route distinguishers or targets can now stop startup.
+  Keep one nonempty YAML document, remove null list items and use whole numbers for integer fields. Top-level `x-` keys can hold anchors.
+  Remove stray keys and combine families under one `bgp.vrf_bindings` entry per `vrf_name`.
+  Remove leading zeros from numeric route targets. If you use a four-octet ASN, check that both peers expect the full value in targets such as `70000:100`.
+  Use a unicast `neighbor` address and check `bgp.locators[].behavior` for misspellings. Replace locator prefixes that can produce IPv4-mapped SIDs.
+  For `bgp.peers`, use a `hold_time_sec` of 3–65535 seconds (zero selects 90) and a shorter `keepalive_sec`.
+  An omitted or zero keepalive now selects one third of the hold time. Set 30 explicitly if you need the old interval and the hold time exceeds 30.
+- **Check scripts that create headends and GTP SIDs.**
+  Unsupported modes and missing or invalid SRv6 segments now fail validation. Use a mode for the address family and supply IPv6 SIDs in `--segments` for encapsulation.
+  Set `--args-offset` to 1–7 for `H_M_GTP4_D` and 1–11 for `H_M_GTP6_D` and `END_M_GTP6_D`. Zero would overwrite the locator.
+  For `END_M_GTP4_E` and `END_M_GTP6_E`, keep the trigger prefix length at or below eight times the byte offset.
+- **Update generated RPC clients.**
+  Four fields now distinguish omission from an explicit value. Regenerate bindings and check presence when setting `Locator.function_auto_start`, `Locator.function_auto_end`, `Vrf.enable_l3mdev_rule` and `VrfPolicy.default_deny`.
+  `SidFunctionGet` now returns `NotFound` for a covering match. Request the exact prefix and read `aux_index` for a daemon-allocated plugin aux.
+- **Update CLI scripts.**
+  The binaries remain `vinbero` and `vinberod`. The second column of `hv4 list` and `hv6 list` is now the VRF.
+  For both headend commands, list and flush default to the global VRF. Use `--all-vrfs` for every VRF or `--vrf NAME` for one tenant.
+  Keep unsigned 32-bit flag values in range and remove stray arguments. Use `--yes` only to confirm a flush. Explicit `--yes=false` now fails.
+  For `fdb flush`, explicit `--bd-id 0` is refused. Omit the flag only when you intend to flush every bridge domain.
+  On `vrf-bgp update`, route-target flags replace only the families and directions named. Use `--rt` separately from `--import-rts` and `--export-rts`.
+  To turn off default deny, pass `vinbero vrf policy --default-deny=false`. Omitting the flag preserves the setting.
 
+Use Linux 6.6 or later with root privileges for XDP and TCX, as described in [Getting Started](https://github.com/takehaya/Vinbero/blob/v0.2.0/docs/design/en/getting_started.md).
+Without table-specific FIB lookup, vinberod warns and leaves VRF tables open.
 
-### 🐛 Bug Fixes
+### What is new
 
-* **apply:** reserve each earlier VPN group id that a failed delete or a takeover leaves, not every id below it ([60da163](https://github.com/takehaya/Vinbero/commit/60da163d41ef9c609448a7e68221e75e13e9d1e7))
-* **bgp:** distinguish a failed neighbor deletion from an unconfirmed peer enable ([5f94dc7](https://github.com/takehaya/Vinbero/commit/5f94dc745cc96b4b872b58eeab5ad0918f1b0d18))
-* **bgp:** free this run's empty SR Policies before the restart sweep ([9ec1533](https://github.com/takehaya/Vinbero/commit/9ec15334a5d6138e05db5b08a06b0856e87d01af))
-* **bgp:** hold an address without a peer of a pending assignment with an administratively down neighbor ([2808cb5](https://github.com/takehaya/Vinbero/commit/2808cb5a83956394ea400da399f0898acfd1601f))
-* **bgp:** keep a held peer out of the restart wait and a pending peer closed after its assignment is released ([0bd9858](https://github.com/takehaya/Vinbero/commit/0bd98586a0a880cb73998cb8fad67d542cd22d57))
-* **bgp:** keep a peer's withdrawals at the prefix limit and stop deleted RPKI clients at once ([f6a022f](https://github.com/takehaya/Vinbero/commit/f6a022f4787eed4f27e8c08f8d7e99f1342f9d0f))
-* **bgp:** keep an address held when its neighbor cannot be deleted ([e0783d3](https://github.com/takehaya/Vinbero/commit/e0783d38a049f84becd6f3201efce4a5133578ef))
-* **bgp:** keep LS routes on attribute discard and limit LLGR to enabled families ([2a6702a](https://github.com/takehaya/Vinbero/commit/2a6702a42be549bdce7f75df96f790a71478c9b0))
-* **bgp:** keep only the peer of a pending policy assignment closed ([7eb5681](https://github.com/takehaya/Vinbero/commit/7eb56811e9033aa8c2347552e7bd6efb920a6704))
-* **bgp:** keep refusing a range over an unheld pending peer when its delete fails ([73a4585](https://github.com/takehaya/Vinbero/commit/73a458550433cd0ff3ee477d3cbf4c2a03efb145))
-* **bgp:** log at debug when an EVPN RT2 lacks a local bridge domain but installs an IRB host route ([74e9729](https://github.com/takehaya/Vinbero/commit/74e9729f71b38460a7ca9faf3f1e5d0d7382a105))
-* **bgp:** read the dynamic admission state with its server so Stop detaches both at once ([82a97fe](https://github.com/takehaya/Vinbero/commit/82a97fe5547f65dc8dec1fd8fe9f8cad9a275835))
-* **bgp:** refuse a change of the peer group of a waiting dynamic neighbor range of the config ([431f293](https://github.com/takehaya/Vinbero/commit/431f2936e97d80807c21a7d924adb618ccd3ffa0))
-* **bgp:** release new SR Policy IDs after a refused plugin write ([6e18507](https://github.com/takehaya/Vinbero/commit/6e18507b3bf1205b264cd077b615db38bc48a126))
-* **bgp:** say when a policy assignment change is saved but its address stays closed ([1165fe5](https://github.com/takehaya/Vinbero/commit/1165fe5d0a0bd80793b85260828e5833bdc5afef))
-* **bgp:** show what holds a pending peer and give the recovery that deletes nothing first ([a9d1fde](https://github.com/takehaya/Vinbero/commit/a9d1fde93fe806b35297b772a8999d13308e16a7))
-* **bgp:** skip ID snapshots for rejected SR Policy additions ([546abde](https://github.com/takehaya/Vinbero/commit/546abde64c08409a4350f37ca997d50117a03cfa))
-* **bgp:** stop the refused-route replay timer when Applier closes ([0857623](https://github.com/takehaya/Vinbero/commit/085762365775fb3217bb2fdef019aa0edeb165ba))
-* **bgp:** warn about every covering range before replacing a pending peer ([158a039](https://github.com/takehaya/Vinbero/commit/158a039870f4dfcc61f5f4848d81a5bc2f56fc2c))
-* **bpf:** exclude inner maps from controller grants ([47f0a1e](https://github.com/takehaya/Vinbero/commit/47f0a1ed614bd3037aa8134b244392c5e9456082))
-* **bpf:** keep interrupted pin migrations detectable until the last rename ([b3bbf14](https://github.com/takehaya/Vinbero/commit/b3bbf14cfd3c513dde4d15ea9b3caa3cbf3698e3))
-* **bpf:** record the circuit VLAN when the bridge learns or replays a MAC ([e4a14cd](https://github.com/takehaya/Vinbero/commit/e4a14cdc0e71a83468c5def9c8d8e2d28ae8eecd))
-* **bpf:** scan live policy references even after map read failures ([d0e1d38](https://github.com/takehaya/Vinbero/commit/d0e1d384180a4411e3fac5d5fd2416032fa73cf4))
-* **cli:** identify the input policy when registration cannot read it ([b4fba7e](https://github.com/takehaya/Vinbero/commit/b4fba7ef4ddb56c3e7f2bcaa7390536bdf3f71e5))
-* **cli:** keep SR Policy segments in the seventh column ([1b07d77](https://github.com/takehaya/Vinbero/commit/1b07d77e86d433db36ffa5b4a5b57562dc4e85cd))
-* **cli:** offer no completions when a flag and its alias are both set ([faaaf39](https://github.com/takehaya/Vinbero/commit/faaaf395d8b192513a6faf5e193fc96a9d2490d3))
-* **cli:** return the first error writing publication state or values ([70611f6](https://github.com/takehaya/Vinbero/commit/70611f67cebbbe32a0073c536f7d1f2c2775c8ae))
-* **cplane,sdk:** check the NEXT locator format and enforce claimed behaviors in the harness ([8ffe389](https://github.com/takehaya/Vinbero/commit/8ffe38925e3989962d012f43eceb7d6bc06156fd))
-* **cplane:** account for replayed paths and enforce grants across interrupted handovers ([ede026c](https://github.com/takehaya/Vinbero/commit/ede026c6c45d5e1fdadfa45f5188fb2c5f87d93e))
-* **cplane:** admit paths before resolving VRFs and retain SID dependencies through repair ([1ddebe3](https://github.com/takehaya/Vinbero/commit/1ddebe3529376bafc5b4fe66c27e29b4115e1d81))
-* **cplane:** allow nested locators while the parent covers a live path ([06ab24b](https://github.com/takehaya/Vinbero/commit/06ab24b187332f178e54fd1655c47b86ed41dd84))
-* **cplane:** apply a staged local SID set before the staged routes at publication ([a500650](https://github.com/takehaya/Vinbero/commit/a500650a4c8c2ba2fda9a1bbbbfbada9d90c6570))
-* **cplane:** apply an accepted headend set at the restart deadline despite the other family ([cb90b65](https://github.com/takehaya/Vinbero/commit/cb90b6507f52cc1eaeaa669c1db25f429e9cee21))
-* **cplane:** apply new route statements and scope changes without an old retry delay ([df8e8fe](https://github.com/takehaya/Vinbero/commit/df8e8fea993ae0f63dc7d33b376e02ed851bf50e))
-* **cplane:** apply nothing from a replay a loss kept from publication ([41c431a](https://github.com/takehaya/Vinbero/commit/41c431a2bed83b3f059635a6780f1df82475ba04))
-* **cplane:** apply restored headends one family at a time ([40c7d40](https://github.com/takehaya/Vinbero/commit/40c7d4089dbbd6975c787da850f7f1e8420a63e1))
-* **cplane:** apply the newer of a staged ADVERTISE and composition first ([2d931e8](https://github.com/takehaya/Vinbero/commit/2d931e88d95404b79c24b0201fa77c726585ae9b))
-* **cplane:** avoid claiming a full flush when adoption fails ([e32b738](https://github.com/takehaya/Vinbero/commit/e32b738550b65b48de0d27040c7d605b789dbf7c))
-* **cplane:** bound input loss at publication, cleanup and partial removal ([48e0de2](https://github.com/takehaya/Vinbero/commit/48e0de27d77903100f9622e0e29905312ff61e10))
-* **cplane:** bound restart snapshots and keep retries active across handover ([08a6da6](https://github.com/takehaya/Vinbero/commit/08a6da6680eb93221d24a49096f575ee3a961d76))
-* **cplane:** build a new registration without waiting for its predecessor's apply ([c1e8a5e](https://github.com/takehaya/Vinbero/commit/c1e8a5e947495ae6726e8e6415b8e79730b816ae))
-* **cplane:** carry restart protection only for headends still held ([7ef93a2](https://github.com/takehaya/Vinbero/commit/7ef93a2642c5f0ea511778140d820ebbbcb48833))
-* **cplane:** charge each key for its accepted paths while it waits ([01096fa](https://github.com/takehaya/Vinbero/commit/01096fa0c52abe2f99c4f6fad48f28fa68724f4f))
-* **cplane:** charge path quotas to accepted declarations across retries and handoff ([104818d](https://github.com/takehaya/Vinbero/commit/104818d5da360e882817f03adda892073b98222f))
-* **cplane:** charge staged map keys to the declaring registration ([aa9eaaa](https://github.com/takehaya/Vinbero/commit/aa9eaaad63720ec44ab92932ec2e43b7db5105e9))
-* **cplane:** check for unicast routes hidden by a throw at the same prefix ([147ae1b](https://github.com/takehaya/Vinbero/commit/147ae1beb5a49b631822d4f05cca959a0df97473))
-* **cplane:** check NEXT dispatch against the locator that allocated the SID ([3b76f23](https://github.com/takehaya/Vinbero/commit/3b76f232531c841fc1d3fe334ef695bf8924d4ff))
-* **cplane:** check the headend quota again when a failed replay is retried ([7acd810](https://github.com/takehaya/Vinbero/commit/7acd81038e142604ce9887ab538e6e25e21c6150))
-* **cplane:** coalesce due context removals by group ([c4b310c](https://github.com/takehaya/Vinbero/commit/c4b310cd82474a2a591f99c689c4b21455bb5871))
-* **cplane:** coalesce publication changes per reader every 100 ms ([39687e6](https://github.com/takehaya/Vinbero/commit/39687e605e1836868128762372635d992274cff9))
-* **cplane:** compare route targets in input grants by wire value ([92d7ef6](https://github.com/takehaya/Vinbero/commit/92d7ef64ba49a10a6ba157dbb62beca8d724df6f))
-* **cplane:** configure path maps independently of EVPN service maps ([5bab4c5](https://github.com/takehaya/Vinbero/commit/5bab4c5e8cad698743615caf14077a92b8543a46))
-* **cplane:** count inherited services before withdrawing changed paths ([d4474a7](https://github.com/takehaya/Vinbero/commit/d4474a7ff3edb7a0ef581596667b00448cde7a09))
-* **cplane:** count snapshot paths against the source tracker limit ([f46e035](https://github.com/takehaya/Vinbero/commit/f46e035bcde6d424cc19b4b4f6d8ef4200195083))
-* **cplane:** decide path quota per commit and recount retained declarations on takeover ([9e6561d](https://github.com/takehaya/Vinbero/commit/9e6561d5c581e0f1bc73a4a6bf3ff20666557ac4))
-* **cplane:** discard pending writes when a replacement stops during handover ([2df8a4c](https://github.com/takehaya/Vinbero/commit/2df8a4cb409694b416b0fb452443b0d9e43482fc))
-* **cplane:** discard replay records before sweeping groups on flush ([85c79f4](https://github.com/takehaya/Vinbero/commit/85c79f4f479103d5b060826291c29d12046b6c05))
-* **cplane:** distinguish adding an input policy from losing input on a map retry ([fb1f37c](https://github.com/takehaya/Vinbero/commit/fb1f37ce046d93975cfe4ca83a8b58603cc78d26))
-* **cplane:** distinguish missing locators from revoked route grants ([ea76b4e](https://github.com/takehaya/Vinbero/commit/ea76b4eb980c8c1a17a396dbbede37cfbe862c70))
-* **cplane:** do not move a route the declaration no longer names when checking the live routes ([12b23e3](https://github.com/takehaya/Vinbero/commit/12b23e3fc53ddaafa9dc8065424e6247ce9721a8))
-* **cplane:** drop revoked routes even when another part of the prune fails ([c862273](https://github.com/takehaya/Vinbero/commit/c8622734fae5e168950265f550d405e03d67696d))
-* **cplane:** enforce cleanup when a replacement loses input or stops ([a1383dd](https://github.com/takehaya/Vinbero/commit/a1383dd602596d05bf4f68fac3e358baba90b10b))
-* **cplane:** enforce reader grants and publication quotas in the harness ([97a2634](https://github.com/takehaya/Vinbero/commit/97a2634fc1434135aca29227336f514fbd4db50b))
-* **cplane:** expire inherited SR Policies when a replacement stays silent ([ec51f4b](https://github.com/takehaya/Vinbero/commit/ec51f4bd6849a80adfe19b37ea588c57d8531b52))
-* **cplane:** finish earlier route updates while a later statement is held ([ed5d977](https://github.com/takehaya/Vinbero/commit/ed5d97744cef8b7b99b7e5438d7f8f7b40a839e8))
-* **cplane:** finish host replays before delivering changes by key ([fa7414b](https://github.com/takehaya/Vinbero/commit/fa7414b4462945a27fb384543db196ce10f172e9))
-* **cplane:** finish owner cleanup across worker stops and failed takeovers ([3c20379](https://github.com/takehaya/Vinbero/commit/3c20379a7535d2ddc333e786ae0b3224991fa4a3))
-* **cplane:** identify failed withdrawals by the live route’s declaration ([c8c66af](https://github.com/takehaya/Vinbero/commit/c8c66af76e44c178d2bd97f221a972ea9e341d47))
-* **cplane:** include pending withdrawals when a guest first opts in ([797c635](https://github.com/takehaya/Vinbero/commit/797c635992f078d81d8b816f6f9a0b0130520dff))
-* **cplane:** include the query guest package in the native fingerprint ([d3d158a](https://github.com/takehaya/Vinbero/commit/d3d158ac31289994134610fe36a196c6aaecf0b6))
-* **cplane:** isolate restored headends across families and guest restarts ([f1f37fa](https://github.com/takehaya/Vinbero/commit/f1f37fad0ab694d05a3ebe3cab870cfb44040edf))
-* **cplane:** judge a pending group by withdrawals and losses, not by its age ([c7c7003](https://github.com/takehaya/Vinbero/commit/c7c7003ffad2cfe4418c03461926809d72fac9df))
-* **cplane:** judge a pending group only by its sources at apply ([5dde433](https://github.com/takehaya/Vinbero/commit/5dde433ec87ad17fd1ca3be7d18c032c8eb5803b))
-* **cplane:** keep a pending group tied to the routes handed at commit ([0bf8596](https://github.com/takehaya/Vinbero/commit/0bf859618e8658e70dd055efe15cb44bbb408c47))
-* **cplane:** keep a pending group when only its source's content changed ([d8d4614](https://github.com/takehaya/Vinbero/commit/d8d4614b519aed74b880c1139baae5ce2f7e2ef7))
-* **cplane:** keep a plugin's headend routes over a restart until it has replayed ([ea13813](https://github.com/takehaya/Vinbero/commit/ea13813f203af68a0e0c1cfa15d90af61c8328ba))
-* **cplane:** keep accepted path sets through restart expiry after a quota refusal ([fc6008b](https://github.com/takehaya/Vinbero/commit/fc6008b5617677e5672a148cbf093cf0821c8b98))
-* **cplane:** keep changed paths live across service additions ([b36c3c7](https://github.com/takehaya/Vinbero/commit/b36c3c78e4553841ff8737cb670f8f8f5d9db0d7))
-* **cplane:** keep commit order at publication and let routes on a SID given up next wait ([6c1761e](https://github.com/takehaya/Vinbero/commit/6c1761eeb7407ec2884f7ddde47ae2378f43ab15))
-* **cplane:** keep eligible paths during shared key moves and route target edits ([ad51f67](https://github.com/takehaya/Vinbero/commit/ad51f672235f74e0302b8133b28406abdc506da0))
-* **cplane:** keep eligible paths on shared keys and wait for dependency changes ([e7062a2](https://github.com/takehaya/Vinbero/commit/e7062a23b261a0dbc053318f4b2d3e3993a18e39))
-* **cplane:** keep failed withdrawals visible until cleanup succeeds ([492671e](https://github.com/takehaya/Vinbero/commit/492671e8496a2898546215a18b8aefdeddb48c82))
-* **cplane:** keep forwarding through replay and retry partial updates ([804e6cf](https://github.com/takehaya/Vinbero/commit/804e6cf9cb0622c9e0e45ac320a4ab4ecadef5ae))
-* **cplane:** keep harness updates within the replay buffer limit ([b957b81](https://github.com/takehaya/Vinbero/commit/b957b813e3a6ecb4559e7f227c18e76127fcba91))
-* **cplane:** keep headend retries consistent across publication and SID removal ([a5e3326](https://github.com/takehaya/Vinbero/commit/a5e3326fb200686980d3862046b9ef99220b3806))
-* **cplane:** keep held SR Policies on disk while restoration is pending ([80891c0](https://github.com/takehaya/Vinbero/commit/80891c02cfdd69d915fdf1df5db54f10bea6c7ca))
-* **cplane:** keep live prefixes reserved and reconcile host observations after removals ([98d8116](https://github.com/takehaya/Vinbero/commit/98d8116843ea4da9aa389f91d043c20a48c77faf))
-* **cplane:** keep map dependencies in order across staged replacements ([42f29c5](https://github.com/takehaya/Vinbero/commit/42f29c5e62c50d664aea201dd11e18adee318db6))
-* **cplane:** keep map pages resumable across deletions and buffer limits ([de95044](https://github.com/takehaya/Vinbero/commit/de95044c4d026bef23b9bbf8d2b9e9f555c537f2))
-* **cplane:** keep matching forwarding while a replay waits to publish ([d88b663](https://github.com/takehaya/Vinbero/commit/d88b663af538eebcb07064858171da1691af93d4))
-* **cplane:** keep observation reasons current in small buffers ([c3ce4e3](https://github.com/takehaya/Vinbero/commit/c3ce4e3f472c8171789fc61de4a56a7ed1e1286d))
-* **cplane:** keep pending paths through failed SID removal and restart expiry ([c9a28b2](https://github.com/takehaya/Vinbero/commit/c9a28b2a7787723a7f18ad50dc269eecb1a70595))
-* **cplane:** keep pinned entries until the controller takes over ([ce64737](https://github.com/takehaya/Vinbero/commit/ce64737d653ba1a53df2e92ed39245d29f5f68f7))
-* **cplane:** keep published values stale across repeated trap cleanup ([248302b](https://github.com/takehaya/Vinbero/commit/248302baf2e93fc4ee0d88970275c4b3d84aed8a))
-* **cplane:** keep restart protection until a headend is removed ([555d185](https://github.com/takehaya/Vinbero/commit/555d185462d77571fd44e087c0cea557fbdd9017))
-* **cplane:** keep restored headends until the plugin replays its routes ([d37e00c](https://github.com/takehaya/Vinbero/commit/d37e00cf250abeb43055b542022ad99cadfce597))
-* **cplane:** keep retirement deadlines on takeover and recount interrupted flushes ([e574b1e](https://github.com/takehaya/Vinbero/commit/e574b1ecd102f2b22e603c62e216fbb90e49f00b))
-* **cplane:** keep retrying accepted paths after a composition exceeds quota ([454395a](https://github.com/takehaya/Vinbero/commit/454395a46fbbb758fe1e83d6a3e2662842381e56))
-* **cplane:** keep strict cleanup owed by the owner when adoption fails ([e1579d4](https://github.com/takehaya/Vinbero/commit/e1579d48c538ce370df09756605ad28068f5927c))
-* **cplane:** keep the headend deadline when a replacement stops ([d18fc43](https://github.com/takehaya/Vinbero/commit/d18fc43797576b8c9fab77f7fcac9d5ebbb26b61))
-* **cplane:** keep the route index when a local SID apply withdraws nothing ([1a2fa59](https://github.com/takehaya/Vinbero/commit/1a2fa591f8f78005b0f8d1fda1367572d1b73ed1))
-* **cplane:** keep the stale deadline through cleanup and repair ([97579f1](https://github.com/takehaya/Vinbero/commit/97579f1a0aabd18e8b67d99f9d41243c26690485))
-* **cplane:** keep transient forwarding paths out of the route index ([ddd0145](https://github.com/takehaya/Vinbero/commit/ddd014566ef8ef91a32732685f351c84de1b99b0))
-* **cplane:** keep valid paths when a failed refresh prevents forwarding writes ([721791b](https://github.com/takehaya/Vinbero/commit/721791bf3443dcba1cac7cdb11b07d0ffe3198eb))
-* **cplane:** keep withdrawn routes off departing SIDs until the release ends ([87b5ab6](https://github.com/takehaya/Vinbero/commit/87b5ab6fd25b7873f9d58f6778e2e89be8cfc9fd))
-* **cplane:** let unregister retry a failed map reservation rollback ([89e183d](https://github.com/takehaya/Vinbero/commit/89e183d99a55b2a88701eb3089292b8f846cd470))
-* **cplane:** log an applied advertisement set at info level again ([35fe6f9](https://github.com/takehaya/Vinbero/commit/35fe6f96df536e9e7c3346d0b4270408ee10f8ed))
-* **cplane:** match LS peers by interface and discard incomplete attributes ([e11348e](https://github.com/takehaya/Vinbero/commit/e11348ee8b9d504fb3352c34ea2e11c8ddc3cb90))
-* **cplane:** match route selectors and refresh replaced nexthops ([117fa18](https://github.com/takehaya/Vinbero/commit/117fa18e1e8b4abba4c3125d604f6362739fc820))
-* **cplane:** merge main and schedule SR Policy retries with the deadline sweeper ([1ec955f](https://github.com/takehaya/Vinbero/commit/1ec955f31116b018aa5ea2c604bb41f369e06cfb))
-* **cplane:** opt in to observations with a separate callback ([91c13c0](https://github.com/takehaya/Vinbero/commit/91c13c08d78836901c791e4c4f318d0b99fd39a2))
-* **cplane:** preserve a SID release cancellation during a route pass ([bfd2d72](https://github.com/takehaya/Vinbero/commit/bfd2d723fa737c463fcad7ee401e11732580767c))
-* **cplane:** preserve map dependency order across daemon restarts ([6cf35c6](https://github.com/takehaya/Vinbero/commit/6cf35c6fac2e22e34c50b3997afbfae35088dbf2))
-* **cplane:** preserve map restart decisions across failed reads and quota prunes ([b0c6b98](https://github.com/takehaya/Vinbero/commit/b0c6b9833cac8937d556ae617fc1f92b261b8740))
-* **cplane:** preserve path reservations and finish group cleanup across handoffs ([13c58a8](https://github.com/takehaya/Vinbero/commit/13c58a822b5f0ce38af83719cd84bf792b1c873d))
-* **cplane:** preserve pending family quota and respect ECMP retry deadlines ([1ff9e15](https://github.com/takehaya/Vinbero/commit/1ff9e15584a0b62ed5a83d365849767ed944dffe))
-* **cplane:** preserve route aliases and link ownership across changes ([2ab1deb](https://github.com/takehaya/Vinbero/commit/2ab1deb5155734e1cb577dbbbb7ee69de188371f))
-* **cplane:** preserve route grants and withdrawal order across incomplete changes ([dd48801](https://github.com/takehaya/Vinbero/commit/dd48801633e0b34eec5e5c65d3afa9278fe85c98))
-* **cplane:** preserve SR Policy candidates across traps and enforce quota during retries ([a0b801e](https://github.com/takehaya/Vinbero/commit/a0b801e73f42cd03fca1cbb501066351b66baef8))
-* **cplane:** preserve surviving declarations before another headend write ([ccd8835](https://github.com/takehaya/Vinbero/commit/ccd8835e4e35c9bb6950d0e92f3a90b84285fd53))
-* **cplane:** preserve the key of a failed withdrawal across declaration kinds ([2d8073e](https://github.com/takehaya/Vinbero/commit/2d8073ea3a3d2b5e71957327930ee33068c605b8))
-* **cplane:** prune dispatch entries before releasing controller maps ([0fb188e](https://github.com/takehaya/Vinbero/commit/0fb188e160c27386fa439b790cb7ac7a413487de))
-* **cplane:** publish ECMP owners first and recover interrupted trigger writes ([8e97840](https://github.com/takehaya/Vinbero/commit/8e97840c2ce73ec179347182210dd57d84f61083))
-* **cplane:** publish replay sources only while the input is complete ([5e85a72](https://github.com/takehaya/Vinbero/commit/5e85a724ccd3eb88ccd69bf4d3747d47fb84985b))
-* **cplane:** queue a failed withdrawal even after a partial forwarding write ([7f148ea](https://github.com/takehaya/Vinbero/commit/7f148ea143dee7f0954bf57fb895f45fa096d98f))
-* **cplane:** read surviving headends at expiry after a refusal ([3e123f4](https://github.com/takehaya/Vinbero/commit/3e123f440d74ae3a1fbf4508b5cdd4667dd243f8))
-* **cplane:** rebind eligible live routes when the owner lacks a declaration ([20a5894](https://github.com/takehaya/Vinbero/commit/20a58949f9b714ee50615946056c43cb8f98bec6))
-* **cplane:** recheck hidden defaults, recovering next hops and resolved peers ([bd2c7e7](https://github.com/takehaya/Vinbero/commit/bd2c7e7439e3716654781020eff679745243d7a7))
-* **cplane:** recheck the takeover deadline as soon as a restart hold ends ([0272fc7](https://github.com/takehaya/Vinbero/commit/0272fc70051775a1cdb11df9626eb973b7647f8a))
-* **cplane:** reconcile partial path writes and prune omitted headends on refusal ([2d30493](https://github.com/takehaya/Vinbero/commit/2d30493977a2b9f3c5e37536102e17ba16685d9a))
-* **cplane:** reconcile plugin routes from their declaration, and SDK and GTP fixes ([6980225](https://github.com/takehaya/Vinbero/commit/6980225330f9aad7a1831ef08eaeb75d02180609))
-* **cplane:** reconcile program-written prefixes and warn on delayed XDP restore ([14ea2e5](https://github.com/takehaya/Vinbero/commit/14ea2e54b85a97d8750a069a2c6d69ae3bcc0d28))
-* **cplane:** refresh both ends of a route move when its old SID leaves ([cc6d3d5](https://github.com/takehaya/Vinbero/commit/cc6d3d501b4737c4f1b858c52b20c94bbfb53ffa))
-* **cplane:** refresh no keys from a declaration a newer ADVERTISE replaces ([1ecf187](https://github.com/takehaya/Vinbero/commit/1ecf187822a83cba9c2f6027ee09021b432736df))
-* **cplane:** refresh routes after nexthop deletion and read dirty peers together ([e0e3a3c](https://github.com/takehaya/Vinbero/commit/e0e3a3c408220afa4acba9a50baac9b3306c8830))
-* **cplane:** refuse a NEXT SID with an unclaimed behavior before replacing the route declaration ([67df57c](https://github.com/takehaya/Vinbero/commit/67df57cb260b24e211c3c917b0d8d527c029119b))
-* **cplane:** refuse new routes that conflict with the installed SID layout ([e37e955](https://github.com/takehaya/Vinbero/commit/e37e955039965742115bdae5e5e6c579198240fc))
-* **cplane:** refuse routes the plugin cannot allocate a SID or resolve a VRF for ([2cd7c16](https://github.com/takehaya/Vinbero/commit/2cd7c169b6bf11cc9ecfbd91e7a9697709d1ecb0))
-* **cplane:** release a queued wake when a guest stops observing ([2322f2e](https://github.com/takehaya/Vinbero/commit/2322f2efce1a10bc4b93a0bc7473f81ada59de65))
-* **cplane:** release leftover reservations when replacing a controller without maps ([896c2ac](https://github.com/takehaya/Vinbero/commit/896c2ac99c02ba44a9df13df6f76e7a367a24ee1))
-* **cplane:** release unused MUP gates after uplink write failures ([b68df76](https://github.com/takehaya/Vinbero/commit/b68df76334f59ddd096bb64c76cb09016773fa37))
-* **cplane:** remember a changed locator grant even when the path stays live ([f8f0f5d](https://github.com/takehaya/Vinbero/commit/f8f0f5dbcb88b312eb7a6313945300d3ab617cca))
-* **cplane:** remove surviving headends before releasing a local SID ([4a2aeda](https://github.com/takehaya/Vinbero/commit/4a2aeda1774fcfa0036aeb839020aee5b5a0b581))
-* **cplane:** repair interrupted triggers before removal and keep restart holds bounded ([e6e0de3](https://github.com/takehaya/Vinbero/commit/e6e0de3cbf031ab0d73cae4b41224aa5197294da))
-* **cplane:** replay suppressed routes after a clean takeover ([f72dd0d](https://github.com/takehaya/Vinbero/commit/f72dd0d66a8137d2e14d0c59c6237768a923b0c8))
-* **cplane:** report a BGP refusal only for the route BGP refused ([ed21013](https://github.com/takehaya/Vinbero/commit/ed21013aceedcfbb5bf63f8552e315f319861fc1))
-* **cplane:** report forwarding only after the route pass finishes ([2b5cd44](https://github.com/takehaya/Vinbero/commit/2b5cd44dde369c54402156ae5adc6d6288949c42))
-* **cplane:** report forwarding refresh failures before the next worker tick ([b19f37f](https://github.com/takehaya/Vinbero/commit/b19f37fefc40dba89159f0c57da3b694a0830410))
-* **cplane:** report installed local SIDs when another name fails ([f806705](https://github.com/takehaya/Vinbero/commit/f806705cf3dbd6bcb1715268ed6d48a0d73eed02))
-* **cplane:** report map quota refusals as denials ([244ffad](https://github.com/takehaya/Vinbero/commit/244ffadee50c065429c6fda5623d6cc3b1ac9f92))
-* **cplane:** report outstanding map keys and keep the retry deadline ([b7bfc25](https://github.com/takehaya/Vinbero/commit/b7bfc259cf5bbac633523671546b737de9893564))
-* **cplane:** require manifest version 7 for observation and prefix grants ([7338c12](https://github.com/takehaya/Vinbero/commit/7338c12294dd6c9bce4939b835f1dba590101b89))
-* **cplane:** reserve live IPv6 paths after their locator disappears ([df65226](https://github.com/takehaya/Vinbero/commit/df652260df82b68e927efaeca89959793a83a01c))
-* **cplane:** reserve restoring publishers and bound per-topic replays ([aed762b](https://github.com/takehaya/Vinbero/commit/aed762b06509d6bf0b2c126152b7c3870adf699e))
-* **cplane:** reserve space for both observation replay markers ([fdd653e](https://github.com/takehaya/Vinbero/commit/fdd653e8da4c76a37b69ed0ee09529786b23fb7e))
-* **cplane:** resolve only the routes whose SID left or arrived at a local SID apply ([3a62f32](https://github.com/takehaya/Vinbero/commit/3a62f32069d2becee69cc646f60b335500afcb4c))
-* **cplane:** respect withdrawal deadlines across held sets and route moves ([04c9aec](https://github.com/takehaya/Vinbero/commit/04c9aecbdd9fe4219d29a4543e99ca47af5707bd))
-* **cplane:** retain explicit prefix ownership when the live path is unchanged ([2ae09b8](https://github.com/takehaya/Vinbero/commit/2ae09b826688bc5d5fcd48f22e3625047266515d))
-* **cplane:** retain local SIDs used by keyed groups and compositions ([532bd08](https://github.com/takehaya/Vinbero/commit/532bd0841a3c1fb28cc57e608890382152a92d5a))
-* **cplane:** retain SR Policies through overlapping restarts and batched replay ([85a2465](https://github.com/takehaya/Vinbero/commit/85a2465dbd4bf709631d3db701ad1365faa51da4))
-* **cplane:** retire routes on confirmed SID replacement even when the address is reused ([736d6b6](https://github.com/takehaya/Vinbero/commit/736d6b64baa57dd9501753c986404abf3f38378f))
-* **cplane:** retry outstanding ECMP cleanup on the owner worker ([38fdc3f](https://github.com/takehaya/Vinbero/commit/38fdc3fa53eb9a6299b63c7dc717f825ca187810))
-* **cplane:** retry refused color steering sets on a tick or winner change ([f3df341](https://github.com/takehaya/Vinbero/commit/f3df341966553b996b97c225532d7f3a29453715))
-* **cplane:** retry retired path groups separately from forwarding declarations ([ee9e615](https://github.com/takehaya/Vinbero/commit/ee9e615b14baea11b33356c86bd96169251a9a3b))
-* **cplane:** retry trap cleanup without discarding standing declarations ([c9d9f50](https://github.com/takehaya/Vinbero/commit/c9d9f50afc9ec6e186c0470f98d8523b8f9eeb5f))
-* **cplane:** save positive call timeouts as at least one millisecond ([f2571d0](https://github.com/takehaya/Vinbero/commit/f2571d0dc4ca8eb56e6b87f6a7886ed10e9ff1e3))
-* **cplane:** serialize locator removal with grants until routes reconcile ([1830e5a](https://github.com/takehaya/Vinbero/commit/1830e5a0db0857311ce3ce74be8acc4474781cbf))
-* **cplane:** settle observation wakes when a worker stops ([9b96112](https://github.com/takehaya/Vinbero/commit/9b9611210a7957b7e33d1118fd315237349f3ee2))
-* **cplane:** share current host state across plugins and coalesce change notifications ([0f616c9](https://github.com/takehaya/Vinbero/commit/0f616c94287eecfe6cb85044b56b703baf5d48b1))
-* **cplane:** skip harness observations when replay markers cannot fit ([f95bd75](https://github.com/takehaya/Vinbero/commit/f95bd7501b6ec05b40c138541c4030fb8468886f))
-* **cplane:** skip observed multipath routes with no live leg ([8463941](https://github.com/takehaya/Vinbero/commit/84639412518194e0e475849e0c7849b883248c1c))
-* **cplane:** stop acquiring MUP gates when the owner map fills ([a3011d3](https://github.com/takehaya/Vinbero/commit/a3011d3aa958bc0312f152ecf513a29fe5162834))
-* **cplane:** stop expired native queries and discard stale trie results ([74d9942](https://github.com/takehaya/Vinbero/commit/74d994282443f156e04f39103dab266ada6210aa))
-* **cplane:** stop revoked probes even when a trigger cannot be pruned ([bb106c7](https://github.com/takehaya/Vinbero/commit/bb106c7dee3147007a4d52cf36728c958c1d2b97))
-* **cplane:** validate staged local SIDs before deferring new paths ([f2f348e](https://github.com/takehaya/Vinbero/commit/f2f348eb825f14f43f2839c9e3589da2d3ca2509))
-* **cplane:** wait for route withdrawals before writing any composition forwarding ([7ca5534](https://github.com/takehaya/Vinbero/commit/7ca55346c1e7816181b4543296a17f21eb8f0852))
-* **cplane:** withdraw old paths before replacing their forwarding ([e0ee5b7](https://github.com/takehaya/Vinbero/commit/e0ee5b71796c9372e038d2d3d3746d96d5c745d0))
-* **cplane:** wrap plugin ECMP IDs without reusing live or reserved groups ([35967d4](https://github.com/takehaya/Vinbero/commit/35967d49132699c42fb3faa67a856073fe3456fc))
-* **cplane:** write independent uplinks after a gate or uplink fails ([745d798](https://github.com/takehaya/Vinbero/commit/745d798639d50307a04505cb3f9ec9f22b4fa143))
-* **export:** refresh operator routes after host migration failures and orphan removal ([41ec363](https://github.com/takehaya/Vinbero/commit/41ec3639cbbe3a9311a01907200dea05e31286ca))
-* **export:** refresh routes when a saved service SID reservation is released ([cb7d114](https://github.com/takehaya/Vinbero/commit/cb7d114279a1956cfdbcf41615e939998dd21b80))
-* **export:** release the locator binding before refreshing operator routes ([f694284](https://github.com/takehaya/Vinbero/commit/f694284472bef1cf22d86138c8f749703c9f0e24))
-* **fdb:** give a bridge-learned local entry the VLAN of the port's only circuit or 0 again ([cc4ee06](https://github.com/takehaya/Vinbero/commit/cc4ee060995a7b4da7a74b294a93c3d3b0548928))
-* **fdb:** keep the circuit VLAN XDP learned when the bridge relearns the MAC on the same port ([6d7c0c0](https://github.com/takehaya/Vinbero/commit/6d7c0c07ad2ef333a18e31cfa090cd1d7364eb85))
-* **headend:** check the selected encapsulation against the route MTU ([50d9746](https://github.com/takehaya/Vinbero/commit/50d9746bc5a7f0bd95ac0f432a05fda2a1950247))
-* **headend:** drop oversized underlay packets on tenant ports ([20a1a7b](https://github.com/takehaya/Vinbero/commit/20a1a7b8984b29c66312b9e20cf262da0e19e211))
-* **headend:** preserve the original FIB lookup for encapsulated packets ([a7f45d0](https://github.com/takehaya/Vinbero/commit/a7f45d057cf8325f0d4487df531aa1c4c9afe2fe))
-* merge three reviewed changes to GoBGP sessions, SIDs without an SRH and the EVPN interop lab ([24575ec](https://github.com/takehaya/Vinbero/commit/24575ec62595d0a461955aa5c6f7e3a4dfc50c2a))
-* merge two reviewed changes to IRB delivery and EVPN event work ([22baba9](https://github.com/takehaya/Vinbero/commit/22baba997d97b99555e4b84c508bd9d0d91d95a4))
-* merge two reviewed changes to netlink recovery and SID messages ([51ff478](https://github.com/takehaya/Vinbero/commit/51ff47885c1baaf57e253601ac11a0fae9911cd9))
-* merge two reviewed changes to starting with saved BGP records and to stale ids and names ([1e14072](https://github.com/takehaya/Vinbero/commit/1e1407221ad295f10db566ccb54aff12caa6fe36))
-* **netlinkwatch:** leave circuit MACs to ageing and preserve learns during port recovery ([a787a2e](https://github.com/takehaya/Vinbero/commit/a787a2edb759025cffcb5bbd79b6ef8b2c129521))
-* **netlinkwatch:** preserve MACs on live or recreated circuits during cleanup ([75625cf](https://github.com/takehaya/Vinbero/commit/75625cf485b47c46b2d95c9491b8444277081339))
-* **netlinkwatch:** replay exporting bridges together from their respective FDBs ([7c4cdca](https://github.com/takehaya/Vinbero/commit/7c4cdca9dbd96e79962289e02bf2a2012dd4ce24))
-* **netlinkwatch:** skip XDP MACs withdrawn during bridge replay ([1ba7626](https://github.com/takehaya/Vinbero/commit/1ba7626609121c1dd3029497737a0021fc9a8e6e))
-* **netlinkwatch:** use the shared receive buffer fallback for FDB subscriptions ([9462b43](https://github.com/takehaya/Vinbero/commit/9462b430fb0abcd398446364de953bd38a7b68f3))
-* **netresource:** name the repair of a gone template-named VRF that works while an IRB uses it ([85bd7c3](https://github.com/takehaya/Vinbero/commit/85bd7c38cda3409a64cffa58f700ff1b04eaa479))
-* **netresource:** refuse to remake a recorded bridge or VRF whose name is a kernel format template ([8db9137](https://github.com/takehaya/Vinbero/commit/8db9137546e5a3d409db3e53bca0380c543b485d))
-* **plugin:** ignore unused shared maps when linking older SDK objects ([94a1a50](https://github.com/takehaya/Vinbero/commit/94a1a50ba154193b6f367cb2c3b761e13fc8daef))
-* **plugin:** preserve compatible byte-array map declarations ([0a727ab](https://github.com/takehaya/Vinbero/commit/0a727ab2fe9fb1929c08d555d25f0aeb229a0b18))
-* **sdk:** learn load balancer backends from delivered IPv6 host routes ([1d5349c](https://github.com/takehaya/Vinbero/commit/1d5349c4103401995464f1a56ba855be449b66c7))
-* **sdk:** leave out a received opaque SID that cannot name a node ([0aa9551](https://github.com/takehaya/Vinbero/commit/0aa9551df8983b361b403e5f3b974f79a258a46b))
-* **sdk:** read the first service SID and ignore its flags, as RFC 9252 says ([b8ed2bc](https://github.com/takehaya/Vinbero/commit/b8ed2bc5522ef9991b937c78b4ac95bde6d0f2cf))
-* **sdk:** return no custom Sub-Sub-TLVs of a service SID the SID reader refuses ([13d796c](https://github.com/takehaya/Vinbero/commit/13d796c0a0d728a123d8fc36ee37c55621fa65f9))
-* **sdk:** warn about a custom-behavior VRF a registration without VRFs cannot hold ([8002d63](https://github.com/takehaya/Vinbero/commit/8002d6357a3eb7bd6a5bf35b04cab4e7d885d642))
-* **server,cli:** bound the wait for RPCs at shutdown and handle mixed flag aliases on Tab ([fdc70cc](https://github.com/takehaya/Vinbero/commit/fdc70cc12edf5fe31a372a19ff3a08a86e4f0b97))
-* **server:** bound publication streams and share immutable snapshots ([76a377f](https://github.com/takehaya/Vinbero/commit/76a377f7618e5591dbb7a3dfd3ba35559cadaee9))
-* **server:** check bound map layouts before writing the slot record ([f7e608d](https://github.com/takehaya/Vinbero/commit/f7e608dd6733da02985ace2a0cc53fea6b859afd))
-* **server:** name the requested binding SID action and each invalid field once ([baecc82](https://github.com/takehaya/Vinbero/commit/baecc82c18642ffa8dcee8213a0b7765623dbe41))
-* **server:** open validated plugin maps by ID only while bound ([ebfe5f3](https://github.com/takehaya/Vinbero/commit/ebfe5f314713258ffa668ef72b127a6831c798f9))
-* **server:** preserve the configured publication quota in plugin stats ([1a9786c](https://github.com/takehaya/Vinbero/commit/1a9786ca5471078d1d96f42a88963729c3b2689a))
-* **server:** retire stale controller pins after startup with pinning disabled ([0f73b33](https://github.com/takehaya/Vinbero/commit/0f73b338680dffe6a81b2b28733051e8f4cd07ac))
-* **server:** wait at most five seconds for handlers after connections close ([01f28b6](https://github.com/takehaya/Vinbero/commit/01f28b6e531b340b5c5015c4dee413e0bfae2c00))
-* **srpce:** account for every advertised SID before filtering by algorithm ([759f914](https://github.com/takehaya/Vinbero/commit/759f91498f158607891da089dcd58bdf655f93bb))
-* **srpce:** distinguish zero-cost cycles from alternate forwarding paths ([671f10f](https://github.com/takehaya/Vinbero/commit/671f10f057308e67482c436f1519ed303a92b19f))
-* **srpce:** match End.X advertisements independently of link protection flags ([20cd566](https://github.com/takehaya/Vinbero/commit/20cd566cb9a0870c5ad6032e5e291dd313591115))
-* **srpce:** reject SIDs shared by multiple nodes or links ([4600408](https://github.com/takehaya/Vinbero/commit/46004080bf20fa4d258e26d1865b4a7e41aa84b4))
-* **srpolicy:** clear probes and installed lists on partial garbage collection ([b47ee0d](https://github.com/takehaya/Vinbero/commit/b47ee0ddc1692f61f56595df454eff57e0cfa175))
-* **srpolicy:** keep replacements atomic at capacity and preserve every share ([c74f67b](https://github.com/takehaya/Vinbero/commit/c74f67bce4e55f3e8204e29694d391698e214032))
-* **srpolicy:** publish weighted lists behind the legacy hash and retry partial writes ([09d1405](https://github.com/takehaya/Vinbero/commit/09d1405570ffd0775f41c6ff7a692d6df9eee6f1))
-* **srpolicy:** retire complete policy rows through RCU and bound verifier paths ([690e262](https://github.com/takehaya/Vinbero/commit/690e262df0dfe53cdb8b6cea75af5fbe997b5b99))
-* **srpolicy:** retry incomplete graceful restart inventories during sweep ([291b2d6](https://github.com/takehaya/Vinbero/commit/291b2d626959603a8d3a26b5cd210f73c43fed56))
-* **srpolicy:** show retained transports while a replacement is pending ([b3a4278](https://github.com/takehaya/Vinbero/commit/b3a4278ae0d32e0be7e55240bfe61320b77293c3))
-* **vinberod:** restore legacy opaque ls bindings as pending ([356c7c4](https://github.com/takehaya/Vinbero/commit/356c7c428ea5d053f8237c173d915ce4de361b88))
-* **vinberod:** skip an opaque family named ls when BGP is disabled ([8e58e36](https://github.com/takehaya/Vinbero/commit/8e58e36ff2336fb3b77ed5e54b53f500adb26da8))
-* **vinberod:** wait for running RPCs before stopping BGP and closing maps ([e565f2e](https://github.com/takehaya/Vinbero/commit/e565f2eea4b59e5572c2d86fbbfec268db03f505))
-* **vrf:** name the removal step for a config bridge member ([8c6296c](https://github.com/takehaya/Vinbero/commit/8c6296c3dee4d42a930e9661fb8b24983ec50645))
-* **xdp:** drop a no-SRH tunnel payload at End.M.GTP6.D when the kernel would forward it ([bb90a7e](https://github.com/takehaya/Vinbero/commit/bb90a7e3ae624db08a1f7ad71c2b73187ec6a41f))
-* **xdp:** drop a no-SRH tunnel payload at the binding SIDs and End.M.GTP6.D.Di when the kernel would forward it ([715f5cb](https://github.com/takehaya/Vinbero/commit/715f5cbb92b83a4ace19ebd52b1154703ba17c40))
+#### uSID and C-SID
 
+- Use NEXT-C-SID with uN, uA, uT and terminal decapsulation, including the F4816 and F3232 formats ([#150](https://github.com/takehaya/Vinbero/pull/150), [#155](https://github.com/takehaya/Vinbero/pull/155), [#488](https://github.com/takehaya/Vinbero/pull/488)).
+- Use REPLACE-C-SID with End, End.X and End.T, and pack compressed paths learned over BGP ([#159](https://github.com/takehaya/Vinbero/pull/159), [#180](https://github.com/takehaya/Vinbero/pull/180), [#499](https://github.com/takehaya/Vinbero/pull/499)).
+- Swap locator blocks with End.LBS and End.XLBS or bind compressed SIDs to End.B6.Encaps policies ([#166](https://github.com/takehaya/Vinbero/pull/166), [#708](https://github.com/takehaya/Vinbero/pull/708)).
+- Fit more hops into an SR Policy by packing containers and folding the service SID into the last container when it fits ([#690](https://github.com/takehaya/Vinbero/pull/690), [#693](https://github.com/takehaya/Vinbero/pull/693)).
+- Allocate uSID functions from a locator, by default from 0xE000–0xFDFF for 16-bit functions. Set both `function_auto_start` and `function_auto_end` to choose a range ([#181](https://github.com/takehaya/Vinbero/pull/181), [#644](https://github.com/takehaya/Vinbero/pull/644)).
 
-### ⚡ Performance Improvements
+#### VRF and L3VPN
 
-* **bgp:** start without pending saved records as before, with no lookup or allocation per record ([80a5b52](https://github.com/takehaya/Vinbero/commit/80a5b52211bc21cefb3dda6c656453df1d42032e))
-* **cplane:** check for keyed groups without sorting the group store ([d51d333](https://github.com/takehaya/Vinbero/commit/d51d3330bda87e48609d254a640d34990e77561c))
-* **cplane:** filter small peer reads and limit full listings to one per second ([d0e75e5](https://github.com/takehaya/Vinbero/commit/d0e75e5e9c4319d47cb58bb424550d2ca10e1bb6))
-* **cplane:** index held groups for pending composition quotas ([28e03b3](https://github.com/takehaya/Vinbero/commit/28e03b3441566b83e18980386465db58d8636745))
-* **cplane:** index path groups and probe targets for keyed edits ([7f69e90](https://github.com/takehaya/Vinbero/commit/7f69e903e342ede2801580e2374e7d2d8c07f700))
-* **cplane:** let unresolved routes wait for the next table dump ([07b30e1](https://github.com/takehaya/Vinbero/commit/07b30e16ff715d49f107b8683c3389f78236cfd0))
-* **cplane:** skip clean maps in both passes of a partial declaration ([981b7e1](https://github.com/takehaya/Vinbero/commit/981b7e12a67434548fb7782a1287261718d18d8d))
-* **cplane:** skip unrelated service maps at hold expiry ([4d50da1](https://github.com/takehaya/Vinbero/commit/4d50da1c2b573368f1f9785e8e4dd94b4d4e5e7e))
-* **cplane:** update color steering only when an endpoint winner changes ([97b29b3](https://github.com/takehaya/Vinbero/commit/97b29b303ff368aee18da71c22a0a4a3d012747a))
-* **srpce:** reuse the intent tree when reachable IGP costs are unchanged ([5d3b8b0](https://github.com/takehaya/Vinbero/commit/5d3b8b07643c11192c325bd3f6d223121c6d9f5c))
-* **srpolicy:** keep single transports on the original hash path ([d4e70f6](https://github.com/takehaya/Vinbero/commit/d4e70f62474fde64ba74c2d3700518b29cde8c61))
-* **srpolicy:** stop collecting query results at the installed list limit ([cae4b63](https://github.com/takehaya/Vinbero/commit/cae4b6335d724eb43583d6e8b6fd7af79b1cc22e))
-* **xdp:** derive the IPv6 header only when a C-SID hop expires ([801bf48](https://github.com/takehaya/Vinbero/commit/801bf485f8d92a0c292b47a05b5e5eeef2a066ca))
+- Import VPN routes and look up IPv4 and IPv6 headends separately for each ingress VRF ([#215](https://github.com/takehaya/Vinbero/pull/215), [#217](https://github.com/takehaya/Vinbero/pull/217), [#221](https://github.com/takehaya/Vinbero/pull/221)).
+- Exchange SID Structure information on L3VPN routes and derive MUP argument offsets from received SID structures ([#167](https://github.com/takehaya/Vinbero/pull/167), [#252](https://github.com/takehaya/Vinbero/pull/252)).
 
+#### EVPN and IRB
 
-### 📝 Documentation
+- Exchange EVPN Type 5 IP prefixes and route between subnets using symmetric or asymmetric IRB, with ARP and ND suppression on SVIs ([#486](https://github.com/takehaya/Vinbero/pull/486), [#490](https://github.com/takehaya/Vinbero/pull/490), [#500](https://github.com/takehaya/Vinbero/pull/500), [#506](https://github.com/takehaya/Vinbero/pull/506)).
+- Use NEXT-C-SID service SIDs and reduced L2 encapsulation for EVPN ([#489](https://github.com/takehaya/Vinbero/pull/489)).
+- Replicate broadcast, unknown unicast and multicast traffic in XDP, including native mode and ECMP underlays ([#197](https://github.com/takehaya/Vinbero/pull/197), [#198](https://github.com/takehaya/Vinbero/pull/198), [#202](https://github.com/takehaya/Vinbero/pull/202)).
+- Configure up to 32 flood slots per bridge domain, with separate slots for Type 2 peers ([#236](https://github.com/takehaya/Vinbero/pull/236), [#242](https://github.com/takehaya/Vinbero/pull/242)).
 
-* **bgp:** correct the GTP-U limits and the generic withdraw of MUP routes ([c7114c4](https://github.com/takehaya/Vinbero/commit/c7114c43fd879b197ce7d99c08c2a8ee8ab64551))
-* **bgp:** distinguish gateway and host routes and clarify IRB forwarding ([a9b2c9d](https://github.com/takehaya/Vinbero/commit/a9b2c9d8a1a24d81d4d921a7e08f2e3662c706b2))
-* **bgp:** name every route an unrestored operator record can collide with ([f60c1bc](https://github.com/takehaya/Vinbero/commit/f60c1bc28c42a4ca972f2a8c3b6fe9c7c5d7795c))
-* **bgp:** point the RT5 and IRB example at the scenario that runs it ([132dd34](https://github.com/takehaya/Vinbero/commit/132dd34eb16cbb3eb2d2196cac88bd96fc700562))
-* **bgp:** use settings.pin_maps.enabled for MUP route restoration ([c4ef434](https://github.com/takehaya/Vinbero/commit/c4ef4349943b3bcf247a744467eb65cb6e71c493))
-* **bpf:** clarify that integrity map writes fail even in warn mode ([a238481](https://github.com/takehaya/Vinbero/commit/a238481f21033eab67e3ad387924c93248db7e17))
-* **bridge:** say when End.DT2 learns a single-homed host and what a remote entry occupies ([e7ad36d](https://github.com/takehaya/Vinbero/commit/e7ad36d118b66e6cb5dd3d93fb947e24daeebcba))
-* **bridge:** scope the learning-cap sentence and the remote-entry lifetime ([66dec41](https://github.com/takehaya/Vinbero/commit/66dec41a0d4285c99e15c2b8931a3e8830340a5a))
-* **cni:** name the first release that carries vinbero-cni ([ecb1a50](https://github.com/takehaya/Vinbero/commit/ecb1a505b4dc643708d8d7029b7c78b946373a60))
-* **cni:** name the first release that carries vinbero-cni ([bd1dea4](https://github.com/takehaya/Vinbero/commit/bd1dea4dfcce97babbd944e59b3893ab480eff69))
-* **config:** clarify startup settings, plugin persistence and allocation limits ([4a394a3](https://github.com/takehaya/Vinbero/commit/4a394a3397f566b9691afe8d810def7a0c55c619))
-* **config:** correct map capacities, FDB ageing and VRF policy defaults ([1c0cda0](https://github.com/takehaya/Vinbero/commit/1c0cda0c08bdd0702b21e6903955f5d4fb86b6fb))
-* **config:** explain SID holds when the decap VRF ID was not saved ([0f84a72](https://github.com/takehaya/Vinbero/commit/0f84a72d66bade2ec449d2afe2ff8867ef962b92))
-* **config:** explain when control-plane registrations survive a restart ([5d500f3](https://github.com/takehaya/Vinbero/commit/5d500f3b9cdc18a18152d3261a38083db10f43e6))
-* **config:** explain when ro_enforce still rejects a plugin in warn mode ([20d741b](https://github.com/takehaya/Vinbero/commit/20d741b87588a0cf6e3dfb63b64f3a9d4578eb81))
-* **config:** list owner maps and qualify the 16-bit uSID example ([600e4d8](https://github.com/takehaya/Vinbero/commit/600e4d89ebc5c362371d09eb8fb02ef346d06db5))
-* **config:** put first-node examples before limits and upgrade cases ([5af8155](https://github.com/takehaya/Vinbero/commit/5af815533ff0fe1700ea7f61ccea444e891a74bd))
-* **cplane:** clarify WASI memory use and call timeouts ([6466000](https://github.com/takehaya/Vinbero/commit/64660000b0f95e448b74e115427705b7898e7842))
-* **cplane:** correct and regroup the control plane plugin page ([63aab72](https://github.com/takehaya/Vinbero/commit/63aab7221f691ca38175224f12ca445b39b64288))
-* **cplane:** correct the output table where the code keeps state across a restart ([4ed3af3](https://github.com/takehaya/Vinbero/commit/4ed3af39e44907aa02028d1f7d57d76d03a4cfc0))
-* **cplane:** correct the plugin page against the current daemon ([dc1ac69](https://github.com/takehaya/Vinbero/commit/dc1ac69eac51886b44aa58f3422ca4f1f2099638))
-* **cplane:** describe SID withdrawal for groups and compositions ([e526b03](https://github.com/takehaya/Vinbero/commit/e526b03a57518304b13a2ab6c468e1ec1e08203f))
-* **cplane:** distinguish an undeclared group from a missing source ([47472b3](https://github.com/takehaya/Vinbero/commit/47472b3afae78bf6d798473b55d9d75c1d7d04af))
-* **cplane:** distinguish SR Policy takeover and trap recovery from input loss ([049dc88](https://github.com/takehaya/Vinbero/commit/049dc88eddb0d4515bb8749683cdeab89352e14c))
-* **cplane:** drop statements the new tables already make ([f0b39bf](https://github.com/takehaya/Vinbero/commit/f0b39bf252bdbf634c4ff69a7dc11a830a2ad813))
-* **cplane:** explain accepted path quotas and cleanup of retired groups ([36e7ccb](https://github.com/takehaya/Vinbero/commit/36e7ccb52a5a918e5d93c40d15d7c6a9009103e1))
-* **cplane:** explain commit quotas and independent path cleanup ([ba5c998](https://github.com/takehaya/Vinbero/commit/ba5c99810ff061684238b5eb53342b2f0faabccd))
-* **cplane:** explain pending path quotas and local SID withdrawal ([de50b1e](https://github.com/takehaya/Vinbero/commit/de50b1e8103e6411ba5b98d381215fa884dd57b4))
-* **cplane:** explain route recovery after a held set or a SID change ([5a055ef](https://github.com/takehaya/Vinbero/commit/5a055ef3631a94db959f00da12b443a9a17affd0))
-* **cplane:** explain when a fresh plugin path wins over BGP ([321f702](https://github.com/takehaya/Vinbero/commit/321f7029c92b4e24a481a92e73cc8b4193212e0e))
-* **cplane:** explain when a staged SID set can defer a route ([c851e37](https://github.com/takehaya/Vinbero/commit/c851e3790bc51ab09fdc490db10c16d0db2970c4))
-* **cplane:** explain when accepted routes can move during a held declaration ([a120ca3](https://github.com/takehaya/Vinbero/commit/a120ca378932f44fa6fcc8c924787a34bb662c28))
-* **cplane:** fix the grants, quota and output tables after a read of the page ([bb45f43](https://github.com/takehaya/Vinbero/commit/bb45f43cce49fca1ad4fe052e79ed6a9cbcc1482))
-* **cplane:** gather the plugin page's grants, quotas and output rules into tables ([44aafd4](https://github.com/takehaya/Vinbero/commit/44aafd4ce1c226156c5bd1523ea88b286316e9c4))
-* **cplane:** link the sections the reorder separated and drop the repeated summary ([aeb395e](https://github.com/takehaya/Vinbero/commit/aeb395e027fa4968c644855d55224532f9f317c9))
-* **cplane:** name the code a daemon without BGP returns ([10c197d](https://github.com/takehaya/Vinbero/commit/10c197d5633f081f933cf388a23b5ad7dddac33a))
-* **cplane:** order the plugin page from grants and inputs to lifecycle and internals ([285899e](https://github.com/takehaya/Vinbero/commit/285899e01c246d0481d68e88b7443537d4ac2010))
-* **cplane:** remove plugin NEXT SIDs before downgrading vinberod ([51fc825](https://github.com/takehaya/Vinbero/commit/51fc825e8890289795f1d7e5750d3e1dfa2f6035))
-* **cplane:** say that a publication applies the staged sets in commit order and which routes wait ([993bfce](https://github.com/takehaya/Vinbero/commit/993bfce77da346ae134f34a387c9dffa523ed888))
-* **cplane:** say that a staged local SID set applies first at publication ([d992b7b](https://github.com/takehaya/Vinbero/commit/d992b7b1ecca97a07132b260604624eb938237ea))
-* **cplane:** say that the newer staged route statement applies first and when a local SID apply keeps the index ([5b5a163](https://github.com/takehaya/Vinbero/commit/5b5a1639a7bf2172e0acf2a0aac8b4364396dda8))
-* **cplane:** say which staged declaration states the routes and what a local SID apply resolves ([28fc675](https://github.com/takehaya/Vinbero/commit/28fc67529c775bc13b2c2df9e9241e279e6e0a03))
-* **cplane:** show how to steer a VPN color through an algorithm locator ([ae14925](https://github.com/takehaya/Vinbero/commit/ae14925eb5bb2994bc8a00d2f64a686bfa0c9419))
-* **cplane:** specify how to grant SR Policy access in the test harness ([41cd796](https://github.com/takehaya/Vinbero/commit/41cd796950197049f0415c253094313adec194a3))
-* **cplane:** state what the store restores after a restart ([ac9b47c](https://github.com/takehaya/Vinbero/commit/ac9b47c7dea268f9e1177ccdc24d977f6b374ce7))
-* **cplane:** unregister plugins with headend paths before reusing pins on downgrade ([0efb4c6](https://github.com/takehaya/Vinbero/commit/0efb4c6ab2b329609fa91cece5f3229f4e616366))
-* **design:** explain how replay affects bridge expiry and RT2 withdrawal ([64b597b](https://github.com/takehaya/Vinbero/commit/64b597b58c223eea8bb2eb7e13cab2cea3b4ea11))
-* **device:** name vinbero in the bridge member removal step ([4c45b63](https://github.com/takehaya/Vinbero/commit/4c45b634ea526db473b7bab605d6f36977af5c9f))
-* **ecmp:** say that a taken-over earlier VPN group id is skipped, not deleted by the retry ([b65426b](https://github.com/takehaya/Vinbero/commit/b65426bc626441062a898908cf9ab6509e5c4a36))
-* **interop:** say that usid-te-3node shares the PE files of usid-l3vpn-2site ([79fa0ac](https://github.com/takehaya/Vinbero/commit/79fa0accb51c8092c38ee4889677934c2b86d3d6))
-* **loadmap:** give the uSID trigger prefix lengths per structure ([d81f557](https://github.com/takehaya/Vinbero/commit/d81f557423560c1666c31ff1714678f8de237123))
-* **mup:** say that a delete compares the TEID as given ([50800b6](https://github.com/takehaya/Vinbero/commit/50800b671034e62dbfafcf4b3e092012fafdd305))
-* **mup:** scope the TEID case to a delete with another teid_len ([5681d5d](https://github.com/takehaya/Vinbero/commit/5681d5d1759381aa91580242627a4e006d649c2f))
-* **persistence:** answer what survives a restart and how to upgrade ([4652e37](https://github.com/takehaya/Vinbero/commit/4652e37d212d130a9e8258b8e12ec503a1c1ad8a))
-* **persistence:** answer what survives a restart and how to upgrade ([67ad779](https://github.com/takehaya/Vinbero/commit/67ad779d32e4555fa31cfecac52484a99591bfea))
-* **persistence:** correct the SID handover notes and the downgrade steps ([232e3a2](https://github.com/takehaya/Vinbero/commit/232e3a29823cbbd1b412aeee2ca50e60d1fd39a8))
-* **persistence:** describe the peer address a pending policy assignment keeps closed ([a68d3e8](https://github.com/takehaya/Vinbero/commit/a68d3e89a6c57fde72be1dbcfe08ed6f16d484b8))
-* **persistence:** keep recovery details alongside restart and version change procedures ([85b3681](https://github.com/takehaya/Vinbero/commit/85b3681397543913da2fca21d5dd0b6d5815af0c))
-* **persistence:** list the steps that open an address a pending assignment holds ([434e781](https://github.com/takehaya/Vinbero/commit/434e7818b7994ed7e6ab0333ba7bb65cebf08fe2))
-* **persistence:** name the manifest version of a map read grant ([b815925](https://github.com/takehaya/Vinbero/commit/b815925680707c4a6ee45643858bea40124b6056))
-* **persistence:** state the replace_csid behavior and the vanished-circuit condition ([0a3f66a](https://github.com/takehaya/Vinbero/commit/0a3f66a1dc10ac6a3464f7dd1b27f84828e39e7a))
-* **plugin:** say the read-only check applies to a helper's output ([d3e457e](https://github.com/takehaya/Vinbero/commit/d3e457e480fffa8baed8ef53e5b8412a7a0b41f3))
-* **plugin:** scope the allowed probe_read helpers to the static check ([bc14f7a](https://github.com/takehaya/Vinbero/commit/bc14f7ab0aee4c58c2d02c2f83b560c53b0eee03))
-* **proto:** say where End.M.GTP6.D writes Args.Mob.Session ([9f58f91](https://github.com/takehaya/Vinbero/commit/9f58f91c752bbbb87b6c35359309a922a4bc3498))
-* say how to repair a refused template name at startup and how stale VPN group ids are skipped ([60dfa44](https://github.com/takehaya/Vinbero/commit/60dfa44ab1a80db1fe8e5057d2d5fcb324c009ed))
-* **sdk:** correct the work limit, the map grant and what a restart keeps ([966cdf3](https://github.com/takehaya/Vinbero/commit/966cdf3ca44468a5cb7b40df13e5221281636625))
-* **sdk:** explain when DecodeLS reports a discarded attribute ([71ce826](https://github.com/takehaya/Vinbero/commit/71ce8262b7f1f2a95e5cbe43723bc25252ca6a6a))
-* **sdk:** say that receiving a SID does not check it as a first segment ([ddd1e1e](https://github.com/takehaya/Vinbero/commit/ddd1e1eede19efa8b912faee170441f49cd34faa))
-* **sdk:** say the SID reader takes the first SID Information Sub-TLV and ignores its flags ([19951c0](https://github.com/takehaya/Vinbero/commit/19951c02194ea1d414a65b93100501ef54154428))
-* **sdk:** say when a plugin that only reads sr_policy_map can be refused ([dcba036](https://github.com/takehaya/Vinbero/commit/dcba036c88c7d7e5e58a06bbdd303b3b4e6e46e8))
-* **sdk:** say why the opaque-session example stops at a refused group batch ([1db191f](https://github.com/takehaya/Vinbero/commit/1db191f11220adb650caf5b37ebcac54558c766c))
-* **sdk:** show how to read values published by a plugin ([133badb](https://github.com/takehaya/Vinbero/commit/133badb871fe09f1777e33e43a61653943e6b0a5))
-* **sdk:** state the current route limits, restart and policy behaviour ([0bb8d7d](https://github.com/takehaya/Vinbero/commit/0bb8d7db21feaa9d07b2cd9be0e5e13bd8746fba))
-* **sdk:** update the control-plane SDK READMEs and route API page ([c9bf740](https://github.com/takehaya/Vinbero/commit/c9bf74055f17aca405b577f76ebd779c2528833d))
-* **srpce:** report dirty tick cost when intents share an IGP tree ([49235c0](https://github.com/takehaya/Vinbero/commit/49235c0edda7fd6fdf17c06fcbfdc914b82f83ed))
-* **srpolicy:** explain weighted lookups, fallback and pin compatibility ([460f2a2](https://github.com/takehaya/Vinbero/commit/460f2a2b8e498331198d4813fe9b0c02828d3029))
-* **srv6:** delete compressed binding SIDs before downgrading ([4a23846](https://github.com/takehaya/Vinbero/commit/4a23846413bc526bd80a3e57abc0660cafb5e673))
-* **srv6:** list uB6 support for NEXT and REPLACE in the feature table ([96fcb81](https://github.com/takehaya/Vinbero/commit/96fcb8100f206c5c3e329e36944bddf84a8e5f41))
-* **usid:** name the DECAP_PROTO_DROP of a no-SRH tunnel payload in the uN diagram and for End.AN ([11b6e06](https://github.com/takehaya/Vinbero/commit/11b6e06cda9ccebda1e583e455cfdd665c591667))
-* **vrf:** give the RT2 and RT3 pass its real interval ([19d5cfb](https://github.com/takehaya/Vinbero/commit/19d5cfb8ce9be8214bd5abf626880191daa8dd86))
-* **xdp:** say where a packet nosrh_gtp6_d_bound refuses goes after a local SID ([9a8be21](https://github.com/takehaya/Vinbero/commit/9a8be2156b699de1da8b8245c7fb91d60c19dba9))
+#### BGP
 
+- Manage peers at runtime, use TCP-MD5 or TCP-AO key references and monitor sessions with BFD ([#487](https://github.com/takehaya/Vinbero/pull/487)).
+- Configure unnumbered sessions, peer groups and dynamic neighbors ([#501](https://github.com/takehaya/Vinbero/pull/501)).
+- Apply import and export policies and restore them before accepting sessions ([#492](https://github.com/takehaya/Vinbero/pull/492)).
+- Spread flows across weighted segment lists in an SR Policy ([#743](https://github.com/takehaya/Vinbero/pull/743)).
 
-### 🔧 Miscellaneous Chores
+#### Control-plane plugins
 
-* **bpf:** regenerate both endian variants for ECMP tier selection ([3a029c6](https://github.com/takehaya/Vinbero/commit/3a029c68fef6303affda1347f4732e33383698c8))
-* **bpf:** regenerate objects ([f3ac2e5](https://github.com/takehaya/Vinbero/commit/f3ac2e53f8109e0aa75e73bc80a5480195651cac))
-* **bpf:** regenerate objects for the C-SID expiry helper ([6de9b25](https://github.com/takehaya/Vinbero/commit/6de9b25f7006b61e9740a18dd872dac2049309de))
-* **bpf:** regenerate objects for the encapsulation MTU check ([2de225a](https://github.com/takehaya/Vinbero/commit/2de225a766bd94999eaf6525a4f98277388d3f07))
-* **bpf:** regenerate objects for the tenant MTU check ([6785cce](https://github.com/takehaya/Vinbero/commit/6785ccea0e2e011b38868c53cc0de3682d124210))
-* **bpf:** regenerate objects for weighted policy selection ([5b61769](https://github.com/takehaya/Vinbero/commit/5b61769711dcc68b48e40567ce567573aab39902))
-* **bpf:** regenerate objects with the original FIB lookup ([4bab16e](https://github.com/takehaya/Vinbero/commit/4bab16e5433ff9432fc053910321b37ffe5774c8))
-* **bpf:** regenerate objects with the private policy lists trie ([2b49af7](https://github.com/takehaya/Vinbero/commit/2b49af7d6346caac343fa059ce34336e1f03bc95))
-* **bpf:** regenerate the objects after merging main ([e559c9a](https://github.com/takehaya/Vinbero/commit/e559c9aab3f235710e64bdbdb098c24be556da76))
-* **bpf:** regenerate the programs with a read-only sr_policy_map and the no-SRH endpoint fixes ([186f8ee](https://github.com/takehaya/Vinbero/commit/186f8eee91d340454c867f3dbf11e08307998506))
-* **cplane:** merge BGP-LS input and build both parity examples ([e084286](https://github.com/takehaya/Vinbero/commit/e084286aff0f843dcab0ee9fa79ce26964a88049))
-* **cplane:** merge BGP-LS support and advertise both path features ([aad8973](https://github.com/takehaya/Vinbero/commit/aad89736b37a2af48718f99df35e39cbd37e9240))
-* **cplane:** merge BGP-LS support and build both controller examples ([c472d8f](https://github.com/takehaya/Vinbero/commit/c472d8f68115f20573dc8ddf0f726ab32c01c32f))
-* **cplane:** merge BGP-LS support and expose both host features ([215b1af](https://github.com/takehaya/Vinbero/commit/215b1af356133ee5bdc6867c184c4ca608102b1b))
-* **cplane:** merge CLI and daemon shutdown changes from main ([91b555c](https://github.com/takehaya/Vinbero/commit/91b555cc31021b40aa9ce77506b4d42f514cb1cd))
-* **cplane:** merge host corrections and keep sequence checks per map ([5c95324](https://github.com/takehaya/Vinbero/commit/5c95324564d27e645acb308eb29c81c7e04fb6e9))
-* **cplane:** merge host fixes and preserve staged outputs at expiry ([a528aba](https://github.com/takehaya/Vinbero/commit/a528aba6be1f14eb6f56d24b518529cf033d297c))
-* **cplane:** merge host observations and preserve probe grants ([9a9297a](https://github.com/takehaya/Vinbero/commit/9a9297a834b9b1f65f2c52a39f2c8271b0287deb))
-* **cplane:** merge input recovery changes from main ([1be8236](https://github.com/takehaya/Vinbero/commit/1be82362027786546d662d9bd34d2e027a34fb85))
-* **cplane:** merge input replay and store corrections from main ([d64ab3a](https://github.com/takehaya/Vinbero/commit/d64ab3a5258d38d026c635051c6935301eb24d8c))
-* **cplane:** merge main after plugin publication support landed ([29108ad](https://github.com/takehaya/Vinbero/commit/29108ad17ab97a2dc4dd70ede95e5dfa1953abe4))
-* **cplane:** merge main after shutdown and CLI updates ([cb2b1f0](https://github.com/takehaya/Vinbero/commit/cb2b1f05478d83d89a062b8aad1bf17e48e32aad))
-* **cplane:** merge main after SR Policy support ([95083f3](https://github.com/takehaya/Vinbero/commit/95083f363ba02b78df68b05c8d7de5dddb60d532))
-* **cplane:** merge main after SR Policy support landed ([949ab7c](https://github.com/takehaya/Vinbero/commit/949ab7cccaedd82bad7a0a6af9924457d1d8ff52))
-* **cplane:** merge main after SR Policy support landed ([0fb165f](https://github.com/takehaya/Vinbero/commit/0fb165f2c4dedad6a6032b8a2998e7514811077c))
-* **cplane:** merge main and keep timeout rounding in publication manifests ([fed8b92](https://github.com/takehaya/Vinbero/commit/fed8b926f9d516b9c4994f17a6fb68174b91b5d1))
-* **cplane:** merge main for controller map updates ([ed6addb](https://github.com/takehaya/Vinbero/commit/ed6addba13e845cb81dfde72b6d465153ef40ff1))
-* **cplane:** merge main into the headend paths branch ([4200dc1](https://github.com/takehaya/Vinbero/commit/4200dc1ec1e6468885358190fdfa389787962547))
-* **cplane:** merge main with restored headend handling ([84b1fa5](https://github.com/takehaya/Vinbero/commit/84b1fa599c686dc8395287b7510899aa933999e0))
-* **cplane:** merge main with the CLI and daemon lifecycle updates ([d0033d3](https://github.com/takehaya/Vinbero/commit/d0033d3e890a8a63a802eca2eb94cbf1c2a3ba5e))
-* **cplane:** merge main with the configuration and observation test updates ([a928710](https://github.com/takehaya/Vinbero/commit/a9287109a468df38870104b3072c724954e582b4))
-* **cplane:** merge main with the observation replay test ([3e38a85](https://github.com/takehaya/Vinbero/commit/3e38a8512f885fcdde290244f113828d2e2c3449))
-* **cplane:** merge origin/main into the NEXT-C-SID plugin branch ([956ddad](https://github.com/takehaya/Vinbero/commit/956ddade9543bf59a5b876b9a7f137b256c72241))
-* **cplane:** merge origin/main into the NEXT-C-SID plugin branch ([eed947d](https://github.com/takehaya/Vinbero/commit/eed947d9ce9ac996994d4d84ec6422577e9bef53))
-* **cplane:** merge plugin maps and preserve path cleanup deadlines ([9142fcf](https://github.com/takehaya/Vinbero/commit/9142fcfd7af7b5650339faf5e1f8a5060607cd2b))
-* **cplane:** merge publication support alongside controller map grants ([de5f928](https://github.com/takehaya/Vinbero/commit/de5f92843499bfacc6e7a02979bfe49c3cd14243))
-* **cplane:** merge publication support and retain probe grants ([64ef611](https://github.com/takehaya/Vinbero/commit/64ef61108fb4a0c2fc6e5a3023bab211e3b32ec0))
-* **cplane:** merge SR PCE policies and retain headend path support ([205f45d](https://github.com/takehaya/Vinbero/commit/205f45dd6a0385372fe889077653f0dea838f2e5))
-* **cplane:** merge SR Policy grants and replay from main ([612c34e](https://github.com/takehaya/Vinbero/commit/612c34e6787d3e78737457f38728b1c4c5ca6133))
-* **cplane:** merge SR Policy support and share the capacity status ([49e2611](https://github.com/takehaya/Vinbero/commit/49e26118bc514f38c37170f9976f36766d4e6037))
-* **cplane:** merge SRPCE policy support from main ([07c97d7](https://github.com/takehaya/Vinbero/commit/07c97d79b4bae25ca5306a31568733ecef18c474))
-* **cplane:** merge the latest observation tests and configuration from main ([72f9abc](https://github.com/takehaya/Vinbero/commit/72f9abcc6c6ec205ea9aa87b2714b189fa6e6698))
-* **deps:** pin the GoBGP fork to v4.11.0-mup-draft01.3 ([3f5e23c](https://github.com/takehaya/Vinbero/commit/3f5e23c7991f4baf978d08516ca55346aafb2408))
-* **deps:** use the GoBGP fork v4.11.0-mup-draft01.4 for BGP-LS keys and End.X SIDs ([e2f4408](https://github.com/takehaya/Vinbero/commit/e2f44080d300b03e7a19127944d036e82e3fcca9))
-* **docs:** merge origin/main into the EVPN routing guide ([af7381e](https://github.com/takehaya/Vinbero/commit/af7381e005384bab7c462474ae57bc8a063ac544))
-* merge [#680](https://github.com/takehaya/Vinbero/issues/680) (refactor/cplane-keep-route-intent-with-the-owner) ([15d633f](https://github.com/takehaya/Vinbero/commit/15d633fc264d8a1065d59bea59955f5a2afaae44))
-* merge [#680](https://github.com/takehaya/Vinbero/issues/680) (refactor/cplane-keep-route-intent-with-the-owner) ([d44a7ff](https://github.com/takehaya/Vinbero/commit/d44a7ffd0aa2f4e06d844530aa3216685517cb61))
-* merge [#680](https://github.com/takehaya/Vinbero/issues/680) (refactor/cplane-keep-route-intent-with-the-owner) ([40cbbd5](https://github.com/takehaya/Vinbero/commit/40cbbd5278f4a37b45e9fd407b1ca41665aed6d2))
-* merge [#680](https://github.com/takehaya/Vinbero/issues/680) (refactor/cplane-keep-route-intent-with-the-owner) ([9b5ed28](https://github.com/takehaya/Vinbero/commit/9b5ed28d84c3b37e35e490e713f64b3cd728a7e8))
-* merge [#697](https://github.com/takehaya/Vinbero/issues/697) (fix/irb-tag-towards-a-port-vlan-bridge-domain) ([616c843](https://github.com/takehaya/Vinbero/commit/616c843a7b4c2f4379cf54eaff7cf4fdf89dc04b))
-* merge [#699](https://github.com/takehaya/Vinbero/issues/699) (fix/start-with-records-the-config-no-longer-names) ([3a2e904](https://github.com/takehaya/Vinbero/commit/3a2e90458a1fe8d1a0e9d9b16c992b2d26431475))
-* merge [#703](https://github.com/takehaya/Vinbero/issues/703) (fix/evpn-applier-event-indexes) ([81d5e3e](https://github.com/takehaya/Vinbero/commit/81d5e3e2a875b329b49c4ab22ba060fb41242f1f))
-* merge [#705](https://github.com/takehaya/Vinbero/issues/705) (test/interop-usid-te-through-frr) ([092f05a](https://github.com/takehaya/Vinbero/commit/092f05a19a24cba500d10a68d29126b55312c009))
-* merge [#706](https://github.com/takehaya/Vinbero/issues/706) (docs/describe-evpn-rt5-and-irb) ([bfec342](https://github.com/takehaya/Vinbero/commit/bfec3428ea56a8a38d874d414633373b2da6540f))
-* merge [#707](https://github.com/takehaya/Vinbero/issues/707) (chore/gobgp-fork-session-fixes) ([5bf1fbb](https://github.com/takehaya/Vinbero/commit/5bf1fbbec0b2bbbb5ddc7efe588bed966c40c22b))
-* merge [#708](https://github.com/takehaya/Vinbero/issues/708) (feat/csid-binding-sid) ([1ef088b](https://github.com/takehaya/Vinbero/commit/1ef088b6748db0bd16528ce4b7145a5907c53edd))
-* merge [#709](https://github.com/takehaya/Vinbero/issues/709) (feat/csid-hop-limit-to-kernel) ([67a596b](https://github.com/takehaya/Vinbero/commit/67a596b70b916205cd248bfe4c5a642bed3adceb))
-* merge [#711](https://github.com/takehaya/Vinbero/issues/711) (docs/correct-stated-limits) ([3217ca8](https://github.com/takehaya/Vinbero/commit/3217ca836468870ebfa4c6159a17ab877e0d8fef))
-* merge [#712](https://github.com/takehaya/Vinbero/issues/712) (perf/uninstall-sid-without-full-scan) ([41dc359](https://github.com/takehaya/Vinbero/commit/41dc3596a0326b5563acf4e5d7c361b5acb3c5de))
-* merge [#713](https://github.com/takehaya/Vinbero/issues/713) (fix/fdb-ageing-replay-and-circuit-removal) ([d472561](https://github.com/takehaya/Vinbero/commit/d4725613220e91806f2c28573e293ab798a2d5b6))
-* merge [#714](https://github.com/takehaya/Vinbero/issues/714) (feat/plugin-csid-declaration) ([4e02429](https://github.com/takehaya/Vinbero/commit/4e024295e6ed081499191e1480e698ec0e023e94))
-* merge [#717](https://github.com/takehaya/Vinbero/issues/717) (fix/small-data-plane-fixes) ([c59a3d5](https://github.com/takehaya/Vinbero/commit/c59a3d5a9dfa26b92346673d77d0a9aeba3da9e6))
-* merge [#718](https://github.com/takehaya/Vinbero/issues/718) (test/interop-evpn-rt5-irb) ([8ab136d](https://github.com/takehaya/Vinbero/commit/8ab136d0587e4f87a3c83035ae96fb7c0e57141c))
-* merge [#720](https://github.com/takehaya/Vinbero/issues/720) (fix/leftover-table-and-attach-edge-cases) ([4c5ed1f](https://github.com/takehaya/Vinbero/commit/4c5ed1f87b7cd95cdf2fe15ffd5f632bc58a73c5))
-* merge [#721](https://github.com/takehaya/Vinbero/issues/721) (fix/cplane-sdk-controllers-and-examples) ([e9e42fc](https://github.com/takehaya/Vinbero/commit/e9e42fc8568d13058254dee160f9cd1fe2351548))
-* merge [#724](https://github.com/takehaya/Vinbero/issues/724) (fix/small-points-gtp-log-timer) ([05a0881](https://github.com/takehaya/Vinbero/commit/05a0881b533d6bbd120e005953a3387906a00a98))
-* merge [#729](https://github.com/takehaya/Vinbero/issues/729) (test/restored-hold-trap) ([fc13696](https://github.com/takehaya/Vinbero/commit/fc136968d9b2d4b28ec81751c4902b965b7d81c4))
-* merge [#740](https://github.com/takehaya/Vinbero/issues/740) (docs/cplane-sdk-readmes) ([a2dc638](https://github.com/takehaya/Vinbero/commit/a2dc6380398a230c74576cd4a7ca05192abb1f35))
-* merge [#741](https://github.com/takehaya/Vinbero/issues/741) (docs/cplane-plugin-guide) ([1b19e7f](https://github.com/takehaya/Vinbero/commit/1b19e7f534b3ebea323140084ff2803c8dbbf79c))
-* merge integration/reviewed-fixes-15 ([beb436f](https://github.com/takehaya/Vinbero/commit/beb436f93a23eb4b465018386f56548e89065d88))
-* merge main ([cbfc1ac](https://github.com/takehaya/Vinbero/commit/cbfc1ac788f536d5e0e976b0332d8037b063d6ed))
-* merge main ([b1ee32b](https://github.com/takehaya/Vinbero/commit/b1ee32b0bf7a36c2ecc687ab7e20ccffc47e82ee))
-* merge main ([fada867](https://github.com/takehaya/Vinbero/commit/fada86772ac8ecfe411056e87f738dff7f396dc5))
-* merge main ([37f10d9](https://github.com/takehaya/Vinbero/commit/37f10d9501aaee100777b6dd0929b8d2d90628c9))
-* merge main ([3ec7674](https://github.com/takehaya/Vinbero/commit/3ec76744e2d2203a8cbfbca4501008476749ace3))
-* merge main ([dd700b6](https://github.com/takehaya/Vinbero/commit/dd700b60d22db7bd5d869d2d16f2ec68012d671e))
-* merge main ([e905d11](https://github.com/takehaya/Vinbero/commit/e905d11a0af33e349ccd52b2f7588fb5d5c3f848))
-* merge main ([d2523b1](https://github.com/takehaya/Vinbero/commit/d2523b1f80aba00807ac7d1cf3cf4d2908401f58))
-* merge main ([dd4160a](https://github.com/takehaya/Vinbero/commit/dd4160a0afca82968c1f5dbb2f18cf78be4a1828))
-* merge main ([4d9a5d9](https://github.com/takehaya/Vinbero/commit/4d9a5d9c42b2d64cb9df01e30ba605fe05b0b7de))
-* merge main ([a487524](https://github.com/takehaya/Vinbero/commit/a4875240e8a07b8e466225f0d9edf4878981d3c4))
-* merge main ([95b0d28](https://github.com/takehaya/Vinbero/commit/95b0d2816b929fe9bb08b3b2653516c84ec9a116))
-* merge main ([#705](https://github.com/takehaya/Vinbero/issues/705)) ([54eeed3](https://github.com/takehaya/Vinbero/commit/54eeed30f026f806874d124758e7f63f84b70e6f))
-* merge main ([#706](https://github.com/takehaya/Vinbero/issues/706) [#707](https://github.com/takehaya/Vinbero/issues/707) [#708](https://github.com/takehaya/Vinbero/issues/708) [#709](https://github.com/takehaya/Vinbero/issues/709) [#711](https://github.com/takehaya/Vinbero/issues/711) [#712](https://github.com/takehaya/Vinbero/issues/712) [#713](https://github.com/takehaya/Vinbero/issues/713) [#714](https://github.com/takehaya/Vinbero/issues/714) [#717](https://github.com/takehaya/Vinbero/issues/717)) ([05fd729](https://github.com/takehaya/Vinbero/commit/05fd729d6768523b0b8d994c37268179e7ea79cc))
-* merge main after the bound headend writer and the uSID interop lab ([bf731dc](https://github.com/takehaya/Vinbero/commit/bf731dc1ec3affe2b43a7d15609981949ab6f802))
-* merge origin/feat/cplane-sr-policy ([a536ad8](https://github.com/takehaya/Vinbero/commit/a536ad819e6486257a98f6f4380a9c462c7c6d72))
-* merge origin/main ([406c50e](https://github.com/takehaya/Vinbero/commit/406c50eb6a134c7cf2dd64c9bf7ebd57dda6a3f7))
-* merge origin/main ([b239627](https://github.com/takehaya/Vinbero/commit/b2396277f14152339a0705df720387e21fb0965d))
-* merge origin/main ([8a78ff3](https://github.com/takehaya/Vinbero/commit/8a78ff37868368205c844495452e98565809a175))
-* merge origin/main ([eaae34f](https://github.com/takehaya/Vinbero/commit/eaae34fa08da07b7e264ecbc35948d1d6312e6b9))
-* merge origin/main ([1f9941d](https://github.com/takehaya/Vinbero/commit/1f9941de45aee8206b92ae60deba5937ff54fd47))
-* merge origin/main ([d7378d9](https://github.com/takehaya/Vinbero/commit/d7378d94fe9797c99eafebdc44ab7239a86f1663))
-* merge origin/main ([16a80eb](https://github.com/takehaya/Vinbero/commit/16a80eb69f38dab6be8058067066af4c823791d2))
-* merge origin/main ([02522fe](https://github.com/takehaya/Vinbero/commit/02522fe26367c161aa3bbff161d09b927c60e132))
-* merge origin/main ([7e89688](https://github.com/takehaya/Vinbero/commit/7e896886d512416439577e3ca203ba44370d495b))
-* merge origin/main ([6deb5e4](https://github.com/takehaya/Vinbero/commit/6deb5e4581766fde19e43dcee2061c6a1f6545cf))
-* merge origin/main ([29ac4e5](https://github.com/takehaya/Vinbero/commit/29ac4e5396f3e6206898dda25972e04d880d68bf))
-* merge origin/main ([bd2c1f1](https://github.com/takehaya/Vinbero/commit/bd2c1f1150da6f079c5362d22be41222155ba4b3))
-* merge origin/main ([c1baa6b](https://github.com/takehaya/Vinbero/commit/c1baa6b4e6d15fe4d8dbe198b45759c94db21a65))
-* merge origin/main ([c832624](https://github.com/takehaya/Vinbero/commit/c832624bde16a7be2e617d5b3a6949bba8c0f00f))
-* merge origin/main ([78cc82b](https://github.com/takehaya/Vinbero/commit/78cc82b52108b8598124f8d47cf978eb58ac91a8))
-* merge origin/main into feat/csid-binding-sid ([9699656](https://github.com/takehaya/Vinbero/commit/9699656bb46059304803a0a7edf57d04804862d9))
-* merge origin/main into fix/cplane-host-corrections ([e8f863e](https://github.com/takehaya/Vinbero/commit/e8f863e028013b66ea1067a57688ca759c0cb112))
-* merge origin/main into fix/open-leftovers ([203d887](https://github.com/takehaya/Vinbero/commit/203d8872cc1a4476abd60de0c2ccfd700ec0b833))
-* merge origin/main into the circuit VLAN fix ([33facbe](https://github.com/takehaya/Vinbero/commit/33facbe8f1e933464bbb82c6c8cda0992b8bd116))
-* merge origin/main into the route reconciliation branch ([1bd1fb7](https://github.com/takehaya/Vinbero/commit/1bd1fb7db14c3b75f3b1faf8a4c475c790ead389))
-* merge origin/main into the RT5 and IRB scenario branch ([b476731](https://github.com/takehaya/Vinbero/commit/b4767314a0b8f8a18c29a6aadc0f90f60853a12a))
-* merge test/observation-trap-limit ([9a62514](https://github.com/takehaya/Vinbero/commit/9a625140dcab4b7b3a6486fa1fbffbf1451c6c9d))
-* merge test/observation-trap-limit ([94b558c](https://github.com/takehaya/Vinbero/commit/94b558c534f0634a39d5c2382468ff2aa09c785c))
-* **sdk:** rebuild the custom-behavior control-plane plugin ([4f531cd](https://github.com/takehaya/Vinbero/commit/4f531cd7601eb3c10cd9bb76fdeb0f7455b8b89f))
-* **srpolicy:** merge control-plane queries for installed policies ([1986fae](https://github.com/takehaya/Vinbero/commit/1986fae6bf06c4571b3a2b0036c77fd7f05deb18))
-* **srpolicy:** merge control-plane query identity checks ([4c293ff](https://github.com/takehaya/Vinbero/commit/4c293ffe4c8cb69830bd9abbdf5212ff27da9d94))
-* **srpolicy:** merge the updated control-plane plugin guide ([e5a63e8](https://github.com/takehaya/Vinbero/commit/e5a63e81dc4fe2424b701133bae6c7ddbc87d341))
-* **srpolicy:** merge updated control-plane SDK guides ([044d194](https://github.com/takehaya/Vinbero/commit/044d19415f6e9979e55b89c2702291e0828caa40))
+- Run native or WebAssembly controllers with explicit grants, JSON configuration and plugin-defined BGP families ([#137](https://github.com/takehaya/Vinbero/pull/137), [#191](https://github.com/takehaya/Vinbero/pull/191), [#195](https://github.com/takehaya/Vinbero/pull/195), [#300](https://github.com/takehaya/Vinbero/pull/300)).
+- Declare local SIDs with arguments and move traffic to a replacement before retiring the old SID ([#297](https://github.com/takehaya/Vinbero/pull/297), [#430](https://github.com/takehaya/Vinbero/pull/430)).
+- Build SR Policy candidates from BGP-LS routes and declare weighted or standby headend paths with probes ([#731](https://github.com/takehaya/Vinbero/pull/731), [#732](https://github.com/takehaya/Vinbero/pull/732), [#733](https://github.com/takehaya/Vinbero/pull/733), [#739](https://github.com/takehaya/Vinbero/pull/739)).
+- Observe links, routes and peers, populate private XDP maps and share values with other controllers ([#734](https://github.com/takehaya/Vinbero/pull/734), [#737](https://github.com/takehaya/Vinbero/pull/737), [#738](https://github.com/takehaya/Vinbero/pull/738), [#742](https://github.com/takehaya/Vinbero/pull/742)).
 
+#### XDP plugins and SDK
 
-### ♻️ Code Refactoring
+- Restore registered XDP programs at startup ([#323](https://github.com/takehaya/Vinbero/pull/323)).
+- Consume a NEXT-C-SID in a plugin and pass the remaining container on ([#714](https://github.com/takehaya/Vinbero/pull/714)).
 
-* **cplane:** drop the whole-set advertisement apply and the cleared flag ([5e73f3c](https://github.com/takehaya/Vinbero/commit/5e73f3c882a9c7be61dbbb04c1cc4f111844ade8))
-* **cplane:** reconcile each owner from its full route declaration ([0bd8e8e](https://github.com/takehaya/Vinbero/commit/0bd8e8e788830cff7dd7012d3febebb083779297))
-* **export:** stop refreshing operator routes when a service SID falls back ([7a07713](https://github.com/takehaya/Vinbero/commit/7a07713d68231a1cc0ab2efe787cbd9028e281f5))
-* **l4lb:** initialize backend weights only when needed ([023ebff](https://github.com/takehaya/Vinbero/commit/023ebff430b299746bbd46f9d616da743c6c3a60))
+#### CNI
+
+- Connect pods to L3VPN VRFs or L2 bridge domains, including pods with overlapping subnets in separate VRFs ([#201](https://github.com/takehaya/Vinbero/pull/201), [#222](https://github.com/takehaya/Vinbero/pull/222), [#243](https://github.com/takehaya/Vinbero/pull/243)).
+- Log ADD, DEL and CHECK operations for each attachment ([#262](https://github.com/takehaya/Vinbero/pull/262)).
+
+#### Restart and persistence
+
+- Keep XDP and TC attached through a graceful restart and negotiate BGP graceful restart or long-lived graceful restart with peers ([#270](https://github.com/takehaya/Vinbero/pull/270), [#274](https://github.com/takehaya/Vinbero/pull/274), [#508](https://github.com/takehaya/Vinbero/pull/508)).
+- Restore runtime devices, VRF IDs, attachment circuits, bindings, L2 circuits, locators, Ethernet Segments and ingress policy ([#196](https://github.com/takehaya/Vinbero/pull/196), [#208](https://github.com/takehaya/Vinbero/pull/208), [#226](https://github.com/takehaya/Vinbero/pull/226), [#231](https://github.com/takehaya/Vinbero/pull/231), [#235](https://github.com/takehaya/Vinbero/pull/235)).
+- Recover service SIDs, local SR Policies, MUP routes and operator advertisements before peers reconnect ([#483](https://github.com/takehaya/Vinbero/pull/483), [#484](https://github.com/takehaya/Vinbero/pull/484)).
+
+#### Metrics and operation
+
+- Scrape Prometheus metrics and inspect counters for XDP drops and fallback decisions ([#481](https://github.com/takehaya/Vinbero/pull/481), [#482](https://github.com/takehaya/Vinbero/pull/482)).
+- Hold removed SID addresses out of allocation, drop packets sent to them and inspect or release holds ([#386](https://github.com/takehaya/Vinbero/pull/386), [#393](https://github.com/takehaya/Vinbero/pull/393), [#399](https://github.com/takehaya/Vinbero/pull/399)).
+
+#### Performance
+
+- Recheck encapsulation next hops only for route changes that cover their destinations ([#389](https://github.com/takehaya/Vinbero/pull/389), [#396](https://github.com/takehaya/Vinbero/pull/396)).
+- Find matching VRF bindings by import route target ([#528](https://github.com/takehaya/Vinbero/pull/528)).
+- Refill a prefix quota without scanning the waiting routes. With 100,000 routes waiting and a one-prefix limit, median withdrawal and refill time fell from 774,887 to 2,078 ns in an in-memory benchmark ([#681](https://github.com/takehaya/Vinbero/pull/681)).
+
+### Fixes worth knowing
+
+- XDP spends a hop when advancing the segment list and when forwarding inner IP packets at the VPN edges. Low-TTL packets can now expire at a PE ([#149](https://github.com/takehaya/Vinbero/pull/149), [#601](https://github.com/takehaya/Vinbero/pull/601)).
+- A default headend route leaves Neighbor Discovery, multicast and link-local traffic to the kernel ([#465](https://github.com/takehaya/Vinbero/pull/465)).
+- End.M.GTP6.D writes the IPv6 payload length in network byte order on little-endian systems ([#513](https://github.com/takehaya/Vinbero/pull/513)).
+- GTP session arguments go into the last SID, and IPv6 offsets 4–7 no longer wrap to 0–3 ([#245](https://github.com/takehaya/Vinbero/pull/245), [#519](https://github.com/takehaya/Vinbero/pull/519)).
+- `vinbero fdb list` uses the daemon's clock for MAC age. With a 0.1.1 daemon the new CLI shows `-` when the age is unavailable ([#433](https://github.com/takehaya/Vinbero/pull/433)).
+- If the RPC port is busy, vinberod now reports the error and stops at startup ([#436](https://github.com/takehaya/Vinbero/pull/436)).
+
+### Going back to 0.1.1
+
+1. Back up the current state and plugin directories separately. While 0.2.0 is running, withdraw REPLACE-C-SID routes, wait for peers to discard stale advertisements and verify that the wider service prefixes are gone.
+2. Delete each `END_B6_ENCAPS_NEXT` and `END_B6_ENCAPS_REPLACE` SID using `vinbero sid delete --trigger-prefix PREFIX`.
+   Unregister controllers with private map grants using `vinbero plugin cplane unregister --name NAME` before removing their XDP programs.
+3. Follow steps 1–5 of [Rebuilding pinned maps](https://github.com/takehaya/Vinbero/blob/v0.2.0/docs/design/en/persistence.md#rebuilding-pinned-maps) with 0.2.0 for link cleanup.
+   Set `settings.graceful_restart.enabled` and `settings.graceful_restart.long_lived.enabled` to false for the cleanup start.
+   Verify that the old XDP and TCX links are gone, stop the temporary daemon and verify that no BUM pins remain before removing this instance's dedicated pin directory.
+4. Restore the 0.1.1 configuration. Check the original `state.json` against current devices before restoring it. Restoring it loses later changes.
+   Version 0.1.1 reads only VRFs and bridges and drops newer top-level records on its next save.
+   Start 0.1.1 with fresh maps, register the original plugins and replay the entries and advertisements you still need.
 
 ## [0.1.1](https://github.com/takehaya/Vinbero/compare/v0.1.0...v0.1.1) (2026-08-17)
 
