@@ -4,8 +4,9 @@ topology:
   nodes:
     rr:
       kind: linux
-      # FRR master, 2026-12-27. 10.2.1 omits Prefix-SID on reflected EVPN routes.
-      image: quay.io/frrouting/frr@sha256:172803e4681620fc8afce288340b65a13d1b7d23205d4010d4574a753ff734ed
+      # Releases through 10.7.1 drop Prefix-SID on reflected EVPN routes.
+      # Quay removes old master digests. Pin the first release that preserves it.
+      image: quay.io/frrouting/frr:master
       binds:
         - ../../images/frr/daemons:/etc/frr/daemons
         - rr.conf:/etc/frr/frr.conf

@@ -12,6 +12,7 @@ diagnose() (
     # Keep diagnostics bounded even when a container stops responding.
     limit=3
     echo "Failed at line $1: $2" >&2
+    node pe1 vinbero sid list
     rr 'show bgp summary'
     rr 'show bgp l2vpn evpn route detail'
     rr 'show bgp ipv4 vpn'
@@ -56,10 +57,21 @@ route() {
         awk -v prefix="$2" '$1 == prefix { found=1 } END { exit !found }'
 }
 
+# PE2 learns only EVPN and peers only with rr. Compare the installed
+# segment with PE1's local SID because the function is allocated at startup.
+reflected_sid() {
+    local sid
+    sid=$(node pe1 vinbero sid list |
+        awk '$2 == "END_DT4" && /vrf-tenant/ { sub("/[0-9]+$", "", $1); print $1 }') || return 1
+    [[ -n $sid ]] || return 1
+    node pe2 vinbero headend-v4 list --vrf vrf-tenant |
+        awk -v sid="$sid" '$1 == "10.10.0.0/24" && $NF == sid { print; found=1 } END { exit !found }'
+}
+
 ready() {
     rt5 fresh &&
         route pe1 10.20.0.0/24 &&
-        route pe2 10.10.0.0/24 &&
+        reflected_sid &&
         route pe1 10.30.0.0/24 &&
         node pe3 ip route show vrf vrf-tenant 10.10.0.0/24 | grep -F 'encap seg6'
 }
@@ -89,7 +101,13 @@ lossless() {
     node ce1 grep -E '^[1-9][0-9]* packets transmitted, [1-9][0-9]* received, 0% packet loss' "/run/ping-$1"
 }
 
-await 60 ready
+await 15 rr 'show version'
+await 45 rt5 fresh
+if ! await 30 reflected_sid; then
+    echo "this FRR build does not reflect the EVPN SID" >&2
+    on_error 1 "$LINENO" reflected_sid
+fi
+await 30 ready
 for n in 2 3; do
     await 10 node ce1 ping -c 1 -W 1 "10.${n}0.0.10"
 done

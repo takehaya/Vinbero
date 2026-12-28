@@ -11,10 +11,14 @@ only VPNv4, so neither family can provide a fallback for the other.
 | ce2 (10.20.0.10) | 10.20.0.1 | pe2 (Vinbero) | EVPN |
 | ce3 (10.30.0.10) | 10.30.0.1 | pe3 (FRR 10.2.1) | VPNv4 |
 
-The reflector uses the FRR master image pinned in [clab.yml](clab.yml).
-FRR 10.2.1 sends SRv6 service information for MPLS VPN address families
-but omits it when reflecting EVPN. The reflector needs to preserve the
-Prefix-SID attribute so the Vinbero PEs can install each other's routes.
+[clab.yml](clab.yml) uses `quay.io/frrouting/frr:master` for rr because
+FRR releases through 10.7.1 drop Prefix-SID when reflecting EVPN routes.
+Quay removes old digests when the tag moves. We will pin the first release
+that preserves Prefix-SID. Until then, CI runs this scenario only on pushes
+to `main` and manual runs (`workflow_dispatch`).
+
+The test prints rr's FRR version and checks that PE2 installs PE1's RT5
+for `10.10.0.0/24` with PE1's End.DT4 SID.
 
 Run from [examples/interop-clab](../../README.md) with the usual prerequisites.
 

@@ -11,10 +11,14 @@ VPNv4 だけを使うので、一方の経路が消えても、もう一方で�
 | ce2 (10.20.0.10) | 10.20.0.1 | pe2 (Vinbero) | EVPN |
 | ce3 (10.30.0.10) | 10.30.0.1 | pe3 (FRR 10.2.1) | VPNv4 |
 
-rr には [clab.yml](clab.yml) で digest を固定した FRR master の image を使います。
-FRR 10.2.1 は MPLS VPN の address family では SRv6 service 情報を送りますが、
-EVPN 経路を反射するときにこの情報を落とします。Vinbero の PE が互いの経路を
-取り込むには、rr が Prefix-SID 属性を保持する必要があります。
+FRR 10.7.1 までのリリースでは、EVPN 経路を反射するときに Prefix-SID 属性が
+落ちるため、[clab.yml](clab.yml) では rr に `quay.io/frrouting/frr:master` を使います。
+tag が移ると Quay が古い digest を削除するため、Prefix-SID 属性を保持する
+バージョンがリリースされ次第、その版に固定します。それまでは CI でこのシナリオを
+実行するのは `main` への push と手動実行 (`workflow_dispatch`) のときだけです。
+
+テストの冒頭で rr の FRR のバージョンを表示し、pe2 が pe1 の RT5
+(`10.10.0.0/24`) を pe1 の End.DT4 SID で取り込んだことを確認します。
 
 [examples/interop-clab](../../README.ja.md) の手順で準備し、その directory で実行します。
 
