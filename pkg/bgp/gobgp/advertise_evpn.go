@@ -202,7 +202,7 @@ func evpnImetKey(rd string, etag uint32) bgp.RouteKey {
 // Service TLV (RFC 9252 §6.3), a PMSI Tunnel (Ingress Replication) attribute
 // whose endpoint is the originating router (RFC 7432 §11.2), the route targets
 // as extended communities, and the next hop in MP_REACH_NLRI.
-// FRR 10.2.1 requires a four-byte tunnel ID for Ingress Replication.
+// FRR before 10.7 requires a four-byte tunnel ID for Ingress Replication.
 // Use the PE's IPv4 router ID here and keep the IPv6 next hop in the NLRI.
 func encodeEVPNMulticastPath(r bgp.EVPNRoute, routerID netip.Addr) (*apiutil.Path, error) {
 	if !routerID.Is4() || routerID.IsUnspecified() {
