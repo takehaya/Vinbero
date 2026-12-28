@@ -298,7 +298,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	descs := []*prometheus.Desc{
 		c.statsEnabled, c.xdpPackets, c.xdpBytes, c.slotPackets, c.slotBytes,
 		c.mapEntries, c.mapCapacity,
-		c.bgp.bfdUp, c.bgp.bfdState, c.bgp.bfdFailures, c.bgp.received, c.bgp.grActive, c.bgp.grPhase,
+		c.bgp.bfdUp, c.bgp.bfdState, c.bgp.received, c.bgp.grActive, c.bgp.grPhase,
 		c.bgp.stale, c.bgp.rt5, c.bgp.waiting, c.bgp.hosts, c.bgp.neighbors,
 		c.bgpEnabled, c.bgpPeerEstablished, c.bgpPeerState,
 		c.bgpExportPrefixes, c.bgpExportAtLimit, c.bgpUnderlayPrefixes, c.bgpUnderlayAtLimit,

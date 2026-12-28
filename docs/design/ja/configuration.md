@@ -958,7 +958,6 @@ body の時間切れはその要求だけが失敗し、接続は残ります。
 | --- | --- |
 | `vinbero_bgp_bfd_session_up{neighbor}` | BFD を有効にした neighbor で 0 が続いたら通知します。BFD session が up なら 1 です。 |
 | `vinbero_bgp_bfd_session_state_info{neighbor,state}` | 自側の現在の状態が 1 になります。`init` のまま進まない session を探せます。 |
-| `vinbero_bgp_bfd_failure_transitions_total{neighbor}` | `increase()` で取得間隔内に繰り返した BFD 障害を検出できます。session を作り直すと 0 に戻ります。 |
 | `vinbero_bgp_peer_received_paths{neighbor,peer_asn,family}` | import policy 適用前の Adj-RIB-In の path 数が急減していないか確認します。Add-Paths では 1 prefix に複数の path が届きます。Established 以外では GoBGP は 0 を返します。 |
 | `vinbero_bgp_gr_active{neighbor,peer_asn,family}` | graceful restart の helper が GR または LLGR の間は 1 です。復旧にかかる時間を確認できます。 |
 | `vinbero_bgp_gr_phase_info{neighbor,peer_asn,family,phase}` | helper の現在の段階が 1 になります。`stale` から `idle` に戻る前に `llgr_stale` に移ったかが分かります。 |

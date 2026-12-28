@@ -898,7 +898,7 @@ func TestLivePeerAuthAndBFD(t *testing.T) {
 		t.Logf("BFD detected veth link-down and tore down BGP in %s (threshold <= 500ms)", elapsed)
 
 		after := sp1.mustCall(t, liveHelperCmd{Op: "metrics_bfd"}).BfdPeers[0]
-		if after.SessionState == "up" || after.FailureTransitions <= before.FailureTransitions {
+		if after.SessionState != "down" {
 			t.Fatalf("BFD transition: %+v -> %+v", before, after)
 		}
 		// Bring link back up for runtime_bgp_peers restore test.

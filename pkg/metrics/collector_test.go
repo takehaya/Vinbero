@@ -120,7 +120,7 @@ func fullTestSources() Sources {
 		BGPPeers: fakeBGPPeers{
 			peers: []bgp.PeerState{
 				{Neighbor: "2001:db8::2", PeerASN: 65000, SessionState: "established",
-					Bfd:      &bgp.BfdPeerState{SessionState: "up", FailureTransitions: 4},
+					Bfd:      &bgp.BfdPeerState{SessionState: "up"},
 					Families: []bgp.PeerFamilyState{{Family: bgp.FamilyEVPN, Received: 5, RestartPhase: "idle"}}},
 				{Neighbor: "2001:db8::3", PeerASN: 65001, SessionState: "active"},
 			},
@@ -164,9 +164,6 @@ vinbero_bgp_bfd_session_up{neighbor="2001:db8::2"} 1
 # HELP vinbero_bgp_bfd_session_state_info Current local BFD session state.
 # TYPE vinbero_bgp_bfd_session_state_info gauge
 vinbero_bgp_bfd_session_state_info{neighbor="2001:db8::2",state="up"} 1
-# HELP vinbero_bgp_bfd_failure_transitions_total Total failure transitions of the BFD session.
-# TYPE vinbero_bgp_bfd_failure_transitions_total counter
-vinbero_bgp_bfd_failure_transitions_total{neighbor="2001:db8::2"} 4
 # HELP vinbero_bgp_peer_received_paths Adj-RIB-In paths received from an established peer, before import policy.
 # TYPE vinbero_bgp_peer_received_paths gauge
 vinbero_bgp_peer_received_paths{family="evpn",neighbor="2001:db8::2",peer_asn="65000"} 5
@@ -226,7 +223,6 @@ vinbero_cplane_plugin_memory_bytes{backend="wasm",name="obs"} 262144
 	if err := testutil.CollectAndCompare(c, strings.NewReader(want),
 		"vinbero_bgp_bfd_session_up",
 		"vinbero_bgp_bfd_session_state_info",
-		"vinbero_bgp_bfd_failure_transitions_total",
 		"vinbero_bgp_peer_received_paths",
 		"vinbero_bgp_gr_active",
 		"vinbero_bgp_gr_phase_info",
