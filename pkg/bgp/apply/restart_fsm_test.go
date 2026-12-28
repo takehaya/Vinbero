@@ -74,6 +74,7 @@ func TestRestartFSM_PhaseTransitionsAndLockFreeCallbacks(t *testing.T) {
 		t.Fatalf("sweep ran while p1/evpn still pending")
 	}
 	fsm.EndOfRIB(p1, bgp.FamilyEVPN)
+	fsm.Stop()
 	if sweepCalled.Load() != 1 {
 		t.Fatalf("sweep count = %d, want 1", sweepCalled.Load())
 	}
@@ -112,6 +113,7 @@ func TestRestartFSM_EndOfRIBZeroAllocs(t *testing.T) {
 				fsm.EndOfRIB(addr, f)
 			}
 		}
+		fsm.sweeping.Wait()
 	})
 	if allocs != 0 {
 		t.Fatalf("EndOfRIB allocs/run = %.1f, want 0", allocs)
@@ -156,8 +158,37 @@ func BenchmarkRestartFSM_100Peers_7Families(b *testing.B) {
 				fsm.EndOfRIB(addr, f)
 			}
 		}
+		fsm.sweeping.Wait()
 	}
 	if sweeps.Load() != int64(b.N) {
 		b.Fatalf("sweeps = %d, want %d", sweeps.Load(), b.N)
+	}
+}
+
+func TestRestartFSM_LastMarkerReturnsDuringSweep(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	r := NewRestartStateMachine([]RestartPeer{{Peer: peerA, Families: []bgp.Family{bgp.FamilyVPNv4}}},
+		time.Hour, func(string, time.Duration) {
+			close(entered)
+			<-release
+		}, nil)
+	defer r.Stop()
+	defer close(release)
+	r.Arm()
+	returned := make(chan struct{})
+	go func() {
+		r.EndOfRIB(peerA, bgp.FamilyVPNv4)
+		close(returned)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("last marker did not start the sweep")
+	}
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("last marker blocked dispatch until the sweep finished")
 	}
 }

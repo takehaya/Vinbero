@@ -60,6 +60,7 @@ func TestRestartSyncSweepsAfterEveryEndOfRIB(t *testing.T) {
 	}
 	r.EndOfRIB(peerA, bgp.FamilyVPNv6)
 	r.EndOfRIB(peerA, bgp.FamilyVPNv6)
+	r.Stop()
 	if s.count() != 1 || s.reasons[0] != "End-of-RIB from every peer" {
 		t.Fatalf("sweeps = %v, want one after the last marker", s.reasons)
 	}
@@ -211,6 +212,7 @@ func TestDeferredRestartSync_EarlyEORAndZonedLinkLocal(t *testing.T) {
 		t.Fatalf("swept before ipv4_unicast marker arrived: %v", s.reasons)
 	}
 	r.EndOfRIB(llPeer, bgp.FamilyIPv4Unicast)
+	r.Stop()
 	if s.count() != 1 || s.reasons[0] != "End-of-RIB from every peer" {
 		t.Fatalf("sweeps = %v, want End-of-RIB from every peer", s.reasons)
 	}

@@ -75,6 +75,7 @@ type RestartStateMachine struct {
 	timeout time.Duration
 	// sweeping counts a sweep that started; Stop waits for it.
 	sweeping      sync.WaitGroup
+	asyncSweep    func()
 	start         time.Time
 	sweep         func(reason string, elapsed time.Duration)
 	onPhaseChange PhaseChangeFunc
@@ -165,7 +166,7 @@ func (r *RestartStateMachine) Configure(peers []RestartPeer, holdUntilTimeout bo
 		}
 	}
 	r.mu.Unlock()
-	r.run()
+	r.run(false)
 }
 
 // EndOfRIB records the End-of-RIB marker peer sent for family. It is the
@@ -207,7 +208,7 @@ func (r *RestartStateMachine) EndOfRIB(peer netip.Addr, family bgp.Family) {
 		cb(k.peer, k.family, prev, SyncConverged)
 	}
 	if left == 0 && !hold {
-		r.due("End-of-RIB from every peer")
+		r.due("End-of-RIB from every peer", true)
 	}
 }
 
@@ -250,10 +251,12 @@ func (r *RestartStateMachine) Arm() {
 	r.mu.Lock()
 	r.armed = true
 	if r.timer == nil && !r.done {
-		r.timer = time.AfterFunc(r.timeout, func() { r.due("restart time expired") })
+		// Bind once here so the last marker can dispatch without allocating.
+		r.asyncSweep = r.finishSweep
+		r.timer = time.AfterFunc(r.timeout, func() { r.due("restart time expired", false) })
 	}
 	r.mu.Unlock()
-	r.run()
+	r.run(false)
 }
 
 // Stop ends the wait without sweeping: the daemon is stopping, and what the
@@ -273,32 +276,41 @@ func (r *RestartStateMachine) Stop() {
 
 // due records why the sweep is due, keeping the first reason, and runs it if
 // armed.
-func (r *RestartStateMachine) due(reason string) {
+func (r *RestartStateMachine) due(reason string, async bool) {
 	r.mu.Lock()
 	if r.reason == "" {
 		r.reason = reason
 	}
 	r.mu.Unlock()
-	r.run()
+	r.run(async)
 }
 
 // run sweeps once if the sweep is due and armed.
-func (r *RestartStateMachine) run() {
+func (r *RestartStateMachine) run(async bool) {
 	r.mu.Lock()
 	if r.done || !r.armed || r.reason == "" {
 		r.mu.Unlock()
 		return
 	}
 	r.done = true
-	reason := r.reason
 	t := r.timer
 	r.sweeping.Add(1)
 	r.mu.Unlock()
-	defer r.sweeping.Done()
 	if t != nil {
 		t.Stop()
 	}
+	// Claim the sweep before returning to the demux so Stop waits even
+	// if the goroutine has not started yet. done freezes the reason.
+	if async {
+		go r.asyncSweep()
+		return
+	}
+	r.finishSweep()
+}
+
+func (r *RestartStateMachine) finishSweep() {
+	defer r.sweeping.Done()
 	if r.sweep != nil {
-		r.sweep(reason, time.Since(r.start))
+		r.sweep(r.reason, time.Since(r.start))
 	}
 }
