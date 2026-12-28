@@ -56,13 +56,14 @@ func TestOngoingOutageUsesTheCommandStart(t *testing.T) {
 		{"no command start, a finding just beyond the gap", time.Time{}, -10 * time.Second, -gap - time.Nanosecond, false},
 		{"a start before now counts instead of now", t0.Add(-2500 * time.Millisecond), -10 * time.Second, -3 * time.Second, true},
 		{"a start after now is ignored", t0.Add(2 * time.Second), -10 * time.Second, -time.Second, true},
-		{"a finding after now", time.Time{}, -10 * time.Second, time.Second, false},
+		{"a finding ahead by the gap", time.Time{}, -10 * time.Second, gap, true},
+		{"clock set back beyond the gap", time.Time{}, -10 * time.Second, gap + time.Nanosecond, false},
 		{"an outage start after its last finding", time.Time{}, -time.Second, -2 * time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Store{Dir: t.TempDir(), lockedAt: tc.lockedAt}
 			s.writeOutage(t0.Add(tc.start), t0.Add(tc.last))
-			got, ok := s.ongoingOutage(t0)
+			got, _, ok := s.ongoingOutage(t0)
 			if ok != tc.want {
 				t.Fatalf("ongoingOutage = %v, %v; want ok=%v", got, ok, tc.want)
 			}
@@ -73,10 +74,47 @@ func TestOngoingOutageUsesTheCommandStart(t *testing.T) {
 	}
 
 	t.Run("no marker", func(t *testing.T) {
-		if _, ok := (&Store{Dir: t.TempDir()}).ongoingOutage(t0); ok {
+		if _, _, ok := (&Store{Dir: t.TempDir()}).ongoingOutage(t0); ok {
 			t.Error("without a marker the command reported an outage")
 		}
 	})
+}
+
+func TestOutOfOrderFindingsKeepExpiredOutage(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	now := time.Now()
+	start := now.Add(-daemonWait - time.Second)
+	s.writeOutage(start, now.Add(-time.Second))
+
+	// Two DELs take the marker lock in reverse order of their findings.
+	older := now.Add(-300 * time.Microsecond)
+	s.unreachableSince(now, now)
+	if got := s.unreachableSince(older, older); !got.Equal(start) {
+		t.Errorf("second DEL uses outage start %v, want %v", got, start)
+	}
+	s.stillUnreachable(older)
+	if _, last, ok := s.readOutage(); !ok || !last.Equal(now) {
+		t.Errorf("last finding = %v, want %v", last, now)
+	}
+	next := now.Add(time.Millisecond)
+	ctx, cancel := s.outageContext(t.Context(), next)
+	defer cancel()
+	if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(next.Add(outageProbe)) {
+		t.Errorf("next command deadline = %v, want probe deadline %v", deadline, next.Add(outageProbe))
+	}
+}
+
+func TestClockResetStartsNewOutage(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	now := time.Now()
+	s.writeOutage(now.Add(-daemonWait), now.Add(outageGap+time.Second))
+	tried := now.Add(-time.Millisecond)
+	if got := s.unreachableSince(tried, now); !got.Equal(tried) {
+		t.Errorf("outage start = %v, want %v", got, tried)
+	}
+	if start, last, ok := s.readOutage(); !ok || !start.Equal(tried) || !last.Equal(now) {
+		t.Errorf("marker = (%v, %v), want (%v, %v)", start, last, tried, now)
+	}
 }
 
 // A sweep is due once per interval, and the recorded time can be ahead of

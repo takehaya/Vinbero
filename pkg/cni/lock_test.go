@@ -68,9 +68,9 @@ func holdCalls(t *testing.T, r *recorder, prefix string, reply error, n int, com
 	}()
 	timeout := time.After(10 * time.Second)
 	for i := range n {
-		// Start each command while the previous ones are blocked. For
-		// concurrent DELs this puts later commands in the first outage.
 		wg.Go(func() { command(i) })
+	}
+	for i := range n {
 		select {
 		case <-entered:
 		case <-timeout:
