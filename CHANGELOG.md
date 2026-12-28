@@ -1,5 +1,166 @@
 # Changelog
 
+## [0.2.0](https://github.com/takehaya/Vinbero/compare/v0.1.1...v0.2.0) (2026-12-28)
+
+You can now use overlapping customer prefixes on the same router, steer traffic through compressed SRv6 paths and route between EVPN subnets.
+The daemon can keep forwarding during planned restarts and restore routes and peers that you added at runtime.
+
+### Before you upgrade from 0.1.1
+
+- **Plan an outage even with pinning off.**
+  Drain traffic and record map entries, plugin registrations and runtime configuration. Save the 0.1.1 configuration and plugin objects for rollback.
+  Stop vinberod and back up `settings.state_path` (normally `/var/lib/vinbero/state.json`). Leave it in place to restore VRFs and bridges.
+  With `settings.pin_maps.enabled: true`, [rebuild the pinned maps](https://github.com/takehaya/Vinbero/blob/v0.2.0/docs/design/en/persistence.md#rebuilding-pinned-maps) with 0.2.0. Even empty 0.1.1 pins are incompatible as a set.
+  The error may name map flags first. Automatic migration cannot add the VRF ID to IPv4 and IPv6 headend keys.
+  With pinning off, start 0.2.0 directly. In both cases, replay manually installed SIDs, headends, peers, VLAN and static FDB entries.
+- **Separate instances before starting either version.**
+  Give each daemon its own `settings.state_path` and `settings.pin_maps.path`.
+  Another 0.2.0 instance using the same paths can fail to acquire the locks. Even with pinning off, a successful start removes old control pins at that path.
+- **Rebuild XDP plugins that declare the old headend maps.**
+  The standard SDK 4 headers included both declarations, even for programs that never looked up a headend.
+  Registration rejects the old key types or sizes. Recompile with SDK 8 and repeat `vinbero plugin register`.
+  Use `headend_v4_key` or `headend_v6_key` with a big-endian VRF ID and add 32 to the prefix length.
+  The IPv4 and IPv6 keys now occupy 12 and 24 bytes respectively. For full lookups use prefix lengths 64 and 160.
+  Zero-initialize `struct headend_entry`, test `flags & HEADEND_FLAG_FLOOD_EXCLUDE` and check padding in structures embedding `headend_entry`, `sid_aux_entry`, `service_ingress_entry` or `tailcall_ctx`. These types now require four-byte alignment.
+  Custom objects that omit the old declarations can still register if their maps and programs pass validation. The loader matches shared map flags to the running daemon.
+  Use an XDP program section such as `SEC("xdp")`. Remove initial contents for shared maps, calls to `bpf_xdp_adjust_meta` and tail calls between endpoint and headend slots.
+  Remove writes to read-only maps, including the now shared `sr_policy_map`. Even `settings.validate.ro_enforce: warn` cannot override kernel protection.
+- **Check which interfaces carry SRv6.**
+  Only the global VRF looks up local SIDs. Keep the SRv6 uplink in VRF 0 or map it explicitly with `vinbero vrf ac-add --vrf global --interface PORT`.
+  On a port with an untagged tenant circuit, an unmatched VLAN can no longer fall through to the global XDP headend.
+  Map each tag explicitly with `vinbero vrf ac-add --vrf NAME --interface PORT --vlan ID`.
+- **Check EVPN imports before connecting peers.**
+  With no EVPN route targets on any binding, received Type 5 prefixes and eligible Type 2 host routes now enter the global VRF.
+  Set the intended import targets under `bgp.vrf_bindings[].families.evpn`. Even an export-only EVPN target ends the global fallback.
+  For multihoming, automatic Type 4 routes now use the segment's `--local-pe` address as originator and next hop.
+  If it differs from `bgp.global.next_hop`, check the designated forwarder on every PE after the upgrade.
+- **Move manual headends into the correct VRF.**
+  VRF membership alone does not select a tenant headend. For untagged tenant ingress, run `vinbero vrf ac-add --vrf NAME --interface PORT`.
+  Tenant traffic no longer matches global headends. Add `--vrf NAME` to `vinbero hv4 create` or `vinbero hv6 create`.
+  A more specific connected prefix or local address takes precedence over an aggregate. Install an exact operator entry to override it.
+- **Check VRF routing.**
+  Kernel tables 253–255 in configuration or saved VRF records stop startup. Move those VRFs to dedicated tables before upgrading and update `vrfs.entries[].table_id`.
+  Omit `enable_l3mdev_rule` entirely on entries without a table, even if you previously set it to false.
+  On kernels with table-specific FIB lookup, managed VRFs normally get an unreachable default. Misses can stop reaching the main table.
+  Set `vrfs.entries[].no_unreachable_default: true` if you need that fallback.
+  With a device and attachment circuits, vinberod now restores missing l3mdev rules unless you set `enable_l3mdev_rule: false`.
+- **Check what comes back after a restart.**
+  BGP still requires `--bgp-enabled`. Under `bgp.global`, `auto_advertise` for redistributed prefixes and `evpn_auto_advertise` for local EVPN routes still default to false.
+  With BGP enabled, vinberod now restores saved manual announcements before connecting peers, independently of those switches.
+  To retire a route, use its matching withdrawal command before shutdown, such as `vinbero bgp withdraw`, `vinbero mup delete` or `vinbero sr-policy delete`.
+- **Check reflected SR Policies.**
+  Advertisements without route targets now carry `NO_ADVERTISE`, so a route reflector will not relay them.
+  On `vinbero bgp advertise-sr-policy` or `vinbero sr-policy create --advertise`, repeat `--route-target` with each intended headend's IPv4 BGP identifier. Receivers ignore targeted policies that exclude them.
+- **Check your YAML.**
+  All 18 sample files from 0.1.1 load. Unknown keys, duplicate bindings for one VRF and invalid route distinguishers or targets can now stop startup.
+  Keep one nonempty YAML document, remove null list items and use whole numbers for integer fields. Top-level `x-` keys can hold anchors.
+  Remove stray keys and combine families under one `bgp.vrf_bindings` entry per `vrf_name`.
+  Remove leading zeros from numeric route targets. If you use a four-octet ASN, check that both peers expect the full value in targets such as `70000:100`.
+  Use a unicast `neighbor` address and check `bgp.locators[].behavior` for misspellings. Replace locator prefixes that can produce IPv4-mapped SIDs.
+  For `bgp.peers`, use a `hold_time_sec` of 3–65535 seconds (zero selects 90) and a shorter `keepalive_sec`.
+  An omitted or zero keepalive now selects one third of the hold time. Set 30 explicitly if you need the old interval and the hold time exceeds 30.
+- **Check scripts that create headends and GTP SIDs.**
+  Unsupported modes and missing or invalid SRv6 segments now fail validation. Use a mode for the address family and supply IPv6 SIDs in `--segments` for encapsulation.
+  Set `--args-offset` to 1–7 for `H_M_GTP4_D` and 1–11 for `H_M_GTP6_D` and `END_M_GTP6_D`. Zero would overwrite the locator.
+  For `END_M_GTP4_E` and `END_M_GTP6_E`, keep the trigger prefix length at or below eight times the byte offset.
+- **Update generated RPC clients.**
+  Four fields now distinguish omission from an explicit value. Regenerate bindings and check presence when setting `Locator.function_auto_start`, `Locator.function_auto_end`, `Vrf.enable_l3mdev_rule` and `VrfPolicy.default_deny`.
+  `SidFunctionGet` now returns `NotFound` for a covering match. Request the exact prefix and read `aux_index` for a daemon-allocated plugin aux.
+- **Update CLI scripts.**
+  The binaries remain `vinbero` and `vinberod`. The second column of `hv4 list` and `hv6 list` is now the VRF.
+  For both headend commands, list and flush default to the global VRF. Use `--all-vrfs` for every VRF or `--vrf NAME` for one tenant.
+  Keep unsigned 32-bit flag values in range and remove stray arguments. Use `--yes` only to confirm a flush. Explicit `--yes=false` now fails.
+  For `fdb flush`, explicit `--bd-id 0` is refused. Omit the flag only when you intend to flush every bridge domain.
+  On `vrf-bgp update`, route-target flags replace only the families and directions named. Use `--rt` separately from `--import-rts` and `--export-rts`.
+  To turn off default deny, pass `vinbero vrf policy --default-deny=false`. Omitting the flag preserves the setting.
+
+Use Linux 6.6 or later with root privileges for XDP and TCX, as described in [Getting Started](https://github.com/takehaya/Vinbero/blob/v0.2.0/docs/design/en/getting_started.md).
+Without table-specific FIB lookup, vinberod warns and leaves VRF tables open.
+
+### What is new
+
+#### uSID and C-SID
+
+- Use NEXT-C-SID with uN, uA, uT and terminal decapsulation, including the F4816 and F3232 formats ([#150](https://github.com/takehaya/Vinbero/pull/150), [#155](https://github.com/takehaya/Vinbero/pull/155), [#488](https://github.com/takehaya/Vinbero/pull/488)).
+- Use REPLACE-C-SID with End, End.X and End.T, and pack compressed paths learned over BGP ([#159](https://github.com/takehaya/Vinbero/pull/159), [#180](https://github.com/takehaya/Vinbero/pull/180), [#499](https://github.com/takehaya/Vinbero/pull/499)).
+- Swap locator blocks with End.LBS and End.XLBS or bind compressed SIDs to End.B6.Encaps policies ([#166](https://github.com/takehaya/Vinbero/pull/166), [#708](https://github.com/takehaya/Vinbero/pull/708)).
+- Fit more hops into an SR Policy by packing containers and folding the service SID into the last container when it fits ([#690](https://github.com/takehaya/Vinbero/pull/690), [#693](https://github.com/takehaya/Vinbero/pull/693)).
+- Allocate uSID functions from a locator, by default from 0xE000–0xFDFF for 16-bit functions. Set both `function_auto_start` and `function_auto_end` to choose a range ([#181](https://github.com/takehaya/Vinbero/pull/181), [#644](https://github.com/takehaya/Vinbero/pull/644)).
+
+#### VRF and L3VPN
+
+- Import VPN routes and look up IPv4 and IPv6 headends separately for each ingress VRF ([#215](https://github.com/takehaya/Vinbero/pull/215), [#217](https://github.com/takehaya/Vinbero/pull/217), [#221](https://github.com/takehaya/Vinbero/pull/221)).
+- Exchange SID Structure information on L3VPN routes and derive MUP argument offsets from received SID structures ([#167](https://github.com/takehaya/Vinbero/pull/167), [#252](https://github.com/takehaya/Vinbero/pull/252)).
+
+#### EVPN and IRB
+
+- Exchange EVPN Type 5 IP prefixes and route between subnets using symmetric or asymmetric IRB, with ARP and ND suppression on SVIs ([#486](https://github.com/takehaya/Vinbero/pull/486), [#490](https://github.com/takehaya/Vinbero/pull/490), [#500](https://github.com/takehaya/Vinbero/pull/500), [#506](https://github.com/takehaya/Vinbero/pull/506)).
+- Use NEXT-C-SID service SIDs and reduced L2 encapsulation for EVPN ([#489](https://github.com/takehaya/Vinbero/pull/489)).
+- Replicate broadcast, unknown unicast and multicast traffic in XDP, including native mode and ECMP underlays ([#197](https://github.com/takehaya/Vinbero/pull/197), [#198](https://github.com/takehaya/Vinbero/pull/198), [#202](https://github.com/takehaya/Vinbero/pull/202)).
+- Configure up to 32 flood slots per bridge domain, with separate slots for Type 2 peers ([#236](https://github.com/takehaya/Vinbero/pull/236), [#242](https://github.com/takehaya/Vinbero/pull/242)).
+
+#### BGP
+
+- Manage peers at runtime, use TCP-MD5 or TCP-AO key references and monitor sessions with BFD ([#487](https://github.com/takehaya/Vinbero/pull/487)).
+- Configure unnumbered sessions, peer groups and dynamic neighbors ([#501](https://github.com/takehaya/Vinbero/pull/501)).
+- Apply import and export policies and restore them before accepting sessions ([#492](https://github.com/takehaya/Vinbero/pull/492)).
+- Spread flows across weighted segment lists in an SR Policy ([#743](https://github.com/takehaya/Vinbero/pull/743)).
+
+#### Control-plane plugins
+
+- Run native or WebAssembly controllers with explicit grants, JSON configuration and plugin-defined BGP families ([#137](https://github.com/takehaya/Vinbero/pull/137), [#191](https://github.com/takehaya/Vinbero/pull/191), [#195](https://github.com/takehaya/Vinbero/pull/195), [#300](https://github.com/takehaya/Vinbero/pull/300)).
+- Declare local SIDs with arguments and move traffic to a replacement before retiring the old SID ([#297](https://github.com/takehaya/Vinbero/pull/297), [#430](https://github.com/takehaya/Vinbero/pull/430)).
+- Build SR Policy candidates from BGP-LS routes and declare weighted or standby headend paths with probes ([#731](https://github.com/takehaya/Vinbero/pull/731), [#732](https://github.com/takehaya/Vinbero/pull/732), [#733](https://github.com/takehaya/Vinbero/pull/733), [#739](https://github.com/takehaya/Vinbero/pull/739)).
+- Observe links, routes and peers, populate private XDP maps and share values with other controllers ([#734](https://github.com/takehaya/Vinbero/pull/734), [#737](https://github.com/takehaya/Vinbero/pull/737), [#738](https://github.com/takehaya/Vinbero/pull/738), [#742](https://github.com/takehaya/Vinbero/pull/742)).
+
+#### XDP plugins and SDK
+
+- Restore registered XDP programs at startup ([#323](https://github.com/takehaya/Vinbero/pull/323)).
+- Consume a NEXT-C-SID in a plugin and pass the remaining container on ([#714](https://github.com/takehaya/Vinbero/pull/714)).
+
+#### CNI
+
+- Connect pods to L3VPN VRFs or L2 bridge domains, including pods with overlapping subnets in separate VRFs ([#201](https://github.com/takehaya/Vinbero/pull/201), [#222](https://github.com/takehaya/Vinbero/pull/222), [#243](https://github.com/takehaya/Vinbero/pull/243)).
+- Log ADD, DEL and CHECK operations for each attachment ([#262](https://github.com/takehaya/Vinbero/pull/262)).
+
+#### Restart and persistence
+
+- Keep XDP and TC attached through a graceful restart and negotiate BGP graceful restart or long-lived graceful restart with peers ([#270](https://github.com/takehaya/Vinbero/pull/270), [#274](https://github.com/takehaya/Vinbero/pull/274), [#508](https://github.com/takehaya/Vinbero/pull/508)).
+- Restore runtime devices, VRF IDs, attachment circuits, bindings, L2 circuits, locators, Ethernet Segments and ingress policy ([#196](https://github.com/takehaya/Vinbero/pull/196), [#208](https://github.com/takehaya/Vinbero/pull/208), [#226](https://github.com/takehaya/Vinbero/pull/226), [#231](https://github.com/takehaya/Vinbero/pull/231), [#235](https://github.com/takehaya/Vinbero/pull/235)).
+- Recover service SIDs, local SR Policies, MUP routes and operator advertisements before peers reconnect ([#483](https://github.com/takehaya/Vinbero/pull/483), [#484](https://github.com/takehaya/Vinbero/pull/484)).
+
+#### Metrics and operation
+
+- Scrape Prometheus metrics and inspect counters for XDP drops and fallback decisions ([#481](https://github.com/takehaya/Vinbero/pull/481), [#482](https://github.com/takehaya/Vinbero/pull/482)).
+- Hold removed SID addresses out of allocation, drop packets sent to them and inspect or release holds ([#386](https://github.com/takehaya/Vinbero/pull/386), [#393](https://github.com/takehaya/Vinbero/pull/393), [#399](https://github.com/takehaya/Vinbero/pull/399)).
+
+#### Performance
+
+- Recheck encapsulation next hops only for route changes that cover their destinations ([#389](https://github.com/takehaya/Vinbero/pull/389), [#396](https://github.com/takehaya/Vinbero/pull/396)).
+- Find matching VRF bindings by import route target ([#528](https://github.com/takehaya/Vinbero/pull/528)).
+- Refill a prefix quota without scanning the waiting routes. With 100,000 routes waiting and a one-prefix limit, median withdrawal and refill time fell from 774,887 to 2,078 ns in an in-memory benchmark ([#681](https://github.com/takehaya/Vinbero/pull/681)).
+
+### Fixes worth knowing
+
+- XDP spends a hop when advancing the segment list and when forwarding inner IP packets at the VPN edges. Low-TTL packets can now expire at a PE ([#149](https://github.com/takehaya/Vinbero/pull/149), [#601](https://github.com/takehaya/Vinbero/pull/601)).
+- A default headend route leaves Neighbor Discovery, multicast and link-local traffic to the kernel ([#465](https://github.com/takehaya/Vinbero/pull/465)).
+- End.M.GTP6.D writes the IPv6 payload length in network byte order on little-endian systems ([#513](https://github.com/takehaya/Vinbero/pull/513)).
+- GTP session arguments go into the last SID, and IPv6 offsets 4–7 no longer wrap to 0–3 ([#245](https://github.com/takehaya/Vinbero/pull/245), [#519](https://github.com/takehaya/Vinbero/pull/519)).
+- `vinbero fdb list` uses the daemon's clock for MAC age. With a 0.1.1 daemon the new CLI shows `-` when the age is unavailable ([#433](https://github.com/takehaya/Vinbero/pull/433)).
+- If the RPC port is busy, vinberod now reports the error and stops at startup ([#436](https://github.com/takehaya/Vinbero/pull/436)).
+
+### Going back to 0.1.1
+
+1. Back up the current state and plugin directories separately. While 0.2.0 is running, withdraw REPLACE-C-SID routes, wait for peers to discard stale advertisements and verify that the wider service prefixes are gone.
+2. Delete each `END_B6_ENCAPS_NEXT` and `END_B6_ENCAPS_REPLACE` SID using `vinbero sid delete --trigger-prefix PREFIX`.
+   Unregister controllers with private map grants using `vinbero plugin cplane unregister --name NAME` before removing their XDP programs.
+3. Follow steps 1–5 of [Rebuilding pinned maps](https://github.com/takehaya/Vinbero/blob/v0.2.0/docs/design/en/persistence.md#rebuilding-pinned-maps) with 0.2.0 for link cleanup.
+   Set `settings.graceful_restart.enabled` and `settings.graceful_restart.long_lived.enabled` to false for the cleanup start.
+   Verify that the old XDP and TCX links are gone, stop the temporary daemon and verify that no BUM pins remain before removing this instance's dedicated pin directory.
+4. Restore the 0.1.1 configuration. Check the original `state.json` against current devices before restoring it. Restoring it loses later changes.
+   Version 0.1.1 reads only VRFs and bridges and drops newer top-level records on its next save.
+   Start 0.1.1 with fresh maps, register the original plugins and replay the entries and advertisements you still need.
+
 ## [0.1.1](https://github.com/takehaya/Vinbero/compare/v0.1.0...v0.1.1) (2026-08-17)
 
 
