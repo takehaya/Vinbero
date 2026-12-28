@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -362,5 +363,26 @@ func TestSidFunctionActionChangeDropsAdCache(t *testing.T) {
 	createSid(t, s, as)
 	if hasAdCacheRow(objs, ifindex) {
 		t.Error("the End.AD cache row survived the change to End.AS")
+	}
+}
+
+func TestSidFunctionCreateExcludesDeviceDeletion(t *testing.T) {
+	s, _ := newLiveSidServer(t)
+	s.vrfMu = &sync.Mutex{}
+	checked := false
+	s.afterCircuitBind = func(string) error {
+		checked = true
+		if s.vrfMu.TryLock() {
+			s.vrfMu.Unlock()
+			t.Error("device deletion could start between ifindex lookup and SID installation")
+		}
+		return nil
+	}
+	createSid(t, s, &v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+		TriggerPrefix: "fc00:1::1/128", VrfName: "lo",
+	})
+	if !checked {
+		t.Fatal("did not reach SID installation")
 	}
 }

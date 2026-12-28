@@ -76,6 +76,8 @@ type SidFunctionServer struct {
 	// capture-then-delete / capture-then-flush ordering would otherwise
 	// race a concurrent unbind. Zero value is usable.
 	mu sync.Mutex
+	// vrfMu is shared with VrfService when the RPC handlers are wired.
+	vrfMu *sync.Mutex
 	// locators keeps the locators registered over the API in the state
 	// file; nil saves nothing. Called under mu.
 	locators LocatorStore
@@ -186,6 +188,13 @@ func (s *SidFunctionServer) createSidFunctions(sidFuncs []*v1.SidFunction) (*v1.
 		Errors:  make([]*v1.OperationError, 0),
 	}
 
+	// Keep VRF deletion and bridge detach out from ifindex lookup through
+	// publication. Release both locks before followers and warnSIDPorts,
+	// which can take vrfMu again.
+	if s.vrfMu != nil {
+		s.vrfMu.Lock()
+		defer s.vrfMu.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

@@ -40,9 +40,8 @@ type RestartSync struct {
 // NewRestartSync starts waiting for peers; the timer that ends the wait
 // timeout after starts at Arm, so the time the daemon takes to start (and
 // to add the peers) does not count against them. sweep runs once, with why
-// it ran and how long after NewRestartSync, on the goroutine that delivered
-// the last marker, the timer's, or Arm's. It must not call back into the
-// RestartSync.
+// it ran and how long after NewRestartSync, on a separate goroutine for the
+// last marker, or inline for the timer and Arm. It must not call Stop.
 func NewRestartSync(peers []RestartPeer, timeout time.Duration, sweep func(reason string, elapsed time.Duration), logger *zap.Logger) *RestartSync {
 	r := NewDeferredRestartSync(timeout, sweep, logger)
 	r.Configure(peers, false)

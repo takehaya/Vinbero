@@ -191,6 +191,7 @@ func (s *Server) initBGPRuntimeServers() {
 	s.bgpPeerSrv = NewBgpPeerServer(s.peerMgr, peerStore, s.logger)
 	s.bgpPolicySrv = NewBgpPolicyServer(s.policyCtrl, policyStore, s.logger)
 	s.srPolicySrv = NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, nextHop, maxPolicies)
+	s.srPolicySrv.logger = s.logger
 	s.mupSrv = NewMupServer(s.mupAdv, nextHop, maxMupRoutes, s.vrfBgpMgr, s.locatorMgr)
 	if s.mapOps != nil && s.logger != nil {
 		s.bgpRouteSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
@@ -449,6 +450,7 @@ func (s *Server) Setup() {
 	if s.onClaimedSID != nil {
 		sidFunctionServer.SetOnClaimedSID(s.onClaimedSID)
 	}
+	sidFunctionServer.vrfMu = vrfMu
 	sidFunctionServer.SetSidFunctionFollowers(s)
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()
