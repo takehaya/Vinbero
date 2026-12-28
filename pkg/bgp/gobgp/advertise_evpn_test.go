@@ -90,8 +90,8 @@ func TestEncodeEVPNMulticastPath_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeEVPNMulticastPath: %v", err)
 	}
-	// FRR 10.2.1 bgp_attr_pmsi_tunnel accepts only a nine-byte
-	// Ingress Replication value. Check flags, type, label and PE address.
+	// FRR before 10.7 accepts only a nine-byte PMSI value for
+	// Ingress Replication. Check flags, type, label and PE address.
 	var wire []byte
 	for _, a := range path.Attrs {
 		if p, ok := a.(*gobgppkt.PathAttributePmsiTunnel); ok {
