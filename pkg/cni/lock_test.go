@@ -344,6 +344,7 @@ func (d *retryDaemon) DetachDevice(ctx context.Context, ifname string) error {
 // DELs vinberod does not answer for, run at once, share the outage's
 // deadline, and another pod's command does not wait behind them.
 func TestConcurrentDelsShareTheOutage(t *testing.T) {
+	shortGap(t, 30*time.Second) // Keep one outage throughout the holdCalls watchdog.
 	shortWait(t, 30*time.Second)
 	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
 	const n = 6
