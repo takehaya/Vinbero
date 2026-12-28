@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.2.1](https://github.com/takehaya/Vinbero/compare/v0.2.0...v0.2.1) (2026-12-28)
+
+Upgrade if your EVPN peers run FRR before 10.7: 0.2.0 sends them a route that closes the BGP session.
+Data plane programs, map layouts, API, plugin SDK and state file are the same as in 0.2.0. Replace the binaries and restart `vinberod`.
+
+### Fixes
+
+- **EVPN with FRR before 10.7.** Type 3 routes now carry the IPv4 BGP router ID as tunnel identifier.
+  These FRR versions accept only a four-byte value and close an internal BGP session on the IPv6 address that 0.2.0 sends.
+  The router ID does not need to be reachable for flooding between Vinbero PEs, which use the service SID. ([#746](https://github.com/takehaya/Vinbero/pull/746))
+- **BGP sessions that go down.** The embedded GoBGP no longer changes a peer's configuration while another part of the daemon reads it. ([#752](https://github.com/takehaya/Vinbero/pull/752))
+- **Graceful restart.** New routes no longer wait while `vinberod` removes what the earlier run left behind. ([#747](https://github.com/takehaya/Vinbero/pull/747))
+- **SIDs and VRF deletion.** A SID created while its VRF is deleted or its bridge detached can no longer point to a device that is gone. ([#747](https://github.com/takehaya/Vinbero/pull/747))
+- **CNI while `vinberod` is down.** Deleting several pods at once no longer restarts the wait of about 10 seconds for the pods after them. ([#751](https://github.com/takehaya/Vinbero/pull/751))
+
+### New metrics
+
+`/metrics` now shows BFD session state, received paths per neighbor and family, graceful restart phase, stale VPN paths, EVPN Type 5 paths and those waiting for a gateway, IRB host paths and SVI neighbors.
+The [configuration guide](https://github.com/takehaya/Vinbero/blob/v0.2.1/docs/design/en/configuration.md#http-limits-and-metrics) lists each metric with what to check. ([#748](https://github.com/takehaya/Vinbero/pull/748))
+
+### Other changes
+
+- `vinberod` logs a warning when the first segment of a local SR Policy cannot be an SRv6 node. The policy is still accepted. ([#747](https://github.com/takehaya/Vinbero/pull/747))
+- An interoperability test covers EVPN IRB through an FRR route reflector while `vinberod` is killed and restarted.
+  FRR releases through 10.7.1 drop the SRv6 service SID when they reflect EVPN routes, so the test runs FRR's development version. ([#746](https://github.com/takehaya/Vinbero/pull/746))
+
 ## [0.2.0](https://github.com/takehaya/Vinbero/compare/v0.1.1...v0.2.0) (2026-12-28)
 
 You can now use overlapping customer prefixes on the same router, steer traffic through compressed SRv6 paths and route between EVPN subnets.
