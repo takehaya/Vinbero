@@ -473,7 +473,7 @@ EVPN splits roles by route type. Vinbero handles these five:
 
 - RT1 (Ethernet A-D): distributes collective claims about a multi-homed segment. The per-ES form (Ethernet Tag = MAX-ET) carries the mass withdraw signal and the Single-Active bit, and the per-EVI form carries the End.DT2U SID where aliasing traffic lands. For details see the EVPN RT1 section of [ecmp.md](./ecmp.md). `vinbero bgp advertise-evpn-ad` advertises them, sending per-ES and per-EVI as a pair.
 - RT2 (MAC/IP advertisement): distributes the location of one customer MAC. It is bound to an End.DT2U service SID, and unicast frames for that MAC are encapsulated toward the SID.
-- RT3 (Inclusive Multicast): distributes the flood destinations for BUM (broadcast / unknown-unicast / multicast). It is bound to an End.DT2M SID and signals Ingress Replication with the PMSI attribute.
+- RT3 (Inclusive Multicast): distributes the flood destinations for BUM (broadcast / unknown-unicast / multicast). It is bound to an End.DT2M SID and signals Ingress Replication with the PMSI attribute. Use a routable IPv4 address of the egress PE as its BGP router ID (RFC 7432 §11.2). Vinbero sends this address as the PMSI tunnel identifier because FRR 10.2.1 accepts only a four-byte identifier for Ingress Replication. The originating router address in the NLRI remains IPv6.
 - RT4 (Ethernet Segment): for multi-homing, distributes the fact that one customer is attached to several PEs. It carries no service SID; the ES-Import RT ties together the PEs attached to the same segment.
 - RT5 (IP Prefix) advertises a VRF prefix as an L3 route.
   To advertise eligible redistributed prefixes as RT5, enable `evpn_rt5.enabled` and set at least one EVPN export RT on the binding.

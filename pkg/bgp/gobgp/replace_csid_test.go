@@ -268,9 +268,9 @@ func TestEVPNReplaceCSID_EncodeDecodeRoundTrip(t *testing.T) {
 			EndpointBehavior: bgp.BehaviorEndDT2MReplaceCSID,
 			NextHop:          "2001:db8::2",
 		}
-		path, err := encodeEVPNMulticastPath(in)
+		path, err := encodeTestRT3(in)
 		if err != nil {
-			t.Fatalf("encodeEVPNMulticastPath: %v", err)
+			t.Fatalf("encodeTestRT3: %v", err)
 		}
 		wirePath := &apiutil.Path{Family: path.Family, Nlri: path.Nlri, Attrs: roundTripPrefixSID(t, path.Attrs)}
 		got := decodeEVPNRoute(wirePath)

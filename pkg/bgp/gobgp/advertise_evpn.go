@@ -161,11 +161,13 @@ func (s *Session) PushEVPNInclusiveMulticast(ctx context.Context, r bgp.EVPNRout
 }
 
 func (s *Session) pushEVPNInclusiveMulticastAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
-	srv := s.bgpServer()
+	s.srvMu.RLock()
+	srv, routerID := s.server, s.routerID
+	s.srvMu.RUnlock()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	path, err := encodeEVPNMulticastPath(r)
+	path, err := encodeEVPNMulticastPath(r, routerID)
 	if err != nil {
 		return err
 	}
@@ -200,7 +202,12 @@ func evpnImetKey(rd string, etag uint32) bgp.RouteKey {
 // Service TLV (RFC 9252 §6.3), a PMSI Tunnel (Ingress Replication) attribute
 // whose endpoint is the originating router (RFC 7432 §11.2), the route targets
 // as extended communities, and the next hop in MP_REACH_NLRI.
-func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
+// FRR 10.2.1 requires a four-byte tunnel ID for Ingress Replication.
+// Use the PE's IPv4 router ID here and keep the IPv6 next hop in the NLRI.
+func encodeEVPNMulticastPath(r bgp.EVPNRoute, routerID netip.Addr) (*apiutil.Path, error) {
+	if !routerID.Is4() || routerID.IsUnspecified() {
+		return nil, fmt.Errorf("EVPN RT3 needs an IPv4 router ID for PMSI: %q", routerID)
+	}
 	sid, err := netip.ParseAddr(r.SRv6SID)
 	if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
 		return nil, fmt.Errorf("EVPN RT3 SID must be a usable IPv6 SID: %q", r.SRv6SID)
@@ -233,7 +240,7 @@ func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
 	}
 
-	tid, err := gobgppkt.NewIngressReplTunnelID(nh)
+	tid, err := gobgppkt.NewIngressReplTunnelID(routerID)
 	if err != nil {
 		return nil, fmt.Errorf("build PMSI tunnel id: %w", err)
 	}
