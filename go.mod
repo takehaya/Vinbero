@@ -87,4 +87,4 @@ require (
 //     prefix limit, and a deleted RPKI server stops reconnecting at once;
 //   - readers keep a consistent peer configuration while a session goes down.
 // If these land in upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.4.0.20261228022328-60970eb4f939
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.5
