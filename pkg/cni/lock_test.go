@@ -367,11 +367,13 @@ func TestConcurrentDelsShareTheOutage(t *testing.T) {
 		if !ok {
 			t.Error("no outage recorded")
 		}
+		d.mu.Lock()
 		for host, deadline := range d.deadlines {
 			if !deadline.Equal(start.Add(daemonWait)) {
 				t.Errorf("%s retry deadline %v, want %v", host, deadline, start.Add(daemonWait))
 			}
 		}
+		d.mu.Unlock()
 		if _, err := p.Add(testArgs("new", "tenant-a", 100, "")); !daemonUnreachable(err) {
 			t.Errorf("ADD during outage: %v", err)
 		}
