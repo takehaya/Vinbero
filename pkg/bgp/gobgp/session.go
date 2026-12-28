@@ -1096,7 +1096,11 @@ func (s *Session) Peers(ctx context.Context) ([]bgp.PeerState, error) {
 				st.PeerASN = ps.GetPeerAsn()
 			}
 			st.SessionState = sessionStateString(ps.GetSessionState())
+			if p.GetBfd().GetEnabled() {
+				st.Bfd = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
+			}
 		}
+		st.Families = peerFamilyStates(p)
 		out = append(out, st)
 	})
 	if err != nil {
@@ -1117,6 +1121,26 @@ func (s *Session) Peers(ctx context.Context) ([]bgp.PeerState, error) {
 		})
 	}
 	return out, nil
+}
+
+// ListPeer already reads Adj-RIB-In totals and the helper's GR phase.
+// Accepted is counted before import policy and cannot measure its rejects.
+func peerFamilyStates(p *gobgpapi.Peer) []bgp.PeerFamilyState {
+	out := make([]bgp.PeerFamilyState, 0, len(p.GetAfiSafis()))
+	for _, af := range p.GetAfiSafis() {
+		f, ok := familyFromAPI(af.GetConfig().GetFamily())
+		if !ok || !af.GetConfig().GetEnabled() {
+			continue
+		}
+		phase := "idle"
+		if af.GetLongLivedGracefulRestart().GetState().GetRunning() {
+			phase = "llgr_stale"
+		} else if af.GetMpGracefulRestart().GetState().GetRunning() {
+			phase = "stale"
+		}
+		out = append(out, bgp.PeerFamilyState{Family: f, Received: af.GetState().GetReceived(), RestartPhase: phase})
+	}
+	return out
 }
 
 func (s *Session) GetPeer(ctx context.Context, neighbor string) (bgp.PeerStatus, error) {

@@ -969,7 +969,7 @@ func testLivePart2LLGR(t *testing.T) {
 
 	const localASN = 65002
 	locs := newLiveGRLocatorManager(t)
-	applier := apply.NewApplier(m, locs, vrfbgp.NewManager(), newMemFIB(), "LOC1", localASN, zap.NewNop())
+	applier := apply.NewApplier(m, locs, vrfbgp.NewManager(), newMemFIB(), "LOC1", localASN, zap.NewNop(), apply.WithImportStats())
 	t.Cleanup(applier.Close)
 
 	sp := gobgp.NewSession(zap.NewNop())
@@ -1024,18 +1024,36 @@ func testLivePart2LLGR(t *testing.T) {
 			slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:a:a:3::", "fd00:b:b:3::"})
 	})
 
+	phase := func(want string) bool {
+		peers, err := sp.Peers(ctx)
+		if err != nil {
+			return false
+		}
+		for _, p := range peers {
+			if p.Neighbor != "127.0.0.2" {
+				continue
+			}
+			for _, f := range p.Families {
+				if f.Family == bgp.FamilyVPNv4 {
+					return f.RestartPhase == want && f.Received == 0
+				}
+			}
+		}
+		return false
+	}
 	// Drop Peer A TCP without NOTIFICATION -> after 2s GR timer, GoBGP enters LLGR:
 	// - 10.90.1.0/24 (NO_LLGR) withdraws immediately
 	// - 10.90.2.0/24 (sole path, LLGR_STALE) stays active
 	// - 10.90.3.0/24 excludes LLGR_STALE Peer A and forwards ONLY via healthy Peer B!
 	_ = helperA.StopBgp(ctx, &gobgpapi.StopBgpRequest{AllowGracefulRestart: true})
 	helperA.Stop()
+	waitFor(t, "GR helper active", 5*time.Second, func() bool { return phase("stale") })
 
 	waitFor(t, "LLGR stale de-preference and NO_LLGR withdrawal", 15*time.Second, func() bool {
 		_, err1 := m.GetHeadendV4("10.90.1.0/24")
 		_, err2 := m.GetHeadendV4("10.90.2.0/24")
 		h3, err3 := m.GetHeadendV4("10.90.3.0/24")
-		return err1 != nil && err2 == nil && err3 == nil &&
+		return phase("llgr_stale") && applier.ImportStats().StaleVPNv4 == 2 && err1 != nil && err2 == nil && err3 == nil &&
 			slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:b:b:3::"})
 	})
 
@@ -1058,7 +1076,7 @@ func testLivePart2LLGR(t *testing.T) {
 	waitFor(t, "LLGR expiry sweeps sole stale route", 15*time.Second, func() bool {
 		_, err2 := m.GetHeadendV4("10.90.2.0/24")
 		h3, err3 := m.GetHeadendV4("10.90.3.0/24")
-		return err2 != nil && err3 == nil && slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:b:b:3::"})
+		return phase("idle") && applier.ImportStats().StaleVPNv4 == 0 && err2 != nil && err3 == nil && slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:b:b:3::"})
 	})
 }
 

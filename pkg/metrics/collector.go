@@ -62,6 +62,7 @@ type Sources struct {
 	StatsEnabled bool
 	Dataplane    DataplaneSource
 	Plugins      PluginNameSource
+	Imports      ImportSource
 	BGPPeers     BGPPeerSource
 	L3Export     L3ExportSource
 	EVPNExport   EVPNExportSource
@@ -84,6 +85,7 @@ func NewHandler(src Sources) (http.Handler, *prometheus.Registry) {
 // Collector implements prometheus.Collector by snapshotting Vinbero's kernel
 // maps and control-plane state on each scrape.
 type Collector struct {
+	bgp bgpDescriptors
 	src Sources
 
 	statsEnabled *prometheus.Desc
@@ -127,6 +129,7 @@ type Collector struct {
 // NewCollector returns a Prometheus collector wired to src.
 func NewCollector(src Sources) *Collector {
 	return &Collector{
+		bgp: newBGPDescriptors(),
 		src: src,
 		statsEnabled: prometheus.NewDesc(
 			"vinbero_xdp_stats_enabled",
@@ -295,6 +298,8 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	descs := []*prometheus.Desc{
 		c.statsEnabled, c.xdpPackets, c.xdpBytes, c.slotPackets, c.slotBytes,
 		c.mapEntries, c.mapCapacity,
+		c.bgp.bfdUp, c.bgp.bfdState, c.bgp.bfdFailures, c.bgp.received, c.bgp.grActive, c.bgp.grPhase,
+		c.bgp.stale, c.bgp.rt5, c.bgp.waiting, c.bgp.hosts, c.bgp.neighbors,
 		c.bgpEnabled, c.bgpPeerEstablished, c.bgpPeerState,
 		c.bgpExportPrefixes, c.bgpExportAtLimit, c.bgpUnderlayPrefixes, c.bgpUnderlayAtLimit,
 		c.evpnExportMACs, c.evpnExportRT3, c.evpnExportAtLimit, c.evpnExportES,
@@ -386,11 +391,15 @@ func (c *Collector) collectBGP(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.scrapeSuccess, prometheus.GaugeValue, 1, "bgp_peers")
 			for _, p := range peers {
 				asn := strconv.FormatUint(uint64(p.PeerASN), 10)
+				c.bgp.collectPeer(ch, p, asn)
 				state := strings.ToLower(p.SessionState)
 				ch <- prometheus.MustNewConstMetric(c.bgpPeerEstablished, prometheus.GaugeValue, boolFloat(state == "established"), p.Neighbor, asn)
 				ch <- prometheus.MustNewConstMetric(c.bgpPeerState, prometheus.GaugeValue, 1, p.Neighbor, asn, state)
 			}
 		}
+	}
+	if c.src.Imports != nil {
+		c.bgp.collectImports(ch, c.src.Imports.ImportStats())
 	}
 	c.collectBGPExports(ch)
 }

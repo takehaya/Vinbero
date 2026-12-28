@@ -286,8 +286,17 @@ func (g *GracefulRestart) Clone() *GracefulRestart {
 	return &cp
 }
 
+// PeerFamilyState reports Adj-RIB-In size and the graceful restart helper phase.
+type PeerFamilyState struct {
+	Family       Family
+	Received     uint64
+	RestartPhase string
+}
+
 // PeerState is a read-only snapshot of a neighbor's session.
 type PeerState struct {
+	Families     []PeerFamilyState
+	Bfd          *BfdPeerState
 	Neighbor     string
 	PeerASN      uint32
 	SessionState string

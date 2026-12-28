@@ -947,3 +947,19 @@ If any handlers are still running, it logs their count in a warning and continue
 - BGP / Exporter: `vinbero_bgp_enabled`, `vinbero_bgp_peer_established{neighbor,peer_asn}`, `vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`, `vinbero_bgp_export_prefixes{vrf}`, `vinbero_bgp_export_limit_reached{vrf}`, `vinbero_bgp_underlay_export_prefixes`, `vinbero_bgp_underlay_export_limit_reached`, `vinbero_bgp_evpn_export_macs{bd_id,vrf}`, `vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`, `vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`, `vinbero_bgp_evpn_export_ethernet_segments`
 - Prober / control-plane plugins / scrape status: `vinbero_prober_enabled`, `vinbero_prober_path_up{group_id,path_index,dst}`, `vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`, `vinbero_prober_path_transitions_total{group_id,path_index,dst}`, `vinbero_prober_path_miss_streak{group_id,path_index,dst}`, `vinbero_cplane_plugin_*`, `vinbero_scrape_success{subsystem}`
 - Go / process runtime: `go_*`, `process_open_fds`, `process_resident_memory_bytes` and so on (the standard `prometheus/client_golang` collectors)
+
+The following metrics cover BGP sessions and imported routes. A path imported into two VRFs counts twice in the VPN destination table. The table includes backup paths and paths awaiting a data plane write. Use the path counts to check imports, even when several paths share one forwarding entry.
+
+| Metric | What to check |
+| --- | --- |
+| `vinbero_bgp_bfd_session_up{neighbor}` | Alert when a BFD-enabled neighbor stays at 0. An up session reports 1. |
+| `vinbero_bgp_bfd_session_state_info{neighbor,state}` | The current local state has value 1. Check whether a session is stuck in `init`. |
+| `vinbero_bgp_bfd_failure_transitions_total{neighbor}` | Use `increase()` to find repeated BFD failures between scrapes. The counter resets when the session is recreated. |
+| `vinbero_bgp_peer_received_paths{neighbor,peer_asn,family}` | Watch for a drop in Adj-RIB-In paths before import policy. Add-Paths can supply several paths per prefix. GoBGP reports 0 outside Established. |
+| `vinbero_bgp_gr_active{neighbor,peer_asn,family}` | A value of 1 means the graceful restart helper is in GR or LLGR. Check how long recovery takes. |
+| `vinbero_bgp_gr_phase_info{neighbor,peer_asn,family,phase}` | The current helper phase has value 1. Look for a transition from `stale` to `llgr_stale` before the return to `idle`. |
+| `vinbero_bgp_llgr_stale_vpn_paths{family}` | Check how many paths in VPN destinations remain stale after recovery. The families are `vpnv4`, `vpnv6` and `evpn`. An RT5 path can inherit a stale gateway. |
+| `vinbero_bgp_evpn_rt5_paths` | Check the RT5 path count in VPN destinations after a change to import route targets. |
+| `vinbero_bgp_evpn_rt5_pending_gateway_paths` | A sustained increase means more RT5 paths have no matching RT2 gateway in any importing VRF. Each received path counts once. |
+| `vinbero_bgp_evpn_irb_host_paths` | Check how many RT2 host paths reached VPN destinations through IRB. |
+| `vinbero_bgp_evpn_irb_svi_neighbors` | Check how many SVI neighbours the applier records as installed. Compare with the kernel neighbour table if forwarding fails. |

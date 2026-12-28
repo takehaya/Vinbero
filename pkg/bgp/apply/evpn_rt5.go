@@ -36,6 +36,7 @@ type rt5PendingEntry struct {
 	color     uint32
 	nextHop   string
 	llgrStale bool
+	waiting   bool // counted in WaitingRT5 while no VRF resolves the gateway
 }
 
 type rt5RT2Key struct {
@@ -94,6 +95,7 @@ func (s *rt5GWState) awaited(ip string) bool {
 
 func (s *rt5GWState) upsertPending(rk vpnRouteKey, entry rt5PendingEntry) bool {
 	if old, exists := s.pending[rk]; exists {
+		entry.waiting = old.waiting
 		if old.gwIP != entry.gwIP {
 			s.unlinkPendingGW(old.gwIP, rk)
 		}
@@ -336,6 +338,9 @@ func (a *Applier) logRT5Diagnostic(r *bgp.EVPNRoute, prefix string, diag vpnDiag
 }
 
 func (a *Applier) deleteRT5PendingLocked(rk vpnRouteKey) {
+	if p := a.rt5GW.pending[rk]; p != nil && p.waiting {
+		a.vpnGroups.stats.WaitingRT5--
+	}
 	a.rt5GW.deletePending(rk)
 }
 
@@ -429,11 +434,12 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 		}
 		return
 	}
-	a.reconcilePendingRT5Locked(rk, &pending, a.resolveGWByVRFLocked(gwStr))
+	a.reconcilePendingRT5Locked(rk, a.rt5GW.pending[rk], a.resolveGWByVRFLocked(gwStr))
 }
 
 func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry, bestByVRF map[uint32]rt5GWTarget) {
 	if len(bestByVRF) == 0 {
+		a.setGatewayWaitLocked(p, true)
 		a.removeVPNRoute(rk, nil)
 		return
 	}
@@ -457,11 +463,24 @@ func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry, 
 		resolvedVRFs = append(resolvedVRFs, vrfID)
 		perVRF[vrfID] = path
 	}
+	a.setGatewayWaitLocked(p, len(resolvedVRFs) == 0)
 	if len(resolvedVRFs) == 0 {
 		a.removeVPNRoute(rk, nil)
 		return
 	}
 	a.placeVPNRoutePerVRF(rk, resolvedVRFs, perVRF)
+}
+
+func (a *Applier) setGatewayWaitLocked(p *rt5PendingEntry, waiting bool) {
+	if a.vpnGroups.stats == nil || p.waiting == waiting {
+		return
+	}
+	p.waiting = waiting
+	if waiting {
+		a.vpnGroups.stats.WaitingRT5++
+	} else {
+		a.vpnGroups.stats.WaitingRT5--
+	}
 }
 
 func (a *Applier) reconcilePendingForGWLocked(gwIP string) {
