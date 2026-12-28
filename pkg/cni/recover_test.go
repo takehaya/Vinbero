@@ -261,13 +261,21 @@ func TestFailedTeardownStillRecordsTheOutage(t *testing.T) {
 	}
 	// A slow IPAM DEL that fails after the hung try.
 	p.IPAM = fakeIPAM{r: r, ip: "10.100.1.5/24", delDelay: 300 * time.Millisecond}
-	r.hangFor, r.fail = 300*time.Millisecond, "ipam-del"
+	var failedAt time.Time
+	r.before = func(call string) error {
+		if strings.HasPrefix(call, "ipam-del ") {
+			failedAt = time.Now()
+			return errors.New("IPAM DEL failed")
+		}
+		return nil
+	}
+	r.hangFor = 300 * time.Millisecond
 	if err := p.Del(args); err == nil {
 		t.Fatal("DEL hid the failed IPAM DEL")
 	}
 	_, last, ok := (&Store{Dir: dir}).readOutage()
-	if !ok || time.Since(last) > 150*time.Millisecond {
-		t.Errorf("last finding %v ago, want the end of the hung try", time.Since(last))
+	if !ok || failedAt.IsZero() || last.Before(failedAt) {
+		t.Errorf("last finding %v, want at or after IPAM DEL failure at %v", last, failedAt)
 	}
 }
 

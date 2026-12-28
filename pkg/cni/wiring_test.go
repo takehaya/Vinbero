@@ -54,6 +54,8 @@ type recorder struct {
 	// ipamDelConfs the network configurations it read.
 	ipamDels     []Owner
 	ipamDelConfs []string
+	// before runs outside mu so a test can hold concurrent calls open.
+	before func(string) error
 	// slow delays the calls whose log line starts with a key, outside mu,
 	// so commands that run at once overlap there.
 	slow map[string]time.Duration
@@ -68,6 +70,11 @@ func (r *recorder) locked(fn func()) {
 
 func (r *recorder) do(format string, args ...any) error {
 	call := fmt.Sprintf(format, args...)
+	if r.before != nil {
+		if err := r.before(call); err != nil {
+			return err
+		}
+	}
 	r.mu.Lock()
 	var delay time.Duration
 	for prefix, d := range r.slow {
