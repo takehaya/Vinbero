@@ -449,6 +449,7 @@ func (s *Server) Setup() {
 	if s.onClaimedSID != nil {
 		sidFunctionServer.SetOnClaimedSID(s.onClaimedSID)
 	}
+	sidFunctionServer.vrfMu = vrfMu
 	sidFunctionServer.SetSidFunctionFollowers(s)
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()

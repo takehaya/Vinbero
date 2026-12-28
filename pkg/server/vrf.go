@@ -614,10 +614,8 @@ func (s *VrfServer) VrfDelete(
 }
 
 // deleteOne deletes one VRF after the reference checks. Caller holds s.mu,
-// which serializes it against every VrfService mutation; a concurrent
-// vrfbgp.Bind can still slip a binding in after the check (the same
-// check-then-act window today's SID check has) — acceptable, since the
-// binding then simply references a VRF that Ensure will recreate.
+// shared with VrfBgpService and SidFunctionCreate so no binding or
+// operator SID can appear between the checks and device teardown.
 //
 // deleted reports that the VRF is gone, also when the error says the state
 // file was not written. Repeating the delete of such a VRF saves again.
