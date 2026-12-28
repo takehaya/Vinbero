@@ -102,9 +102,16 @@ jobs:
           - sr-policy-bgp-2site  # SR Policy learned over BGP (SAFI 73)
           - evpn-2site           # EVPN RT2 (MAC/IP) L2VPN over BGP (SAFI 70)
           - evpn-rt5-irb-2site   # EVPN RT5 + IRB routing between subnets (guide example)
+          - evpn-irb-usid-ha     # FRR reflects EVPN and VPNv4 during a Vinbero restart
           - evpn-multihoming     # EVPN RT4 multi-homing: DF election + split-horizon
           - mup-2site            # BGP MUP (SAFI 85): controller advertises, gateway applies
           - mup-2site-multivrf   # per-VRF MUP uplink: two VPNs share one N3 endpoint + TEID
+        # Keep the moving FRR image off pull requests and branch pushes.
+        test-master:
+          - ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        exclude:
+          - scenario: evpn-irb-usid-ha
+            test-master: false
         include:
           - scenario: cplane-plugin-2site
             backend: native

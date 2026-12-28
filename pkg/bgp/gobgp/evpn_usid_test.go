@@ -106,7 +106,7 @@ func TestEVPNUSID_EncodeDecodeRoundTrip(t *testing.T) {
 					SRv6SID: sid, SIDStructure: st, EndpointBehavior: beh, NextHop: "2001:db8::1",
 				}
 			},
-			encode: encodeEVPNMulticastPath,
+			encode: encodeTestRT3,
 		},
 	}
 

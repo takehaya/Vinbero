@@ -474,7 +474,7 @@ EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が�
 
 - RT1 (Ethernet A-D): multi-homed segment についての集合的な主張を配ります。per-ES 形式 (Ethernet Tag = MAX-ET) は mass withdraw の signal と Single-Active bit を、per-EVI 形式は aliasing の着地先になる End.DT2U SID を運びます。詳細は [ecmp.md](./ecmp.md) の EVPN RT1 の節を参照してください。広報は `vinbero bgp advertise-evpn-ad` で、per-ES と per-EVI を対で出します。
 - RT2 (MAC/IP advertisement): 1 つの顧客 MAC の所在を配ります。End.DT2U service SID に紐付け、その MAC 宛ての unicast フレームを SID へ encap します。
-- RT3 (Inclusive Multicast): BUM (broadcast / unknown-unicast / multicast) の flood 宛先を配ります。End.DT2M SID に紐付け、PMSI 属性で Ingress Replication を示します。
+- RT3 (Inclusive Multicast): BUM (broadcast / unknown-unicast / multicast) の flood 宛先を配ります。End.DT2M SID に紐付け、PMSI 属性で Ingress Replication を示します。10.7 より前の FRR は Ingress Replication で 4 byte の tunnel identifier だけを受け付けるため、Vinbero は IPv4 の BGP router ID を使います。NLRI の originating router address は IPv6 のままです。RFC 7432 §11.2 では tunnel identifier に到達可能な PE のアドレスを指定するよう求めています。IPv6 だけの網で router ID への経路がなくても、Vinbero は SRv6 の転送先に End.DT2M SID を使い、FRR master は RT3 の NLRI から remote VTEP のアドレスを得るため、どちらも flooding に影響はありません。
 - RT4 (Ethernet Segment): multi-homing で、1 つの顧客が複数 PE に接続していることを配ります。service SID は載せず、ES-Import RT で同じ segment に接続する PE 同士を結びます。
 - RT5 (IP Prefix) は VRF の prefix を L3 経路として広報します。
   再配布対象の prefix を RT5 で自動広報するには、binding の `evpn_rt5.enabled` を有効にし、EVPN の export RT を 1 つ以上設定します。

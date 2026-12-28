@@ -1,12 +1,19 @@
 package gobgp
 
 import (
+	"bytes"
+	"net/netip"
 	"testing"
 
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
+
+func encodeTestRT3(r bgp.EVPNRoute) (*apiutil.Path, error) {
+	return encodeEVPNMulticastPath(r, netip.MustParseAddr("192.0.2.1"))
+}
 
 // Encoding an RT2 then decoding it back must round-trip the identity fields
 // and the End.DT2U SID, proving advertise and receive agree on the wire form.
@@ -79,9 +86,23 @@ func TestEncodeEVPNMulticastPath_RoundTrip(t *testing.T) {
 		SRv6SID:     "fd00:2:2:24::",
 		NextHop:     "2001:db8::1",
 	}
-	path, err := encodeEVPNMulticastPath(in)
+	path, err := encodeTestRT3(in)
 	if err != nil {
 		t.Fatalf("encodeEVPNMulticastPath: %v", err)
+	}
+	// FRR before 10.7 accepts only a nine-byte PMSI value for
+	// Ingress Replication. Check flags, type, label and PE address.
+	var wire []byte
+	for _, a := range path.Attrs {
+		if p, ok := a.(*gobgppkt.PathAttributePmsiTunnel); ok {
+			wire, err = p.Serialize()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if want := []byte{0xc0, 22, 9, 0, 6, 0, 0, 0, 192, 0, 2, 1}; !bytes.Equal(wire, want) {
+		t.Errorf("PMSI = %x, want %x", wire, want)
 	}
 	got := decodeEVPNRoute(path)
 	if got == nil {
@@ -119,8 +140,13 @@ func TestEncodeEVPNMulticastPath_RejectsBadInput(t *testing.T) {
 	for name, mut := range cases {
 		r := base
 		mut(&r)
-		if _, err := encodeEVPNMulticastPath(r); err == nil {
+		if _, err := encodeTestRT3(r); err == nil {
 			t.Errorf("%s: expected an error, got nil", name)
+		}
+	}
+	for _, id := range []netip.Addr{{}, netip.IPv4Unspecified(), netip.MustParseAddr("2001:db8::1")} {
+		if _, err := encodeEVPNMulticastPath(base, id); err == nil {
+			t.Errorf("accepted router ID %q", id)
 		}
 	}
 }

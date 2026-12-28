@@ -34,7 +34,7 @@ func TestEVPNAdvertiseCarriesSIDStructure(t *testing.T) {
 		encode func(bgp.EVPNRoute) (*apiutil.Path, error)
 	}{
 		"RT2":         {rt2, encodeEVPNMacPath},
-		"RT3":         {rt3, encodeEVPNMulticastPath},
+		"RT3":         {rt3, encodeTestRT3},
 		"per-EVI RT1": {rt1, encodeEVPNEthernetADPath},
 	} {
 		t.Run(name, func(t *testing.T) {
