@@ -142,3 +142,27 @@ func TestLLGR_UnicastPrefersNonStaleNextHop(t *testing.T) {
 		t.Fatalf("nexthop after p2 withdraw = %v, want sole stale %v", got, nh1)
 	}
 }
+
+func TestLLGRImportStatsRefreshAndWithdraw(t *testing.T) {
+	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithImportStats())
+	ev := bgp.RouteEvent{Family: bgp.FamilyVPNv6, LLGRStale: true, VPN: &bgp.VPNRoute{
+		Family: bgp.FamilyVPNv6, Prefix: "2001:db8:1::/48", RD: "65000:1", SRv6SID: "fd00:1:1:1::",
+	}}
+	a.Apply(ev)
+	a.Apply(ev)
+	if got := a.ImportStats(); got != (ImportStats{StaleVPNv6: 1}) {
+		t.Fatalf("repeated stale UPDATE: %+v", got)
+	}
+	ev.LLGRStale = false
+	a.Apply(ev)
+	if got := a.ImportStats(); got != (ImportStats{}) {
+		t.Fatalf("refresh: %+v", got)
+	}
+	ev.LLGRStale = true
+	a.Apply(ev)
+	ev.IsWithdraw = true
+	a.Apply(ev)
+	if got := a.ImportStats(); got != (ImportStats{}) {
+		t.Fatalf("withdraw: %+v", got)
+	}
+}

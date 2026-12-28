@@ -651,7 +651,7 @@ func TestEVPNRT5_RefusedAndEvictedAtPathBoundReplaysEVPN(t *testing.T) {
 			t.Fatalf("Bind: %v", err)
 		}
 		vrfID, _ := vm.VRF().IDForName("vrf-paths")
-		a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithImportStats())
 		var replays [][]bgp.Family
 		a.SetCapacityRetry(func(f []bgp.Family) { replays = append(replays, slices.Clone(f)) })
 		return a, fh, vrfID, &replays
@@ -695,8 +695,14 @@ func TestEVPNRT5_RefusedAndEvictedAtPathBoundReplaysEVPN(t *testing.T) {
 		}
 		rt5 := evpnRT5Event(pfx, "65000:900", "fd00:8::1", "fd00::2", []string{"65000:200"}, false)
 		a.Apply(rt5)
+		if n := a.ImportStats().RT5; n != 1 {
+			t.Fatalf("RT5 paths before eviction = %d", n)
+		}
 		// Better VPNv4 path evicts the EVPN RT5 path.
 		a.Apply(vpnPathEv(maxPathsPerDest, "fd00:1::00ff", false))
+		if n := a.ImportStats().RT5; n != 0 {
+			t.Fatalf("RT5 paths after eviction = %d", n)
+		}
 		// Moving a tracked VPNv4 path to a worse SID triggers roomAfterMove -> replays evpn.
 		a.Apply(vpnPathEv(0, "fd00:9::1", false))
 		if len(*replays) != 1 || !slices.Equal((*replays)[0], []bgp.Family{bgp.FamilyEVPN}) {

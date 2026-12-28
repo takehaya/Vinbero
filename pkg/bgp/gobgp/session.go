@@ -1127,11 +1127,14 @@ func (s *Session) Peers(ctx context.Context) ([]bgp.PeerState, error) {
 // Accepted is counted before import policy and cannot measure its rejects.
 func peerFamilyStates(p *gobgpapi.Peer) []bgp.PeerFamilyState {
 	out := make([]bgp.PeerFamilyState, 0, len(p.GetAfiSafis()))
+	seen := make(map[bgp.Family]bool)
 	for _, af := range p.GetAfiSafis() {
 		f, ok := familyFromAPI(af.GetConfig().GetFamily())
-		if !ok || !af.GetConfig().GetEnabled() {
+		if !ok || seen[f] || !af.GetConfig().GetEnabled() {
 			continue
 		}
+		// ListPeer fills the first matching entry when a family repeats.
+		seen[f] = true
 		phase := "idle"
 		if af.GetLongLivedGracefulRestart().GetState().GetRunning() {
 			phase = "llgr_stale"

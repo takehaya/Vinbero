@@ -14,10 +14,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 	dto "github.com/prometheus/client_model/go"
+	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/prober"
@@ -344,4 +346,26 @@ func mustGather(t *testing.T, g prometheus.Gatherer) []*dto.MetricFamily {
 		t.Fatalf("Gather: %v", err)
 	}
 	return mfs
+}
+
+func TestRepeatedPeerFamilyScrape(t *testing.T) {
+	s := gobgp.NewSession(zap.NewNop())
+	if err := s.Start(t.Context(), bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.0.0.1", ListenPort: -1}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Stop(t.Context()) }()
+	if err := s.AddPeer(t.Context(), bgp.PeerConfig{
+		Neighbor: "192.0.2.1", PeerASN: 65001, Passive: true,
+		Families: []bgp.Family{bgp.FamilyEVPN, bgp.FamilyEVPN},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(NewCollector(Sources{BGPPeers: s}))
+	for _, f := range mustGather(t, reg) {
+		if f.GetName() == "vinbero_bgp_peer_received_paths" && len(f.Metric) == 1 {
+			return
+		}
+	}
+	t.Fatal("expected a single received path count")
 }
