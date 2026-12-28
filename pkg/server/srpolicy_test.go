@@ -11,6 +11,8 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type fakeSRPolicyCtrl struct {
@@ -346,5 +348,27 @@ func TestWeightedPolicyRecord(t *testing.T) {
 	def.Advertise = true
 	if _, err = protoToLocalSRPolicy(def); err == nil {
 		t.Fatal("advertised weighted policy")
+	}
+}
+
+func TestLocalPolicyWarnsOnlyForFirstSegmentOfEachList(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	ctrl := &fakeSRPolicyCtrl{}
+	s := &Server{logger: zap.New(core), srPolicyCtrl: ctrl}
+	s.initBGPRuntimeServers()
+	resp, err := s.srPolicySrv.SrPolicyCreate(t.Context(), connect.NewRequest(&v1.SrPolicyCreateRequest{
+		Policies: []*v1.SrPolicyDef{
+			{Color: 1, Endpoint: "2001:db8::1", Segments: []string{"::1"}},
+			{Color: 2, Endpoint: "2001:db8::2", Lists: []*v1.SrPolicyTransport{
+				{Segments: []string{"2001:db8::3", "::1"}},
+				{Segments: []string{"fe80::1"}},
+			}},
+		},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 || len(ctrl.applied) != 2 {
+		t.Fatalf("local policies should still install: %v, %v", resp, err)
+	}
+	if logs.Len() != 2 || logs.All()[0].ContextMap()["segment"] != "::1" || logs.All()[1].ContextMap()["segment"] != "fe80::1" {
+		t.Fatalf("want warnings for the two unusable first segments, got %v", logs.All())
 	}
 }

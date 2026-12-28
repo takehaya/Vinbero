@@ -12,7 +12,9 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/netresource"
+	"go.uber.org/zap"
 )
 
 // SrPolicyStore persists operator-defined local SR Policies across restarts.
@@ -43,6 +45,7 @@ type srPolicyController interface {
 // read-only (visible in List, rejected by Update/Delete). A local policy whose
 // advertise flag is set is also originated into BGP (SAFI 73) via advertiser.
 type SrPolicyServer struct {
+	logger        *zap.Logger
 	opMu          *sync.Mutex
 	mu            sync.Mutex
 	ctrl          srPolicyController
@@ -120,6 +123,9 @@ func (s *SrPolicyServer) Restore(ctx context.Context, policies []netresource.Man
 			errs = append(errs, fmt.Errorf("restore sr-policy %s: %w", srPolicyTrigger(rec.Color, rec.Endpoint), err))
 			continue
 		}
+		if !rec.Advertise {
+			s.warnLocalSegments(p)
+		}
 		if err := s.syncAdvertise(ctx, rec.Advertise, p); err != nil {
 			errs = append(errs, fmt.Errorf("restore sr-policy %s advertise: %w", srPolicyTrigger(rec.Color, rec.Endpoint), err))
 		}
@@ -179,6 +185,9 @@ func (s *SrPolicyServer) upsertOneLocked(ctx context.Context, b *routeBatch, def
 			s.ctrl.ApplyLocalSRPolicy(localCandidate(old), false)
 		}
 		return errors.Join(advErr, err)
+	}
+	if !def.GetAdvertise() {
+		s.warnLocalSegments(p)
 	}
 	if advErr != nil {
 		// The advertisement in BGP is still the earlier one, if any: record
@@ -470,6 +479,22 @@ func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, err
 		return bgp.SRPolicy{}, err
 	}
 	return withSRPolicyRouteTargets(p, rec.RouteTargets, rec.Advertise)
+}
+
+// The BGP speaker warns for advertised policies. For local steering,
+// check only the outer destination. Later segments may be packed C-SIDs.
+func (s *SrPolicyServer) warnLocalSegments(p bgp.SRPolicy) {
+	if s.logger == nil {
+		return
+	}
+	for i, list := range p.Candidates[0].Lists() {
+		if len(list.Segments) == 0 || bpf.IsSRv6NodeAddr(list.Segments[0]) {
+			continue
+		}
+		s.logger.Warn("the first segment of a local SR Policy does not name an SRv6 node",
+			zap.Uint32("color", p.Color), zap.Stringer("endpoint", p.Endpoint),
+			zap.Int("list", i+1), zap.Stringer("segment", list.Segments[0]))
+	}
 }
 
 // localCandidate is local policy p as the SR Policy table holds it. Route
