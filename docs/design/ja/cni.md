@@ -267,7 +267,7 @@ iptables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
 ## 導入
 
 1. 各 node を [上記](#node-の準備) のとおり準備します
-2. `make build` で生成される `out/bin/vinbero-cni` を、各 node に `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名)。v0.1.1 より後の release では `vinbero-cni_<version>_linux_amd64` としても配布します。それまでは build してください。`scripts/install_vinbero.sh` が入れるのは `vinberod` と `vinbero` だけで、この binary は DaemonSet の initContainer で配る形を想定しています
+2. `make build` で生成される `out/bin/vinbero-cni` を、各 node に `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名)。v0.2.0 からの release では `vinbero-cni_<version>_linux_amd64` としても配布します。`scripts/install_vinbero.sh` が入れるのは `vinberod` と `vinbero` だけで、この binary は DaemonSet の initContainer で配る形を想定しています
 3. vinberod を host network で `--bgp-enabled` を付けて動かし、上の設定を入れます
 4. NAD を作ります
 

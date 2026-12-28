@@ -26,8 +26,8 @@ https://github.com/takehaya/Vinbero-legacy/tree/master) has become outdated, so 
 
 The fastest way to get `vinberod` and `vinbero` is the one-liner installer,
 which pulls the latest GitHub release and drops both binaries into
-`/usr/local/bin`. Releases after v0.1.1 also publish `vinbero-cni` as a separate
-asset; until then build it (see [CNI plugin](#cni-plugin)). The installer needs
+`/usr/local/bin`. Releases from v0.2.0 on also publish `vinbero-cni` as a separate
+asset (see [CNI plugin](#cni-plugin)). The installer needs
 `curl`, `jq`, and `install` available.
 Checksum verification uses `sha256sum` when present and is skipped otherwise,
 and `--with-sdk` additionally needs `tar`.
@@ -300,7 +300,7 @@ domains do not reach each other, so separate tenants may use the same subnet
 
 1. Give every node an IPv6 underlay: a loopback address, routes to the other
    nodes' loopbacks and locators, and IP forwarding enabled.
-2. Copy `out/bin/vinbero-cni` (from `make build`; releases after v0.1.1 also
+2. Copy `out/bin/vinbero-cni` (from `make build`; releases from v0.2.0 on also
    publish it) onto every node as `/opt/cni/bin/vinbero`.
 3. Run `vinberod --bgp-enabled` with `bgp.global.auto_advertise: true` (or
    `evpn_auto_advertise: true` for L2 mode), `bgp.global.listen_port: 179`, a

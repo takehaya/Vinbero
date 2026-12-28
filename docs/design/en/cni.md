@@ -267,7 +267,7 @@ iptables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
 ## Installation
 
 1. Prepare each node as described [above](#preparing-nodes)
-2. Copy `out/bin/vinbero-cni` (from `make build`; releases after v0.1.1 also publish it as `vinbero-cni_<version>_linux_amd64`, earlier ones do not) onto each node as `/opt/cni/bin/vinbero` (the `type` value is the binary name; `scripts/install_vinbero.sh` installs only `vinberod` and `vinbero`). The expected setup distributes it from a DaemonSet initContainer
+2. Copy `out/bin/vinbero-cni` (from `make build`; releases from v0.2.0 on also publish it as `vinbero-cni_<version>_linux_amd64`) onto each node as `/opt/cni/bin/vinbero` (the `type` value is the binary name; `scripts/install_vinbero.sh` installs only `vinberod` and `vinbero`). The expected setup distributes it from a DaemonSet initContainer
 3. Run vinberod in the host network with `--bgp-enabled` and the configuration above
 4. Create the NAD
 
