@@ -62,19 +62,22 @@ func warnf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "vinbero: "+format+"\n", args...)
 }
 
-// unreachableSince records that vinberod, tried from tried on, was
-// unreachable until now, and returns when the outage began. The outage goes
-// on while commands keep finding vinberod unreachable; when this command
-// began (took its attachment lock) outageGap or more after the last
-// finding (or the times are after now: the clock was set back), tried
-// begins a new one. The
-// command's start counts: what it did before reaching vinberod (a slow IPAM
-// ADD, an RPC that hung) must not end the outage.
+// unreachableSince records that vinberod was unreachable from tried until
+// now and returns when the outage began. A command that took its attachment
+// lock more than outageGap after the last finding starts a new outage at
+// tried. A slow IPAM ADD or a hung RPC must not end the outage.
+//
+// Commands sample now before taking the marker lock, so findings can arrive
+// out of order. Keep the latest finding and treat only a backward step
+// larger than outageGap as a clock reset.
 func (s *Store) unreachableSince(tried, now time.Time) time.Time {
 	start := tried
 	err := s.withMarkerLock(func() error {
-		if ongoing, ok := s.ongoingOutage(now); ok {
+		if ongoing, last, ok := s.ongoingOutage(now); ok {
 			start = ongoing
+			if !now.After(last) {
+				return nil
+			}
 		}
 		s.writeOutage(start, now)
 		return nil
@@ -85,18 +88,18 @@ func (s *Store) unreachableSince(tried, now time.Time) time.Time {
 	return start
 }
 
-// ongoingOutage returns when the outage the command is in began, if it
-// began during one (see unreachableSince); t is now.
-func (s *Store) ongoingOutage(t time.Time) (time.Time, bool) {
+// ongoingOutage returns the start and latest finding of the outage, if
+// the command began during one (see unreachableSince).
+func (s *Store) ongoingOutage(t time.Time) (time.Time, time.Time, bool) {
 	start, last, ok := s.readOutage()
 	began := t
 	if !s.lockedAt.IsZero() && s.lockedAt.Before(t) {
 		began = s.lockedAt
 	}
-	if !ok || last.After(t) || start.After(last) || began.Sub(last) > outageGap {
-		return time.Time{}, false
+	if !ok || last.Sub(t) > outageGap || start.After(last) || began.Sub(last) > outageGap {
+		return time.Time{}, time.Time{}, false
 	}
-	return start, true
+	return start, last, true
 }
 
 // outageContext bounds the vinberod calls a command makes from t, if the
@@ -104,7 +107,7 @@ func (s *Store) ongoingOutage(t time.Time) (time.Time, bool) {
 // less than outageProbe from t. Otherwise ctx is returned as it is, and
 // each RPC has its own timeout.
 func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context, context.CancelFunc) {
-	start, ok := s.ongoingOutage(t)
+	start, _, ok := s.ongoingOutage(t)
 	if !ok {
 		return ctx, func() {}
 	}
@@ -119,7 +122,7 @@ func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context
 // outage unreachableSince began.
 func (s *Store) stillUnreachable(t time.Time) {
 	err := s.withMarkerLock(func() error {
-		if start, _, ok := s.readOutage(); ok && !start.After(t) {
+		if start, last, ok := s.readOutage(); ok && !start.After(t) && t.After(last) {
 			s.writeOutage(start, t)
 		}
 		return nil
