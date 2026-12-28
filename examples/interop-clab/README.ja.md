@@ -30,6 +30,7 @@ graph LR
 | [`sr-policy-bgp-2site`](scenarios/sr-policy-bgp-2site/README.ja.md) | Vinbero | BGP (SAFI 73) による edge 同士の SR Policy の交換です。両 PE が SR Policy を広告して受信し、L3VPN のトラフィックを共有の TE waypoint 経由で steer します。SR Policy の受信と decode の処理を試します。 |
 | [`evpn-2site`](scenarios/evpn-2site/README.ja.md) | Vinbero | SRv6 EVPN L2VPN (ELAN) です。RT2 (MAC/IP) の unicast と RT3 (Inclusive Multicast) の BUM flood を扱い、stretched broadcast domain を BGP EVPN だけで signal します。 |
 | [`evpn-rt5-irb-2site`](scenarios/evpn-rt5-irb-2site/README.ja.md) | Vinbero | guide の RT5 と IRB の例を書かれたとおりに実行します。各 PE の対称 IRB gateway で、2 つの subnet を RT5 (subnet) と RT2 (host) により SRv6 越しにルーティングし、host の学習前後、vinberod の再起動、片方の PE の非対称 IRB を確かめます。 |
+| [`evpn-irb-usid-ha`](scenarios/evpn-irb-usid-ha/README.ja.md) | FRR | FRR が Vinbero の PE 間で EVPN 経路を、第 3 の PE との間で VPNv4 経路を反射します。vinberod を SIGKILL で停止して再起動する間も、両方の経路で ping が 1 つも失われないことを確かめます。 |
 | [`evpn-multihoming`](scenarios/evpn-multihoming/README.ja.md) | Vinbero | SRv6 EVPN の multi-homing です。dual-homed の CE に対する RT4 (Ethernet Segment) と、DF election、split-horizon を確かめます。 |
 | [`cplane-plugin-2site`](scenarios/cplane-plugin-2site/README.ja.md) | Vinbero | operator 独自の SRv6 endpoint behavior を end to end で動かします。一方の node の control plane plugin が IANA の Private Use の codepoint を載せた経路を広告し、もう一方の node の plugin がその codepoint を claim して転送状態を宣言します。トラフィックは、plugin が置いたからこそ存在する転送状態を通ります。 |
 | [`mup-2site`](scenarios/mup-2site/README.ja.md) | Vinbero | SRv6 MUP (SAFI 85、`draft-mpmz-bess-mup-safi` / RFC 9433) です。MUP の controller が UE の session の状態を iBGP で signal し、GW/PE の node が SRv6 GTP の data plane を設定し、模擬した gNB/DN の endpoint が実際の GTP-U ⇄ SRv6 のトラフィックを流します。 |
@@ -63,6 +64,7 @@ examples/interop-clab/
     ├── sr-policy-bgp-2site/
     ├── evpn-2site/
     ├── evpn-rt5-irb-2site/
+    ├── evpn-irb-usid-ha/
     ├── evpn-multihoming/
     ├── cplane-plugin-2site/
     ├── mup-2site/
