@@ -548,3 +548,36 @@ func TestDT2MRFC7432Override(t *testing.T) {
 		}
 	}
 }
+
+func TestDFCircuitChanges(t *testing.T) {
+	h := newXDPTestHelper(t)
+	esi := [ESILen]byte{0, 1}
+	add := func(dev uint32, vlan, bd uint16) {
+		t.Helper()
+		must(t, "add AC", h.mapOps.CreateHeadendL2(dev, vlan, &HeadendEntry{BdId: bd}, esi))
+	}
+	check := func(bd, want uint32) {
+		t.Helper()
+		var v BpfBdLocalEsiVal
+		must(t, "read BD", h.objs.BdLocalEsiMap.Lookup(bd, &v))
+		if v.Esi != esi || v.DfId != want {
+			t.Fatalf("BD %d: %+v, want V=%d", bd, v, want)
+		}
+	}
+	add(11, 101, 7)
+	check(7, 101)
+	add(12, 99, 7)
+	check(7, 99)
+	must(t, "remove minimum", h.mapOps.DeleteHeadendL2(12, 99))
+	check(7, 101)
+	add(12, 99, 7)
+	add(12, 99, 8)
+	check(7, 101)
+	check(8, 99)
+	must(t, "add another segment", h.mapOps.CreateHeadendL2WithDF(13, 99, &HeadendEntry{BdId: 8}, [ESILen]byte{0, 2}, 70001))
+	var ports BpfBdEsPorts
+	must(t, "read ports", h.objs.BdEsPortMap.Lookup(uint32(8), &ports))
+	if ports.Esi[0].DfId != 99 || ports.Esi[1].DfId != 70001 {
+		t.Fatalf("mixed table: %+v", ports.Esi)
+	}
+}

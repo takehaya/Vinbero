@@ -1616,17 +1616,7 @@ func startBGPExporters(
 	// before the session started, so a received RT4 elected their DF; this
 	// elects it once more, as EsCreate does, and advertises their RT4s. A
 	// segment KeepEarlierDF holds stays held.
-	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte, bool) error
-	if bc.evpnExporter != nil {
-		enableES = func(esi [bpf.ESILen]byte, rd string, pe [bpf.IPv6AddrLen]byte, rfc bool) error {
-			err := bc.evpnExporter.EnableESWithDF(esi, rd, pe, rfc)
-			if err == nil && rfc {
-				bc.applier.RT4Sent(esi)
-			}
-			return err
-		}
-	}
-	resumeSegments(vin.GetResourceManager().EthernetSegments(), bc.applier.ElectRestoredDF, enableES, lg)
+	bc.resumeEthernetSegments(vin.GetResourceManager().EthernetSegments(), lg)
 	return cleanups, nil
 }
 

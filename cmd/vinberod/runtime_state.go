@@ -67,6 +67,20 @@ func restoreVRFPolicy(cfg config.VRFsConfig, mgr *vrf.Manager, res *netresource.
 	return nil
 }
 
+func (bc *bgpComponents) resumeEthernetSegments(recs []netresource.ManagedEthernetSegment, lg *zap.Logger) {
+	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte, bool) error
+	if bc.evpnExporter != nil {
+		enableES = func(esi [bpf.ESILen]byte, rd string, pe [bpf.IPv6AddrLen]byte, rfc bool) error {
+			err := bc.evpnExporter.EnableESWithDF(esi, rd, pe, rfc)
+			if err == nil && rfc {
+				bc.applier.RT4Sent(esi)
+			}
+			return err
+		}
+	}
+	resumeSegments(recs, bc.applier.ElectRestoredDF, enableES, lg)
+}
+
 // resumeSegments does for the Ethernet Segments restored from the state file
 // what EsCreate does after it writes one: with BGP, a locally attached
 // segment's DF is elected again, and with EVPN auto-advertise one with an RD

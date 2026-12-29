@@ -488,6 +488,7 @@ func TestL2CircuitsRestore(t *testing.T) {
 		rec("reused0", 14, macA, 0, 100),  // ifindex 14 has the name, another address
 		rec("del0", 15, macA, 0, 100),     // its delete had not finished
 	}
+	saved[0].DFID = 70001
 	saved[6].Deleting = true
 	links := map[uint32]LinkID{
 		10: {Name: "same0", Ifindex: 10, MAC: macA},
@@ -521,6 +522,9 @@ func TestL2CircuitsRestore(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("pinned=%v: entries %v, want %v", pinned, got, want)
+		}
+		if m.ids[circuitKey{10, 0}] != 70001 || m.ids[circuitKey{10, 20}] != 0 {
+			t.Errorf("pinned=%v: restored service IDs %v", pinned, m.ids)
 		}
 		if m.esi[circuitKey{10, 0}] != esi1 || m.esi[circuitKey{10, 20}] != esi1 {
 			t.Errorf("pinned=%v: ESI not restored: %v", pinned, m.esi)
