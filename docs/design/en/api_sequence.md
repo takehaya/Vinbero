@@ -1,5 +1,27 @@
 # API usage sequences
 
+The examples show one item at a time and abbreviate enum names. In a JSON request, use the full enum name, for example `SRV6_LOCAL_ACTION_END_DT2` for End.DT2.
+For each RPC below, send an array in the indicated request field, even for a single item.
+Check the result and any item errors before setting up the next resource.
+
+Connect ignores unknown JSON fields without reporting an error.
+For example, a `VrfCreate` item with `"member":"eth0"` can succeed without adding the port. Use `"members":["eth0"]`.
+
+| RPC | Request field | Result fields |
+|---|---|---|
+| `SidFunctionCreate` | `sid_functions` | `created`, `errors` |
+| `VrfCreate` | `vrfs` | `created`, `errors` |
+| `LocatorCreate` | `locators` | `created`, `errors` |
+| `Headendv4Create` | `headendv4s` | `created`, `errors` |
+| `Headendv6Create` | `headendv6s` | `created`, `errors` |
+| `HeadendL2Create` | `headend_l2s` | `created`, `errors` |
+| `BdPeerCreate` | `peers` | `created`, `errors` |
+| `VlanTableCreate` | `entries` | `created`, `errors` |
+| `VrfBgpBind` | `bindings` | `bound`, `errors` |
+| `BgpAdvertiseVpn` | `routes` | `advertised`, `errors` |
+| `SrPolicyCreate` | `policies` | `errors` |
+| `BgpAdvertiseSrPolicy` | `policies` | `advertised`, `errors` |
+
 ## Contents
 
 - [L2VPN (P2MP) setup](#l2vpn-p2mp-setup)
@@ -29,46 +51,24 @@
 
 A multipoint L2VPN built on a Bridge Domain. MAC learning plus BUM flooding lets several PEs share one L2 segment.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R1 as Router1 (Vinbero)
-    participant R3 as Router3 (Vinbero)
+On each router, use its column below and make the calls in order.
 
-    Note over Op,R3: Phase 1: create network resources
+1. Call `VrfBridgeAttach` with `vrf_name=evi-100`. In the nested `bridge` object set `name=br100`, `bd_id=100` and `members` to a list containing the local port. Vinbero attaches the port, registers the bridge with FDBWatcher and returns the bridge ifindex in `vrf.bridge.ifindex`.
+2. Register the local `trigger_prefix` with `SidFunctionCreate` using `action=End.DT2`, `bd_id=100` and `bridge_name=br100`.
+3. Add the circuit with `HeadendL2Create`. Set `interface_name` to the local port, `vlan_id=100` and `bd_id=100`. Omitting `bd_id` selects a P2P circuit.
+4. Add the remote PE with `BdPeerCreate`. Use `bd_id=100` and the last three rows for `src_addr`, `remote_src_addr` and `segments`.
 
-    Op->>R3: VrfBridgeAttach<br/>{vrf_name: "evi-100",<br/>bridge: {name: "br100", bd_id: 100, members: ["eth1"]}}
-    R3-->>R3: netlink: create bridge + enslave members<br/>+ record it as the VRF's L2 facet + register FDBWatcher
-    R3-->>Op: Vrf {bridge: {ifindex, ...}}
-
-    Note over Op,R3: Phase 2: register the SID
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DT2,<br/>bd_id: 100, bridge_name: "br100"}
-    R3-->>R3: bridge_name → resolve ifindex → write BPF map
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 3: configure Headend L2 (both ends)
-
-    Op->>R1: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth0", bd_id: 100}
-    R1-->>Op: Created
-
-    Op->>R3: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth1", bd_id: 100}
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 4: register the remote PEs (both ends)
-
-    Op->>R1: BdPeerCreate<br/>{bd_id: 100, src_addr: "fc00:1::1",<br/>remote_src_addr: "fc00:3::3",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    R1-->>Op: Created
-
-    Op->>R3: BdPeerCreate<br/>{bd_id: 100, src_addr: "fc00:3::3",<br/>remote_src_addr: "fc00:1::1",<br/>segments: ["fc00:2::2","fc00:1::2"]}
-    R3-->>Op: Created
-
-    Note over Op,R3: L2VPN Ready
-```
+| Setting | R1 | R3 |
+|---|---|---|
+| Local port (`bridge.members` and `interface_name`) | `eth0` | `eth1` |
+| Local `trigger_prefix` | `fc00:1::2/128` | `fc00:3::3/128` |
+| `src_addr` | `fc00:1::1` | `fc00:3::3` |
+| `remote_src_addr` | `fc00:3::3` | `fc00:1::1` |
+| `segments` | `fc00:2::1` → `fc00:3::3` | `fc00:2::2` → `fc00:1::2` |
 
 A circuit with `bd_id > 0` encapsulates using the `src_addr` and `segments` of the BD peers rather than its own, and `remote_src_addr` registers the remote PE's outer source in `bd_peer_reverse_map` so End.DT2 learns MACs arriving from that PE.
 
-The sequence registers a SID on R3 only. For traffic in the other direction, give R1 the same setup: attach a BD 100 bridge and register `fc00:1::2/128` there as its `End.DT2` for that bridge. Without it, the frames R3 sends to `fc00:1::2` find no SID on R1 and are not decapsulated.
+Check that each list ends at the other PE’s local SID. Without the SID on R1, traffic from R3 reaches `fc00:1::2` but cannot be decapsulated there.
 
 ---
 
@@ -76,33 +76,14 @@ The sequence registers a SID on R3 only. For traffic in the other direction, giv
 
 With `bd_id=0`, you get a simple P2P L2VPN that uses no BD and no MAC learning. Every frame is encapsulated straight into SRv6.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R1 as Router1 (Vinbero)
-    participant R3 as Router3 (Vinbero)
+On each router, call `SidFunctionCreate` with `action=End.DX2` and the `trigger_prefix` and `oif` in the second column.
+The `oif` is the receiving router’s output ifindex, stored in the SID’s aux entry.
+Then use `HeadendL2Create` with `vlan_id=0`, `bd_id=0` and the last two columns to install the untagged circuit.
 
-    Note over Op,R3: Phase 1: register endpoint SIDs (receiving side)
-
-    Op->>R1: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::2/128", action: End.DX2,<br/>oif: 5}
-    R1-->>R1: oif(ifindex) → write aux map
-    R1-->>Op: Created
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2,<br/>oif: 3}
-    R3-->>R3: oif(ifindex) → write aux map
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 2: configure Headend L2 (both ends, bd_id=0)
-
-    Op->>R1: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth0", bd_id: 0,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    R1-->>R1: interface_name → resolve ifindex → write BPF map
-    R1-->>Op: Created
-
-    Op->>R3: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth1", bd_id: 0,<br/>src_addr: "fc00:3::3",<br/>segments: ["fc00:2::2","fc00:1::2"]}
-    R3-->>Op: Created
-
-    Note over Op,R3: P2P L2VPN Ready (no MAC learning, no BUM flooding)
-```
+| Router | `trigger_prefix` and `oif` | `interface_name` and `src_addr` | `segments` |
+|---|---|---|---|
+| R1 | `fc00:1::2/128`, 5 | `eth0`, `fc00:1::1` | `fc00:2::1` → `fc00:3::3` |
+| R3 | `fc00:3::3/128`, 3 | `eth1`, `fc00:3::3` | `fc00:2::2` → `fc00:1::2` |
 
 Compared with P2MP:
 - No Bridge or FDBWatcher needs to be created
@@ -116,25 +97,12 @@ Compared with P2MP:
 
 An L3VPN built on a VRF. Packets decapsulated by End.DT4/DT6/DT46 are forwarded through the VRF's routing table.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R3 as Router3 (Vinbero)
+On R3, call `VrfCreate` with `name=vrf100`, `table_id=100`, `members=["eth0"]` and `enable_l3mdev_rule=true`.
+Vinbero sets up the Linux VRF device, unreachable default and rule.
+The response distinguishes the Vinbero `vrf_id` from the device’s `ifindex`.
 
-    Note over Op,R3: Phase 1: create the VRF (VrfService)
-
-    Op->>R3: VrfCreate<br/>{name: "vrf100", table_id: 100,<br/>members: ["eth0"], enable_l3mdev_rule: true}
-    R3-->>R3: netlink: create VRF + unreachable default + enslave members<br/>+ l3mdev rule + allocate vrf_id (first-class VRF object)
-    R3-->>Op: Created {vrf_id, ifindex}
-
-    Note over Op,R3: Phase 2: register the SID
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128",<br/>action: End.DT4, vrf_name: "vrf100"}
-    R3-->>R3: vrf_name → resolve ifindex → write BPF map
-    R3-->>Op: Created
-
-    Note over Op,R3: L3VPN Ready
-```
+Use `SidFunctionCreate` to register `trigger_prefix=fc00:3::3/128` with `action=End.DT4` and `vrf_name=vrf100`.
+Vinbero resolves the name to the device ifindex for decapsulation.
 
 End.DT6 / End.DT46 follow the same flow; only `action` changes.
 
@@ -146,39 +114,35 @@ This setup automates the L3VPN of the previous section with BGP. Vinbero has an 
 
 Routes carry an RD and route targets, and the service SID is carried with the transposition of RFC 9252 §4. Vinbero undoes the transposition when it decodes a route and encapsulates toward the full SID.
 
+On pe-tokyo, call `LocatorCreate` with `name=LOC1`, `prefix=fd00:100::/48` and `behavior=CLASSIC`.
+Set `block_len=32`, `node_len=16`, `function_len=16` and `argument_len=64`, all in bits.
+Set `bgp.global.source_locator` to `LOC1` for encapsulation.
+
+Create the `vrf-cust` device first. Then call `SidFunctionCreate` with `trigger_prefix=fd00:100:0:1::/128`, `action=End.DT4` and `vrf_name=vrf-cust`.
+Use `VrfAcAdd` with `name=vrf-cust` and the CE circuit’s `ac.interface_name` and `ac.vlan`.
+In `VrfBgpBind` set `vrf_name=vrf-cust`. Under `families["vpnv4"]` add a `route_targets` item with `rt` matching the remote export RT and `direction=import`.
+The two PEs use iBGP in AS 65100 and negotiate VPNv4 for this example.
+
 ```mermaid
 sequenceDiagram
-    participant Op as Operator
-    participant VB as pe-tokyo (Vinbero)
-    participant FRR as pe-osaka (FRR)
-
-    Note over Op,FRR: Phase 1: local configuration (locator + VRF + End.DT4)
-
-    Op->>VB: LocatorCreate<br/>{name: LOC1, prefix: fd00:100::/48}
-    VB-->>Op: Created
-    Op->>VB: SidFunctionCreate<br/>{trigger_prefix: fd00:100:0:1::/128,<br/>action: End.DT4, vrf_name: vrf-cust}
-    VB-->>Op: Created
-
-    Note over Op,FRR: Phase 2: establish iBGP (VPNv4/VPNv6)
-
-    VB->>FRR: BGP OPEN (AS 65100, families: vpnv4/vpnv6)
-    FRR-->>VB: OPEN / Established
-
-    Note over Op,FRR: Phase 3: advertise a local customer route
-
-    Op->>VB: BgpAdvertiseVpn<br/>{family: vpnv4, prefix: 10.1.0.0/24, rd, route_targets,<br/>srv6_sid: fd00:100:0:1::, next_hop}
-    VB->>FRR: UPDATE (VPNv4 NLRI + PrefixSID + RT)
-
-    Note over Op,FRR: Phase 4: receive a remote route → apply it to the data plane
-
-    FRR->>VB: UPDATE (10.2.0.0/24, service SID, RT)
-    VB-->>VB: decode → RT import filter → buildHeadendEntry<br/>(H.Encaps, segments=[service SID])
-    VB-->>VB: CreateHeadendV4 → headend_v4_map
-
-    Note over Op,FRR: Data plane: traffic from ce-tokyo to 10.2.0.0/24<br/>is encapsulated with H.Encaps toward the service SID
+    participant T as pe-tokyo
+    participant O as pe-osaka
+    T->>O: OPEN
+    O->>T: OPEN
+    T->>O: KEEPALIVE
+    O->>T: KEEPALIVE
+    T->>O: VPNv4 · 10.1.0.0/24
+    O->>T: VPNv4 · 10.2.0.0/24
 ```
 
-VPNv6 follows the same flow, with `family` set to vpnv6 and End.DT6 as the service SID. The RT import filter is configured through VrfBgpService, and routes that match no import RT are discarded.
+Once the session is established, use `BgpAdvertiseVpn` to advertise `prefix=10.1.0.0/24`.
+Set `family=vpnv4`, the route distinguisher in `rd`, the export RTs in `route_targets`, the advertising PE’s IPv6 address in `next_hop` and `srv6_sid=fd00:100:0:1::`.
+On receipt of `10.2.0.0/24`, the applier [writes the ECMP group before the headend entry](srv6_bgp.md#implementation-in-vinbero).
+Traffic from ce-tokyo then follows the remote service SID.
+
+With no RT configured for the family, import defaults to global VRF 0.
+Once any RT is configured, even for export alone, only matching import VRFs qualify.
+For IPv6, enable VPNv6 on both peers and configure the `vpnv6` family in the binding. Advertise an IPv6 prefix with `family=vpnv6` and an End.DT6 SID.
 
 ---
 
@@ -186,37 +150,16 @@ VPNv6 follows the same flow, with `family` set to vpnv6 and End.DT6 as the servi
 
 This setup forwards VPN routes that carry a color extended community (RFC 9012) over the transport segment list of an SR Policy (RFC 9256 / RFC 9830). An SR Policy is identified by {color, endpoint}; candidates can come from the operator, BGP or a [control-plane plugin](cplane-plugin.md). This section shows an operator-defined policy, and the next section covers learning through BGP.
 
-The applier assigns an opaque policy_id to each SR Policy and stamps it on headend entries. When forwarding, XDP looks up sr_policy_map and puts the transport SIDs in front of the service SID (RFC 9252 §8 / RFC 9256 §8). Because the reference goes through policy_id, changing an SR Policy rewrites a single map and leaves the route entries alone.
+XDP uses `policy_id` to look up transport SIDs and prepend them to the service SID (RFC 9252 §8 / RFC 9256 §8).
+Changing the transport updates the policy maps without rewriting the routes.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant VB as pe-tokyo (Vinbero)
-    participant FRR as pe-osaka (FRR)
+First establish the BGP L3VPN session from the previous section. Even for local steering, `SrPolicyCreate` requires the in-process BGP speaker (`--bgp-enabled`).
+Set `color=100`, `endpoint` to pe-osaka’s IPv6 loopback and `segments` to the transport SIDs.
+When pe-osaka advertises `10.2.0.0/24` with that next hop and color, the applier takes a reference to the policy before adding the path.
+It releases the new reference on refusal and keeps the old one until the forwarding entries that use it have been replaced.
+The ECMP path carries the policy ID, as does the headend entry if this is the first path.
 
-    Note over Op,FRR: Prerequisite: BGP L3VPN is established (previous section)
-
-    Note over Op,FRR: Phase 1: define a local SR Policy
-
-    Op->>VB: SrPolicyCreate<br/>{color: 100, endpoint: FRR-loopback,<br/>segments: [transport SID]}
-    VB-->>VB: applier: assign a policy_id to {color, endpoint}<br/>sr_policy_map[policy_id] = [transport SID]
-    VB-->>Op: Created
-
-    Note over Op,FRR: Phase 2: receive a colored route → resolve it
-
-    FRR->>VB: UPDATE (10.2.0.0/24, color 100,<br/>next_hop = FRR-loopback, service SID)
-    VB-->>VB: color 100 + next_hop match {color, endpoint}<br/>→ reserveID → stamp policy_id on the headend entry
-    VB-->>VB: after createHeadend succeeds, steer() commits the reference
-
-    Note over Op,FRR: Phase 3: composition at forwarding time (XDP)
-
-    Note over VB: headend lookup → policy_id != 0<br/>→ look up sr_policy_map → segments = transport ++ service<br/>→ H.Encaps → outer DA = transport SID
-
-    Note over Op,FRR: Advertising (optional): send the SR Policy to BGP
-
-    Op->>VB: BgpAdvertiseSrPolicy<br/>{color, endpoint, segments,<br/>distinguisher, next_hop}
-    VB->>FRR: UPDATE (SR Policy NLRI + Tunnel Encap)
-```
+To advertise separately, pass `color`, `endpoint`, `segments`, `distinguisher` and `next_hop` to `BgpAdvertiseSrPolicy`.
 
 If the SR Policy has not arrived yet or has been withdrawn, the sr_policy_map lookup misses and the route falls back to the bare service SID. A policy_id keeps a reference count of the steering routes, and is reclaimed for reuse once neither references nor candidates are left.
 
@@ -230,28 +173,11 @@ If the SR Policy has not arrived yet or has been withdrawn, the sr_policy_map lo
 
 In this setup the operator does not define the SR Policy locally. Instead, a separate controller advertises it over BGP (SAFI 73), and the Vinbero PE receives it (origin BGP) and steers with it. Any implementation that speaks SR Policy can be the controller; here Vinbero plays that role. This setup tests the receive and decode path, as a counterpart to the locally defined version of the previous section.
 
-```mermaid
-sequenceDiagram
-    participant SC as srctl (SR Policy controller)
-    participant VB as pe-tokyo (Vinbero PE)
-    participant FRR as pe-osaka (FRR)
+Start vinberod with `--bgp-enabled`. Negotiate VPNv4 (VPNv6 for IPv6 routes) with FRR and `sr_policy_ipv6` (SAFI 73) with the controller.
 
-    Note over SC,FRR: Prerequisite: VPNv4/VPNv6 between VB↔FRR, SR Policy (SAFI 73) between VB↔SC
-
-    Note over SC,FRR: Phase 1: the controller advertises the SR Policy
-
-    SC->>VB: UPDATE (SR Policy NLRI {distinguisher, color, endpoint}<br/>+ Tunnel Encap: Preference + Segment List(Type B))
-    VB-->>VB: decode → store in the SR Policy table (origin BGP)<br/>select best path → sr_policy_map[policy_id] = transport
-
-    Note over SC,FRR: Phase 2: FRR advertises a colored VPN route
-
-    FRR->>VB: UPDATE (10.2.0.0/24, color 100,<br/>next_hop = FRR-loopback, service SID)
-    VB-->>VB: {color, endpoint} matches a BGP-learned policy<br/>→ stamp policy_id on the headend entry
-
-    Note over SC,FRR: Phase 3: composition at forwarding time (XDP)
-
-    Note over VB: headend → policy_id → sr_policy_map<br/>→ H.Encaps with transport ++ service
-```
+The controller advertises a distinguisher, color 100 and the IPv6 endpoint in the SR Policy NLRI, with preference and a Type B segment list in the Tunnel Encapsulation attribute.
+The FRR peer advertises `10.2.0.0/24` with color 100, its loopback as next hop and a service SID.
+Both orders work. If the VPN arrives first, XDP uses the service SID alone until the [matching policy](srv6_bgp.md#policy_id-as-an-indirection) supplies the transport.
 
 Best-path selection on receipt prefers non-stale candidates over `LLGR_STALE` ones first (RFC 9494 §4.4), and then follows RFC 9256 §2.9: highest Preference, preferred protocol-origin (local > BGP > PCEP > plugin), lowest originator (AS number and address), and highest distinguisher. Operator-defined policies (origin local) and BGP-learned ones (origin BGP) compete in the same {color, endpoint} table and are selected by the same rules.
 
@@ -261,27 +187,10 @@ Best-path selection on receipt prefers non-stale candidates over `LLGR_STALE` on
 
 Steers IPv4 traffic into the SRv6 backbone. IPv4 packets that match `trigger_prefix` get an SRv6 header.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Note over Op,V: H.Encaps: full encapsulation with an outer IPv6 header + SRH
-
-    Op->>V: Headendv4Create<br/>{mode: H.Encaps, trigger_prefix: "10.0.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>V: parse prefix → parse segments → write BPF headend_v4_map
-    V-->>Op: Created [{trigger_prefix: "10.0.0.0/24"}]
-
-    Note over Op,V: H.Encaps.Red: reduced SRH (the first segment is set as the DA and left out of the SRH)
-
-    Op->>V: Headendv4Create<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>Op: Created
-
-    Note over Op,V: Check
-
-    Op->>V: Headendv4List
-    V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
-```
+Use `Headendv4Create` with `src_addr=fc00:1::1` and `segments` in the order `fc00:2::1`, `fc00:3::3`. Set `trigger_prefix` and `mode` for each item.
+For `10.0.0.0/24` use H.Encaps, which includes both SIDs in the SRH.
+For `10.1.0.0/24` use H.Encaps.Red, which puts the first SID only in the outer destination and omits the SRH for a single SID.
+Check both modes in `Headendv4List.headendv4s`.
 
 `mode` accepts only values that have a built-in program in the map's `PROG_ARRAY`, plus the plugin slots (`16-31`); `UNSPECIFIED`, `H.Insert` on IPv4, L2 modes and other unsupported modes are rejected at create time. Whether a plugin is registered in the slot is not checked at create time. While the slot is empty, packets in the global VRF that the kernel would forward are dropped (`SLOT_EMPTY_DROP`) so they do not leave unencapsulated, and packets the kernel does not forward (an address of this node, a destination with no route) go to the kernel. Packets matching a tenant-VRF entry also go to the kernel to be routed in that VRF, except IRB traffic, which drops (`PKT_PARSE_DROP`) when it reaches the failed tail call ([troubleshooting.md](troubleshooting.md#ingress-vrf--parsing--srh--hop-limit)).
 
@@ -297,27 +206,12 @@ In `segments`, empty entries and `::` are always rejected. The first entry is th
 
 Headend entries are told apart by `{vrf_id, prefix}`. A request without `vrf_name`, List and Flush included, works on the entries of the global VRF (vrf_id 0), and `all_vrfs` selects every VRF. Naming a VRF selects that VRF's entries, and a VRF that does not exist is rejected (no VRF is created). The data plane looks a packet up in the entries of its ingress AC's VRF ([vrf.md](vrf.md#vrfs-of-headend-entries)).
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Op->>V: Headendv4Create<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", ...}
-    V-->>V: tenant-a → vrf_id (VRF deletion cannot start until the write finishes)<br/>write headend_v4_map {vrf_id, 10.0.0.0/24}
-    V-->>Op: Created [{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
-
-    Op->>V: Headendv4Create<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-x", ...}
-    V-->>Op: errors: [{trigger_prefix: "10.0.0.0/24", reason: "unknown VRF \"tenant-x\""}]
-
-    Op->>V: Headendv4List {}
-    V-->>Op: [{trigger_prefix: "10.0.0.0/24"}] (global VRF)
-
-    Op->>V: Headendv4List {all_vrfs: true}
-    V-->>Op: [{trigger_prefix: "10.0.0.0/24"},<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
-
-    Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24"], vrf_name: "tenant-a"}
-    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"]} (the global VRF entry remains)
-```
+Keep the global `10.0.0.0/24` above. Once `tenant-a` exists, repeat `Headendv4Create` for that prefix with `vrf_name=tenant-a`.
+Vinbero holds the VRF through the write to `headend_v4_map`. If the VRF has ID 3, the entry in `created` carries `vrf_id=3`.
+If `tenant-x` is unknown, a create for that name returns an item error.
+`Headendv4List` with no fields returns just the global entry for that prefix.
+`all_vrfs=true` returns both and cannot be combined with `vrf_name`.
+`Headendv4Delete` with `vrf_name=tenant-a` and that prefix in `trigger_prefixes` returns it in `deleted_trigger_prefixes` and leaves the global entry intact.
 
 ---
 
@@ -327,27 +221,9 @@ Adds SRv6 to IPv6 traffic. H.Insert inserts an SRH into the existing IPv6 header
 
 H.Insert and H.Insert.Red place the SRH immediately after the IPv6 header, even when the packet carries Hop-by-Hop Options. For such a packet to reach its destination, enable PSP on the last SID in the policy. PSP removes the SRH so the Hop-by-Hop Options header again follows the IPv6 header. If the SRH remains, the destination discards the packet because the options follow another extension header (RFC 8200, Section 4.1). H.Encaps carries the original packet inside an outer IPv6 header and has no such restriction.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Note over Op,V: H.Insert: insert an SRH into the existing IPv6 header
-
-    Op->>V: Headendv6Create<br/>{mode: H.Insert, trigger_prefix: "2001:db8::/32",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>V: write BPF headend_v6_map
-    V-->>Op: Created
-
-    Note over Op,V: H.Encaps: encapsulate in an outer IPv6 header
-
-    Op->>V: Headendv6Create<br/>{mode: H.Encaps, trigger_prefix: "2001:db8:1::/48",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>Op: Created
-
-    Note over Op,V: Get a specific entry
-
-    Op->>V: Headendv6Get<br/>{trigger_prefix: "2001:db8::/32"}
-    V-->>Op: {mode: H.Insert, trigger_prefix: "2001:db8::/32",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-```
+In `Headendv6Create` set each item’s `trigger_prefix` and `mode`. Give both entries the same `segments`, `fc00:2::1` followed by `fc00:3::3`.
+H.Insert for `2001:db8::/32` preserves the original source, while H.Encaps for `2001:db8:1::/48` uses `src_addr=fc00:1::1`.
+`Headendv6Get` with `trigger_prefix=2001:db8::/32` returns the H.Insert entry in `headendv6`. Asking for an absent /64 under it gives `NotFound`.
 
 ---
 
@@ -355,33 +231,13 @@ sequenceDiagram
 
 An L3 cross-connect that decapsulates SRv6 packets and forwards them directly to a specific next hop, without a VRF. `vrf_name` is not used: a SID given one is still created (it must name an existing device), but it is not stored, and vinberod logs a warning when it creates such a SID. Use End.DT4 / End.DT6 to look the packet up in a VRF's table.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R1 as Router1 (Headend)
-    participant R3 as Router3 (Endpoint)
+On R3, pass the last three columns to `SidFunctionCreate` for each row.
+On R1, use the RPC and `trigger_prefix` in the first column. Set `mode=H.Encaps` and `src_addr=fc00:1::1`. In `segments` put `fc00:2::1` first and the R3 SID without `/128` second.
 
-    Note over Op,R3: Phase 1: register endpoint SIDs
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
-    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
-    R3-->>Op: Created
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
-    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 2: configure headend rules
-
-    Op->>R1: Headendv4Create<br/>{mode: H.Encaps, trigger_prefix: "192.168.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::10"]}
-    R1-->>Op: Created
-
-    Op->>R1: Headendv6Create<br/>{mode: H.Encaps, trigger_prefix: "2001:db8:a::/48",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::20"]}
-    R1-->>Op: Created
-
-    Note over Op,R3: Packet flow
-    Note right of R3: End.DX4: SRv6 decap → send the inner IPv4 to 192.0.2.1<br/>End.DX6: SRv6 decap → send the inner IPv6 to fc00:34::4
-```
+| R1 RPC and `trigger_prefix` | R3 `trigger_prefix` | `action` | `nexthop` |
+|---|---|---|---|
+| `Headendv4Create` · `192.168.0.0/24` | `fc00:3::10/128` | End.DX4 | `192.0.2.1` |
+| `Headendv6Create` · `2001:db8:a::/48` | `fc00:3::20/128` | End.DX6 | `fc00:34::4` |
 
 Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors send the inner packet to the adjacency `nexthop` names, with no VRF (RFC 8986 Sec.4.4 and 4.5). End.DX4 takes an IPv4 nexthop and End.DX6 an IPv6 one; a link-local End.DX6 nexthop names its interface, as for End.X. The adjacency is looked up as for End.X's USD flavor ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)): an unresolved neighbour goes to tc, a nexthop without a route is dropped, and an inner packet of the other IP version is dropped. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast, loopback or reserved one, or one of the other family) is accepted with a warning in the log and not kept, so that the inner packet is looked up on the ingress interface, as without `nexthop` and with `::` or `0.0.0.0` (no nexthop, as in Linux); only a value that is no IP address, or a zone or `oif` that names no interface or two different ones, is refused. Until this change, a nexthop given at create was not kept and such a SID forwarded by that lookup; it sends to the nexthop once it is created again (a SID kept across a restart keeps its earlier entry until then). A DX SID that a daemon of v0.1.1 or earlier created with `plugin_aux_raw` or `plugin_aux_json` must be created again: those bytes would now be read as its nexthop.
 
@@ -391,28 +247,9 @@ Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table
 
 A cross-connect that forwards SRv6 packets to a specific nexthop. A flavor (PSP/USP/USD) can be applied as well.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Note over Op,V: Basic End.X
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
-    V-->>V: parse nexthop → eth0 to its ifindex (2)<br/>→ write aux map (nexthop variant, nexthop + oif)<br/>→ write sid_function_map (aux_index!=0)
-    V-->>Op: Created
-
-    Note over Op,V: End.X with a flavor (PSP: Penultimate Segment Pop)
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
-    V-->>V: set the flavor flag → write BPF map
-    V-->>Op: Created
-
-    Note over Op,V: Check
-
-    Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: UNSPECIFIED}
-```
+Call `SidFunctionCreate` with `trigger_prefix=fc00:1::a/128`, `action=End.X` and `nexthop=fe80::1%eth0`.
+Use the same `trigger_prefix` in `SidFunctionGet`. If eth0 has ifindex 2, `sid_function` gives `action=End.X`, `nexthop=fe80::1`, `oif=2` and the default `flavor=UNSPECIFIED`.
+For PSP, register `trigger_prefix=fc00:1::b/128` with `action=End.X`, `nexthop=fc00:12::2` and `flavor=PSP`.
 
 Flavors:
 - PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet
@@ -427,25 +264,11 @@ A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop names 
 
 Binds another SRv6 policy to a SID, for a hierarchical SRv6 setup.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero (Transit)
+In `SidFunctionCreate` set `trigger_prefix` and `action` as shown below. Use the same `segments` for both SIDs, `fc00:4::1` followed by `fc00:5::1`.
+The SID’s aux entry holds the policy.
 
-    Note over Op,V: End.B6.Encaps: encapsulate in a new outer IPv6 + SRH
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b6/128",<br/>action: End.B6.Encaps,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Encaps}
-    V-->>V: build the policy entry (HeadendEntry)<br/>→ write aux map (b6_policy variant)<br/>→ write sid_function_map (aux_index!=0)
-    V-->>Op: Created
-
-    Note over Op,V: End.B6 (Insert): insert a new SRH in front of the existing SRH
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b7/128",<br/>action: End.B6,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Insert}
-    V-->>Op: Created
-
-    Note over Op,V: Packet flow
-    Note right of V: The SID of a received SRv6 packet matches End.B6.Encaps<br/>→ advance the SRH to the next segment, update the destination, and wrap the whole packet in a new outer header<br/>→ forward along the segment list of the bound policy
-```
+- `trigger_prefix=fc00:2::b6/128` with End.B6.Encaps, `headend_mode=H.Encaps` and `src_addr=fc00:2::1` advances the original SRH and wraps the packet in a new IPv6 header and SRH.
+- `trigger_prefix=fc00:2::b7/128` with End.B6 and `headend_mode=H.Insert` inserts an SRH ahead of the existing one and keeps the source.
 
 Use case: switching SRv6 policies at a domain boundary (inter-domain SRv6).
 
@@ -461,37 +284,13 @@ For a [compressed binding SID (uB6)](usid.md), send `END_B6_ENCAPS_NEXT` or `END
 
 Converts between the GTP-U tunnels of a mobile backhaul and SRv6. `args_offset` gives the position of the GTP session information within the SID.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant GW as GTP-U Gateway (Vinbero)
+These are independent examples for each direction.
+For both uplink examples use `src_addr=fc00:1::1` and put `fc00:2::1` and `fc00:3::3` in `segments` in that order.
+Use `Headendv4Create` with `mode=H.M.GTP4.D`, `trigger_prefix=10.0.0.0/24` and `args_offset=7`, or `SidFunctionCreate` with `action=End.M.GTP6.D`, `trigger_prefix=fc00:1::6d/128` and `args_offset=8`.
 
-    Note over Op,GW: Uplink: GTP-U/IPv4 → SRv6 (H.M.GTP4.D)
-
-    Op->>GW: Headendv4Create<br/>{mode: H.M.GTP4.D,<br/>trigger_prefix: "10.0.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 7}
-    GW-->>GW: write BPF headend_v4_map (including args_offset)
-    GW-->>Op: Created
-
-    Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
-
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 8}
-    GW-->>GW: write aux map (gtp6d variant)
-    GW-->>Op: Created
-
-    Note over Op,GW: Downlink: SRv6 → GTP-U/IPv6 (End.M.GTP6.E)
-
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:6e::/64",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
-    GW-->>GW: write aux map (gtp6e variant)
-    GW-->>Op: Created
-
-    Note over Op,GW: Downlink: SRv6 → GTP-U/IPv4 (End.M.GTP4.E)
-
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:4e::/56",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 7}
-    GW-->>GW: write aux map (gtp4e variant)
-    GW-->>Op: Created
-
-    Note over Op,GW: GTP-U ↔ SRv6 conversion Ready
-```
+For downlink, set `trigger_prefix` in `SidFunctionCreate` to match the SID that carries the arguments.
+For `action=End.M.GTP6.E` use `fc00:1:6e::/64`, `args_offset=8`, `src_addr=fc00:1::1` and `dst_addr=fc00:3::1`.
+For `action=End.M.GTP4.E` use `fc00:1:4e::/56`, `args_offset=7` and `gtp_v4_src_addr=10.0.0.1`.
 
 `Args.Mob.Session` (TEID and session fields) is placed starting at byte `args_offset` of a 128-bit SID; values outside the accepted range are rejected at create time.
 
@@ -512,52 +311,13 @@ End.M.GTP6.D takes two forms of input. GTP-U/IPv6 without an SRH, sent by a lega
 
 ## FDB dynamic learning flow
 
-How MAC learning works inside an L2VPN (P2MP) setup. The BPF data plane and FDBWatcher manage the FDB together.
+Suppose a frame from `aa:bb:cc:dd:ee:01` arrives on eth1 in BD 100.
+Learning updates the row keyed by `(100, aa:bb:cc:dd:ee:01)`.
+The [destination MAC](srv6_bgp.md#data-plane-responsibilities) determines where the frame goes.
 
-```mermaid
-sequenceDiagram
-    participant CE as CE device
-    participant XDP as XDP (data plane)
-    participant FDB as BPF fdb_map
-    participant FW as FDBWatcher
-    participant BR as Linux Bridge
-
-    Note over CE,BR: Local MAC learning (at H.Encaps.L2 encap)
-
-    CE->>XDP: L2 frame (src=AA:BB:CC:DD:EE:01)
-    XDP->>FDB: MAC lookup (bd_id, src_mac)
-    alt not learned yet (non-group MAC)
-        XDP->>FDB: CreateFdb(bd_id, mac, {oif, is_remote=0})
-        Note right of FDB: last_seen = bpf_ktime_get_ns()
-    else dynamic local entry
-        XDP->>FDB: refresh last_seen (and update oif if port moved)
-    end
-    XDP->>XDP: SRv6 encap → forward
-
-    Note over CE,BR: Remote MAC learning (at End.DT2 decap)
-
-    XDP->>XDP: receive SRv6 packet → decap
-    XDP->>XDP: bd_peer_reverse_map(bd_id, outer_src) → peer_index
-    XDP->>FDB: MAC lookup (bd_id, inner_src_mac)
-    alt known non-plugin peer and non-group MAC
-        XDP->>FDB: write or move {peer_index, is_remote=1}, refresh last_seen
-        Note right of FDB: static entries and ES peers (32..63) are not overwritten
-    end
-    XDP->>BR: forward the decapsulated L2 frame to the bridge
-
-    Note over CE,BR: Netlink FDB sync
-
-    BR->>FW: RTM_NEWNEIGH (bridge FDB update)
-    FW->>FW: AF_BRIDGE? registered bridge? → filter
-    FW->>FDB: CreateFdb(bd_id, mac, {oif=link_ifindex})
-
-    Note over CE,BR: Aging
-
-    FW->>FW: periodic timer (settings.fdb_aging_seconds)
-    FW->>FDB: AgeFdbEntries(max_age_ns, keep)
-    FDB-->>FW: deleted: N entries
-    Note right of FDB: entries with is_static=1 are not deleted
-```
+- On the circuit, XDP learns a unicast source directly in `fdb_map`. It refreshes `last_seen` and updates the output port if the local MAC moves.
+- On decap, End.DT2 can learn a remote unicast source from the peer identified by the BD and outer source. It preserves static entries and remote entries pointing to Ethernet Segment peers.
+- Independently, FDBWatcher filters `RTM_NEWNEIGH` events for registered bridges (`AF_BRIDGE`) and calls `LearnFdb` with the port ifindex. Its timer sweeps stale dynamic entries.
 
 `fdb_map` stores an `fdb_entry`. The `is_remote` flag selects the forward target, and either kind can be learned or provisioned before any frame arrives (`FdbCreate`, BGP RT2, a control-plane plugin):
 - `is_remote=0`: a local port `oif` (learned by H.Encaps.L2 or FDBWatcher, or written by `FdbCreate`), and in the place of `peer_index` the VLAN of the circuit behind it ([bridge_domain.md](bridge_domain.md#a-frame-from-the-core-gets-the-tag-of-its-circuit))
@@ -571,23 +331,12 @@ New dynamic entries, local and remote, also need room under the bridge domain's 
 
 ## Managing static FDB entries
 
-The operator adds and deletes FDB entries by hand. Aging does not remove static entries.
+The operator adds and deletes FDB entries by hand. Aging does not remove static entries. Vinbero accepts a static entry for a group MAC and logs a warning. Frames to that address still flood.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Op->>V: FdbCreate<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:01", oif: 5}
-    V-->>V: parse MAC → write BPF fdb_map (is_static=1)
-    V-->>Op: Created
-
-    Op->>V: FdbList
-    V-->>Op: [{bd_id: 100, mac: "aa:bb:cc:dd:ee:01",<br/>oif: 5, is_static: true, is_remote: false},<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:02",<br/>oif: 0, is_static: false, is_remote: true,<br/>last_seen: 123456789, age_ns: 5000000000}]
-
-    Op->>V: FdbDelete<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:01"}
-    V-->>Op: Deleted
-```
+Use `FdbCreate` for `bd_id=100`, `mac=aa:bb:cc:dd:ee:01` and `oif=5`, where 5 is an existing interface.
+In `FdbList`, the row in `entries` has `is_static=true`, `is_remote=false`, `last_seen=0` and no `age_ns`.
+A learned remote MAC such as `aa:bb:cc:dd:ee:02` can show `is_static=false`, `is_remote=true` and `age_ns=5000000000` (five seconds).
+Pass `bd_id` and `mac` to `FdbDelete`.
 
 The two time fields are:
 - `last_seen`: the value of `bpf_ktime_get_ns()`. It counts from the boot of the host vinberod runs on, so it cannot be compared with another host's clock
@@ -601,31 +350,11 @@ The AGE column of `vinbero fdb list` shows `age_ns`. When there is no `age_ns`, 
 
 Registers user-defined BPF plugins at run time through the tail call dispatch of the XDP data plane.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant PA as PROG_ARRAY (BPF map)
-
-    Note over Op,PA: Register a plugin
-
-    Op->>V: PluginRegister<br/>{map_type: "endpoint", index: 32,<br/>bpf_elf: <compiled_elf_bytes>,<br/>program: "my_counter"}
-    V-->>V: parse ELF → validate the program
-    V-->>V: check for a tailcall_epilogue call or a bpf_tail_call
-    V-->>V: replace shared maps (tailcall_ctx_map, stats_map, etc.)
-    V-->>V: load the BPF program
-    V->>PA: PROG_ARRAY[32] = loaded_program_fd
-    V-->>Op: Registered
-
-    Note over Op,PA: Packet processing flow
-    Note right of PA: XDP main → pick the action → tail_call(PROG_ARRAY, 32)<br/>→ run my_counter → tailcall_epilogue()
-
-    Note over Op,PA: Unregister the plugin
-
-    Op->>V: PluginUnregister<br/>{map_type: "endpoint", index: 32}
-    V->>PA: delete PROG_ARRAY[32]
-    V-->>Op: Unregistered
-```
+1. Call `PluginRegister` with `map_type=endpoint`, `index=32`, the ELF bytes in `bpf_elf` and `program=my_counter`. Vinbero validates the program, replaces shared maps such as `tailcall_ctx_map` and `stats_map`, loads the program and installs its FD in slot 32.
+2. Use `SidFunctionCreate` with `trigger_prefix=fd00:2::4/128` and `action=32`. When an SRH packet for this SID arrives in the global VRF, [XDP calls the program in slot 32](cplane-plugin.md#what-it-is-for).
+3. Remove the SID with `SidFunctionDelete`, using `trigger_prefixes=["fd00:2::4/128"]`. Call `PluginUnregister` with `map_type=endpoint` and `index=32`. This removes the program from the slot and leaves standalone aux entries in place.
+4. Call `PluginAuxList` with `map_type=endpoint`, `slot=32` and `match_slot=true`. Without that flag, `entries` covers all endpoint slots.
+5. Once the slot is empty, call `PluginAuxPurge` with `map_type=endpoint` and `slot=32`. It frees the indices that no SID references and reports the rest in `in_use_indices`.
 
 Slot ranges:
 - endpoint: 32-63 (dispatch target chosen by a SID's action)
@@ -641,23 +370,10 @@ At every exit, a plugin must either return through `tailcall_epilogue()`, which 
 
 When the plugin author declares `struct <program>_aux { ... };` in C and anchors it with the `VINBERO_PLUGIN_AUX_TYPE` macro, the type stays in BTF. When a SID is created, the server encodes the JSON into bytes through the BTF and writes them to `sid_aux_entry.plugin_raw`.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant PS as PluginServer (registry)
-    participant AM as sid_aux_map
-
-    Op->>V: PluginRegister {map_type: "endpoint", index: 32,<br/>bpf_elf, program: "my_plugin"}
-    V-->>PS: store spec.Types.TypeByName("my_plugin_aux")
-    V-->>Op: Registered
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::100/128", action: 32,<br/>plugin_aux_json: '{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}'}
-    V->>PS: AuxType(slot=32) → *btf.Struct
-    V-->>V: BTF walk → bytes (at most 256B)
-    V->>AM: sid_aux_map[idx] = bytes (plugin_raw variant)
-    V-->>Op: Created
-```
+For this example, use `PluginRegister` with `map_type=endpoint`, `index=32`, `program=my_plugin` and the ELF bytes in `bpf_elf`. The program declares the BTF type `my_plugin_aux`.
+In `SidFunctionCreate` set `trigger_prefix=fc00:1::100/128` and `action=32`. Pass `{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}` as a string in `plugin_aux_json`.
+The server looks up the type by map type and slot. Missing BTF or a struct larger than 256 bytes makes the item fail.
+Choose only one of `plugin_aux_json`, `plugin_aux_raw` and `plugin_aux_index`.
 
 For the well-known typedefs (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`), the encoder parses the string forms (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` and so on) automatically. This is mutually exclusive with `plugin_aux_raw` (raw hex).
 
@@ -667,22 +383,9 @@ For the well-known typedefs (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_
 
 Reads and resets the XDP packet processing counters. This needs `enable_stats: true` in the configuration.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant BPF as stats_map (per-CPU)
-
-    Op->>V: StatsShow
-    V->>BPF: read the per-CPU stats_map
-    BPF-->>V: counters of each CPU
-    V-->>V: sum across CPUs
-    V-->>Op: [{name: "RX_PACKETS", packets: 10000, bytes: 1500000},<br/>{name: "PASS", packets: 8450, bytes: 1267500},<br/>{name: "DROP", packets: 50, bytes: 7500},<br/>{name: "REDIRECT", packets: 1500, bytes: 225000},<br/>{name: "ABORTED", packets: 0, bytes: 0},<br/>... (all STATS_MAX counters)]
-
-    Op->>V: StatsReset
-    V->>BPF: zero all keys on all CPUs
-    V-->>Op: Reset OK
-```
+`StatsShow` sums packets and bytes across CPUs for each key and returns the totals in `counters`.
+For example, an entry with `name=RX_PACKETS` can report `packets=10000` and `bytes=1500000`.
+`StatsReset` clears the keys on every CPU in `stats_map` and leaves the slot counters intact.
 
 `StatsShow` returns every counter in `stats_map`: the five overall per-action counters (`RX_PACKETS`, `PASS`, `DROP`, `REDIRECT`, `ABORTED`, where `XDP_ABORTED` marks a BPF runtime failure) together with all per-cause drop, hand-off and BUM counters ([troubleshooting.md](troubleshooting.md)). The number of invocations per tail-call target slot comes from `StatsSlotShow` / `vinbero stats slot show`, for builtins and plugins alike.
 
@@ -690,42 +393,19 @@ sequenceDiagram
 
 ## Error handling and bulk operations
 
-The Create/Delete APIs take many entries in one call and report errors per entry (partial success).
+In a batch, check successes and errors separately.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
+Send three items to `Headendv4Create` with `trigger_prefix` set to `10.0.0.0/24`, `INVALID` and `10.2.0.0/24` in that order. Both valid entries appear in `created`.
+`errors` identifies the bad prefix.
+If `Headendv4Delete` then receives the first prefix and an absent `10.99.0.0/24` in `trigger_prefixes`, `deleted_trigger_prefixes` contains only the first. The missing prefix gets a reason starting with `not found`.
 
-    Note over Op,V: Bulk Create (partial success)
+Pass the VRFs to `VrfDelete` in `names`. A reference to `vrf100` from SID `fc00:3::3/128` or a remaining headend in `tenant-a` appears in `errors` for that name.
+For the operator’s IPv4 entry, use `vinbero headend-v4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a`.
+To flush all operator and ownerless IPv4 entries in this VRF use `vinbero headend-v4 flush --yes --vrf tenant-a`.
+Without a VRF, both commands target global.
 
-    Op->>V: Headendv4Create<br/>{headendv4s: [<br/>  {trigger_prefix: "10.0.0.0/24", ...},<br/>  {trigger_prefix: "INVALID", ...},<br/>  {trigger_prefix: "10.2.0.0/24", ...}<br/>]}
-    V-->>V: 10.0.0.0/24 → success
-    V-->>V: INVALID → parse error (skip it and continue)
-    V-->>V: 10.2.0.0/24 → success
-    V-->>Op: {created: [{trigger_prefix: "10.0.0.0/24", ...},<br/>{trigger_prefix: "10.2.0.0/24", ...}],<br/>errors: [{trigger_prefix: "INVALID", reason: "parse error"}]}
-
-    Note over Op,V: Bulk Delete (partial success)
-
-    Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24","10.99.0.0/24"]}
-    V-->>V: 10.0.0.0/24 → success
-    V-->>V: 10.99.0.0/24 → key not found
-    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"],<br/>errors: [{trigger_prefix: "10.99.0.0/24", reason: "not found"}]}
-
-    Note over Op,V: Resource reference check (deletion blocked)
-
-    Op->>V: VrfDelete {names: ["vrf100"]}
-    V-->>V: scan the whole SID map: "fc00:3::3/128" refers to vrf100
-    V-->>Op: {errors: [{trigger_prefix: "vrf100",<br/>reason: "VRF is referenced by SID fc00:3::3/128"}]}
-
-    Op->>V: VrfDelete {names: ["tenant-a"]}
-    V-->>V: scan the headend maps: entries remain under the vrf_id of tenant-a
-    V-->>Op: {errors: [{trigger_prefix: "tenant-a",<br/>reason: "headend entries remain in this VRF: 1 of the operator (headend-v4 / headend-v6 delete or flush --vrf tenant-a)"}]}
-
-    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
-    V-->>V: scan the SID aux map: "fc00:3::3/128" refers to br100
-    V-->>Op: FailedPrecondition:<br/>"bridge is referenced by SID fc00:3::3/128"
-```
+`VrfBridgeDetach` with `vrf_name=evi-100` checks SID references by following the SID entries to their aux data.
+A blocking reference to `br100` fails the RPC with `FailedPrecondition`.
 
 `VrfDelete` is rejected while any ingress AC, `vrf-bgp` binding, attached bridge facet, attached IRB facet (or an IRB facet on another VRF referencing this L3 VRF), headend entry in this VRF, SID reference, or plugin decap-VRF grant remains. Clear those references first (`VrfAcRemove`, `VrfBgpUnbind`, `VrfIrbDetach`, `VrfBridgeDetach`, `Headendv4/v6Delete` or `Flush`, `SidFunctionDelete`, or by removing them from the control-plane plugin's declaration / `CplanePluginUnregister`), then delete the VRF ([vrf.md](vrf.md#deletion)). A headend entry can be gone while its RPC or plugin owner record remains, and that record alone still refuses the delete: clear RPC records with a scoped flush (`Headendv4Flush` / `Headendv6Flush`) and plugin records through the owning plugin.
 
@@ -743,58 +423,21 @@ OperationError {
 
 End.DX2V cross-connects several VLANs to different output ports with a single SID. It does no MAC address learning, no FDB and no flooding (RFC 8986 Sec.4.10).
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R3 as Router3 (Vinbero)
-
-    Note over Op,R3: Phase 1: create the VLAN table
-
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 100, interface_name: "eth1"}
-    R3-->>R3: interface_name → resolve ifindex → write BPF dx2v_map
-    R3-->>Op: Created
-
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 200, interface_name: "eth2"}
-    R3-->>R3: interface_name → resolve ifindex → write BPF dx2v_map
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 2: register the SID
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2V,<br/>table_id: 1}
-    R3-->>R3: write BPF sid_function_map + sid_aux_map
-    R3-->>Op: Created
-
-    Note over Op,R3: VLAN Cross-connect Ready
-```
+On R3, call `VlanTableCreate` with two items in `entries`. Both use `table_id=1`. Set `vlan_id=100` with `interface_name=eth1` and `vlan_id=200` with `interface_name=eth2`.
+Vinbero resolves the names to ifindexes in `dx2v_map`.
+Call `SidFunctionCreate` with `trigger_prefix=fc00:3::3/128`, `action=End.DX2V` and `table_id=1`.
+An untagged frame or an unknown VLAN drops.
 
 ---
 
 ## Deleting resources
 
-Delete resources in the reverse order of registration. A delete fails while something still depends on the resource.
+Remove the references on each PE before deleting the bridge.
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Op->>V: BdPeerDelete {bd_ids: [100]}
-    V-->>Op: Deleted
-
-    Op->>V: HeadendL2Delete {targets: [{interface_name: "eth0", vlan_id: 100}]}
-    V-->>Op: Deleted
-
-    Op->>V: SidFunctionDelete {trigger_prefixes: ["fc00:3::3/128"]}
-    V-->>Op: Deleted
-
-    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
-    V-->>V: check SID references → none → OK
-    V-->>V: unregister FDBWatcher + netlink: delete bridge
-    V-->>Op: Deleted
-
-    Op->>V: VrfDelete {names: ["evi-100"]}
-    V-->>Op: Deleted
-```
+1. `BdPeerDelete` with BD 100 in `bd_ids` removes the operator’s peers. BGP and plugin peers remain.
+2. Use `HeadendL2Delete` with one item in `targets` giving `vlan_id=100` and the local `interface_name` (`eth0` on R1, `eth1` on R3).
+3. Use `SidFunctionDelete` with the local SID in `trigger_prefixes` (`fc00:1::2/128` on R1, `fc00:3::3/128` on R3).
+4. `VrfBridgeDetach` with `vrf_name=evi-100` checks references, deletes the bridge and unregisters it from FDBWatcher. Then pass `evi-100` in `names` to `VrfDelete`.
 
 `VrfBridgeDetach` deletes the bridge facet and leaves the VRF object itself; call `VrfDelete` afterwards when removing the VRF altogether. The SID calls resolve `bridge_name` and `vrf_name` against Linux by interface name, so only a missing interface fails (or, for `uT` / `End.T(REP)`, a link that is not a VRF); a headend `vrf_name` must be a known VRF ID.
 
@@ -809,22 +452,11 @@ sequenceDiagram
 
 ### Bulk deletion (Flush)
 
-Each control resource service has a `*Flush` RPC that clears its maps in one call. The server runs List → iterate → Delete one entry at a time, in two phases so that it never mutates a BPF map while iterating over it, and returns `deleted_count`.
-
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant BPF as BPF map
-
-    Op->>V: SidFunctionFlush {}
-    V->>BPF: ListSidFunctions → keys[]
-    loop each key
-        V->>BPF: RemoveSidFunction(key, OwnerRPC)<br/>(SIDs owned by BGP or a plugin stay)
-        V-->>V: a removed SID with built-in aux only:<br/>auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
-    end
-    V-->>Op: {deleted_count: N}
-```
+`SidFunctionFlush` lists SIDs first, then removes eligible entries one by one.
+It frees their built-in aux data and leaves standalone aux in place.
+On success, `deleted_count` counts the removed SIDs.
+A failure on one SID does not stop later removals or a requested release of operator holds.
+The RPC can therefore return an error after some changes have taken effect.
 
 Scoped flushes are supported: `Headendv4Flush` and `Headendv6Flush` take `vrf_name` or `all_vrfs` (defaulting to the global VRF and removing RPC-owned and ownerless entries, leaving BGP and plugin entries intact), `SidFunctionFlush` removes RPC-owned and ownerless SIDs (and ends operator holds when `release_holds` is set), `FdbFlush` can be narrowed by `bd_id` / `keep_static`, `BdPeerFlush` by `bd_id`, and `VlanTableFlush` by `table_id`. The CLI requires `--yes` (`vinbero sid flush --yes`).
 
@@ -834,35 +466,9 @@ Scoped flushes are supported: `Headendv4Flush` and `Headendv6Flush` take `vrf_na
 
 `state.json` restores managed kernel devices (Bridges, VRFs, IRB facets, runtime-attached devices), VRF IDs, runtime ACs and ingress policy, API-created L2 headend circuits (`HeadendL2Create`), Ethernet Segments (`EsCreate`), runtime locators, and runtime `vrf-bgp` bindings, plus (when started with `--bgp-enabled`) auto-advertised service SIDs, local SR Policies, MUP routes, explicit BGP advertisements, and runtime BGP peers, keychains and policies. Missing managed bridges and VRFs are recreated; a runtime-attached device that still exists is reattached and one that is gone is forgotten. A saved L2 circuit comes back only on the interface that has its saved ifindex, name and MAC; if any of them changed, its record and its entry are removed and the circuit must be created again, even with `pin_maps` enabled. With `settings.pin_maps.enabled`, the pinned control BPF maps are also reused from `settings.pin_maps.path` (default `/sys/fs/bpf/vinbero`), carrying over map-only entries (SIDs, L3 headends, static FDB entries, operator BD peers, VLAN tables and SID holds).
 
-```mermaid
-sequenceDiagram
-    participant V as Vinbero
-    participant P as settings.pin_maps.path
-    participant S as state.json
-    participant K as Linux Kernel
-
-    V->>P: open or create the control maps (PinByName reuses the pinned ones with pin_maps.enabled)
-    P-->>V: control maps (SID / Headend / FDB / BD peer / ...)
-    V-->>V: RecoverAuxIndices + RecoverSidHolds
-
-    V->>S: read the state file
-    S-->>V: {vrfs, bridges, irbs, devices, vrf_objects,<br/>runtime_l2_circuits, runtime_locators, ...}
-    V->>V: restore Ethernet Segments (esi_map) and L2 circuits (headend_l2_map)
-
-    loop each managed kernel resource
-        V->>K: netlink: LinkByName(name)
-        alt exists
-            K-->>V: ifindex=42
-            V->>V: adopt and update ifindex
-        else does not exist
-            K-->>V: not found
-            V->>K: netlink: recreate
-            K-->>V: ifindex=55
-        end
-    end
-
-    V->>S: save the reconciled state
-    V->>V: restore ACs, locators, bindings,<br/>and (with BGP) service SIDs, SR Policies and routes
-```
+1. Open pinned control maps or create fresh maps. Recover aux indices and SID holds.
+2. Read `state.json`. Restore Ethernet Segments in `esi_map`, then write the circuits that reference them from `runtime_l2_circuits` to `headend_l2_map`.
+3. Reconcile managed devices with Linux and save the refreshed ifindexes. Empty state needs no save. A failure to restore a required resource or persist the result stops startup.
+4. Restore ACs from `vrf_objects` and locators from `runtime_locators`. Restore bindings, then BGP state if enabled.
 
 See [persistence.md](persistence.md) for details. With pinning disabled, entries written directly to BPF maps without a `state.json` record (`sid create`, `hv4` / `hv6 create`, `peer create`, `vt create`, `fdb create`, and SID holds) start empty and must be pushed again by an external controller. `settings.sid_hold_time_sec` defaults to `0`, which disables holds; a positive value holds a deleted `/48` or longer SID for that long. A hold lasts through a restart only with `pin_maps`, and the restart counts a pinned hold's interval again from the start; an unpinned hold lapses and the controller cannot replay it.

@@ -1,5 +1,24 @@
 # API利用シーケンス
 
+以下の各節では、設定項目を 1 件ずつ示します。列挙値の名前は略記しています。JSON で送るときは、たとえば End.DT2 なら `SRV6_LOCAL_ACTION_END_DT2` と正式な名前を使います。表の RPC では、1 件だけ送る場合も表に示したリクエストのフィールドに配列で指定します。次のリソースを設定する前に、処理結果と項目ごとのエラーを確認してください。
+
+Connect は JSON の未知のフィールドをエラーにせず読み飛ばします。たとえば `VrfCreate` で `"member":"eth0"` と書き間違えても、port が追加されないまま VRF の作成に成功することがあります。`"members":["eth0"]` と指定してください。
+
+| RPC | リクエストのフィールド | 応答のフィールド |
+|---|---|---|
+| `SidFunctionCreate` | `sid_functions` | `created`、`errors` |
+| `VrfCreate` | `vrfs` | `created`、`errors` |
+| `LocatorCreate` | `locators` | `created`、`errors` |
+| `Headendv4Create` | `headendv4s` | `created`、`errors` |
+| `Headendv6Create` | `headendv6s` | `created`、`errors` |
+| `HeadendL2Create` | `headend_l2s` | `created`、`errors` |
+| `BdPeerCreate` | `peers` | `created`、`errors` |
+| `VlanTableCreate` | `entries` | `created`、`errors` |
+| `VrfBgpBind` | `bindings` | `bound`、`errors` |
+| `BgpAdvertiseVpn` | `routes` | `advertised`、`errors` |
+| `SrPolicyCreate` | `policies` | `errors` |
+| `BgpAdvertiseSrPolicy` | `policies` | `advertised`、`errors` |
+
 ## 目次
 
 - [L2VPN（P2MP）セットアップ](#l2vpnp2mpセットアップ)
@@ -27,116 +46,57 @@
 
 ## L2VPN（P2MP）セットアップ
 
-Bridge Domainを使用したマルチポイントL2VPN。MAC学習+BUMフラッディングにより、複数PEでL2セグメントを共有する。
+Bridge Domain を使用したマルチポイント L2VPN の構成です。MAC 学習と BUM フラッディングにより、複数の PE で 1 つの L2 セグメントを共有します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R1 as Router1 (Vinbero)
-    participant R3 as Router3 (Vinbero)
+両端のルータで、下表の自ノードの列を使って順に設定します。
 
-    Note over Op,R3: Phase 1: ネットワークリソース作成
+1. `VrfBridgeAttach` に `vrf_name=evi-100` を指定します。リクエスト内の `bridge` に `name=br100` と `bd_id=100` を設定し、`members` にローカルの port を配列で渡します。この port が bridge の member になり、FDBWatcher が監視を始めます。bridge の ifindex は応答の `vrf.bridge.ifindex` で確認できます。
+2. `SidFunctionCreate` で自ノードの `trigger_prefix` に `action=End.DT2`、`bd_id=100`、`bridge_name=br100` を指定します。
+3. `HeadendL2Create` で回線を追加します。`interface_name` にローカルの port を指定し、`vlan_id=100`、`bd_id=100` とします。`bd_id` を省くと P2P の回線になります。
+4. `BdPeerCreate` で対向 PE を追加します。`bd_id=100` と、表の下 3 行の `src_addr`、`remote_src_addr`、`segments` を指定します。
 
-    Op->>R3: VrfBridgeAttach<br/>{vrf_name: "evi-100",<br/>bridge: {name: "br100", bd_id: 100, members: ["eth1"]}}
-    R3-->>R3: netlink: bridge作成 + member enslave<br/>+ VRF の L2 facet として記録 + FDBWatcher登録
-    R3-->>Op: Vrf {bridge: {ifindex, ...}}
-
-    Note over Op,R3: Phase 2: SID登録
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DT2,<br/>bd_id: 100, bridge_name: "br100"}
-    R3-->>R3: bridge_name → ifindex解決 → BPF map書き込み
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 3: Headend L2 設定（両端）
-
-    Op->>R1: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth0", bd_id: 100}
-    R1-->>Op: Created
-
-    Op->>R3: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth1", bd_id: 100}
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 4: リモートPE登録（両端）
-
-    Op->>R1: BdPeerCreate<br/>{bd_id: 100, src_addr: "fc00:1::1",<br/>remote_src_addr: "fc00:3::3",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    R1-->>Op: Created
-
-    Op->>R3: BdPeerCreate<br/>{bd_id: 100, src_addr: "fc00:3::3",<br/>remote_src_addr: "fc00:1::1",<br/>segments: ["fc00:2::2","fc00:1::2"]}
-    R3-->>Op: Created
-
-    Note over Op,R3: L2VPN Ready
-```
+| 設定 | R1 | R3 |
+|---|---|---|
+| ローカルの port (`bridge.members` と `interface_name`) | `eth0` | `eth1` |
+| 自ノードの `trigger_prefix` | `fc00:1::2/128` | `fc00:3::3/128` |
+| `src_addr` | `fc00:1::1` | `fc00:3::3` |
+| `remote_src_addr` | `fc00:3::3` | `fc00:1::1` |
+| `segments` | `fc00:2::1` → `fc00:3::3` | `fc00:2::2` → `fc00:1::2` |
 
 `bd_id > 0` の回線は、BD peer の `src_addr` と `segments` を使って encap します (回線自身の値は使いません)。`BdPeerCreate` の `remote_src_addr` に対向 PE の外側送信元アドレスを指定すると `bd_peer_reverse_map` に登録され、End.DT2 がその PE から届いたフレームの送信元 MAC を学習します。
 
-上のシーケンスは R3 にだけ SID を登録しています。逆方向の通信にも同じ構成が要ります。R1 にも BD 100 の bridge を用意し、`fc00:1::2/128` をその bridge 宛ての `End.DT2` として登録してください。これが無いと、R3 が `fc00:1::2` へ送ったフレームは R1 で SID に一致せず、decap されません。
+各 `segments` の末尾が対向 PE の local SID と一致していることを確認してください。たとえば R1 側に SID が登録されていなければ、R3 からのトラフィックは `fc00:1::2` に届いても decap されません。
 
 ---
 
 ## L2VPN（P2P）セットアップ
 
-`bd_id=0` を指定することで、BD/MAC学習を使わないシンプルなP2P L2VPN を構成する。全フレームが直接 SRv6 で encap される。
+`bd_id=0` を指定すると、BD や MAC 学習を使わないシンプルな P2P L2VPN を構成できます。受信したフレームはすべてそのまま SRv6 に encap されます。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R1 as Router1 (Vinbero)
-    participant R3 as Router3 (Vinbero)
+まず両端のルータで `SidFunctionCreate` を呼び、`action=End.DX2` と表の 2 列目の `trigger_prefix`、`oif` を指定します。`oif` は受信側で出力する interface の ifindex で、SID の aux に記録されます。続いて `HeadendL2Create` で `vlan_id=0`、`bd_id=0` と表の右 2 列を指定し、両端にタグなしの回線を作ります。
 
-    Note over Op,R3: Phase 1: Endpoint SID登録（受信側）
-
-    Op->>R1: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::2/128", action: End.DX2,<br/>oif: 5}
-    R1-->>R1: oif(ifindex) → aux map書き込み
-    R1-->>Op: Created
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2,<br/>oif: 3}
-    R3-->>R3: oif(ifindex) → aux map書き込み
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 2: Headend L2 設定（両端, bd_id=0）
-
-    Op->>R1: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth0", bd_id: 0,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    R1-->>R1: interface_name → ifindex解決 → BPF map書き込み
-    R1-->>Op: Created
-
-    Op->>R3: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth1", bd_id: 0,<br/>src_addr: "fc00:3::3",<br/>segments: ["fc00:2::2","fc00:1::2"]}
-    R3-->>Op: Created
-
-    Note over Op,R3: P2P L2VPN Ready（MAC学習なし, BUMフラッディングなし）
-```
+| ルータ | `trigger_prefix` と `oif` | `interface_name` と `src_addr` | `segments` |
+|---|---|---|---|
+| R1 | `fc00:1::2/128`、5 | `eth0`、`fc00:1::1` | `fc00:2::1` → `fc00:3::3` |
+| R3 | `fc00:3::3/128`、3 | `eth1`、`fc00:3::3` | `fc00:2::2` → `fc00:1::2` |
 
 **P2MPとの違い:**
-- Bridge/FDBWatcher の作成が不要
-- End.DX2（固定OIF）を使用、End.DT2（MAC学習テーブル参照）は使わない
-- BdPeer の登録が不要（BUM複製なし）
-- `HeadendL2Create` 自身の `src_addr` と `segments` で直接 encap する (`src_addr` を省略すると送信元は `::` になる)
+- Bridge や FDBWatcher の作成が不要です
+- End.DT2（MAC 学習テーブル参照）ではなく、End.DX2（固定 OIF）を使います
+- BdPeer の登録が不要です（BUM 複製なし）
+- `HeadendL2Create` 自身の `src_addr` と `segments` で直接 encap します (`src_addr` を省略すると送信元は `::` になります)
 
 ---
 
 ## L3VPN セットアップ
 
-VRFを使用したL3VPN。End.DT4/DT6/DT46でdecapしたパケットをVRFのルーティングテーブルに転送する。
+VRF を使用した L3VPN の構成です。End.DT4/DT6/DT46 で decap したパケットを VRF のルーティングテーブルで転送します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R3 as Router3 (Vinbero)
+受信側の R3 で `VrfCreate` を呼び、`name=vrf100`、`table_id=100`、`members=["eth0"]`、`enable_l3mdev_rule=true` を指定します。Vinbero が Linux の VRF device、到達不能のデフォルト経路、rule を設定し、応答には Vinbero 内部の `vrf_id` と device の `ifindex` がそれぞれ返ります。
 
-    Note over Op,R3: Phase 1: VRF作成 (VrfService)
+続いて `SidFunctionCreate` で `trigger_prefix=fc00:3::3/128` に `action=End.DT4` と `vrf_name=vrf100` を指定します。Vinbero は VRF 名から decap 先 device の ifindex を解決します。
 
-    Op->>R3: VrfCreate<br/>{name: "vrf100", table_id: 100,<br/>members: ["eth0"], enable_l3mdev_rule: true}
-    R3-->>R3: netlink: VRF作成 + unreachable default + member enslave<br/>+ l3mdev rule + vrf_id 割り当て (一級 VRF オブジェクト)
-    R3-->>Op: Created {vrf_id, ifindex}
-
-    Note over Op,R3: Phase 2: SID登録
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128",<br/>action: End.DT4, vrf_name: "vrf100"}
-    R3-->>R3: vrf_name → ifindex解決 → BPF map書き込み
-    R3-->>Op: Created
-
-    Note over Op,R3: L3VPN Ready
-```
-
-End.DT6 / End.DT46 も同様のフローで、`action` を変更するだけで対応可能。
+End.DT6 と End.DT46 も同様のフローで、`action` を変えるだけで設定できます。
 
 ---
 
@@ -146,39 +106,27 @@ End.DT6 / End.DT46 も同様のフローで、`action` を変更するだけで�
 
 経路には RD と route target が付き、service SID は RFC 9252 §4 の transposition で運ばれます。Vinbero は decode 時に transposition を戻し、full SID へ encap します。
 
+まず pe-tokyo で `LocatorCreate` を呼び、`name=LOC1`、`prefix=fd00:100::/48`、`behavior=CLASSIC` を指定します。各部の長さは bit 単位で `block_len=32`、`node_len=16`、`function_len=16`、`argument_len=64` に設定します。encap 時の送信元に使う `bgp.global.source_locator` には `LOC1` を指定します。
+
+次に `vrf-cust` の device を作ってから、`SidFunctionCreate` で `trigger_prefix=fd00:100:0:1::/128`、`action=End.DT4`、`vrf_name=vrf-cust` を指定します。
+
+CE 側の回線をこの VRF に収容するには、`VrfAcAdd` に `name=vrf-cust` と回線の `ac.interface_name`、`ac.vlan` を指定します。`VrfBgpBind` では `vrf_name=vrf-cust` とし、`families["vpnv4"]` の `route_targets` に、`rt` が対向の export RT と一致し、`direction=import` の項目を追加します。2 台の PE は AS 65100 の iBGP で接続し、この例では VPNv4 を有効にします。
+
 ```mermaid
 sequenceDiagram
-    participant Op as Operator
-    participant VB as pe-tokyo (Vinbero)
-    participant FRR as pe-osaka (FRR)
-
-    Note over Op,FRR: Phase 1: ローカル設定 (locator + VRF + End.DT4)
-
-    Op->>VB: LocatorCreate<br/>{name: LOC1, prefix: fd00:100::/48}
-    VB-->>Op: Created
-    Op->>VB: SidFunctionCreate<br/>{trigger_prefix: fd00:100:0:1::/128,<br/>action: End.DT4, vrf_name: vrf-cust}
-    VB-->>Op: Created
-
-    Note over Op,FRR: Phase 2: iBGP 確立 (VPNv4/VPNv6)
-
-    VB->>FRR: BGP OPEN (AS 65100, families: vpnv4/vpnv6)
-    FRR-->>VB: OPEN / Established
-
-    Note over Op,FRR: Phase 3: ローカル顧客経路を広報
-
-    Op->>VB: BgpAdvertiseVpn<br/>{family: vpnv4, prefix: 10.1.0.0/24, rd, route_targets,<br/>srv6_sid: fd00:100:0:1::, next_hop}
-    VB->>FRR: UPDATE (VPNv4 NLRI + PrefixSID + RT)
-
-    Note over Op,FRR: Phase 4: リモート経路を受信 → データプレーン反映
-
-    FRR->>VB: UPDATE (10.2.0.0/24, service SID, RT)
-    VB-->>VB: decode → RT import filter → buildHeadendEntry<br/>(H.Encaps, segments=[service SID])
-    VB-->>VB: CreateHeadendV4 → headend_v4_map
-
-    Note over Op,FRR: Data plane: ce-tokyo → 10.2.0.0/24 は<br/>service SID へ H.Encaps される
+    participant T as pe-tokyo
+    participant O as pe-osaka
+    T->>O: OPEN
+    O->>T: OPEN
+    T->>O: KEEPALIVE
+    O->>T: KEEPALIVE
+    T->>O: VPNv4 · 10.1.0.0/24
+    O->>T: VPNv4 · 10.2.0.0/24
 ```
 
-VPNv6 も同じフローで、`family` を vpnv6、service SID を End.DT6 にするだけで対応します。RT import filter は VrfBgpService で設定し、import RT にマッチしない経路は破棄します。
+セッションが確立したら、`BgpAdvertiseVpn` で `prefix=10.1.0.0/24` を広報します。`family=vpnv4` とし、`rd` に RD、`route_targets` に export RT の一覧、`next_hop` に広報元 PE の IPv6 アドレス、`srv6_sid` に `fd00:100:0:1::` を指定します。対向から `10.2.0.0/24` を受け取ると、applier は [headend の entry より先に ECMP group を書き込み](srv6_bgp.md#vinbero-での実装)、ce-tokyo からのトラフィックが対向の service SID へ向かうようになります。
+
+その family に RT が 1 つも設定されていない間は、受信経路は既定で global VRF 0 に取り込まれます。export 専用であっても RT が 1 つでも設定されると、import RT が一致する VRF だけが取り込みの対象になります。VPNv6 では両端で VPNv6 を有効にし、binding にも `vpnv6` を設定します。`family=vpnv6` を指定し、IPv6 prefix を End.DT6 の SID とともに広報します。
 
 ---
 
@@ -186,37 +134,13 @@ VPNv6 も同じフローで、`family` を vpnv6、service SID を End.DT6 に�
 
 color extended community (RFC 9012) が付いた VPN 経路を、SR Policy (RFC 9256 / RFC 9830) の transport segment list に乗せて転送する構成です。SR Policy は {color, endpoint} で識別し、operator の設定、BGP の学習経路、[control plane plugin](cplane-plugin.md) の宣言から candidate を選びます。本節は operator 定義の例です。BGP 学習は次節で扱います。
 
-applier は SR Policy ごとに opaque な policy_id を割り当て、headend エントリに stamp します。XDP は転送時に sr_policy_map を引いて transport SID を service SID の前に合成します (RFC 9252 §8 / RFC 9256 §8)。policy_id を介した間接参照なので、SR Policy の変更は map 1 本の書き換えで済み、経路エントリには触りません。
+XDP は `policy_id` で transport SID のリストを引き、service SID の手前に並べて送出します (RFC 9252 §8 / RFC 9256 §8)。transport を切り替えるときは policy の map を更新するだけで済み、経路側の entry は書き直しません。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant VB as pe-tokyo (Vinbero)
-    participant FRR as pe-osaka (FRR)
+まず前節の BGP L3VPN のセッションを確立します。ローカルでのみ使う場合も、`SrPolicyCreate` には in-process の BGP speaker (`--bgp-enabled`) が必要です。
 
-    Note over Op,FRR: 前提: BGP L3VPN が確立済み (前節)
+`SrPolicyCreate` では `color=100` とし、`endpoint` に pe-osaka の IPv6 loopback、`segments` に transport SID の一覧を指定します。pe-osaka がその next hop と color を付けて `10.2.0.0/24` を広告すると、applier は path を追加する前に policy の参照を取得します。path の追加が拒否された場合は新しい参照を解放し、更新時は転送 entry の差し替えが済むまで古い参照を保ちます。policy ID は ECMP の path に書き込まれ、先頭の path であれば headend の entry にも書き込まれます。
 
-    Note over Op,FRR: Phase 1: ローカル SR Policy を定義
-
-    Op->>VB: SrPolicyCreate<br/>{color: 100, endpoint: FRR-loopback,<br/>segments: [transport SID]}
-    VB-->>VB: applier: {color, endpoint} に policy_id 割当<br/>sr_policy_map[policy_id] = [transport SID]
-    VB-->>Op: Created
-
-    Note over Op,FRR: Phase 2: color 付き経路を受信 → 解決
-
-    FRR->>VB: UPDATE (10.2.0.0/24, color 100,<br/>next_hop = FRR-loopback, service SID)
-    VB-->>VB: color 100 + next_hop が {color, endpoint} に一致<br/>→ reserveID → headend エントリに policy_id を stamp
-    VB-->>VB: createHeadend 成功後に steer() で参照を確定
-
-    Note over Op,FRR: Phase 3: 転送時の合成 (XDP)
-
-    Note over VB: headend lookup → policy_id != 0<br/>→ sr_policy_map 参照 → segments = transport ++ service<br/>→ H.Encaps → outer DA = transport SID
-
-    Note over Op,FRR: 広報方向 (任意): SR Policy を BGP へ出す
-
-    Op->>VB: BgpAdvertiseSrPolicy<br/>{color, endpoint, segments,<br/>distinguisher, next_hop}
-    VB->>FRR: UPDATE (SR Policy NLRI + Tunnel Encap)
-```
+別に BGP で広報する場合は、`BgpAdvertiseSrPolicy` に `color`、`endpoint`、`segments`、`distinguisher`、`next_hop` を指定します。
 
 SR Policy が未着またはwithdrawの場合、sr_policy_map の lookup が miss し、経路は bare な service SID へ fallback します。policy_id は steering 経路を refcount し、参照も candidate も無くなった時点で回収して再利用します。
 
@@ -230,28 +154,9 @@ SR Policy が未着またはwithdrawの場合、sr_policy_map の lookup が mis
 
 SR Policy を operator がローカル定義するのではなく、別の controller が BGP (SAFI 73) で広報し、Vinbero PE が受信 (origin BGP) して steering する構成です。controller は SR Policy を話せる実装なら何でもよく、ここでは Vinbero を controller 役に置いています。これは前節のローカル定義版に対する、受信・decode 経路の検証構成です。
 
-```mermaid
-sequenceDiagram
-    participant SC as srctl (SR Policy controller)
-    participant VB as pe-tokyo (Vinbero PE)
-    participant FRR as pe-osaka (FRR)
+vinberod は `--bgp-enabled` を付けて起動します。FRR とのセッションでは VPNv4 (IPv6 経路なら VPNv6) を、controller とのセッションでは `sr_policy_ipv6` (SAFI 73) を有効にします。
 
-    Note over SC,FRR: 前提: VB↔FRR は VPNv4/VPNv6、VB↔SC は SR Policy (SAFI 73)
-
-    Note over SC,FRR: Phase 1: controller が SR Policy を広報
-
-    SC->>VB: UPDATE (SR Policy NLRI {distinguisher, color, endpoint}<br/>+ Tunnel Encap: Preference + Segment List(Type B))
-    VB-->>VB: decode → SR Policy table に格納 (origin BGP)<br/>best-path 選定 → sr_policy_map[policy_id] = transport
-
-    Note over SC,FRR: Phase 2: FRR が color 付き VPN 経路を広報
-
-    FRR->>VB: UPDATE (10.2.0.0/24, color 100,<br/>next_hop = FRR-loopback, service SID)
-    VB-->>VB: {color, endpoint} が BGP 学習済み policy に一致<br/>→ policy_id を headend エントリに stamp
-
-    Note over SC,FRR: Phase 3: 転送時の合成 (XDP)
-
-    Note over VB: headend → policy_id → sr_policy_map<br/>→ transport ++ service を H.Encaps
-```
+controller は SR Policy NLRI に distinguisher、color 100、IPv6 の endpoint を載せ、Tunnel Encapsulation 属性で preference と Type B の segment list を広報します。一方、対向の FRR は自身の loopback を next hop とし、color 100 と service SID を付けて `10.2.0.0/24` を広告します。この 2 つはどちらが先に届いても構いません。VPN 経路が先に届いた場合は、[対応する policy](srv6_bgp.md#policy_id-という間接参照) から transport が届くまで、XDP は service SID だけで転送します。
 
 受信時の best-path 選定は、まず `LLGR_STALE` でない候補を優先し (RFC 9494 §4.4)、その上で RFC 9256 §2.9 に従います。Preference が高い候補、次に protocol-origin (local > BGP > PCEP > plugin)、次に originator (AS 番号とアドレス) の小さい候補、最後に distinguisher の大きい候補が active になります。operator 定義 (origin local) と BGP 学習 (origin BGP) は同一の {color, endpoint} テーブルで競合し、同じ規則で選定されます。
 
@@ -259,29 +164,9 @@ sequenceDiagram
 
 ## L3 Headend (IPv4)
 
-IPv4トラフィックをSRv6バックボーンに挿入する。`trigger_prefix` でマッチしたIPv4パケットに対してSRv6ヘッダを付与する。
+IPv4 トラフィックを SRv6 バックボーンに挿入します。`trigger_prefix` に一致した IPv4 パケットに SRv6 ヘッダを付与します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Note over Op,V: H.Encaps: 外側IPv6ヘッダ + SRHで完全カプセル化
-
-    Op->>V: Headendv4Create<br/>{mode: H.Encaps, trigger_prefix: "10.0.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>V: prefix パース → segments パース → BPF headend_v4_map 書き込み
-    V-->>Op: Created [{trigger_prefix: "10.0.0.0/24"}]
-
-    Note over Op,V: H.Encaps.Red: Reduced SRH（先頭セグメントを DA に設定し SRH から省略）
-
-    Op->>V: Headendv4Create<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>Op: Created
-
-    Note over Op,V: 確認
-
-    Op->>V: Headendv4List
-    V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
-```
+たとえば `Headendv4Create` に 2 件を渡し、`trigger_prefix` にそれぞれ `10.0.0.0/24` と `10.1.0.0/24` を指定します。どちらも `src_addr=fc00:1::1` とし、`segments` に `fc00:2::1`、`fc00:3::3` の順で並べます。`10.0.0.0/24` の `mode` を H.Encaps にすると両方の SID が SRH に入り、`10.1.0.0/24` を H.Encaps.Red にすると先頭の SID は外側の宛先だけに入ります (SID が 1 個だけなら SRH を省きます)。登録した両方の mode は `Headendv4List` の `headendv4s` で確認できます。
 
 `mode` は、その map の `PROG_ARRAY` に組み込みの program がある値と plugin の slot (`16-31`) だけを受け付け、`UNSPECIFIED`、IPv4 の `H.Insert`、L2 の mode などは作成時に拒否します。作成時点では slot に plugin が登録されているかは検査しません。登録するまでの間、global VRF の entry では kernel が転送するパケットを encap なしで出さないよう drop (`SLOT_EMPTY_DROP`) し、転送しないパケット (自ノード宛て、経路の無い宛先) は kernel へ渡します。tenant VRF の entry のパケットも kernel がその VRF で経路を引きますが、IRB のパケットは tail call に失敗した時点で drop (`PKT_PARSE_DROP`) します ([troubleshooting.md](troubleshooting.md#ingress-vrf--パース--srh--hop-limit))。
 
@@ -297,91 +182,30 @@ sequenceDiagram
 
 headend の entry は `{vrf_id, prefix}` で区別されます。`vrf_name` を省略した要求は、List と Flush を含めて global VRF (vrf_id 0) の entry を扱い、全 VRF は `all_vrfs` で指定します。名前を指定するとその VRF の entry になり、存在しない VRF は拒否します (VRF は作りません)。data plane はパケットを入口の AC の VRF の entry で引きます ([vrf.md](vrf.md#headend-entry-の-vrf))。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Op->>V: Headendv4Create<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", ...}
-    V-->>V: tenant-a → vrf_id (書き終えるまで VRF の削除を始めさせない)<br/>headend_v4_map {vrf_id, 10.0.0.0/24} 書き込み
-    V-->>Op: Created [{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
-
-    Op->>V: Headendv4Create<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-x", ...}
-    V-->>Op: errors: [{trigger_prefix: "10.0.0.0/24", reason: "unknown VRF \"tenant-x\""}]
-
-    Op->>V: Headendv4List {}
-    V-->>Op: [{trigger_prefix: "10.0.0.0/24"}] (global VRF)
-
-    Op->>V: Headendv4List {all_vrfs: true}
-    V-->>Op: [{trigger_prefix: "10.0.0.0/24"},<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
-
-    Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24"], vrf_name: "tenant-a"}
-    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"]} (global VRF の entry は残る)
-```
+たとえば先ほどの global VRF の `10.0.0.0/24` を残したまま、作成済みの `tenant-a` にも同じ prefix を追加できます。`Headendv4Create` に `vrf_name=tenant-a` を指定すると、`headend_v4_map` への書き込みが終わるまで VRF は削除されません。VRF の ID が 3 なら、応答の `created` に `vrf_id=3` が入ります。未登録の `tenant-x` を指定した項目は項目ごとのエラーになります。`Headendv4List` を指定なしで呼ぶと、この prefix は global VRF の entry だけが返ります。`all_vrfs=true` を指定すると両方が返ります (`vrf_name` とは併用できません)。削除時も `Headendv4Delete` に `vrf_name=tenant-a` を指定し、`trigger_prefixes` にこの prefix を渡すと、`deleted_trigger_prefixes` に同じ prefix が返り、global VRF の entry は残ります。
 
 ---
 
 ## L3 Headend (IPv6)
 
-IPv6トラフィックへのSRv6挿入。H.InsertはSRHを既存IPv6ヘッダに挿入し、H.Encapsは外側IPv6ヘッダで完全にカプセル化する。
+IPv6 トラフィックに SRv6 を適用する設定です。H.Insert は既存の IPv6 ヘッダに SRH を挿入し、H.Encaps は外側の IPv6 ヘッダでパケット全体をカプセル化します。
 
-H.Insert と H.Insert.Red は、Hop-by-Hop Options header があるパケットにも、IPv6 header の直後に SRH を挿入する。このパケットを宛先まで届けるには、policy の最後の SID で PSP を有効にする。PSP で SRH を取り除くと、Hop-by-Hop Options header が再び IPv6 header の直後に来る。SRH が残っていると、Hop-by-Hop Options header がほかの拡張 header の後ろにあるため、宛先はパケットを破棄する (RFC 8200 第 4.1 節)。H.Encaps は元のパケットを外側の IPv6 header で包むので、この制約はない。
+H.Insert と H.Insert.Red は、Hop-by-Hop Options header があるパケットにも、IPv6 header の直後に SRH を挿入します。このパケットを宛先まで届けるには、policy の最後の SID で PSP を有効にします。PSP で SRH を取り除くと、Hop-by-Hop Options header が再び IPv6 header の直後に来ます。SRH が残っていると、Hop-by-Hop Options header がほかの拡張 header の後ろにあるため、宛先はパケットを破棄します (RFC 8200 第 4.1 節)。H.Encaps は元のパケットを外側の IPv6 header で包むので、この制約はありません。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Note over Op,V: H.Insert: 既存IPv6ヘッダにSRHを挿入
-
-    Op->>V: Headendv6Create<br/>{mode: H.Insert, trigger_prefix: "2001:db8::/32",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>V: BPF headend_v6_map 書き込み
-    V-->>Op: Created
-
-    Note over Op,V: H.Encaps: 外側IPv6ヘッダでカプセル化
-
-    Op->>V: Headendv6Create<br/>{mode: H.Encaps, trigger_prefix: "2001:db8:1::/48",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-    V-->>Op: Created
-
-    Note over Op,V: 特定エントリの取得
-
-    Op->>V: Headendv6Get<br/>{trigger_prefix: "2001:db8::/32"}
-    V-->>Op: {mode: H.Insert, trigger_prefix: "2001:db8::/32",<br/>segments: ["fc00:2::1","fc00:3::3"]}
-```
+たとえば `Headendv6Create` で `trigger_prefix` と `mode` の組を `2001:db8::/32` (H.Insert) と `2001:db8:1::/48` (H.Encaps) の 2 件にし、共通の `segments` に `fc00:2::1`、`fc00:3::3` を指定します。H.Insert は元の送信元を保ち、H.Encaps は `src_addr=fc00:1::1` を使います。`Headendv6Get` で `trigger_prefix=2001:db8::/32` を指定すると `headendv6` に H.Insert の entry が返りますが、その範囲に含まれる未登録の /64 を引くと `NotFound` になります。
 
 ---
 
 ## End.DX4 / End.DX6 (L3クロスコネクト)
 
-VRFを使わずに、SRv6パケットをdecapして直接特定の次ホップへ転送するL3クロスコネクト。`vrf_name` は使いません。付けても SID は作られますが (存在する device の名前に限ります)、保存されず、vinberod はそのような SID を作ったときに警告をログに出します。VRF の table で引くには End.DT4 / End.DT6 を使います。
+VRF を使わずに、SRv6 パケットを decap して特定の次ホップへ直接転送する L3 クロスコネクトです。`vrf_name` は使いません。付けても SID は作られますが (存在する device の名前に限ります)、保存されず、vinberod はそのような SID を作ったときに警告をログに出します。VRF の table で引くには End.DT4 / End.DT6 を使います。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R1 as Router1 (Headend)
-    participant R3 as Router3 (Endpoint)
+R3 では、表の各行の右 3 列を `SidFunctionCreate` に渡して 2 つの SID を登録します。R1 では、先頭列の RPC に同じ列の `trigger_prefix` と `mode=H.Encaps`、`src_addr=fc00:1::1` を指定します。`segments` の先頭には `fc00:2::1`、次に R3 の SID から `/128` を除いたアドレスを置きます。
 
-    Note over Op,R3: Phase 1: Endpoint SID登録
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
-    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
-    R3-->>Op: Created
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
-    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 2: Headend ルール設定
-
-    Op->>R1: Headendv4Create<br/>{mode: H.Encaps, trigger_prefix: "192.168.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::10"]}
-    R1-->>Op: Created
-
-    Op->>R1: Headendv6Create<br/>{mode: H.Encaps, trigger_prefix: "2001:db8:a::/48",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::20"]}
-    R1-->>Op: Created
-
-    Note over Op,R3: パケットフロー
-    Note right of R3: End.DX4: SRv6 decap → 内部IPv4を192.0.2.1へ送る<br/>End.DX6: SRv6 decap → 内部IPv6をfc00:34::4へ送る
-```
+| R1 の RPC と `trigger_prefix` | R3 の `trigger_prefix` | `action` | `nexthop` |
+|---|---|---|---|
+| `Headendv4Create` · `192.168.0.0/24` | `fc00:3::10/128` | End.DX4 | `192.0.2.1` |
+| `Headendv6Create` · `2001:db8:a::/48` | `fc00:3::20/128` | End.DX6 | `fc00:34::4` |
 
 **End.DT4/DT6 との違い:** DT系はVRFテーブルで宛先をルーティング、DX系はVRFを使わず、`nexthop` が指す adjacency へ内側のパケットを送ります (RFC 8986 Sec.4.4、4.5)。End.DX4 は IPv4 の nexthop を、End.DX6 は IPv6 の nexthop を取ります。End.DX6 の link-local の nexthop は、End.X と同じく interface を指定します。adjacency は End.X の USD flavor と同じように引きます ([adjacency への転送](forwarding_model.md#adjacency-への転送))。neighbour が未解決なら tc へ渡し、経路の無い nexthop と、もう一方の IP version の内側パケットは drop します。data plane が転送できない nexthop (interface の無い link-local のもの、multicast、loopback、予約済みのもの、もう一方の family のもの) は警告を log に残して受け付けますが保存せず、`nexthop` が無いときや `::`、`0.0.0.0` (Linux と同じく nexthop 無しの意味) のときと同じく内側のパケットを入口の interface で引き、拒否するのは IP アドレスでない値と、実在しない interface か互いに違う interface を指す zone と `oif` だけです。この変更の前は、作成時に指定した nexthop を保存せず、その SID もこの lookup で転送していました。作成し直した時点から nexthop へ送ります (再起動をまたいで残った SID は、それまで以前の entry のままです)。v0.1.1 以前の daemon が `plugin_aux_raw` か `plugin_aux_json` を付けて作った DX の SID は、作成し直してください。その bytes を nexthop として読むからです。
 
@@ -389,35 +213,14 @@ sequenceDiagram
 
 ## End.X (Nexthopクロスコネクト)
 
-SRv6パケットを特定のnexthopに転送するクロスコネクト。Flavor（PSP/USP/USD）の適用も可能。
+SRv6 パケットを指定した nexthop に転送するクロスコネクトです。Flavor（PSP/USP/USD）も適用できます。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Note over Op,V: 基本的な End.X
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
-    V-->>V: nexthop パース → eth0 を ifindex (2) に解決<br/>→ aux map (nexthop variant、nexthop と oif) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
-    V-->>Op: Created
-
-    Note over Op,V: Flavor付き End.X（PSP: Penultimate Segment Pop）
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
-    V-->>V: flavor フラグ設定 → BPF map書き込み
-    V-->>Op: Created
-
-    Note over Op,V: 確認
-
-    Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: UNSPECIFIED}
-```
+たとえば link-local の隣接先を指定するときは、`SidFunctionCreate` で `trigger_prefix=fc00:1::a/128`、`action=End.X` と `nexthop=fe80::1%eth0` を渡します。`SidFunctionGet` にも同じ `trigger_prefix` を指定します。eth0 の ifindex が 2 であれば、応答の `sid_function` には `action=End.X`、ゾーンを外した `nexthop=fe80::1`、`oif=2`、既定の `flavor=UNSPECIFIED` が入ります。PSP を使う場合は、`trigger_prefix=fc00:1::b/128`、`action=End.X`、 `nexthop=fc00:12::2` と `flavor=PSP` を指定します。
 
 **Flavor一覧:**
-- PSP (Penultimate Segment Pop): SL=1の時にSRHを除去して転送
-- USP (Ultimate Segment Pop): SL=0の時にSRHを除去し、次のヘッダの処理をkernelに任せる
-- USD (Ultimate Segment Decapsulation): SL=0の時に、IPv4 か IPv6 の payload なら外部ヘッダごと除去。それ以外の payload (SID あての ICMPv6 echo request など) は、USD の無い SID と同じく kernel へ渡す
+- PSP (Penultimate Segment Pop): SL=1 の時に SRH を除去して転送します
+- USP (Ultimate Segment Pop): SL=0 の時に SRH を除去し、次のヘッダの処理を kernel に任せます
+- USD (Ultimate Segment Decapsulation): SL=0 の時に、IPv4 か IPv6 の payload なら外部ヘッダごと除去します。それ以外の payload (SID あての ICMPv6 echo request など) は、USD の無い SID と同じく kernel へ渡します
 
 global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone (`fe80::1%eth0`、ifindex なら `%2`) か `oif` で指定し、そこへのパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります ([adjacency への転送](forwarding_model.md#adjacency-への転送))。Get と List は、zone を外した `nexthop` と ifindex の `oif` を返します。uA と End.X(REP) も nexthop を同じように受け取ります。data plane が転送できない nexthop (interface の無い link-local のもの、multicast と loopback のもの) は、従来どおり警告を log に残して受け付けます。End.X と、container の最後の uSID の uA はそのパケットを kernel へ渡して DA の経路で届け、shift する uA、End.X(REP)、USD flavor は drop します。global の nexthop に付けた zone は拒否します。
 
@@ -425,33 +228,18 @@ global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop
 
 ## End.B6 / End.B6.Encaps (ポリシーバインディング)
 
-SIDに別のSRv6ポリシーをバインドし、階層的なSRv6構成を実現する。
+SID に別の SRv6 ポリシーをバインドし、階層的な SRv6 構成を実現します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero (Transit)
+`SidFunctionCreate` では、`trigger_prefix` と `action` を次のように指定し、両方の SID の `segments` に `fc00:4::1`、`fc00:5::1` をこの順に並べます。policy は各 SID の aux に格納されます。
 
-    Note over Op,V: End.B6.Encaps: 新しい外部IPv6+SRHでカプセル化
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b6/128",<br/>action: End.B6.Encaps,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Encaps}
-    V-->>V: policy entry (HeadendEntry) 構築<br/>→ aux map (b6_policy variant) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
-    V-->>Op: Created
-
-    Note over Op,V: End.B6 (Insert): 既存 SRH の前に新しい SRH を挿入
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b7/128",<br/>action: End.B6,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Insert}
-    V-->>Op: Created
-
-    Note over Op,V: パケットフロー
-    Note right of V: 受信SRv6パケットのSIDがEnd.B6.Encapsにマッチ<br/>→ SRHを次のsegmentへ進めて宛先を更新し、パケット全体を新しい外部ヘッダで包む<br/>→ バインドされたポリシーのsegment listで転送
-```
+- `trigger_prefix=fc00:2::b6/128` (End.B6.Encaps、`headend_mode=H.Encaps`、`src_addr=fc00:2::1`): 元の SRH を進めたうえで、新しい IPv6 header と SRH で包みます。
+- `trigger_prefix=fc00:2::b7/128` (End.B6、`headend_mode=H.Insert`): 元の送信元を保ったまま、既存の SRH の手前に新しい SRH を挿入します。
 
 **ユースケース:** ドメイン境界でのSRv6ポリシーの切り替え（inter-domain SRv6）
 
 挿入した SRH は、その前に置かれた SRH の次の segment で終わります。policy は PSP なしで終えてもかまいません。Segments Left 0 の SRH の後ろに別の SRH がある packet を受けた SID は、RFC 8986 Sec.4.1 が次の header へ進むとおり、使い終えた SRH を除いて後ろの SRH を処理します。そのため、挿入した policy の最後の segment は End.DT4 でも、元の SRH に沿って進む End でもかまいません。network から届いた packet でも、この node の End や uN の shift が渡した packet でも同じです。除くのは使い終えた SRH 1 つで、その後ろの 2 つ目は SID の behavior に任せます。uB6 は先頭の SRH で処理する C-SID が残っていないことを確かめてから、その SRH を除きます。ほかの C-SID の behavior (uN、uA、uT、REPLACE-CSID) と plugin の SID には、届いたままの packet を渡すので、これらで終わる policy は PSP で終えます。
 
-作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。最初の segment は外側の宛先なので IPv6 address でなければならず、IPv4、IPv4-mapped、`::`、zone 付きの address を拒否する。2 番目以降の segment は SRH の中だけを運ばれ、128 bit が IPv4-mapped address に見える packed REPLACE-C-SID container でもよいので、IPv4、`::`、zone 付きの address だけを拒否する。`Get` と `List` はそうした container を IPv4-mapped の形 (`::ffff:0.3.0.2`) で返し、`Create` はそれをそのまま受け付ける。End.AS と End.M.GTP6.D の segment も同じ規則に従う。
+作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付けます (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動きます)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させます。End.DX2 も同じ理由で 0 でない `oif` を必須とします。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とします。End.B6 の insert は `src_addr` を読まないので、省略できます。最初の segment は外側の宛先なので IPv6 address でなければならず、IPv4、IPv4-mapped、`::`、zone 付きの address を拒否します。2 番目以降の segment は SRH の中だけを運ばれ、128 bit が IPv4-mapped address に見える packed REPLACE-C-SID container でもよいので、IPv4、`::`、zone 付きの address だけを拒否します。`Get` と `List` はそうした container を IPv4-mapped の形 (`::ffff:0.3.0.2`) で返し、`Create` はそれをそのまま受け付けます。End.AS と End.M.GTP6.D の segment も同じ規則に従います。
 
 [圧縮した SID 列の binding SID (uB6)](usid.md) を作るには、`END_B6_ENCAPS_NEXT` または `END_B6_ENCAPS_REPLACE` を選び、End.B6.Encaps と同じ項目で policy を指定します。prefix と長さはそれぞれ uA、End(REPLACE) と同じです。`locator_ref` を渡して function を割り当てることもできます。Get と List は指定した action と、bit 単位の block 長、C-SID 長を返します。
 
@@ -459,39 +247,11 @@ sequenceDiagram
 
 ## GTP-U/SRv6 統合 (RFC 9433)
 
-モバイルバックホールのGTP-Uトンネルと SRv6を相互変換する。`args_offset` でSID内のGTPセッション情報の位置を指定する。
+モバイルバックホールの GTP-U トンネルと SRv6 を相互変換します。`args_offset` で SID 内の GTP セッション情報の位置を指定します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant GW as GTP-U Gateway (Vinbero)
+以下では、上りと下りの設定例を方向ごとに独立して示します。上りの例では、どちらも`src_addr=fc00:1::1` とし、`segments` に `fc00:2::1`、`fc00:3::3` をこの順に並べます。`Headendv4Create` では `mode=H.M.GTP4.D`、`trigger_prefix=10.0.0.0/24`、`args_offset=7` を指定します。`SidFunctionCreate` では `action=End.M.GTP6.D`、`trigger_prefix=fc00:1::6d/128`、`args_offset=8` を指定します。
 
-    Note over Op,GW: Uplink: GTP-U/IPv4 → SRv6 (H.M.GTP4.D)
-
-    Op->>GW: Headendv4Create<br/>{mode: H.M.GTP4.D,<br/>trigger_prefix: "10.0.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 7}
-    GW-->>GW: BPF headend_v4_map 書き込み (args_offset含む)
-    GW-->>Op: Created
-
-    Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
-
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 8}
-    GW-->>GW: aux map (gtp6d variant) 書き込み
-    GW-->>Op: Created
-
-    Note over Op,GW: Downlink: SRv6 → GTP-U/IPv6 (End.M.GTP6.E)
-
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:6e::/64",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
-    GW-->>GW: aux map (gtp6e variant) 書き込み
-    GW-->>Op: Created
-
-    Note over Op,GW: Downlink: SRv6 → GTP-U/IPv4 (End.M.GTP4.E)
-
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:4e::/56",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 7}
-    GW-->>GW: aux map (gtp4e variant) 書き込み
-    GW-->>Op: Created
-
-    Note over Op,GW: GTP-U ↔ SRv6 変換 Ready
-```
+下りでは、引数を運ぶ SID に一致するよう、`SidFunctionCreate` の `trigger_prefix` を指定します。`action=End.M.GTP6.E` には `fc00:1:6e::/64`、`args_offset=8`、`src_addr=fc00:1::1`、`dst_addr=fc00:3::1` を指定し、`action=End.M.GTP4.E` には `fc00:1:4e::/56`、`args_offset=7`、`gtp_v4_src_addr=10.0.0.1` を指定します。
 
 `Args.Mob.Session` (TEID などのセッション情報) は 128 bit SID の `args_offset` バイト目から格納され、範囲外の値は作成時に API が拒否します。
 
@@ -512,52 +272,11 @@ End.M.GTP6.D が受け取る入力には 2 つの形があります。従来の 
 
 ## FDB 動的学習フロー
 
-L2VPN (P2MP) 構成でのMAC学習の内部動作。BPFデータプレーンとFDBWatcherが協調してFDBを管理する。
+たとえば BD 100 の eth1 に、送信元 `aa:bb:cc:dd:ee:01` のフレームが届いたとします。MAC 学習では `(100, aa:bb:cc:dd:ee:01)` をキーとするエントリを更新し、フレーム自体の転送先は [宛先 MAC](srv6_bgp.md#data-plane-の分担) で決めます。
 
-```mermaid
-sequenceDiagram
-    participant CE as CE機器
-    participant XDP as XDP (データプレーン)
-    participant FDB as BPF fdb_map
-    participant FW as FDBWatcher
-    participant BR as Linux Bridge
-
-    Note over CE,BR: ローカルMAC学習 (H.Encaps.L2 encap時)
-
-    CE->>XDP: L2フレーム (src=AA:BB:CC:DD:EE:01)
-    XDP->>FDB: MAC lookup (bd_id, src_mac)
-    alt 未学習 (非 group MAC)
-        XDP->>FDB: CreateFdb(bd_id, mac, {oif, is_remote=0})
-        Note right of FDB: last_seen = bpf_ktime_get_ns()
-    else 動的ローカルエントリ
-        XDP->>FDB: last_seen を更新 (ポート移動時は oif も更新)
-    end
-    XDP->>XDP: SRv6 encap → 転送
-
-    Note over CE,BR: リモートMAC学習 (End.DT2 decap時)
-
-    XDP->>XDP: SRv6パケット受信 → decap
-    XDP->>XDP: bd_peer_reverse_map(bd_id, outer_src) → peer_index
-    XDP->>FDB: MAC lookup (bd_id, inner_src_mac)
-    alt 既知の非 plugin peer かつ非 group MAC
-        XDP->>FDB: {peer_index, is_remote=1} を記録・更新し last_seen を更新
-        Note right of FDB: 静的エントリと ES peer (32..63) は上書きしない
-    end
-    XDP->>BR: decapされたL2フレームをbridge宛に転送
-
-    Note over CE,BR: Netlink FDB同期
-
-    BR->>FW: RTM_NEWNEIGH (bridge FDB更新)
-    FW->>FW: AF_BRIDGE? 登録bridge? → フィルタ
-    FW->>FDB: CreateFdb(bd_id, mac, {oif=link_ifindex})
-
-    Note over CE,BR: エージング
-
-    FW->>FW: 定期タイマー (settings.fdb_aging_seconds)
-    FW->>FDB: AgeFdbEntries(max_age_ns, keep)
-    FDB-->>FW: deleted: N entries
-    Note right of FDB: is_static=1のエントリは削除されない
-```
+- アクセス回線では、XDP が unicast の送信元 MAC を直接 `fdb_map` に記録します。観測のたびに `last_seen` を更新し、ローカルの MAC が別の port へ移動したら出力 port も更新します。
+- decap 時には、End.DT2 が BD と外側の送信元アドレスから対向 peer を特定し、遠端の unicast 送信元 MAC を学習できます。静的なエントリや、Ethernet Segment の peer を指す遠端のエントリは上書きしません。
+- これとは別に、FDBWatcher が登録済み bridge の `RTM_NEWNEIGH` (`AF_BRIDGE`) イベントを選び、port の ifindex を渡して `LearnFdb` を呼びます。古くなった動的なエントリはタイマーで掃除します。
 
 `fdb_map` の値は `fdb_entry` です。`is_remote` が転送先の種類を選び、どちらもフレームが届く前から学習または設定できます (`FdbCreate`、BGP RT2、control-plane plugin)。
 - `is_remote=0`: ローカルの port `oif` (H.Encaps.L2 や FDBWatcher が学習したもの、`FdbCreate` が書いたもの) と、`peer_index` の場所に置くその先の回線の VLAN ([bridge_domain.md](bridge_domain.md#コアから届くフレームに回線の-tag-を付ける))
@@ -571,61 +290,27 @@ sequenceDiagram
 
 ## FDB 静的エントリ管理
 
-オペレータが手動でFDBエントリを追加・削除する。静的エントリはエージングで削除されない。
+静的な FDB エントリは運用者が手動で追加・削除するもので、エージングでは消えません。グループ MAC を登録した場合は警告をログに記録し、その MAC 宛てのフレームは引き続き flood します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Op->>V: FdbCreate<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:01", oif: 5}
-    V-->>V: MAC パース → BPF fdb_map 書き込み (is_static=1)
-    V-->>Op: Created
-
-    Op->>V: FdbList
-    V-->>Op: [{bd_id: 100, mac: "aa:bb:cc:dd:ee:01",<br/>oif: 5, is_static: true, is_remote: false},<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:02",<br/>oif: 0, is_static: false, is_remote: true,<br/>last_seen: 123456789, age_ns: 5000000000}]
-
-    Op->>V: FdbDelete<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:01"}
-    V-->>Op: Deleted
-```
+追加時は `FdbCreate` に `bd_id=100`、`mac=aa:bb:cc:dd:ee:01`、実在する interface の ifindex である `oif=5` を指定します。`FdbList` の `entries` には`is_static=true`、`is_remote=false` の行が現れ、`last_seen=0` で `age_ns` は付きません。一方、遠端から学習した `aa:bb:cc:dd:ee:02` のようなエントリでは、`is_static=false`、`is_remote=true`、`age_ns=5000000000` (5 秒) のように表示されます。削除時は `FdbDelete` に `bd_id` と `mac` を指定します。
 
 **last_seen と age_ns:**
-- `last_seen`: `bpf_ktime_get_ns()` の値。vinberod が動くホストの起動時刻から数えるので、別のホストの時計とは比べられない
-- `age_ns`: 最後に観測してからの経過時間（ナノ秒）。vinberod が応答を作るときに自分のホストの時計で計算する。エージングの対象にならないエントリ（静的エントリ、`last_seen=0`）では省略される
+- `last_seen`: `bpf_ktime_get_ns()` の値です。vinberod が動くホストの起動時刻から数えるため、別のホストの時計とは比べられません
+- `age_ns`: 最後に観測してからの経過時間（ナノ秒）です。vinberod が応答を作るときに自ホストの時計で計算します。エージングの対象にならないエントリ（静的エントリ、`last_seen=0`）では省略されます
 
-`vinbero fdb list` の AGE 列は `age_ns` を表示する。`age_ns` がないとき（この項目を持たない古い vinberod に接続した場合を含む）は `-` になる。
+`vinbero fdb list` の AGE 列は `age_ns` を表示します。`age_ns` がないとき（この項目を持たない古い vinberod に接続した場合を含む）は `-` になります。
 
 ---
 
 ## plugin 拡張
 
-XDPデータプレーンのtail call dispatchを利用して、ユーザー定義のBPF plugin を動的に登録する。
+XDP データプレーンの tail call dispatch を利用して、ユーザー定義の BPF plugin を実行時に登録します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant PA as PROG_ARRAY (BPF map)
-
-    Note over Op,PA: plugin の登録
-
-    Op->>V: PluginRegister<br/>{map_type: "endpoint", index: 32,<br/>bpf_elf: <compiled_elf_bytes>,<br/>program: "my_counter"}
-    V-->>V: ELF パース → プログラム検証
-    V-->>V: tailcall_epilogue 呼び出しか bpf_tail_call を確認
-    V-->>V: 共有map置換 (tailcall_ctx_map, stats_map等)
-    V-->>V: BPFプログラムロード
-    V->>PA: PROG_ARRAY[32] = loaded_program_fd
-    V-->>Op: Registered
-
-    Note over Op,PA: パケット処理フロー
-    Note right of PA: XDP main → action判定 → tail_call(PROG_ARRAY, 32)<br/>→ my_counter実行 → tailcall_epilogue()
-
-    Note over Op,PA: plugin の解除
-
-    Op->>V: PluginUnregister<br/>{map_type: "endpoint", index: 32}
-    V->>PA: PROG_ARRAY[32] を削除
-    V-->>Op: Unregistered
-```
+1. `PluginRegister` に `map_type=endpoint`、`index=32`、`program=my_counter` と、ELF バイナリを入れた `bpf_elf` を渡します。Vinbero は program を検査し、`tailcall_ctx_map` や `stats_map` を共有の map に差し替えてロードしたうえで、FD を slot 32 に書きます。
+2. `SidFunctionCreate` で `trigger_prefix=fd00:2::4/128` と `action=32` を指定します。global VRF でこの SID 宛ての SRH 付きパケットを受けると、[XDP が slot 32 の program を呼びます](cplane-plugin.md#何のためにあるか)。
+3. `SidFunctionDelete` に `trigger_prefixes=["fd00:2::4/128"]` を渡して SID を削除してから、`map_type=endpoint` と `index=32` を指定して `PluginUnregister` を呼びます。slot から program は外れますが、独立 aux はそのまま残ります。
+4. `PluginAuxList` に `map_type=endpoint`、`slot=32`、`match_slot=true` を指定して残った entry を確認します。`match_slot` を省くと、endpoint の全 slot が `entries` の対象になります。
+5. slot が空になってから `PluginAuxPurge` に `map_type=endpoint` と `slot=32` を指定すると、どの SID からも参照されていない index を解放し、残りを `in_use_indices` に入れて返します。
 
 **slot 範囲:**
 - endpoint: 32-63（SID の action で選ぶ dispatch 先）
@@ -633,56 +318,25 @@ sequenceDiagram
 - headend_v6: 16-31（IPv6 headend の mode で選ぶ dispatch 先）
 - headend_l2: 16-31（BD peer の mode で選ぶ dispatch 先）
 
-**plugin 実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録した slot と同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡すこと（登録時にサーバが検査しますが、簡単な静的検査なので素の return を見逃すことがあります。[plugin-sdk.md](plugin-sdk.md#戻りの契約)）
+**plugin 実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録した slot と同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡します（登録時にサーバが検査しますが、簡単な静的検査なので素の return を見逃すことがあります。[plugin-sdk.md](plugin-sdk.md#戻りの契約)）
 
 `PluginUnregister` は SID、L3 headend entry、BD peer がその slot を参照していても拒否せず、その slot 向けに確保した独立 aux も解放しません。独立 aux が残っていれば警告をログに出すため、`PluginAuxFree` または `PluginAuxPurge` で解放します。slot が空の間、最初の dispatch に失敗したパケットのうち kernel が転送するものは drop (`SLOT_EMPTY_DROP`) します。headend entry では転送しないパケットをそのまま kernel へ渡し、SID では後段の global VRF の `headend_v6_map` を引いてから一致しなければ kernel へ渡します。SRH が無いとき、endpoint の plugin slot に入るのは内側が IPv4、IPv6、Ethernet のパケットだけです。behavior から次の local SID への引き渡しに失敗したパケットは drop し、`LOCAL_HANDOFF_DROP` を数えます。tenant VRF の L3 headend entry のパケットは通常 kernel がその VRF で経路を引きますが、IRB のパケットは tail call に失敗した時点で drop (`PKT_PARSE_DROP`) し、空の `headend_l2` slot を使う BD peer 宛ての既知ユニキャストも drop (`PKT_PARSE_DROP`) されます。
 
 ### plugin aux (SID 単位の設定値)
 
-plugin 作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLUGIN_AUX_TYPE` マクロでアンカーすると BTF に型が残る。サーバは SID 作成時に JSON を BTF 経由で bytes に encode し、`sid_aux_entry.plugin_raw` に書き込む。
+plugin 作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLUGIN_AUX_TYPE` マクロでアンカーすると、コンパイル後の BTF に型情報が残ります。サーバは SID 作成時に BTF を使って JSON をバイト列へ encode し、`sid_aux_entry.plugin_raw` に書き込みます。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant PS as PluginServer (registry)
-    participant AM as sid_aux_map
+たとえば `my_plugin_aux` 型を BTF に持つ `my_plugin` を登録します。`PluginRegister` で `map_type=endpoint`、`index=32`、`program=my_plugin` を指定し、`bpf_elf` に ELF バイナリを渡します。続いて `SidFunctionCreate` で `trigger_prefix=fc00:1::100/128` と `action=32` を指定し、`plugin_aux_json` に `{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}` を文字列として渡します。サーバは map type と slot から型を引きますが、BTF に型がない場合や構造体が 256 byte を超える場合はその項目を失敗させます。`plugin_aux_json`、`plugin_aux_raw`、`plugin_aux_index` はいずれか 1 つだけを指定します。
 
-    Op->>V: PluginRegister {map_type: "endpoint", index: 32,<br/>bpf_elf, program: "my_plugin"}
-    V-->>PS: spec.Types.TypeByName("my_plugin_aux") を保存
-    V-->>Op: Registered
-
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::100/128", action: 32,<br/>plugin_aux_json: '{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}'}
-    V->>PS: AuxType(slot=32) → *btf.Struct
-    V-->>V: BTF walk → bytes (256B 以内)
-    V->>AM: sid_aux_map[idx] = bytes (plugin_raw variant)
-    V-->>Op: Created
-```
-
-well-known typedef (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`) は encoder が文字列形式 (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` 等) を自動パース。`plugin_aux_raw` (生 hex) との排他。
+well-known typedef (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`) を使うと、encoder が文字列形式 (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` 等) を自動でパースします。生の 16 進文字列を渡す `plugin_aux_raw` とは併用できません。
 
 ---
 
 ## 統計観測
 
-XDPパケット処理のカウンタを参照・リセットする。`enable_stats: true` の設定が必要。
+XDP パケット処理のカウンタを参照・リセットします。設定で `enable_stats: true` を有効にしておく必要があります。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant BPF as stats_map (per-CPU)
-
-    Op->>V: StatsShow
-    V->>BPF: per-CPU stats_map 読み取り
-    BPF-->>V: 各CPUのカウンタ
-    V-->>V: CPU間で集計
-    V-->>Op: [{name: "RX_PACKETS", packets: 10000, bytes: 1500000},<br/>{name: "PASS", packets: 8450, bytes: 1267500},<br/>{name: "DROP", packets: 50, bytes: 7500},<br/>{name: "REDIRECT", packets: 1500, bytes: 225000},<br/>{name: "ABORTED", packets: 0, bytes: 0},<br/>... (全 STATS_MAX カウンタ)]
-
-    Op->>V: StatsReset
-    V->>BPF: 全CPU/全キーをゼロクリア
-    V-->>Op: Reset OK
-```
+`StatsShow` はキーごとに全 CPU のパケット数とバイト数を合算し、`counters` にまとめて返します (たとえば `name=RX_PACKETS` で `packets=10000`、`bytes=1500000` のように返ります)。`StatsReset` は全 CPU の `stats_map` のキーをクリアしますが、slot ごとのカウンタはそのまま残します。
 
 `StatsShow` は `stats_map` の全カウンタを返します。全体アクションの 5 カウンタ (`RX_PACKETS`、`PASS`、`DROP`、`REDIRECT`、および BPF 実行異常時の action である `ABORTED`) に加え、原因別の drop・引き継ぎ・BUM カウンタもすべて含まれます ([troubleshooting.md](troubleshooting.md))。tail-call target slot ごとの実行回数は `StatsSlotShow` / `vinbero stats slot show` で取得します (組み込みと plugin 共通)。
 
@@ -690,42 +344,13 @@ sequenceDiagram
 
 ## エラーハンドリングとBulk操作
 
-Create/Delete系APIは複数エントリの一括操作に対応しており、個別にエラーを報告する（部分成功パターン）。
+一括操作の RPC では一部の項目だけが成功することがあるため、成功した項目とエラーを別々に確認します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
+たとえば `Headendv4Create` の各項目の `trigger_prefix` として、正しい `10.0.0.0/24` と `10.2.0.0/24` の間に `INVALID` を挟んで渡すと、有効な 2 件は `created` に入り、不正な prefix は `errors` に記録されます。続けて `Headendv4Delete` の `trigger_prefixes` に最初の prefix と未登録の `10.99.0.0/24` を渡した場合も、`deleted_trigger_prefixes` に入るのは最初の 1 件だけで、未登録の prefix には `not found` で始まる理由が返ります。
 
-    Note over Op,V: Bulk Create（部分成功）
+参照が残っている VRF の削除も項目ごとに報告されます。`VrfDelete` の `names` に VRF 名を渡すと、SID `fc00:3::3/128` から `vrf100` への参照や、`tenant-a` に残る headend を該当する VRF 名とともに `errors` に記録します。運用者が登録した IPv4 entry を個別に消すには `vinbero headend-v4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a` を、その VRF にある運用者所有および owner のない IPv4 entry をまとめて消すには `vinbero headend-v4 flush --yes --vrf tenant-a` を使います (`--vrf` を省略するとどちらも global VRF が対象です)。
 
-    Op->>V: Headendv4Create<br/>{headendv4s: [<br/>  {trigger_prefix: "10.0.0.0/24", ...},<br/>  {trigger_prefix: "INVALID", ...},<br/>  {trigger_prefix: "10.2.0.0/24", ...}<br/>]}
-    V-->>V: 10.0.0.0/24 → 成功
-    V-->>V: INVALID → パースエラー（スキップして継続）
-    V-->>V: 10.2.0.0/24 → 成功
-    V-->>Op: {created: [{trigger_prefix: "10.0.0.0/24", ...},<br/>{trigger_prefix: "10.2.0.0/24", ...}],<br/>errors: [{trigger_prefix: "INVALID", reason: "parse error"}]}
-
-    Note over Op,V: Bulk Delete（部分成功）
-
-    Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24","10.99.0.0/24"]}
-    V-->>V: 10.0.0.0/24 → 成功
-    V-->>V: 10.99.0.0/24 → key not found
-    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"],<br/>errors: [{trigger_prefix: "10.99.0.0/24", reason: "not found"}]}
-
-    Note over Op,V: リソース参照チェック（削除ブロック）
-
-    Op->>V: VrfDelete {names: ["vrf100"]}
-    V-->>V: SID map全走査: "fc00:3::3/128" が vrf100 を参照中
-    V-->>Op: {errors: [{trigger_prefix: "vrf100",<br/>reason: "VRF is referenced by SID fc00:3::3/128"}]}
-
-    Op->>V: VrfDelete {names: ["tenant-a"]}
-    V-->>V: headend map走査: tenant-a の vrf_id に entry が残っている
-    V-->>Op: {errors: [{trigger_prefix: "tenant-a",<br/>reason: "headend entries remain in this VRF: 1 of the operator (headend-v4 / headend-v6 delete or flush --vrf tenant-a)"}]}
-
-    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
-    V-->>V: SID aux map走査: "fc00:3::3/128" が br100 を参照中
-    V-->>Op: FailedPrecondition:<br/>"bridge is referenced by SID fc00:3::3/128"
-```
+一方、`VrfBridgeDetach` に `vrf_name=evi-100` を渡すと、 SID の entry から aux をたどって参照の有無を調べ、`br100` の削除を妨げる参照が残っていれば RPC を `FailedPrecondition` で失敗させます。
 
 `VrfDelete` は ingress AC、`vrf-bgp` binding、attach 済みの bridge facet、この VRF に付いた IRB facet (または別の VRF からこの L3 VRF を参照する IRB facet)、この VRF に残る headend entry、SID 参照、plugin の decap-VRF grant のいずれかが残っている間は拒否します。先に `VrfAcRemove`、`VrfBgpUnbind`、`VrfIrbDetach`、`VrfBridgeDetach`、`Headendv4/v6Delete` または `Flush`、`SidFunctionDelete`、または control-plane plugin の宣言からの除去や `CplanePluginUnregister` で参照を外してから削除します ([vrf.md](vrf.md#削除))。headend の entry が消えても RPC や plugin の所有者記録だけが残っていることがあり、その記録があるだけでも削除は拒否されます。RPC の記録は対象 VRF の scoped flush (`Headendv4Flush` / `Headendv6Flush`) で、plugin の記録は所有する plugin 側 (宣言の変更または登録解除) で消してください。
 
@@ -741,60 +366,20 @@ OperationError {
 
 ## L2 VLAN Cross-connect（End.DX2V）セットアップ
 
-End.DX2Vは1つのSIDで複数VLANを異なる出力ポートにクロスコネクトする。MACアドレス学習・FDB・フラッディングは行わない（RFC 8986 Sec.4.10）。
+End.DX2V は 1 つの SID で複数の VLAN を異なる出力ポートへ振り分けるクロスコネクトです。MAC アドレス学習、FDB、フラッディングは行いません（RFC 8986 Sec.4.10）。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant R3 as Router3 (Vinbero)
-
-    Note over Op,R3: Phase 1: VLANテーブル作成
-
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 100, interface_name: "eth1"}
-    R3-->>R3: interface_name → ifindex解決 → BPF dx2v_map書き込み
-    R3-->>Op: Created
-
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 200, interface_name: "eth2"}
-    R3-->>R3: interface_name → ifindex解決 → BPF dx2v_map書き込み
-    R3-->>Op: Created
-
-    Note over Op,R3: Phase 2: SID登録
-
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2V,<br/>table_id: 1}
-    R3-->>R3: BPF sid_function_map + sid_aux_map書き込み
-    R3-->>Op: Created
-
-    Note over Op,R3: VLAN Cross-connect Ready
-```
+まず R3 で `VlanTableCreate` の `entries` に 2 件を渡します。どちらも `table_id=1` とし、`vlan_id=100` には `interface_name=eth1`、`vlan_id=200` には `interface_name=eth2` を指定します。Vinbero は名前から ifindex を解決して `dx2v_map` に書き込みます。次に `SidFunctionCreate` で `trigger_prefix=fc00:3::3/128`、`action=End.DX2V` と同じ `table_id=1` を指定します。VLAN タグが付いていないフレームや未登録の VLAN は drop します。
 
 ---
 
 ## リソース削除
 
-登録の逆順で削除します。依存関係がある場合はエラーになります。
+bridge を削除するときは、先に各 PE でそこへの参照を次の順で外します。
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-
-    Op->>V: BdPeerDelete {bd_ids: [100]}
-    V-->>Op: Deleted
-
-    Op->>V: HeadendL2Delete {targets: [{interface_name: "eth0", vlan_id: 100}]}
-    V-->>Op: Deleted
-
-    Op->>V: SidFunctionDelete {trigger_prefixes: ["fc00:3::3/128"]}
-    V-->>Op: Deleted
-
-    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
-    V-->>V: SID参照チェック → なし → OK
-    V-->>V: FDBWatcher解除 + netlink: bridge削除
-    V-->>Op: Deleted
-
-    Op->>V: VrfDelete {names: ["evi-100"]}
-    V-->>Op: Deleted
-```
+1. `BdPeerDelete` の `bd_ids` に 100 を指定し、運用者の peer を削除します。BGP と plugin の peer は残ります。
+2. `HeadendL2Delete` の `targets` に `vlan_id=100` と自ノードの `interface_name` (R1 は `eth0`、R3 は `eth1`) を指定して回線を削除します。
+3. `SidFunctionDelete` の `trigger_prefixes` に自ノードの SID (R1 は `fc00:1::2/128`、R3 は `fc00:3::3/128`) を指定して SID を削除します。
+4. `vrf_name=evi-100` で `VrfBridgeDetach` を呼ぶと、残っている参照を確認したうえで bridge を削除し、FDBWatcher への登録を外します。VRF も消すときは、続けて `VrfDelete` の `names` に `evi-100` を渡します。
 
 `VrfBridgeDetach` は bridge facet を外して bridge を削除するだけで、VRF オブジェクト自体は残ります。VRF ごと消すときは最後に `VrfDelete` を呼びます。SID の `bridge_name` と `vrf_name` は Linux の interface 名で解決するため、失敗するのは interface が無いときだけです (`uT` / `End.T(REP)` では VRF でない link も拒否します)。headend の `vrf_name` は登録済みの VRF ID でなければなりません。
 
@@ -809,22 +394,7 @@ sequenceDiagram
 
 ### 一括削除 (Flush)
 
-各制御リソース service に `*Flush` RPC があり、対象 map を一括でクリアする。サーバ側は List → iterate → 1 件ずつ Delete (BPF map iterator 中の mutation を避けるため 2 フェーズ) で実行、`deleted_count` を返す。
-
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant V as Vinbero
-    participant BPF as BPF map
-
-    Op->>V: SidFunctionFlush {}
-    V->>BPF: ListSidFunctions → keys[]
-    loop 各 key
-        V->>BPF: RemoveSidFunction(key, OwnerRPC)<br/>(BGP や plugin が所有する SID は残す)
-        V-->>V: 削除できた SID の built-in aux だけ:<br/>auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
-    end
-    V-->>Op: {deleted_count: N}
-```
+`SidFunctionFlush` は現在の SID を一覧にしてから、対象の entry を 1 件ずつ削除します。組み込みの aux は解放し、独立 aux はそのまま残します。正常に完了すると、削除した SID の数が `deleted_count` に返ります。途中の 1 件で失敗しても残りの削除や指定された運用者 hold の解除は続けるため、RPC がエラーを返した時点でも一部の変更は反映済みになっていることがあります。
 
 範囲を絞った flush にも対応しています。`Headendv4Flush` と `Headendv6Flush` は `vrf_name` (省略時は global VRF) または `all_vrfs` で対象を選び、BGP や plugin の entry は残して RPC 所有および所有者記録の無い entry を削除します。`SidFunctionFlush` も RPC 所有および所有者記録の無い SID を削除し、`release_holds` を付けると operator の hold も解除します。`FdbFlush` は `bd_id` / `keep_static` で、`BdPeerFlush` は `bd_id` で、`VlanTableFlush` は `table_id` で範囲を絞れます。CLI では `--yes` が必須です (`vinbero sid flush --yes`)。
 
@@ -834,35 +404,9 @@ sequenceDiagram
 
 `state.json` からは、管理対象の kernel device (Bridge、VRF、IRB facet、実行時に attach した device) に加え、VRF ID、実行時の AC と ingress policy、API で作った L2 headend 回線 (`HeadendL2Create`)、Ethernet Segment (`EsCreate`)、実行時の locator、実行時の `vrf-bgp` binding を復元します。`--bgp-enabled` で起動したときは、さらに自動広報の service SID、ローカル SR Policy、MUP 経路、明示的な BGP 広報、実行時の BGP peer・keychain・policy も復元します。消えた管理対象の Bridge と VRF は作り直します。実行時に attach した device は、残っていれば reattach し、消えていれば記録を削除します。保存した L2 回線は、保存時と同じ ifindex、名前、MAC を持つ interface にだけ戻します。どれかが変わっていれば、その記録と entry を削除し、`pin_maps` が有効でも回線を作り直す必要があります。`settings.pin_maps.enabled` を有効にすると、pin された制御 BPF map も `settings.pin_maps.path` (既定 `/sys/fs/bpf/vinbero`) から再利用し、map だけに書かれる entry (SID、L3 headend、静的 FDB、operator の BD peer、VLAN table、SID hold) も引き継がれます。
 
-```mermaid
-sequenceDiagram
-    participant V as Vinbero
-    participant P as settings.pin_maps.path
-    participant S as state.json
-    participant K as Linux Kernel
-
-    V->>P: 制御 map を open-or-create (pin_maps.enabled なら pin 済みのものを再利用)
-    P-->>V: 制御 map (SID / Headend / FDB / BD peer / ...)
-    V-->>V: RecoverAuxIndices + RecoverSidHolds
-
-    V->>S: 状態ファイル読み込み
-    S-->>V: {vrfs, bridges, irbs, devices, vrf_objects,<br/>runtime_l2_circuits, runtime_locators, ...}
-    V->>V: Ethernet Segment (esi_map) と L2 回線 (headend_l2_map) を復元
-
-    loop 各管理対象の kernel リソース
-        V->>K: netlink: LinkByName(name)
-        alt 存在する
-            K-->>V: ifindex=42
-            V->>V: adopt と ifindex 更新
-        else 存在しない
-            K-->>V: not found
-            V->>K: netlink: 再作成
-            K-->>V: ifindex=55
-        end
-    end
-
-    V->>S: reconcile 後の状態保存
-    V->>V: AC、locator、binding を復元し、<br/>(BGP 有効時) service SID、SR Policy、経路を復元
-```
+1. pin 済みの制御用 map があればそれを開き、なければ新しく作成して、aux の index と SID hold を復元します。
+2. `state.json` を読み込み、Ethernet Segment を `esi_map` に復元してから、それを参照する `runtime_l2_circuits` の回線を `headend_l2_map` に復元します。
+3. 管理対象の device を Linux の状態と照合し、更新された ifindex を保存します (状態が空なら保存は行いません)。必須リソースの復元や状態の保存に失敗した場合は起動を中止します。
+4. `vrf_objects` から AC、`runtime_locators` から locator を復元します。続いて binding を復元し、BGP が有効ならその状態も復元します。
 
 詳細は [persistence.md](persistence.md) を参照してください。pin が無効のとき、`state.json` に記録を持たない BPF map 直接書き込みの entry (`sid create`、`hv4` / `hv6 create`、`peer create`、`vt create`、`fdb create`、SID hold) は空で起動するため、外部コントローラから再投入します。`settings.sid_hold_time_sec` の既定値は `0` で、hold は無効です。正の値なら、削除した `/48` 以上の SID をその時間だけ保持します。hold が再起動を越えるのは `pin_maps` があるときだけで、再起動時は pin 済みの hold の期間を最初から数え直します。pin しない hold は再起動で消え、外部のコントローラから再投入することもできません。
