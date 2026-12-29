@@ -108,7 +108,7 @@ NEXT の argument が 0 になったパケットや service SID の畳み込み�
 | カウンタ | 意味 |
 |---|---|
 | `SPLIT_HORIZON_TX` / `SPLIT_HORIZON_RX` | Multi-homing の Split-Horizon で複製をスキップまたは受信破棄した回数。port ごとに判定する BD では、tc が flood で外した port の数も `RX` に数える |
-| `NON_DF_DROP` | 非 DF (Designated Forwarder) PE で DT2M の BUM フレームを破棄した回数。port ごとに判定する BD では、tc が flood で外した port の数も数える。`rfc7432` では各 PE の `vinbero es list` で origin、V、順位、DF かどうかを確認してください。 |
+| `NON_DF_DROP` | 非 DF (Designated Forwarder) PE で DT2M の BUM フレームを破棄した回数。port ごとに判定する BD では、tc が flood で外した port の数も数える。`rfc7432` では各 PE の `vinbero es list` で `DF_STATUS`、origin、V、順位、DF かどうかを確認してください。 |
 | `ES_FLOOD_HANDED` / `ES_FLOOD_TC_TX` | segment の port を一部だけ外す End.DT2M の flood を tc へ渡した回数と、tc が残りの port へ送った clone の数 ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。`HANDED` が増えても `TC_TX` が増えないなら、入口のポートで tc が動いていないか、driver が XDP の metadata を skb へ移していない |
 | `ES_FLOOD_META_FAIL` | driver が XDP の metadata を書かせず、そうした flood を tc へ渡せなかった。そのフレームは port ごとの判定をする前と同じく、BD の segment の判定を BD のすべての port に使って送るか drop する |
 | `BUM_TC_COPY_DROP` / `BUM_TC_CLONE_FAIL` | tc モードの BUM のコピーを copy device の上、または送信元の AC に戻った先で破棄した数 (BD や slot が範囲外、peer が無いか flood が外す peer、tc が受け取らなかったコピー、GSO の packet、tag が多すぎる、外側のヘッダーを置く場所が無い、外側のヘッダーの route や neighbour が無い) と、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数。`CLONE_FAIL` がまとまって増えるなら、CPU ごとの backlog があふれている ([bum_mode.md](bum_mode.md#統計カウンタ)) |

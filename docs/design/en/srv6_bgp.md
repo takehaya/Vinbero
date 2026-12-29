@@ -708,7 +708,10 @@ Repeat the existing `es create` arguments with `--df-election rfc7432` on each P
 During this window remote BUM may arrive twice or disappear.
 For example, with V=101 and two PEs, both forward if the lower PE uses legacy, and neither forwards if the higher one uses legacy.
 A cold attachment stays non-DF until three seconds after successful RT4 advertisement.
-If advertisement fails, repeat the create after correcting the error.
+If the RT4 push fails, `es create` returns an error and keeps the saved segment non-DF. Correct the error and repeat the command.
+In `es list`, `DF_STATUS` shows `RT4 not advertised` until a successful push and `waiting` during the three-second wait.
+If the first map update fails, the status changes to `map write failed` and the PE retries every second until it succeeds.
+The status is `ready` once the PE has installed its rank, or `held` while it uses the previous rank during graceful restart.
 Check `vinbero es list` for the same origins, N and V and exactly one DF for each BD.
 Before downgrading, switch all PEs back to `--df-election legacy` and clear any ID overrides with `--df-id auto`.
 
@@ -763,7 +766,9 @@ The following limits apply independently to origin and next-hop tracking.
 The membership has limits, so that a flood of crafted RT4s cannot grow it without bound: 32 member PEs per segment, and in all 256 segments and 8192 paths. A segment this PE attaches is not held to the last two, only to 32 members and to 8 paths per member (RDs and neighbors; paths recorded before it was attached are not removed), so RT4s of other segments that fill the table cannot keep its PEs out of the election; the segments this PE attaches are bounded by `esi_map` (256 entries). An RT4 refused at a limit is not kept. Once its segment is attached, the first read of `esi_map` that sees it so (es create's, or that of the segment's next RT4) asks for a replay of the EVPN routes, which takes it in; until that replay has run, the election runs without it. On a segment already attached, the replay is asked for when a path of that segment is withdrawn and frees room for the refused RT4 (a member slot, or a path of a member at its path limit), as when a PE's old address is withdrawn after its new one was refused. Only the members of attached segments are written to `esi_peer_map`, the map split-horizon reads, and es delete, or es create with the segment not attached, takes them out again. An RT4 writes only the members of its own segment and the peers still waiting after an earlier failed write or removal, of any segment, and a write or removal that fails is redone by the retry of tracked state ([Retrying failed writes](#retrying-failed-writes)), not left for the segment's next RT4. A segment detached so while the table is over the limits for other segments is forgotten, so that creating and deleting segments cannot grow the table without bound; creating it again replays its RT4s.
 
 On graceful restart with a reusable entry, RFC mode holds the installed N and rank while collecting origins.
-At the first EVPN End-of-RIB, restart sweep or successful segment replacement it publishes the new result without a cold wait.
+The first EVPN End-of-RIB or the restart sweep ends the hold and publishes the new result immediately.
+Replacing a segment also ends the hold. A ready RFC attachment skips the wait only if it stays attached in RFC mode with the same `local_pe_src_addr`.
+Entering RFC mode, reattaching or changing that address starts a new three-second wait after a successful RT4 push.
 Legacy mode uses the following hold rule.
 
 Under graceful restart with `pin_maps`, `esi_map` and `esi_peer_map` keep the DF and the members of the previous run, and election holds the segment until the first End-of-RIB for EVPN from a peer, or the restart sweep when none comes, since the RT4s are not all back before then. While it is held, the members that the previous run left, and the DF it left unless that is the operator's recorded DF (which the operator's rule then keeps as at any start), count as candidates beside this PE and the RT4s received, and those members stay in `esi_peer_map`; a candidate whose RT4 is received and then withdrawn drops out. The end of the hold removes the members that no RT4 brought back and elects the DF from the RT4s received ([persistence.md](persistence.md#ethernet-segment)). A cold start needs no such wait: its DF is the operator's or none, and none forwards as this PE being the DF does.

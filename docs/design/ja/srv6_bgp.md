@@ -712,7 +712,11 @@ RT4 に V は載らないため、各 PE の設定を照合してください。
 切り替え中はリモートの BUM が二重に届くか、届かなくなることがあります。
 たとえば 2 台で V=101 の場合、アドレスが小さい方が `legacy` なら両方が転送し、大きい方が `legacy` ならどちらも転送しません。
 初めて接続するときは、RT4 の広報に成功してから 3 秒間は非 DF として扱います。
-広報に失敗したら原因を直し、もう一度作成してください。
+RT4 の広報に失敗すると、`es create` はエラーを返します。設定は保存されますが、自 PE は非 DF のままです。
+原因を直して同じコマンドを再実行してください。
+`es list` の `DF_STATUS` 欄には、広報に成功するまでは `RT4 not advertised`、その後の 3 秒間は `waiting` と表示されます。
+最初の map 更新に失敗すると、表示が `map write failed` に変わり、成功するまで 1 秒ごとに書き込みを試みます。
+順位を map に書き込むと `ready`、graceful restart 中に前回の順位を使っている間は `held` と表示されます。
 `vinbero es list` で候補、N、V が各 PE で一致し、各 BD の DF が 1 台だけか確かめます。
 旧版に戻す前に全 PE を `--df-election legacy` に戻し、`--df-id auto` で ID の指定を解除してください。
 
@@ -767,7 +771,9 @@ RT4 は自 PE が接続する前から記録しますが、DF を選ぶのは接
 crafted RT4 の氾濫で membership が際限なく増えないよう、件数には上限があります。segment ごとに member PE 32 個、全体で segment 256 個と path 8192 本です。自 PE が接続する segment には後の 2 つを当てず、member 32 個と member ごとの path 8 本 (RD と neighbor の違い。接続より前に記録した path は消しません) だけを当てます。ほかの segment の RT4 が表を埋めても、その segment の PE が election から漏れないようにするためです。自 PE が接続する segment の数は `esi_map` (256 entry) で抑えられます。上限で受け付けなかった RT4 は保存しません。その segment が後から接続されたときは、接続を最初に読み取った処理 (es create か、その segment の次の RT4) が EVPN 経路の replay を求め、replay がその RT4 を取り込みます。replay が済むまでの election には、その RT4 は入りません。すでに接続している segment では、その segment の path が withdraw されて、受け付けなかった RT4 が入る空き (member の枠、または path の上限に達した member の path) ができたときに replay を求めます。PE の新しい address を受け付けられないまま、古い address が withdraw された場合がこれに当たります。`esi_peer_map` (split-horizon が読む map) に書くのは接続している segment の member だけで、es delete か、接続しない設定の es create で消します。RT4 を受けて書くのはその segment の member と、それより前に書き込みや削除に失敗して待っている peer (どの segment のものでも) だけで、書き込みや削除に失敗したものは、segment の次の RT4 を待たずに追跡している状態の再試行 ([書き込みに失敗したときの再試行](#書き込みに失敗したときの再試行)) でやり直します。ほかの segment に当てる上限を表が超えているときにこうして接続を外した segment は、membership から消します。segment の作成と削除を繰り返して表が際限なく増えないようにするためです。その segment を再び作成すると、RT4 を replay します。
 
 graceful restart で前回の entry を再利用できるときは、`rfc7432` では前回の N と順位を保ったまま origin を集めます。
-最初の EVPN End-of-RIB、再起動時の掃除、segment の差し替えのうち、最初に起きた時点で 3 秒待たずに選び直します。
+最初の EVPN End-of-RIB が届くか、再起動時の掃除が始まると、その時点で DF を選び直します。
+segment の差し替えでも保持を終了します。すでに順位が決まっていて、`rfc7432` のまま接続を保ち、`local_pe_src_addr` も同じなら、3 秒待たずに選び直します。
+`rfc7432` に切り替えたとき、接続し直したとき、送信元アドレスを変えたときは、RT4 の広報に成功してから 3 秒待ちます。
 以下は `legacy` の場合です。
 
 `pin_maps` を有効にした graceful restart では、`esi_map` と `esi_peer_map` が前回の run の DF と member を保ち、election は、peer から EVPN の End-of-RIB が最初に届くまで (届かないときは restart の掃除まで) その segment を保持します。それより前には、RT4 がすべて戻るとは限らないためです。保持している間は、自 PE と受信した RT4 に加えて、前回の run が残した member と、operator が記録した DF でなければ前回の run が残した DF を候補に数え (記録した DF なら operator の規則がほかの起動と同じくそれを保ちます)、その member を `esi_peer_map` に残します。RT4 を受けたあと取り下げられた候補は外れます。保持が終わると、どの RT4 も戻さなかった member を消し、受信した RT4 から DF を選びます ([persistence.md](persistence.md#ethernet-segment))。cold start にこの待ちは要りません。DF は operator が決めたものか無しで、無しは自 PE が DF のときと同じく転送するためです。
