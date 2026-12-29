@@ -32,7 +32,7 @@ BGP や CLI で受け取った経路を `vinberod` が転送表に書き込み�
 - [Vinbero の仕組み](../design/ja/overview.md) <span>制御プレーンとデータプレーンの役割</span>
 - [パケットの流れ](../design/ja/packet_walk.md) <span>3 台のルーターで宛先とヘッダーの変化を追う</span>
 - [BGP と L3VPN](../design/ja/route_walk.md) <span>東京と大阪の拠点を Vinbero と FRR でつなぐ</span>
-- [プラグインの開発](../design/ja/plugin_walk.md) <span>C でパケットを数え、Go で経路を記録する</span>
+- [plugin の開発](../design/ja/plugin_walk.md) <span>C でパケットを数え、Go で経路を記録する</span>
 - [疎通の確認](../design/ja/diagnose_walk.md) <span>ping の応答が戻らないとき、どこを調べるか</span>
 
 </div>
@@ -47,6 +47,8 @@ BGP や CLI で受け取った経路を `vinberod` が転送表に書き込み�
 - [SRH と経路 MTU](../design/ja/lab_mtu.md)
 - [uSID の書き換え](../design/ja/lab_usid.md)
 - [転送の理解度チェック](../design/ja/lab_review.md)
+- [XDP plugin の登録と差し替え](../design/ja/plugin_start.md)
+- [制御プレーン plugin の状態を読む](../design/ja/plugin_status.md)
 
 </div>
 
@@ -71,12 +73,10 @@ BGP や CLI で受け取った経路を `vinberod` が転送表に書き込み�
 
 ### 拡張
 
-- [登録と差し替えを試す](../design/ja/plugin_start.md)
 - [C で XDP plugin を作る](../design/ja/plugin_xdp_lab.md)
 - [Go で WASM plugin を作る](../design/ja/plugin_wasm_lab.md)
 - [XDP と制御プレーンを組み合わせる](../design/ja/plugin_pair.md)
 - [plugin の登録を診断する](../design/ja/plugin_debug.md)
-- [plugin の稼働状態を読む](../design/ja/plugin_status.md)
 - [目的別のサンプル集](../design/ja/plugin_examples.md)
 - [Plugin SDK](../../sdk/README.ja.md)
 - [control plane plugin](../design/ja/cplane-plugin.md)

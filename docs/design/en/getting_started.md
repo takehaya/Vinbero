@@ -32,7 +32,7 @@ internal:
   bpf:
     device_mode: generic
   server:
-    bind: "0.0.0.0:8080"
+    bind: "127.0.0.1:8080"
   logger:
     level: info
 
@@ -59,7 +59,10 @@ The `vinbero` CLI takes the server URL from `--server` (short form `-s`) or from
 
 Use one spelling of each flag. For example, if you supply both `-s` and `--server`, the CLI offers no completions on Tab and reports a usage error when you run the command.
 
+Open a second terminal in the repository root and put the CLI you built on its search path.
+
 ```bash
+export PATH="$PWD/out/bin:$PATH"
 export VINBERO_SERVER=http://localhost:8080
 # or pass vinbero -s http://localhost:8080 ... on every command
 ```
@@ -247,27 +250,67 @@ With `auto_advertise` and `evpn_auto_advertise` enabled, `vinberod` allocates En
 
 ## Plugins: adding custom XDP features
 
-Plugins can be loaded at run time into slots 32-63 of `sid_endpoint_progs` and slots 16-31 of `headend_v{4,6}_progs` and `headend_l2_progs`. [plugin-sdk.md](plugin-sdk.md) covers how to build them and the context they receive.
+[Try registration and replacement in your browser](plugin_start.md) to see why three packets give a slot count of 3 and a plugin count of 30.
+Here you build the same [counter](../../../sdk/examples/plugin-counter/README.md), register it with a test instance of `vinberod` and remove it.
+
+### Build and validate locally
+
+Run these commands from the repository root as the user who built the CLI.
+You need Clang 18 and the BPF development headers.
 
 ```bash
-# Local validation (no server needed, suited to CI)
-vinbero plugin validate --prog plugin.o --program plugin_counter
-
-# Register with the server
-vinbero plugin register \
-  --type endpoint --index 32 \
-  --prog plugin.o --program plugin_counter
-
-# Create a SID bound to that slot
-# aux is given as JSON (the server converts it to bytes using the plugin's BTF)
-vinbero sid create \
-  --trigger-prefix fc00:2::32/128 \
-  --action 32 \
-  --plugin-aux-json '{"increment": 10}'
-
-# Remove it
-vinbero plugin unregister --type endpoint --index 32
+make -C sdk/examples/plugin-counter BPF_CLANG=clang-18 plugin.o
+vinbero plugin validate --type endpoint \
+  --prog sdk/examples/plugin-counter/plugin.o --program plugin_counter
 ```
+
+The message `passes plugin contract` means the object passed static validation.
+You can run this check while `vinberod` is stopped.
+The kernel verifier checks the program when you register it.
+
+### Bind a SID to a slot
+
+Start `vinberod` in a test VM and check the registered programs and SIDs.
+
+```bash
+vinbero plugin list --type endpoint
+vinbero sid list
+```
+
+Registering a program in an occupied slot replaces the existing program.
+Continue only if endpoint slot 32 and `fc00:2::32/128` are free and no other SID refers to slot 32.
+The [Plugin SDK](plugin-sdk.md) reserves slots 32–63 in `sid_endpoint_progs` and slots 16–31 in `headend_v4_progs`, `headend_v6_progs` and `headend_l2_progs` for plugins.
+
+```bash
+vinbero plugin register --type endpoint --index 32 \
+  --prog sdk/examples/plugin-counter/plugin.o --program plugin_counter &&
+vinbero sid create --trigger-prefix fc00:2::32/128 \
+  --action 32 --plugin-aux-json '{"increment": 10}'
+
+vinbero plugin list --type endpoint
+vinbero sid list
+```
+
+Look for `endpoint`, `32` and `plugin_counter` in the same row of `plugin list` and for `fc00:2::32/128` in `sid list`.
+The option `--action 32` binds the SID to slot 32. The `increment` field tells the program to add 10 for each packet.
+The server uses the plugin's BTF to convert the JSON into aux bytes.
+
+### Remove the registration
+
+Running `plugin unregister` alone leaves the SID in place.
+Delete the SID you created above, then free the slot if deletion succeeds.
+If registration succeeded but SID creation failed, remove only your registration with `vinbero plugin unregister --type endpoint --index 32`.
+
+```bash
+vinbero sid delete --trigger-prefix fc00:2::32/128 &&
+  vinbero plugin unregister --type endpoint --index 32
+
+vinbero sid list
+vinbero plugin list --type endpoint
+```
+
+Check that both entries have disappeared from their respective lists.
+Next, [try the C lab](plugin_xdp_lab.md) to send packets through three routers, cap the increment and compare the counters.
 
 ## Checking that it works
 
