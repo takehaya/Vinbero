@@ -170,6 +170,81 @@ func TestServiceFoldPackets(t *testing.T) {
 	}
 }
 
+// Fold every combination of C-SID width, block length, slot count and offset
+// that fits, and compare the container with one composed byte by byte.
+func TestServiceFoldCombinations(t *testing.T) {
+	h := newXDPTestHelper(t)
+	pkt := foldPacket(t)
+	n := 0
+	// fold writes size bytes of the service, from the end of its block on,
+	// to offset at of the last segment.
+	fold := func(kind, block, slots, off, at uint8, transport ...[16]byte) {
+		t.Helper()
+		n++
+		size := slots * (kind & 0x7f)
+		var service [16]byte
+		for i := range block + size {
+			service[i] = 0xf0 + i // the block, as in the transport
+			if i >= block {
+				service[i] = 0x20 + i
+			}
+		}
+		want := transport[len(transport)-1]
+		copy(want[at:at+size], service[block:])
+		var list []netip.Addr
+		for _, s := range transport {
+			list = append(list, netip.AddrFrom16(s))
+		}
+		if err := h.mapOps.UpsertSRPolicyWithFold(1, list, PolicyFold{Offset: off, KindCSID: kind, BlockLen: block}); err != nil {
+			t.Fatal(err)
+		}
+		e := foldRoute(netip.AddrFrom16(service).String(), kind, block<<4|slots)
+		if err := h.mapOps.CreateHeadendV4(foldPrefix, &e, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		_, out := h.run(pkt)
+		// One segment is the destination address, without an SRH. Of two,
+		// the last is the first entry of the SRH.
+		pos, next := 38, byte(4)
+		if len(transport) == 2 {
+			pos, next = 62, 43
+		}
+		if len(out) != pos+16+len(pkt)-14 || out[20] != next || [16]byte(out[pos:pos+16]) != want {
+			t.Errorf("kind %#x block %d slots %d offset %d: got %x, want %x at %d", kind, block, slots, off, out, want, pos)
+		}
+	}
+	for _, width := range []uint8{2, 4} {
+		for block := uint8(1); block+width < 16; block++ {
+			var first [16]byte
+			for i := range block + width {
+				first[i] = 0xf0 + i
+				if i >= block {
+					first[i] = 0x40 + i
+				}
+			}
+			for off := block + width; off+width <= 16; off += width {
+				last := first
+				for i := block; i < off; i++ {
+					last[i] = 0x80 + i
+				}
+				for slots := uint8(1); off+slots*width <= 16; slots++ {
+					fold(width, block, slots, off, off, last)
+				}
+			}
+			for off := width; off <= 16; off += width {
+				var last [16]byte
+				for i := off; i < 16; i++ {
+					last[i] = 0x80 + i
+				}
+				fold(0x80|width, block, 1, off, off-width, first, last)
+			}
+		}
+	}
+	if n != 276 {
+		t.Errorf("folded %d combinations, want 276", n)
+	}
+}
+
 func TestServiceFoldFamilies(t *testing.T) {
 	h := newXDPTestHelper(t)
 	e := foldRoute("fd00:1:3:4::", 2, 0x42)
