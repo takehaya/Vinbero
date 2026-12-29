@@ -2,10 +2,12 @@ package netlinkwatch
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -216,13 +218,54 @@ func (s *errThenFdbEvents) Close() error {
 	return nil
 }
 
+type fdbRecords [][]byte
+
+func (r *fdbRecords) Read() (bpf.FdbEvent, error) {
+	if len(*r) == 0 {
+		return bpf.FdbEvent{}, bpf.ErrFdbEventsClosed
+	}
+	raw := (*r)[0]
+	*r = (*r)[1:]
+	return bpf.ParseFdbEvent(raw)
+}
+func (*fdbRecords) Close() error { return nil }
+
+// A bad record has already been consumed. A valid add behind it must
+// not pay the backoff for a failed ring read.
+func TestFDBWatcherSkipsUnknownRecordsWithoutDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := newChanMACSink()
+		w, _ := newSinkTestWatcher(sink)
+		w.SetXDPLearnedBDs(xdpBD100)
+		good := make([]byte, 16)
+		binary.NativeEndian.PutUint16(good, 100)
+		good[2], good[12] = 2, bpf.FdbEventAdd
+		bad := append([]byte(nil), good...)
+		bad[12] = 255
+		src := fdbRecords{good[:15], bad, good}
+		start := time.Now()
+		if err := w.StartXDPEvents(&src); err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+		if got := sink.next(t); !got.added || got.mac != "02:00:00:00:00:00" {
+			t.Fatalf("want only the valid add, got %+v", got)
+		}
+		if delay := time.Since(start); delay != 0 {
+			t.Fatalf("malformed records delayed the reader by %v", delay)
+		}
+	})
+}
+
 func TestFDBWatcherXDPEventsSkipInvalidAndSurviveErrors(t *testing.T) {
 	sink := newChanMACSink()
 	w, ops := newSinkTestWatcher(nil)
 	w.SetXDPLearnedBDs(xdpBD100)
 	w.AddMACSink(sink)
 	src := &errThenFdbEvents{fails: 2, ch: make(chan bpf.FdbEvent, 8), closed: make(chan struct{})}
-	w.StartXDPEvents(src)
+	if err := w.StartXDPEvents(src); err != nil {
+		t.Fatal(err)
+	}
 	defer w.Stop()
 
 	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x30}

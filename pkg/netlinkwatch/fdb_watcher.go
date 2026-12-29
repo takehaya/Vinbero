@@ -61,6 +61,7 @@ type macSinkEntry struct {
 // fdbMapOps is the subset of *bpf.MapOperations the FDBWatcher needs, narrowed
 // to an interface so the watcher is unit-testable without a live BPF map.
 type fdbMapOps interface {
+	GetHeadendL2(ifindex uint32, vlanID uint16) (*bpf.HeadendEntry, error)
 	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
 	AgeFdbEntries(maxAgeNs uint64, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
@@ -74,8 +75,8 @@ type fdbMapOps interface {
 	FdbMapUsage() (entries, capacity int, refusalSeq uint64)
 }
 
-// FdbEventSource yields the local MACs the XDP learner installs in
-// xdp-mode bridge domains (*bpf.FdbEventReader). Close must unblock Read.
+// FdbEventSource yields local learns and held reports in both modes
+// (*bpf.FdbEventReader). Close must unblock Read.
 type FdbEventSource interface {
 	Read() (bpf.FdbEvent, error)
 	Close() error
@@ -426,18 +427,21 @@ func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, c
 // before it reads again.
 var xdpEventRetryWait = 100 * time.Millisecond
 
-// StartXDPEvents delivers XDP-learned local MACs to the MAC sinks as adds.
-// For an add or a move the data plane already wrote the fdb_map entry, so
-// nothing is synced; for FdbEventRemoteHeld the local entry is written here
-// once the remote one gives way. Aging withdraws them through the usual
-// ageAndWithdraw path. A failed read is tried again after xdpEventRetryWait.
-// The source is closed on Stop.
-func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
+// StartXDPEvents consumes the learning ring in the same network namespace
+// as Start. A successful start transfers ownership of src to the watcher.
+func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) error {
+	ns, err := netns.Get()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ns.Close() }()
+	ready := make(chan error)
 	w.wg.Go(func() {
-		<-w.done
-		_ = src.Close()
-	})
-	w.wg.Go(func() {
+		err := enterNetns(ns)
+		ready <- err
+		if err != nil {
+			return
+		}
 		for {
 			ev, err := src.Read()
 			if err != nil {
@@ -445,6 +449,9 @@ func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 					return
 				}
 				w.logger.Debug("XDP FDB event read failed", zap.Error(err))
+				if errors.Is(err, bpf.ErrInvalidFdbEvent) {
+					continue // already consumed
+				}
 				// A failure that lasts must not spin a core.
 				select {
 				case <-w.done:
@@ -456,23 +463,37 @@ func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 			if ev.BdID == 0 || !isUnicastMAC(ev.MAC) {
 				continue
 			}
-			w.logger.Debug("XDP learned local MAC",
-				zap.Uint16("bd_id", ev.BdID), zap.String("mac", ev.MAC.String()),
-				zap.Uint32("oif", ev.Oif), zap.Uint8("kind", ev.Kind))
-			w.mu.RLock()
-			sinks := w.snapshotMACSinks()
-			w.mu.RUnlock()
-			if ev.Kind == bpf.FdbEventRemoteHeld {
-				// The data plane could not write the entry: write it here,
-				// after the route's entry gave way.
-				w.syncAndNotify(sinks, ev.BdID, ev.MAC, int(ev.Oif), true)
-				continue
-			}
-			if ev.Kind == bpf.FdbEventAdd || ev.Kind == bpf.FdbEventMove {
-				w.notifyMAC(sinks, ev.BdID, ev.MAC, true)
-			}
+			w.handleXDPEvent(ev)
 		}
 	})
+	if err := <-ready; err != nil {
+		return err
+	}
+	w.wg.Go(func() {
+		<-w.done
+		_ = src.Close()
+	})
+	return nil
+}
+
+func (w *FDBWatcher) handleXDPEvent(ev bpf.FdbEvent) {
+	if ev.Kind == bpf.FdbEventTCHeld {
+		w.learnTCHeld(ev, learningBridge)
+		return
+	}
+	w.mu.RLock()
+	xdp := w.isXDPLearnedLocked(ev.BdID)
+	sinks := w.snapshotMACSinks()
+	w.mu.RUnlock()
+	if !xdp {
+		return
+	}
+	switch ev.Kind {
+	case bpf.FdbEventRemoteHeld:
+		w.syncAndNotify(sinks, ev.BdID, ev.MAC, int(ev.Oif), true)
+	case bpf.FdbEventAdd, bpf.FdbEventMove:
+		w.notifyMAC(sinks, ev.BdID, ev.MAC, true)
+	}
 }
 
 // reconcileLocalMACs re-announces the local MACs in fdb_map. A full ring

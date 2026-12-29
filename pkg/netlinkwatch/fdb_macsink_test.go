@@ -473,3 +473,7 @@ func TestMACSinksGetIndependentCopies(t *testing.T) {
 type macSinkFunc func(bdID uint16, mac net.HardwareAddr, added bool)
 
 func (f macSinkFunc) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool) { f(bdID, mac, added) }
+
+func (f *fakeFdbMapOps) GetHeadendL2(uint32, uint16) (*bpf.HeadendEntry, error) {
+	return nil, unix.ENOENT
+}

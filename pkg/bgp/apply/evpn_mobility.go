@@ -187,24 +187,73 @@ func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 // duplicate; that last move is counted. Otherwise a move counts only once the
 // local entry is written.
 func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() bool) bool {
+	return a.claimLocalMAC(bdID, mac, nil, learn)
+}
+
+// MayClaimHeldMAC rejects stale and ineligible reports before the watcher
+// queries the bridge. Only ClaimHeldMAC can count a move, including the
+// one that makes a MAC a duplicate. It checks everything again.
+func (a *Applier) MayClaimHeldMAC(bdID uint16, mac net.HardwareAddr, peer uint16) bool {
+	a.evpnMu.Lock()
+	defer a.evpnMu.Unlock()
+	mk := macDPKey{bdID: bdID, mac: mac.String()}
+	if _, held := a.evpn.fdbFrom[mk]; !held || !a.stillHeldLocked(bdID, mac, peer) {
+		return false
+	}
+	_, ok := a.claimSequenceLocked(mk)
+	return ok
+}
+
+// ClaimHeldMAC takes over only the RT2 entry seen on ingress. As in XDP
+// mode, a queued report cannot distinguish a MAC that moved away and back
+// to the same peer. The next RT2 or local frame can correct that move.
+func (a *Applier) ClaimHeldMAC(bdID uint16, mac net.HardwareAddr, peer uint16, learn func() bool) bool {
+	return a.claimLocalMAC(bdID, mac, &peer, learn)
+}
+
+func (a *Applier) stillHeldLocked(bdID uint16, mac net.HardwareAddr, peer uint16) bool {
+	r, ok := a.fdbBd.(localFdbReader)
+	if !ok {
+		return false
+	}
+	e, err := r.GetFdb(bdID, mac)
+	if err != nil || e == nil || e.IsStatic == 0 || e.IsRemote == 0 || e.PeerIndex != peer {
+		return false
+	}
+	owner, owned, err := a.fdbBd.GetFdbOwner(bdID, mac)
+	return err == nil && owned && owner == bpf.OwnerBGPEVPN(a.localASN)
+}
+
+// claimSequenceLocked reads only this MAC's paths and mobility state.
+func (a *Applier) claimSequenceLocked(mk macDPKey) (uint32, bool) {
+	seq, sticky := a.remoteMobility(mk)
+	if m := a.evpn.mobility.macs[mk]; m != nil {
+		if m.duplicate {
+			return 0, false
+		}
+		seq = max(seq, m.lastSeq)
+	}
+	return seq, !sticky && seq != math.MaxUint32
+}
+
+func (a *Applier) claimLocalMAC(bdID uint16, mac net.HardwareAddr, peer *uint16, learn func() bool) bool {
 	a.evpnMu.Lock()
 	defer a.evpnMu.Unlock()
 	defer a.flushTrackedFailure(&a.evpn.writeFailed)
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
 	holder, held := a.evpn.fdbFrom[mk]
-	if !held {
+	if !held || peer != nil && !a.stillHeldLocked(bdID, mac, *peer) {
 		return false
 	}
 	t := a.evpn.mobility
 	m := t.get(mk)
 	defer a.unwatchIfIdle(mk)
 	defer t.tidy(mk)
-	seq, sticky := a.remoteMobility(mk)
-	moves := !a.localSegment(a.evpn.fdb[holder].esi)
-	seq = max(seq, m.lastSeq)
-	if m.duplicate || sticky || seq == math.MaxUint32 {
+	seq, ok := a.claimSequenceLocked(mk)
+	if !ok {
 		return false
 	}
+	moves := !a.localSegment(a.evpn.fdb[holder].esi)
 	if moves && t.wouldBeDuplicate(m) {
 		t.moved(mk, m)
 		a.warnDuplicate(mk)

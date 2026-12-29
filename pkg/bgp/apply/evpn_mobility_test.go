@@ -343,3 +343,120 @@ func TestEVPNReplacedRT2KeepsADuplicate(t *testing.T) {
 		t.Error("replacing the RT2 ended a duplicate")
 	}
 }
+
+// The underlying fake does not persist owners or set the static bit.
+// Mirror CreateFdbOwned so a report can be checked against both maps.
+type heldRT2Maps struct {
+	*fakeHeadend
+	owner bpf.OwnerTag
+}
+
+func (m *heldRT2Maps) GetFdbOwner(uint16, net.HardwareAddr) (bpf.OwnerTag, bool, error) {
+	return m.owner, m.owner != "", nil
+}
+
+func (m *heldRT2Maps) CreateFdbOwned(bd uint16, mac net.HardwareAddr, e *bpf.FdbEntry, owner bpf.OwnerTag) error {
+	m.owner = owner
+	copy := *e
+	copy.IsStatic = 1
+	return m.CreateFdb(bd, mac, &copy)
+}
+
+func TestEVPNClaimHeldMAC(t *testing.T) {
+	for _, name := range []string{"no holder", "no owner", "RPC", "plugin", "other AS", "dynamic", "local", "gone", "different peer", "sticky path", "overflow", "duplicate", "learn failure", "local segment", "ordinary"} {
+		t.Run(name, func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			maps := &heldRT2Maps{fakeHeadend: fh}
+			a.fdbBd = maps
+			mk := macDPKey{100, mobilityMAC}
+			r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 9)
+			if name == "overflow" {
+				r.MobilitySeq = ^uint32(0)
+			}
+			if name == "local segment" {
+				r.ESI[1] = 1
+				fh.esis[r.ESI] = &bpf.EsiEntry{LocalAttached: 1}
+			}
+			applyRT2(a, r)
+			if name == "sticky path" {
+				other := mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 1)
+				other.Sticky = true
+				applyRT2(a, other)
+			}
+			entry := mobilityEntry(t, fh)
+			peer := entry.PeerIndex
+			switch name {
+			case "no holder":
+				delete(a.evpn.fdbFrom, mk)
+			case "no owner":
+				maps.owner = ""
+			case "RPC":
+				maps.owner = bpf.OwnerRPC
+			case "plugin":
+				maps.owner = bpf.OwnerPluginBundle("test")
+			case "other AS":
+				maps.owner = bpf.OwnerBGPEVPN(a.localASN + 1)
+			case "dynamic":
+				entry.IsStatic = 0
+			case "local":
+				entry.IsRemote = 0
+			case "gone":
+				delete(fh.fdb, fdbKey{100, mobilityMAC})
+			case "different peer":
+				peer++
+			case "duplicate":
+				for range macDupMoves - 1 {
+					a.evpn.mobility.moved(mk, a.evpn.mobility.get(mk))
+				}
+			}
+			before, owner := *entry, maps.owner
+			called := false
+			success := name == "ordinary" || name == "local segment"
+			// A fifth move must reach the real claim to be counted.
+			// The preview itself must not count it or consume the RT2.
+			wantPreview := success || name == "duplicate" || name == "learn failure"
+			if got := a.MayClaimHeldMAC(100, hw(t), peer); got != wantPreview {
+				t.Fatalf("MayClaimHeldMAC = %t, want %t", got, wantPreview)
+			}
+			claim := func() bool {
+				return a.ClaimHeldMAC(100, hw(t), peer, func() bool {
+					called = true
+					if a.evpnMu.TryLock() {
+						a.evpnMu.Unlock()
+						t.Fatal("claim outside evpnMu")
+					}
+					if name == "learn failure" {
+						return false
+					}
+					learnLocal(fh)
+					return true
+				})
+			}
+			if claim() != success || called != (success || name == "learn failure") {
+				t.Fatalf("unexpected claim, called learn=%t", called)
+			}
+			if success {
+				if a.LocalMACSeq(100, hw(t)) != 10 || a.MayClaimHeldMAC(100, hw(t), peer) || claim() {
+					t.Fatal("wrong sequence or repeated claim")
+				}
+				if name == "local segment" && len(a.evpn.mobility.macs[mk].moves) > 0 {
+					t.Fatal("local segment counted as a move")
+				}
+				return
+			}
+			if name == "duplicate" && (a.MayClaimHeldMAC(100, hw(t), peer) || claim() || len(a.evpn.mobility.macs[mk].moves) != macDupMoves) {
+				t.Fatal("duplicate counted twice")
+			}
+			if name == "gone" {
+				if len(fh.fdb) != 0 {
+					t.Fatal("revived deleted entry")
+				}
+			} else if got := mobilityEntry(t, fh); *got != before || maps.owner != owner {
+				t.Fatalf("changed entry or owner: %+v %s", got, maps.owner)
+			}
+			if a.LocalMACSeq(100, hw(t)) != 0 {
+				t.Fatal("refusal published a local sequence")
+			}
+		})
+	}
+}

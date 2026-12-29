@@ -642,7 +642,31 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 
 別の PE から自 PE の port へ移った host は、その PE が広告した RT2 に代わって local になります (RFC 7432 §15)。
 
-- tc モードの BD の kernel の bridge が、受信した RT2 が FDB エントリを持っている MAC を port で学習したと通知すると、applier はそのエントリを外し、代わりに local のエントリを書きます。その間に RT2 のエントリが書かれることはありません。local のエントリを書けなかったときは、RT2 のエントリを書き戻します。EVPN の自動広告は、その MAC を、受信した RT2 の MAC Mobility の sequence number の最大値と、自 PE がその MAC に以前広告した値の最大値のうち、大きい方より 1 大きい値で広告します。RT2 の sequence number は、どの neighbor から届いた経路も含めたうちの最大値で、どれかの経路が sticky なら RT2 も sticky です。以前広告した値より大きくするのは、GoBGP が次の照合で取り下げるまでその RT2 を持っていてそれより小さい値の local の RT2 を受け付けないか、値の大きい RT2 を受け取って自分でその RT2 を取り下げていることがあり、EVPN の自動広告は値が変わったときにしか RT2 を送り直さないためです。自 PE が引き継いでいない MAC は MAC Mobility の extended community を付けずに広告します。このとき GoBGP は、その MAC の RT2 を別の PE から受け取っていれば、それらの RT2 の値のうち最大のものに 1 を足した extended community を付けます。どの RT2 も extended community を持たないときの値は 0 です。これを行うのは bridge の通知だけです。resubscribe や bind の後に bridge の FDB を読み直すときは行いません。bridge が、すでに移っていった host をまだ持っていることがあるためです。xdp モードの BD では、ローカルの port から来たフレームの送信元 MAC が、XDP の学習で置き換えられない remote のエントリ (受信した RT2 のもの、core から学習したもの) を持つと、data plane が MAC ごとに 1 秒に 1 回まで、CPU ごとに 1 秒に 64 回まで通知し、kernel の bridge が学習したときと同じ手順で MAC を引き継ぎます。core から学習したエントリには local のエントリを上書きし、RT2 のエントリは上と同じく applier が譲ります。引き継がないとき (sticky な RT2、operator のエントリなど) はエントリがそのまま残り、1 秒後にまた通知します。core から学習した remote のエントリは、segment の port から来たフレームでは通知しません。その host はその segment のもう一方の PE 経由でもこの PE に届き、そのフレームのたびにエントリが remote に戻るためです。そのエントリはこれまでどおり remote のまま残ります。
+- tc モードの BD の kernel の bridge が、受信した RT2 が FDB エントリを持っている MAC を port で学習したと通知すると、applier はそのエントリを外し、代わりに local のエントリを書きます。その間に RT2 のエントリが書かれることはありません。local のエントリを書けなかったときは、RT2 のエントリを書き戻します。EVPN の自動広告は、その MAC を、受信した RT2 の MAC Mobility の sequence number の最大値と、自 PE がその MAC に以前広告した値の最大値のうち、大きい方より 1 大きい値で広告します。RT2 の sequence number は、どの neighbor から届いた経路も含めたうちの最大値で、どれかの経路が sticky なら RT2 も sticky です。以前広告した値より大きくするのは、GoBGP が次の照合で取り下げるまでその RT2 を持っていてそれより小さい値の local の RT2 を受け付けないか、値の大きい RT2 を受け取って自分でその RT2 を取り下げていることがあり、EVPN の自動広告は値が変わったときにしか RT2 を送り直さないためです。自 PE が引き継いでいない MAC は MAC Mobility の extended community を付けずに広告します。このとき GoBGP は、その MAC の RT2 を別の PE から受け取っていれば、それらの RT2 の値のうち最大のものに 1 を足した extended community を付けます。どの RT2 も extended community を持たないときの値は 0 です。resubscribe や bind の後に bridge の FDB を読み直しただけでは MAC を引き継ぎません。
+  すでに移ったホストのエントリが bridge に残っていることがあるためです。
+- ホストが元の port に戻ったときに bridge にエントリが残っていると、Linux は通知を出さずにエントリを更新します。
+  別の PE 宛ての既知 unicast は bridge を通らないこともあります。
+  tc モードでは、tc への fallback 時も含め、送信元 MAC に静的な remote エントリがあると、自 PE のどの Ethernet Segment にも属さない AC に限って XDP が通知します。
+  watcher がこの通知を使うには、AC の port 自体がその BD の bridge に属している必要があります。
+  AC が `{eth0, 100}` なら、`eth0` を bridge に入れてください。`eth0.100` を bridge に入れる構成には対応していません。
+  watcher は AC が今もその BD に属し、bridge の port が稼働中で、学習が有効で転送状態にあり、ロックされておらず、その VLAN を通すことを確かめます。
+  bridge 自身と各 port の MAC のほか、bridge の permanent、static、sticky、外部学習のエントリは対象外です。
+  applier が通知を受けて MAC を引き継ぐのは、自 AS の EVPN が受信した RT2 が、通知にある peer 宛ての静的な remote エントリを今も持っている場合だけです。
+  tc モードで core から学習した動的なエントリは、従来どおり bridge の学習通知か ageing を待ちます。
+- tc モードで自 PE の Ethernet Segment 上の port にホストが戻った場合、受信した RT2 から MAC を引き継ぐのは、bridge が MAC を学習したときの通知を受けたときだけです。
+  bridge が通知を出さずにエントリを更新すると、remote エントリが残ります。
+  自動広告する RT2 の ESI は 0 なので、同じ segment のもう一方の PE を経由した通信とホストの移動を区別できません。
+  そのたびに移動とみなすと、重複を検出するまで両方の PE が交互に同じ MAC を広告しかねません。
+- xdp モードの BD では、ローカルの port から来たフレームの送信元 MAC が、XDP の学習で置き換えられない remote のエントリ (受信した RT2 のもの、core から学習したもの) を持つと、data plane が MAC ごとに 1 秒に 1 回まで、CPU ごとに 1 秒に 64 回まで通知し、kernel の bridge が学習したときと同じ手順で MAC を引き継ぎます。core から学習したエントリには local のエントリを上書きし、RT2 のエントリは上と同じく applier が譲ります。引き継がないとき (sticky な RT2、operator のエントリなど) はエントリがそのまま残り、次の通知が可能になってからフレームを受けると再び通知します。core から学習した remote のエントリは、segment の port から来たフレームでは通知しません。その host はその segment のもう一方の PE 経由でもこの PE に届き、そのフレームのたびにエントリが remote に戻るためです。そのエントリはこれまでどおり remote のまま残ります。
+- 通常の負荷では、条件を満たす最初のフレームを受けてから 1 秒以内に MAC を引き継ぐことを目標とします。
+  どちらのモードでも、remote エントリがあるときの通知は同じ BD の同じ MAC につき 1 秒に 1 回まで、CPU ごとに 1 秒に 64 回までです。
+  この制限や ring buffer の空き不足で通知が届かなければ、次に条件を満たすフレームか bridge の学習通知で再試行できます。
+  照合だけでは取りこぼしたフレームを検出できません。
+- アクセス網にループがないことが前提です。
+  All-Active の segment では CE から各 PE へのリンクを 1 つの LAG にまとめてください。
+  この LAG をつなぐ circuit には、両 PE で同じ ESI を設定してください。
+  設定しないと、各 PE がホストのフレームを移動と数え、その MAC に重複の印が付きます。
+  転送状態の AC にフレームが回り込むと、戻ってきたホストのフレームと区別できず、MAC が移動したと誤認することがあります。
 - 受信した RT2 が local の MAC を書き換えるのは、sequence number が、自 PE がその MAC に付けて広告している値 (引き継いでいない MAC では 0) より大きいときか、sticky のときだけです。それ以外の RT2 は書き込まずに台帳に残し、local のエントリが無くなったときに書き込みます。bridge や ageing が消したときと、core から届いたフレームで data plane がその MAC を remote として学習し直したときで、後者は次の照合 (30 秒ごと、または `fdb_aging_seconds` ごと) で気づきます。これにより、広告した PE と共有する segment で自 PE が学習した MAC も local のまま残ります。EVPN の自動広告の RT2 は ESI が 0 なので、経路からは segment を見分けられないためです。受信した RT2 が MAC を取ったときは、次の照合で local の RT2 を取り下げます ([bridge_domain.md](./bridge_domain.md) を参照)。
 - どれかの neighbor から sticky の RT2 が届いている MAC は、local の port に移りません (RFC 7432 §15.2)。
 - 自 PE が接続する segment の ESI を持つ RT2 は、移動とみなしません。host が両方の PE の local にいるためです (RFC 7432 §14.1)。local の MAC を書き換えず、その RT2 が FDB エントリを持っているときに MAC を引き継いでも移動として数えません。ただし引き継ぐときは sequence number を 1 上げます。GoBGP は、その MAC について別の PE から受け取ったどの RT2 よりも大きい値を持たない local の RT2 を受け付けないためです。

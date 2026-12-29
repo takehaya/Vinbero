@@ -235,6 +235,9 @@ untagged の回線では End.DT2U の比較が 1 つ増えます。tag を付け
 ### 学習の保護
 
 XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。`fdb_aging_seconds: 0` ではリモートエントリは ageing で消えません。control plane が MAC を引き継ぐか、背後の peer と一緒に消すか、別の PE の RT2 が置き換えるまで残り、その間は BD の `max_learned_macs` の枠を 1 つ使います。リモートエントリで埋まった BD は新しい local の MAC を `fdb_map` に取り込まず、xdp モードの BD ではその MAC 宛ての frame が flood され、どちらのモードでもその RT2 は出ません。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
+tc モードでは、ホストが元の port に戻って bridge が通知を出さずにエントリを更新した場合も、XDP の通知で受信した RT2 から MAC を引き継げます。
+AC の port 自体がその BD の bridge に属し、AC が自 PE のどの Ethernet Segment にも属していないことが条件です。
+segment 上では、bridge が MAC を学習したときの通知でのみ引き継ぎます。
 
 ### bridge の local エントリーと ageing
 

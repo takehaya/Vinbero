@@ -740,8 +740,13 @@ func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwat
 	v.fdbWatcher = netlinkwatch.NewFDBWatcher(v.mapOps, v.logger)
 	v.fdbWatcher.SetAgingSeconds(v.cfg.Setting.FdbAgingSeconds)
 	if l2 := &v.cfg.Setting.L2; l2.AnyXDP() {
+		def, overrides := l2.DefaultBumMode(), l2.BumModeOverrides()
 		v.fdbWatcher.SetXDPLearnedBDs(func(bd uint16) bool {
-			return l2.EffectiveBumMode(bd) == config.BumModeValueXDP
+			mode, ok := overrides[bd]
+			if !ok {
+				mode = def
+			}
+			return mode == config.BumModeValueXDP
 		})
 	}
 	if v.resMgr != nil {
@@ -754,17 +759,22 @@ func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwat
 			return err
 		}
 	}
+	// A tc bridge silently refreshes a returning source on the same
+	// port. Its held reports need the reader even without XDP devmaps.
+	events, err := v.mapOps.NewFdbEventReader()
+	if err != nil {
+		return err
+	}
 	if err := v.fdbWatcher.Start(ctx); err != nil {
+		_ = events.Close()
 		return fmt.Errorf("failed to start FDB watcher: %w", err)
 	}
-	v.portFDB.Store(&portMACs{v.fdbWatcher})
-	if v.bumSync != nil {
-		events, err := v.mapOps.NewFdbEventReader()
-		if err != nil {
-			return err
-		}
-		v.fdbWatcher.StartXDPEvents(events)
+	if err := v.fdbWatcher.StartXDPEvents(events); err != nil {
+		_ = events.Close()
+		v.fdbWatcher.Stop()
+		return fmt.Errorf("start FDB event reader: %w", err)
 	}
+	v.portFDB.Store(&portMACs{v.fdbWatcher})
 
 	v.logger.Info("FDB watcher started")
 	return nil

@@ -62,7 +62,9 @@ func TestFDBWatcherXDPEventsReachTheSink(t *testing.T) {
 	w, ops := newSinkTestWatcher(sink)
 	w.SetXDPLearnedBDs(xdpBD100)
 	src := newChanFdbEvents()
-	w.StartXDPEvents(src)
+	if err := w.StartXDPEvents(src); err != nil {
+		t.Fatal(err)
+	}
 	defer w.Stop()
 
 	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01}
