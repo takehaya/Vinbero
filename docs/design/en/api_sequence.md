@@ -1,10 +1,10 @@
 # API usage sequences
 
-The examples show one item at a time and abbreviate enum names. In a JSON request, use the full enum name, for example `SRV6_LOCAL_ACTION_END_DT2` for End.DT2.
+The examples show one item at a time and abbreviate enum names. In a JSON request, use the full enum name, for example `SRV6_LOCAL_ACTION_END_DT2` for End.DT2, `SRV6_LOCAL_FLAVOR_PSP` for PSP, and `SRV6_HEADEND_BEHAVIOR_H_ENCAPS` for H.Encaps.
 For each RPC below, send an array in the indicated request field, even for a single item.
 Check the result and any item errors before setting up the next resource.
 
-Connect ignores unknown JSON fields without reporting an error.
+Connect ignores unknown JSON fields and unknown enum names without reporting an error. With `"flavor":"PSP"`, `SidFunctionCreate` succeeds but creates the SID without PSP.
 For example, a `VrfCreate` item with `"member":"eth0"` can succeed without adding the port. Use `"members":["eth0"]`.
 
 | RPC | Request field | Result fields |
@@ -469,6 +469,6 @@ Scoped flushes are supported: `Headendv4Flush` and `Headendv6Flush` take `vrf_na
 1. Open pinned control maps or create fresh maps. Recover aux indices and SID holds.
 2. Read `state.json`. Restore Ethernet Segments in `esi_map`, then write the circuits that reference them from `runtime_l2_circuits` to `headend_l2_map`.
 3. Reconcile managed devices with Linux and save the refreshed ifindexes. Empty state needs no save. A failure to restore a required resource or persist the result stops startup.
-4. Restore ACs from `vrf_objects` and locators from `runtime_locators`. Restore bindings, then BGP state if enabled.
+4. Restore ACs from `vrf_objects`, then bindings, then locators from `runtime_locators`, then BGP state if enabled.
 
 See [persistence.md](persistence.md) for details. With pinning disabled, entries written directly to BPF maps without a `state.json` record (`sid create`, `hv4` / `hv6 create`, `peer create`, `vt create`, `fdb create`, and SID holds) start empty and must be pushed again by an external controller. `settings.sid_hold_time_sec` defaults to `0`, which disables holds; a positive value holds a deleted `/48` or longer SID for that long. A hold lasts through a restart only with `pin_maps`, and the restart counts a pinned hold's interval again from the start; an unpinned hold lapses and the controller cannot replay it.

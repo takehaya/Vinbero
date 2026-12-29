@@ -1,8 +1,8 @@
 # API利用シーケンス
 
-以下の各節では、設定項目を 1 件ずつ示します。列挙値の名前は略記しています。JSON で送るときは、たとえば End.DT2 なら `SRV6_LOCAL_ACTION_END_DT2` と正式な名前を使います。表の RPC では、1 件だけ送る場合も表に示したリクエストのフィールドに配列で指定します。次のリソースを設定する前に、処理結果と項目ごとのエラーを確認してください。
+以下の各節では、設定項目を 1 件ずつ示します。列挙値の名前は略記しています。JSON で送るときは、End.DT2 なら `SRV6_LOCAL_ACTION_END_DT2`、PSP なら `SRV6_LOCAL_FLAVOR_PSP`、H.Encaps なら `SRV6_HEADEND_BEHAVIOR_H_ENCAPS` のように正式な名前を使います。表の RPC では、1 件だけ送る場合も表に示したリクエストのフィールドに配列で指定します。次のリソースを設定する前に、処理結果と項目ごとのエラーを確認してください。
 
-Connect は JSON の未知のフィールドをエラーにせず読み飛ばします。たとえば `VrfCreate` で `"member":"eth0"` と書き間違えても、port が追加されないまま VRF の作成に成功することがあります。`"members":["eth0"]` と指定してください。
+Connect は JSON の未知のフィールドをエラーにせず読み飛ばします。たとえば `VrfCreate` で `"member":"eth0"` と書き間違えても、port が追加されないまま VRF の作成に成功することがあります。`"members":["eth0"]` と指定してください。未知の列挙値の名前も同じように読み飛ばします。`"flavor":"PSP"` と略記すると、`SidFunctionCreate` は成功しますが、SID には PSP が付きません。
 
 | RPC | リクエストのフィールド | 応答のフィールド |
 |---|---|---|
@@ -407,6 +407,6 @@ bridge を削除するときは、先に各 PE でそこへの参照を次の順
 1. pin 済みの制御用 map があればそれを開き、なければ新しく作成して、aux の index と SID hold を復元します。
 2. `state.json` を読み込み、Ethernet Segment を `esi_map` に復元してから、それを参照する `runtime_l2_circuits` の回線を `headend_l2_map` に復元します。
 3. 管理対象の device を Linux の状態と照合し、更新された ifindex を保存します (状態が空なら保存は行いません)。必須リソースの復元や状態の保存に失敗した場合は起動を中止します。
-4. `vrf_objects` から AC、`runtime_locators` から locator を復元します。続いて binding を復元し、BGP が有効ならその状態も復元します。
+4. `vrf_objects` から AC、続いて binding、`runtime_locators` から locator の順に復元し、BGP が有効ならその状態も復元します。
 
 詳細は [persistence.md](persistence.md) を参照してください。pin が無効のとき、`state.json` に記録を持たない BPF map 直接書き込みの entry (`sid create`、`hv4` / `hv6 create`、`peer create`、`vt create`、`fdb create`、SID hold) は空で起動するため、外部コントローラから再投入します。`settings.sid_hold_time_sec` の既定値は `0` で、hold は無効です。正の値なら、削除した `/48` 以上の SID をその時間だけ保持します。hold が再起動を越えるのは `pin_maps` があるときだけで、再起動時は pin 済みの hold の期間を最初から数え直します。pin しない hold は再起動で消え、外部のコントローラから再投入することもできません。
