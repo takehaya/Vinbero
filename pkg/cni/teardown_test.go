@@ -226,7 +226,7 @@ func TestDelWithoutRecordOrVeth(t *testing.T) {
 		rpcs int
 	}{
 		{"l3", testArgs("c1", "tenant-a", 100, ""), 2},
-		{"l2", testArgsL2("c1", ""), 4},
+		{"l2", testArgsL2("c1", ""), 3}, // detach, remove AC and bridge member, no circuit delete
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, r, dir := newTestPlugin(t, "10.200.1.5/24")

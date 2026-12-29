@@ -16,6 +16,7 @@ import (
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
+	"github.com/vishvananda/netlink"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
@@ -45,6 +46,8 @@ type recorder struct {
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
+	// linkByName lets a test replace a host veth between ADD and DEL.
+	linkByName func(string) (netlink.Link, error)
 	// vrfErr is what checking the VRF's device finds after vrfErrAfter
 	// checks, and vrfPorts whether the VRF has ports.
 	vrfErr                 error
@@ -102,6 +105,8 @@ func (r *recorder) do(format string, args ...any) error {
 	return nil
 }
 
+const fakeHostIfindex = 7
+
 var (
 	hostMAC = net.HardwareAddr{0x02, 0, 0, 0, 0, 1}
 	podMAC  = net.HardwareAddr{0x02, 0, 0, 0, 0, 2}
@@ -121,7 +126,7 @@ func (f fakeNet) CreateVeth(ns, podIf, hostIf, tmpIf string, mtu int) (Veth, err
 		}
 		f.r.links[hostIf] = true
 	})
-	return Veth{HostMAC: hostMAC, PodMAC: podMAC}, nil
+	return Veth{HostIfindex: fakeHostIfindex, HostMAC: hostMAC, PodMAC: podMAC}, nil
 }
 func (f fakeNet) DisablePodTxChecksum(ns, podIf string) error {
 	return f.r.do("pod-txcsum-off %s %s", ns, podIf)
@@ -177,6 +182,19 @@ func (f fakeNet) HostLinks() (map[string]struct{}, error) {
 func (f fakeNet) HasHostLink(name string) (there bool, err error) {
 	f.r.locked(func() { there = f.r.links[name] })
 	return there, nil
+}
+
+func (f fakeNet) HostVeth(name string, ifindex int, mac string) (present, matches bool, err error) {
+	lookup := f.r.linkByName
+	if lookup == nil {
+		lookup = func(name string) (netlink.Link, error) {
+			if there, _ := f.HasHostLink(name); !there {
+				return nil, netlink.LinkNotFoundError{}
+			}
+			return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name, Index: fakeHostIfindex, HardwareAddr: hostMAC}}, nil
+		}
+	}
+	return kernelNetops{linkByName: lookup}.HostVeth(name, ifindex, mac)
 }
 func (f fakeNet) CheckPod(p PodConfig) error {
 	return f.r.do("check-pod %s %s txcsum-off=%v", p.IfName, p.Address, p.TxChecksumOff)

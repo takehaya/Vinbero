@@ -148,6 +148,8 @@ binding の RPC は、state.json への書き込みが成功したときだけ�
 
 `vinbero hl2 create` (`HeadendL2Create`、CNI を含む) で作った回線は `runtime_l2_circuits` に保存します。`hl2 delete` と `hl2 flush`、interface の削除 (link watcher が回線ごと消します) はここからも消します。
 
+`headend_l2_map`、`dx2v_map`、`esi_map` の各 entry は API で最後に書き込んだ人のもので、CNI が扱うのは自分で作った host veth の VLAN 0 の回線だけです。
+
 ```json
 "runtime_l2_circuits": [
   {

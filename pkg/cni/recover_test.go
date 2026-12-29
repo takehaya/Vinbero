@@ -740,12 +740,12 @@ func TestL2WithoutDaemonKeepsItsOrderAndIsSwept(t *testing.T) {
 	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return o.ContainerID == "c1" }) {
 		t.Errorf("IPAM DEL owners = %+v, want c1's lease released", r.ipamDels)
 	}
-	// The L2 teardown, in its order: circuit and membership before the veth.
+	// The watcher removes the vanished veth's circuit by ifindex.
 	hl2 := callIndex(r.calls, "rpc hl2-delete "+host)
 	member := callIndex(r.calls, "rpc bridge-member-remove tenant-l2 "+host)
-	veth := callIndex(r.calls, "veth-del "+host)
-	if hl2 < 0 || member < 0 || veth < 0 || hl2 > veth || member > veth {
-		t.Errorf("sweep calls %v, want the circuit and the membership removed before the veth", r.calls)
+	lease := callIndex(r.calls, "ipam-del ")
+	if hl2 >= 0 || member < 0 || lease < member || callIndex(r.calls, "veth-del "+host) >= 0 {
+		t.Errorf("sweep calls %v, want membership removed before the lease and no circuit or veth delete", r.calls)
 	}
 }
 

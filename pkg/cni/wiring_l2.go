@@ -111,18 +111,36 @@ func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store
 // that holds while vinberod does not answer too, and once the pod's network
 // namespace is gone the sweep (sweepOrphans) retries.
 func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) error {
-	if err := p.Net.LinkDown(a.HostVeth); err != nil {
-		return err // undo nothing of a port that still carries frames
+	present, matches, err := p.Net.HostVeth(a.HostVeth, a.HostIfindex, a.HostMAC)
+	if err != nil {
+		return err
 	}
 	var errs []error
-	if a.PodMAC != "" {
+	if matches {
+		if err := p.Net.LinkDown(a.HostVeth); err != nil {
+			return err // undo nothing of a port that still carries frames
+		}
 		if mac, err := net.ParseMAC(a.PodMAC); err == nil {
 			errs = append(errs, p.Net.DelStaticFDB(a.HostVeth, mac))
+		}
+		// Recheck after the netlink work. The name can still change hands
+		// between this check and vinberod resolving it for HeadendL2Delete.
+		present, matches, err = p.Net.HostVeth(a.HostVeth, a.HostIfindex, a.HostMAC)
+		if err != nil {
+			return err
 		}
 	}
 	dctx, cancel := u.askContext(ctx)
 	defer cancel()
-	errs = append(errs, daemon.DeleteL2Circuit(dctx, a.HostVeth))
+	switch {
+	case !present:
+		warnf("skip circuit delete on %s: host veth is gone", a.HostVeth)
+	case !matches:
+		warnf("skip circuit delete on %s: interface is not the pod's veth", a.HostVeth)
+		return p.releaseUnusedAttachment(ctx, store, a, u)
+	default:
+		errs = append(errs, daemon.DeleteL2Circuit(dctx, a.HostVeth))
+	}
 	errs = append(errs, daemon.DetachDevice(dctx, a.HostVeth))
 	acErr := daemon.RemoveAC(dctx, a.VRF, a.HostVeth)
 	errs = append(errs, acErr)
@@ -131,13 +149,28 @@ func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a 
 		memErr := daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth)
 		errs = append(errs, memErr)
 		if memErr == nil {
-			errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
+			errs = append(errs, p.releaseL2Port(ctx, a, u, present))
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
 	return store.Delete(a.ContainerID, a.IfName)
+}
+
+// The name may have been reused while we waited for vinberod. Deleting
+// the new veth would also remove its circuits through the link watcher.
+func (p *Plugin) releaseL2Port(ctx context.Context, a Attachment, u undo, present bool) error {
+	if present {
+		_, matches, err := p.Net.HostVeth(a.HostVeth, a.HostIfindex, a.HostMAC)
+		if err != nil {
+			return err
+		}
+		if matches {
+			return p.releaseVethAndAddress(ctx, a, u)
+		}
+	}
+	return p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner)
 }
 
 // checkL2 verifies an L2 attachment against the record, netlink and the daemon.
