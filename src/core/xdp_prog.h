@@ -713,10 +713,23 @@ _Static_assert(sizeof(struct esi_peer_key) == 32, "ESI peer key must be 32 bytes
 struct esi_entry {
     __u8 local_attached;           // 1 if this PE attaches to the ES
     __u8 redundancy_mode;          // enum esi_redundancy_mode
-    __u8 _pad[6];
+    __u8 df_mode;                 // 0 legacy, 1 RFC 7432
+    __u8 df_ready;
+    __u8 df_count;
+    __u8 df_rank;
+    __u8 _pad[2];
     __u8 df_pe_src_addr[IPV6_ADDR_LEN];    // current DF (all-zero = not configured)
     __u8 local_pe_src_addr[IPV6_ADDR_LEN]; // this PE's H.Encaps.L2 source for this ES
 } __attribute__((packed));
+
+_Static_assert(sizeof(struct esi_entry) == 40, "pinned ESI value layout");
+
+// The V for this segment and BD comes from its local circuits.
+static __always_inline int esi_rfc_df(const struct esi_entry *e, __u32 v)
+{
+    __u32 n = e->df_count;
+    return e->df_mode == 1 && e->df_ready == 1 && v && n && n <= 33 && v % n == e->df_rank;
+}
 
 enum esi_redundancy_mode {
     ESI_REDUNDANCY_MODE_UNSPECIFIED   = 0,
@@ -742,7 +755,8 @@ struct bd_peer_l2_ext_val {
 // Reuses headend_l2_key so Go-side updates parallel headend_l2_map.
 struct headend_l2_ext_val {
     __u8 esi[ESI_LEN];
-    __u8 _pad[6];
+    __u8 _pad[2];
+    __u32 df_id;                  // configured override, zero for automatic
 } __attribute__((packed));
 
 // BD → local ES lookup for split horizon and DF judgement. Populated from
@@ -755,7 +769,8 @@ struct headend_l2_ext_val {
 struct bd_local_esi_val {
     __u8 esi[ESI_LEN];
     __u8 flags;               // BD_LOCAL_ESI_*
-    __u8 _pad[5];
+    __u8 _pad;
+    __u32 df_id;                 // effective V of the first segment
 } __attribute__((packed));
 
 #define BD_LOCAL_ESI_MIXED 0x01

@@ -45,6 +45,7 @@ _Static_assert(BD_ES_MAX_ESIS <= 32, "the verdict masks are 32-bit sets of segme
 struct bd_es_esi {
     __u8 esi[ESI_LEN];
     __u8 _pad[2];
+    __u32 df_id;
 };
 
 struct bd_es_port {
@@ -62,7 +63,7 @@ struct bd_es_ports {
     struct bd_es_port port[BD_ES_MAX_PORTS];
 };
 
-_Static_assert(sizeof(struct bd_es_ports) == 4 + 12 * BD_ES_MAX_ESIS + 8 * BD_ES_MAX_PORTS, "bd_es_ports layout");
+_Static_assert(sizeof(struct bd_es_ports) == 4 + 16 * BD_ES_MAX_ESIS + 8 * BD_ES_MAX_PORTS, "bd_es_ports layout");
 
 // bd_id -> the BD's ports by segment, only for a BD with BD_LOCAL_ESI_MIXED.
 // The control plane writes the table before it sets the flag and clears the
@@ -130,10 +131,10 @@ struct es_sender {
 // PE attaches (es_rx_shares). That entry holds one ESI per PE, the lowest of
 // the RT2s it advertised in the BD (or an operator's peer), so it cannot
 // tell which of several shared segments the frame came from. Otherwise on a
-// segment this PE attaches only the DF forwards; no DF set yet fails open.
+// segment this PE attaches only the DF forwards; only legacy fails open with no DF set.
 // rv_shares < 0: not looked up yet, which is done only when RT4 does not
 // decide (in bd_id).
-static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], int rv_shares, __u16 bd_id,
+static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], int rv_shares, __u16 bd_id, __u32 df_id,
                                          const __u8 sender[IPV6_ADDR_LEN])
 {
     struct esi_key ek = {};
@@ -154,6 +155,8 @@ static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], int rv_shares,
         return ES_RX_SPLIT_HORIZON;
     if (!attached)
         return ES_RX_FORWARD;
+    if (e->df_mode)
+        return esi_rfc_df(e, df_id) ? ES_RX_FORWARD : ES_RX_NON_DF;
     if (!ipv6_is_zero(e->df_pe_src_addr) && !ipv6_equal(e->df_pe_src_addr, e->local_pe_src_addr))
         return ES_RX_NON_DF;
     return ES_RX_FORWARD;
@@ -175,7 +178,7 @@ __noinline int es_rx_segment_verdict(const struct bd_es_esi *esi, const struct e
 {
     if (!esi || !from)
         return ES_RX_FORWARD;
-    return es_rx_verdict(esi->esi, from->rv_shares, 0, from->addr);
+    return es_rx_verdict(esi->esi, from->rv_shares, 0, esi->df_id, from->addr);
 }
 
 // The segments of table t whose ports a frame from sender must not reach,
@@ -214,7 +217,7 @@ __noinline int es_rx_bd_verdict(const struct bd_es_esi *esi, __u32 bd_id, const 
 {
     if (!esi || !sender)
         return ES_RX_FORWARD;
-    return es_rx_verdict(esi->esi, -1, (__u16)bd_id, sender->addr);
+    return es_rx_verdict(esi->esi, -1, (__u16)bd_id, esi->df_id, sender->addr);
 }
 
 // Whether masks m leave out every port of t: it has no port off the
