@@ -1,13 +1,26 @@
 # Balance an IPv4 service across BGP backends
 
-Run this from the repository root with a configured, running vinberod and the CLI on PATH.
+Start `vinberod` with `--bgp-enabled` in a dedicated BGP lab and put the CLI on PATH.
+Check that all three resources used by the [Makefile](../../../Makefile) are free.
+They are the controller name `l4lb`, `headend_v4` slot 16 and the global VRF trigger `198.51.100.1/32`.
+Reusing a slot or name replaces the existing plugin.
+
+```sh
+vinbero plugin list --type headend_v4
+vinbero plugin cplane list
+vinbero headend-v4 list
+```
+
+The [Go controller](../../go/cplane/l4lb/controller.go) also requires `headend_v4:16/maglev`.
+To change slots, update the controller definition and registration together and rebuild.
+If all three resources are available, run the following at the repository root.
 
 ```sh
 make l4lb
 ```
 
 This builds and registers [the XDP program](../plugin-l4lb/README.md) in headend_v4 slot 16
-and its WASM controller, then directs 198.51.100.1/32 to the slot. Use an unused slot and trigger.
+and its WASM controller, then directs 198.51.100.1/32 to the slot. Packets drop until eligible BGP routes populate the table.
 The native controller uses the same code. With native execution enabled, replace the controller with
 `vinbero plugin cplane register --name l4lb --family ipv6_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev`.
 
@@ -40,4 +53,4 @@ vinbero plugin cplane unregister --name l4lb
 vinbero plugin unregister --type headend_v4 --index 16
 ```
 
-Keep this directory while building the example or running the native and WASM parity test.
+<!-- Keep this directory while building the example or running the native and WASM parity test. -->

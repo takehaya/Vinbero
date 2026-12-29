@@ -1,37 +1,59 @@
 <div class="docs-home">
 <div class="docs-hero">
 
-<img src="../../design/prime.png" width="240" alt="">
-
 # Vinbero <span>documentation</span>
 
-Vinbero is an SRv6 implementation. It forwards packets in the kernel with eBPF (XDP and TC), and `vinberod` runs GoBGP v4 in process to handle VPNv4/VPNv6, EVPN, MUP and SR Policy routes over BGP.
-XDP plugins and WASM control-plane plugins add processing without rebuilding `vinberod`.
+Vinbero is an SRv6 router for Linux. The `vinberod` daemon builds forwarding tables from BGP routes and CLI settings. In the kernel, eBPF programs forward packets at the XDP and TC hooks.
 
-[Getting Started](../design/en/getting_started.md)
-[Configuration](../design/en/configuration.md)
+[Quick start](../design/en/getting_started.md)
+[Examples](../../examples/README.md)
+[Glossary](../design/en/glossary.md)
+
+</div>
+<figure class="route-plate">
+<div class="route-figure">
+<img src="../../design/packet-path.svg" alt="Path from host1 to host2. Routers 1 to 3 carry the packet over IPv6 with an SRH." width="900" height="190">
+
+- [host1<small>IPv4</small>](../design/en/packet_walk.md#host1)
+- [router1<small>H.Encaps</small>](../design/en/packet_walk.md#router1)
+- [router2<small>End</small>](../design/en/packet_walk.md#router2)
+- [router3<small>End.DX4</small>](../design/en/packet_walk.md#router3)
+- [host2<small>IPv4</small>](../design/en/packet_walk.md#host2)
+
+</div>
+<figcaption>A ping from host1 to host2. Select a host or router to inspect the headers at that hop.</figcaption>
+</figure>
+
+## Using Vinbero
+
+<div class="guide-index">
+
+- [How Vinbero works](../design/en/overview.md) <span>How routes reach the data plane</span>
+- [Follow a packet](../design/en/packet_walk.md) <span>Inspect the headers at each of the three routers</span>
+- [BGP and L3VPN](../design/en/route_walk.md) <span>Connect Tokyo and Osaka using Vinbero and FRR</span>
+- [Writing plugins](../design/en/plugin_walk.md) <span>Count packets in C and log routes in Go</span>
+- [Troubleshooting](../design/en/diagnose_walk.md) <span>Find where a ping request or reply gets lost</span>
 
 </div>
 
-## Where to start
+## Interactive labs
 
-<div class="guide-grid">
+<div class="lab-directory">
 
-- <i class="fa fa-rocket" aria-hidden="true"></i> [Run Vinbero](../design/en/getting_started.md)\
-  Build and start `vinberod`, then register SIDs and headends.
-- <i class="fa fa-sitemap" aria-hidden="true"></i> [Learn how forwarding works](../design/en/forwarding_model.md)\
-  See which tables a packet meets, and in which order.
-- <i class="fa fa-puzzle-piece" aria-hidden="true"></i> [Add features](../design/en/plugin-sdk.md)\
-  Add processing with XDP plugins and control-plane plugins.
-- <i class="fa fa-flask" aria-hidden="true"></i> [Run the examples](../../examples/README.md)\
-  Try each feature in network namespaces and containerlab.
+- [VRFs and longest match](../design/en/lab_vrf.md)
+- [MAC learning in L2VPN](../design/en/lab_mac.md)
+- [ECMP path selection](../design/en/lab_ecmp.md)
+- [SRH and path MTU](../design/en/lab_mtu.md)
+- [Shifting uSIDs](../design/en/lab_usid.md)
+- [Check your understanding](../design/en/lab_review.md)
 
 </div>
 
-## Examples and reference
+## Reference
 
 ### Operations
 
+- [Configuration (vinbero.yml)](../design/en/configuration.md)
 - [Troubleshooting and statistics counters](../design/en/troubleshooting.md)
 - [Persistence and restart behavior](../design/en/persistence.md)
 - [Runtime device attach](../design/en/device_attach.md)
@@ -48,6 +70,13 @@ XDP plugins and WASM control-plane plugins add processing without rebuilding `vi
 
 ### Extensibility
 
+- [Try registration and replacement](../design/en/plugin_start.md)
+- [Write an XDP plugin in C](../design/en/plugin_xdp_lab.md)
+- [Write a WASM plugin in Go](../design/en/plugin_wasm_lab.md)
+- [Combine XDP and control-plane plugins](../design/en/plugin_pair.md)
+- [Troubleshoot registration](../design/en/plugin_debug.md)
+- [Check plugin status](../design/en/plugin_status.md)
+- [Examples by task](../design/en/plugin_examples.md)
 - [Plugin SDK](../../sdk/README.md)
 - [Control-plane plugins](../design/en/cplane-plugin.md)
 - [Go control-plane plugin SDK](../../sdk/go/cplane/README.md)
@@ -55,6 +84,7 @@ XDP plugins and WASM control-plane plugins add processing without rebuilding `vi
 
 ### Kubernetes and interoperability
 
+- [Connect Kubernetes pods](../design/en/cni_walk.md)
 - [CNI plugin](../design/en/cni.md)
 - [CNI plugin, L3 mode](../../examples/cni-l3/README.md)
 - [CNI plugin, L2 mode](../../examples/cni-l2/README.md)

@@ -167,6 +167,9 @@ func pluginCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					if useJSON(c) {
+						return printJSON(resp.Msg.GetPlugins())
+					}
 					tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 					if _, err := fmt.Fprintln(tw, "MAP_TYPE\tSLOT\tPROGRAM\tAUX_TYPE\tREGISTERED"); err != nil {
 						return err

@@ -1,34 +1,34 @@
 :root {
-    --content-max-width: 820px;
-    --menu-bar-height: 64px;
-    --sidebar-width: min(310px, 84vw);
-    --line: color-mix(in srgb, var(--fg) 16%, var(--bg));
-    --muted: color-mix(in srgb, var(--fg) 82%, var(--bg));
-    --tint: color-mix(in srgb, var(--links) 8%, var(--bg));
+    --content-max-width: 834px;
+    --menu-bar-height: 56px;
+    --sidebar-width: min(282px, 84vw);
+    --line: color-mix(in srgb, var(--fg) 14%, var(--bg));
+    --muted: color-mix(in srgb, var(--fg) 76%, var(--bg));
+    --tint: color-mix(in srgb, var(--links) 6%, var(--bg));
     --heading: var(--fg);
     --brand: url("brand-b.png");
 }
 
 .light, html:not(.js) {
-    --fg: #2d3b51;
-    --heading: #101d34;
-    --links: #1559cd;
-    --inline-code-color: #194893;
-    --sidebar-bg: #f7f9fc;
-    --sidebar-fg: #41516a;
-    --sidebar-active: #104fc4;
-    --icons: #52637b;
-    --icons-hover: #1559cd;
-    --table-alternate-bg: #f8fafd;
-    --table-header-bg: #eef3f9;
-    --quote-bg: #f3f8ff;
-    --scrollbar: #bdc9db;
+    --fg: #28323a;
+    --heading: #141e26;
+    --links: #085983;
+    --inline-code-color: #144462;
+    --sidebar-bg: #f7f9fa;
+    --sidebar-fg: #344451;
+    --sidebar-active: #084d75;
+    --icons: #546472;
+    --icons-hover: #085983;
+    --table-alternate-bg: #fafbfc;
+    --table-header-bg: #edf2f5;
+    --quote-bg: #f4f8fb;
+    --scrollbar: #c6d0d6;
 }
 
 .navy, .coal, .ayu {
     --heading: #f2f6ff;
     --sidebar-active: #94c6ff;
-    --links: #8ec3ff;
+    --links: #9ad4ff;
     --icons: #b3bfd4;
     --icons-hover: #fff;
     --inline-code-color: #bddaff;
@@ -40,6 +40,7 @@
 }
 
 .rust {
+    --brand: url("brand-w.png");
     --links: #165680;
     --inline-code-color: #584537;
 }
@@ -57,7 +58,7 @@ main {
     overflow-wrap: anywhere;
 }
 
-main:lang(ja) { line-height: 1.9; }
+main:lang(ja) { line-height: 1.92; }
 
 .content main :is(p, ul, ol) {
     line-height: inherit;
@@ -70,17 +71,17 @@ main li + li { margin-top: 0.35em; }
 main :is(h1, h2, h3, h4) {
     line-height: 1.42;
     margin-block: 1.7em 0.6em;
-    text-wrap: pretty;
+    text-wrap: balance;
 }
 
 main h1 {
-    font-size: clamp(2.6rem, 4vw, 3.4rem);
+    font-size: clamp(2.45rem, 3.1vw, 3.3rem);
     margin-top: 0.6em;
     letter-spacing: -0.025em;
 }
 
 main h2 {
-    font-size: clamp(2.1rem, 3vw, 2.5rem);
+    font-size: clamp(2rem, 2.6vw, 2.35rem);
     padding-bottom: 0.4em;
     border-bottom: 1px solid var(--line);
 }
@@ -101,7 +102,7 @@ main :is(h1, h2, h3, h4, h5, h6):target::before { content: none; }
 
 main :not(pre) > code, main :not(pre) > code.hljs {
     background: var(--tint);
-    border-radius: 4px;
+    border-radius: 2px;
     padding: 0.1em 0.28em;
 }
 
@@ -113,7 +114,7 @@ main .header > code, main .header > code.hljs {
 main pre {
     line-height: 1.65;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: 3px;
 }
 
 main pre > code.hljs {
@@ -125,14 +126,14 @@ main blockquote, .chapter-opening {
     margin: 1.4em 0;
     padding: 0.1em 1.1em;
     border: 0;
-    border-left: 4px solid var(--links);
+    border-left: 2px solid var(--links);
     background: var(--quote-bg);
 }
 
 main .table-wrapper {
     margin: 1.4em 0;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: 3px;
 }
 
 main table {
@@ -165,10 +166,8 @@ main table code { font-size: 0.94em; }
 }
 
 .page-contents {
-    background: var(--tint);
-    border-radius: 8px;
-    padding: 0.55em 1em;
-    font-size: 1.5rem;
+    padding-block: .15em .5em;
+    font-size: 1.4rem;
 }
 
 .page-contents summary {
@@ -185,7 +184,7 @@ main table code { font-size: 0.94em; }
 /* The sidebar uses mdBook's native part and chapter folding. */
 .sidebar {
     border-right: 1px solid var(--line);
-    font-size: 1.45rem;
+    font-size: 1.4rem;
 }
 
 html:not(.js) .sidebar::before, .book-home {
@@ -193,7 +192,7 @@ html:not(.js) .sidebar::before, .book-home {
     display: block;
     height: var(--menu-bar-height);
     border-bottom: 1px solid var(--line);
-    background: var(--brand) 20px center / min(155px, 80%) auto no-repeat;
+    background: var(--brand) 20px center / min(137px, 80%) auto no-repeat;
 }
 
 .sidebar[aria-hidden="true"] .book-home { visibility: hidden; }
@@ -201,7 +200,7 @@ html:not(.js) .sidebar::before, .book-home {
 
 .sidebar .sidebar-scrollbox {
     top: calc(var(--menu-bar-height) + 1px);
-    padding: 0 14px 28px;
+    padding: 0 13px 28px;
 }
 
 .chapter .section { padding: 0; }
@@ -220,14 +219,16 @@ html:not(.js) .sidebar::before, .book-home {
 
 .chapter li > a:first-child {
     flex: 1;
-    padding: 8px 10px;
-    border-radius: 6px;
+    padding: 6px 10px;
+    border-radius: 3px;
     overflow-wrap: anywhere;
 }
 
 .chapter li > a.active {
     font-weight: 650;
-    background: color-mix(in srgb, var(--sidebar-active) 10%, var(--sidebar-bg));
+    border-radius: 0;
+    box-shadow: inset 2px 0 var(--sidebar-active);
+    background: color-mix(in srgb, var(--sidebar-active) 6%, var(--sidebar-bg));
 }
 
 .chapter li a:hover {
@@ -235,9 +236,9 @@ html:not(.js) .sidebar::before, .book-home {
 }
 
 .chapter > li.chapter-item:not(.affix) {
-    margin-top: 16px;
+    margin-top: 1.2rem;
     border-top: 1px solid var(--line);
-    padding-top: 12px;
+    padding-top: .9rem;
 }
 
 /* mdBook renders foldable parts as draft chapters. */
@@ -248,9 +249,9 @@ html:not(.js) .sidebar::before, .book-home {
 }
 
 .chapter li > a.toggle {
-    padding: 8px 10px;
+    padding: 6px 10px;
     font-size: 1.2rem;
-    border-radius: 6px;
+    border-radius: 3px;
 }
 
 .chapter li > a.toggle div { transition-duration: 150ms; }
@@ -291,10 +292,8 @@ html:not(.js) .sidebar::before, .book-home {
     display: inline-flex;
     align-items: center;
     gap: 9px;
-    padding: 7px 10px;
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    background: var(--sidebar-bg);
+    padding: 7px 4px;
+    border: 0;
     color: var(--sidebar-fg);
     font-size: 1.35rem;
     font-weight: 600;
@@ -310,7 +309,7 @@ html:not(.js) .sidebar::before, .book-home {
 }
 #menu-bar .version-select:hover { border-color: var(--links); }
 .commit-hash {
-    color: var(--links);
+    color: var(--muted);
     font: 1.35rem var(--mono-font);
 }
 .commit-hash:hover { text-decoration: underline; }
@@ -321,7 +320,7 @@ html:not(.js) .sidebar::before, .book-home {
     max-height: 90dvh;
     box-sizing: border-box;
     padding: 0;
-    border-radius: 14px;
+    border-radius: 6px;
     border: 1px solid var(--line);
     color: var(--fg);
     background: var(--bg);
@@ -353,7 +352,7 @@ html:not(.js) .sidebar::before, .book-home {
     background: var(--bg);
     color: var(--fg);
     border: 1px solid var(--line);
-    border-radius: 6px;
+    border-radius: 3px;
     box-sizing: border-box;
     width: 100%;
 }
@@ -363,7 +362,7 @@ html:not(.js) .sidebar::before, .book-home {
     font-weight: 600;
     padding: 9px 16px;
     white-space: nowrap;
-    border-radius: 6px;
+    border-radius: 3px;
 }
 .version-lookup p { margin: 8px 0 0; font-size: 1.35rem; }
 .version-lookup p:empty { display: none; }
@@ -390,7 +389,7 @@ html:not(.js) .sidebar::before, .book-home {
     box-sizing: border-box;
     max-width: var(--content-max-width);
     padding: 12px 16px;
-    border-radius: 8px;
+    border-radius: 3px;
     background: var(--tint);
 }
 .version-note a { margin-left: auto; }
@@ -410,7 +409,7 @@ html:not(.js) .sidebar::before, .book-home {
         line-height: 1;
         background: var(--sidebar-bg);
         border: 1px solid var(--line);
-        border-radius: 7px;
+        border-radius: 3px;
         font: inherit;
         font-size: 1.4rem;
     }
@@ -425,7 +424,7 @@ html:not(.js) .sidebar::before, .book-home {
         padding: 2px 6px;
         background: var(--bg);
         border: 1px solid var(--line);
-        border-radius: 4px;
+        border-radius: 2px;
     }
     .rust #menu-bar #search-toggle { background: var(--bg); }
 }
@@ -449,7 +448,7 @@ html:not(.js) .sidebar::before, .book-home {
 .book-figure {
     margin: 1.6em 0;
     border: 1px solid var(--line);
-    border-radius: 10px;
+    border-radius: 4px;
     overflow: hidden;
     break-inside: avoid;
 }
@@ -503,7 +502,7 @@ body:has(.figure-viewer[open]) { overflow: hidden; }
 .figure-viewer {
     padding: 0;
     border: 0;
-    border-radius: 10px;
+    border-radius: 4px;
     width: 96vw;
     max-width: 96vw;
     max-height: 96dvh;
@@ -523,7 +522,7 @@ body:has(.figure-viewer[open]) { overflow: hidden; }
 .figure-tools strong { margin: 0 auto 0 6px; font-size: 1.4rem; }
 .figure-tools button {
     border: 1px solid var(--line);
-    border-radius: 6px;
+    border-radius: 3px;
     background: var(--bg);
     color: var(--fg);
     min-width: 38px;
@@ -586,4 +585,69 @@ main pre.mermaid[data-processed] {
     padding-inline: 0;
     background: transparent;
     text-align: center;
+}
+
+/* Introductory diagrams. Keep the hop choices native for keyboard navigation. */
+.planes {
+    display: grid;
+    margin: 1.6em 0;
+    border-block: 1px solid var(--line);
+}
+.planes {
+    grid-template-columns: repeat(3, 1fr);
+    padding-block: 1.4em;
+}
+.planes div {
+    display: grid;
+    text-align: center;
+    gap: 2px;
+}
+.planes div + div { border-left: 1px solid var(--line); }
+.planes b { color: var(--links); margin-bottom: .35em; }
+.snapshot {
+    display: none;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    text-align: left;
+    padding: 1.7em 0 .7em;
+    line-height: 1.8;
+}
+.walk label:has(:checked) + .snapshot { display: block; }
+.snapshot strong { color: var(--heading); font-size: 1.9rem; }
+.content .snapshot p { margin: 0; }
+.packet {
+    display: flex;
+    gap: 3px;
+    margin-block: 1.2rem;
+    text-align: center;
+    border-radius: 3px;
+    overflow: hidden;
+}
+.packet span {
+    flex: 1;
+    background: var(--table-header-bg);
+    font-weight: 700;
+    padding: .65em .2em;
+    line-height: 1.55;
+}
+.packet small { display: block; font-weight: 500; font-size: 1.4rem; }
+.packet span { border-top: 3px solid var(--muted); }
+.packet .outer { border-color: #d74918; }
+.packet .srh { border-color: #d74918; }
+.packet .inner { border-color: #296a97; }
+.packet .outer, .packet .srh { background: color-mix(in srgb, #d74918 9%, var(--bg)); }
+.packet .inner { background: color-mix(in srgb, #2981b0 11%, var(--bg)); }
+
+@media (max-width: 680px) {
+    .planes { grid-template-columns: auto; padding: .5em 1em; }
+    .planes div { grid-template-columns: 1fr 1fr; padding-block: .7em; }
+    .planes div + div { border: none; border-top: 1px solid var(--line); }
+    .planes b { grid-column: 1 / -1; }
+    .packet { display: grid; grid-template-columns: 1fr 1fr; }
+    .packet small { font-size: 1.3rem; }
+}
+@media print {
+    .walk .snapshot { display: block; }
+    .snapshot { break-inside: avoid; }
+    .packet span { color: inherit !important; background: none !important; border: 1px solid; }
 }

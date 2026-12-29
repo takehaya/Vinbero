@@ -61,7 +61,7 @@ func cplaneSubcommand() *cli.Command {
 					},
 					&cli.StringSliceFlag{
 						Name: "vrf",
-						Usage: "VRF the plugin may originate VPN routes into (repeatable). " +
+						Usage: "VRF the plugin may use for VPN routes, headend entries and local SID decapsulation (repeatable). " +
 							"The route distinguisher and route targets come from that VRF's binding",
 					},
 					&cli.StringSliceFlag{
@@ -69,9 +69,9 @@ func cplaneSubcommand() *cli.Command {
 					},
 					&cli.StringSliceFlag{
 						Name: "headend-prefix",
-						Usage: "Prefix the plugin may install headend entries inside (repeatable, CIDR). " +
-							"The headend maps are keyed on the destination alone, so this is the only " +
-							"thing holding a plugin off another writer's traffic",
+						Usage: "Destination prefix within which the plugin may install headend entries (repeatable, CIDR). " +
+							"Headend maps use the VRF and destination prefix as the key. " +
+							"For a non-global VRF, also grant access with --vrf",
 					},
 					&cli.UintSliceFlag{
 						Name: "headend-v4-slot",
@@ -260,7 +260,9 @@ func cplaneSubcommand() *cli.Command {
 			},
 			{
 				Name:  "list",
-				Usage: "List running control-plane plugins",
+				Usage: "List registered control-plane plugins, including stopped plugins",
+				Description: "Use 'vinbero plugin cplane stats' to check each plugin's state and see " +
+					"which plugins failed to restore.",
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
 					resp, err := clients.Plugin.CplanePluginList(c.Context,
@@ -269,6 +271,9 @@ func cplaneSubcommand() *cli.Command {
 						return err
 					}
 					plugins := resp.Msg.GetPlugins()
+					if useJSON(c) {
+						return printJSON(plugins)
+					}
 					if len(plugins) == 0 {
 						fmt.Println("No control-plane plugins registered")
 						return nil
@@ -474,6 +479,9 @@ func cplanePluginStatsAction(c *cli.Context) error {
 		connect.NewRequest(&v1.CplanePluginStatsRequest{Name: c.String("name")}))
 	if err != nil {
 		return err
+	}
+	if useJSON(c) {
+		return printJSON(resp.Msg)
 	}
 	plugins := resp.Msg.GetPlugins()
 	unrestored := resp.Msg.GetUnrestored()

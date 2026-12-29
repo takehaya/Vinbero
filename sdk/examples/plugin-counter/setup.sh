@@ -2,19 +2,33 @@
 # sdk/examples/plugin-counter/setup.sh
 # Setup plugin counter demonstration environment
 
-set -eu
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/counter_lab.sh"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COMMON_DIR="${SCRIPT_DIR}/../../../examples/common"
+for ns in "${namespaces[@]}"; do
+    if [[ -e /run/netns/$ns ]]; then
+        echo "Namespace already exists: $ns" >&2
+        exit 1
+    fi
+done
+mkdir "$LAB_DIR"
+lab_owner > "$LAB_DIR/owner"
+lock_lab
+trap 'echo "Setup failed. Run ./teardown.sh to remove the partial lab." >&2' EXIT
 
-# Short prefix to stay within 15-char Linux interface name limit
-export TOPO_NS_PREFIX="${TOPO_NS_PREFIX:-plgcnt-}"
+# Override the topology helpers locally. The shared versions first delete
+# existing namespaces and host links, including any created after preflight.
+create_netns() {
+    ip netns add "$1"
+    stat -Lc '%d:%i' "/run/netns/$1" > "$LAB_DIR/$1"
+    ip -n "$1" link set lo up
+}
 
-source "${COMMON_DIR}/topologies/three_router.sh"
-
-ns_router1="${TOPO_NS_PREFIX}router1"
-ns_router2="${TOPO_NS_PREFIX}router2"
-ns_router3="${TOPO_NS_PREFIX}router3"
+create_veth_pair() {
+    ip link add "$1" netns "$2" type veth peer name "$3" netns "$4"
+    ip -n "$2" link set "$1" up
+    ip -n "$4" link set "$3" up
+}
 
 setup_three_router_topology
 
@@ -38,6 +52,9 @@ ip netns exec "$ns_router2" ip -6 route replace fc00:101::/64 via fc00:12::1
 ip netns exec "$ns_router3" ip -6 route replace fc00:101::/64 via fc00:23::2
 ns_sysctl "$ns_router3" "net.ipv6.conf.${TOPO_NS_PREFIX}rt3rt2.seg6_enabled" 1
 
+write_config "$LAB_DIR"
 echo ""
 echo "Plugin demo topology ready."
 echo "router2 will run Vinbero with the plugin at SID fc00:2::32/128"
+echo "Config: $LAB_DIR/vinbero_config.yaml"
+trap - EXIT

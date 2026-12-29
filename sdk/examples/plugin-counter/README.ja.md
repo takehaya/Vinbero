@@ -1,19 +1,55 @@
 # パケットカウンタの plugin の例
 
-Vinbero の plugin による拡張のデモです。
-独自の BPF program をコンパイルし、CLI から tail call の slot に登録して、動的に機能を追加します。
+[plugin.c](plugin.c) は、router2 で SID `fc00:2::32` 宛てのパケットを数え、組み込みの `End` に転送を任せます。
+自動テストでは 3 個の要求が届くと、endpoint の slot 32 に 3 回の呼び出しが記録され、plugin のカウンタには合計 30 が入ります。
+自分で登録して加算量を変える場合は、[C で XDP plugin を差し替える実習](../../../docs/design/ja/plugin_xdp_lab.md) に進んでください。
 
-## 概要
+## 自動テストの準備
 
-この example では次のことを行います。
-1. パケットカウンタの plugin (`plugin.c`) を SDK ヘッダ (`<vinbero/plugin.h>`) でコンパイルします。
-2. `vinbero plugin register` の CLI で Vinbero に動的に登録します。
-3. SID の entry の action を plugin の slot 32 に設定します。
-4. その SID 宛のパケットが plugin に dispatch されることを検証します。
+SRv6 が使える専用の Linux VM で、[ビルド環境](../../../docs/design/ja/getting_started.md) に加えて、Bash、Clang 18、BPF 開発用ヘッダー、`iproute2`、`ping -6`、`curl`、`flock`、`bpftool` を用意します。
+Ubuntu では `clang-18`、`libbpf-dev`、`libelf-dev`、`iputils-ping`、`linux-tools-generic` などを使います。
+リポジトリのルートで一般ユーザーとして `make build` を実行し、次にスクリプトの版を確認します。
 
-SDK ヘッダの使い方と、`VINBERO_PLUGIN` マクロを含む契約の詳細は、[Plugin SDK ドキュメント](../../../docs/design/ja/plugin-sdk.md) を参照してください。
+```bash
+cd sdk/examples/plugin-counter
+test -r counter_lab.sh &&
+  grep -Fq 'state_path: /run/vinbero-plugin-counter-plgcnt-/state.json' vinbero_config.yaml &&
+  grep -Fl counter_lab.sh setup.sh test.sh teardown.sh
+```
 
-## トポロジ
+**3 本すべてのファイル名が表示された場合だけ**先に進みます。
+旧版では同名の namespace を削除したり、ほかの daemon を停止したりすることがあります。
+ファイルが足りない場合は、このページと同じ版のソース一式を用意し、CLI と daemon もその版からビルドします。
+
+## 自動テストと後片付け
+
+[setup.sh](setup.sh) は `plgcnt-` で始まる 5 つの network namespace を作ります。
+名前が競合してセットアップに失敗した場合は、テストも後片付けも実行せず、先に利用者を確認してください。
+作成途中で `Setup failed` と後片付けの案内が出た場合は、`sudo ./teardown.sh` を実行します。
+
+```bash
+sudo ./setup.sh && sudo env BPF_CLANG=clang-18 ./test.sh
+```
+
+[test.sh](test.sh) は専用のディレクトリで plugin をビルドし、daemon を起動して slot 32 に登録します。
+組み込みの `End` で先に疎通を確認してから、plugin を使う経路に切り替えます。
+3 個すべてに応答があり、slot 32 の `PACKETS` が 3 になることを確認します。
+`bpftool` で読んだ全 CPU の合計が、`stats slot show` の `PACKETS` の 10 倍になることを確かめます。
+また、独立 aux の割り当て、SID への関連付け、更新、解放も試します。
+`Failed: 0` と終了コード 0 を確認します。
+`bpftool` が見つからない場合は、`BPF_CLANG=clang-18` の後に `BPFTOOL_BIN=` と実行ファイルの絶対パスを続けて指定できます。
+
+テストは終了時に経路を戻し、自分で作った SID や登録を解除してから daemon を停止します。
+失敗した場合は、起動時に表示された `vinberod.log` を後片付けの前に確認します。
+セットアップが成功していれば、テストの成否にかかわらず同じユーザー、同じ作業ツリーで次を実行します。
+[teardown.sh](teardown.sh) は実習用の namespace と `/run` 以下の実習用ディレクトリを片付けます。
+namespace にプロセスが残っていれば処理を中断するので、自分が起動したものか確認し、その端末で終了してから再実行します。
+
+```bash
+sudo ./teardown.sh && ip netns list
+```
+
+## パケットの経路
 
 ```mermaid
 graph LR
@@ -22,115 +58,36 @@ graph LR
     router2 -->|SRv6| router3[router3<br/>fc00:3::3, decap]
 ```
 
-パケットは次の順に流れます。
-1. host1 が fc00:3::3 へ ping6 を送信します。
-2. router1 が Linux の native の H.Encaps でカプセル化します。Segment List は [fc00:2::32, fc00:3::3] です。
-3. router2 (Vinbero XDP) が、fc00:2::32 で plugin に tail call します。
-   - `plugin_counter` がパケットを数え、`sid_endpoint_progs` にある vinbero の built-in の End に tail call します。
-   - End が segment list を fc00:3::3 に進め、パケットを router3 へ転送します。
-4. router3 は fc00:3::3 を持ち、segment list も終わっているので、カーネルがパケットを decap して ping に応答します。
+host1 が `fc00:3::3` に ping を送ると、router1 は Linux の H.Encaps で `fc00:2::32`、`fc00:3::3` の順にセグメントを指定します。
+router2 は先頭の SID に設定された action 32 を見て `plugin_counter` を呼び出します。
+plugin は加算を終えると `sid_endpoint_progs` の `End` に tail call し、`End` が宛先を `fc00:3::3` に進めます。
+router3 がカプセル化を解いて応答し、応答は通常の IPv6 で戻ります。
 
-plugin は `XDP_PASS` を返しません。返すと、パケットは fc00:2::32 を宛先にしたまま router2 のカーネルへ渡り、その SID を持たないカーネルは処理しません。
+## 1 パケットあたりの加算量
 
-## plugin の実装
+テストは SID の設定に `--plugin-aux-json '{"increment": 10}'` を指定します。
+次は [plugin.c](plugin.c) が設定データ（aux）を読んで、CPU ごとの map に値を加える部分です。
+aux を省くか `increment` を 0 にすると、加算量は 1 です。
 
 ```c
-// plugin.c (抜粋)
-#include <vinbero/plugin.h>
-#include <vinbero/maps.h>
-
-VINBERO_PLUGIN(plugin_counter)
-{
-    if (tctx->l3_offset > 22)
-        return XDP_DROP;
+    __u32 step = 1;
+    TAILCALL_AUX_LOOKUP(tctx, aux);
+    if (aux) {
+        struct plugin_counter_aux *cfg =
+            VINBERO_PLUGIN_AUX_CAST(struct plugin_counter_aux, aux);
+        if (cfg->increment)
+            step = cfg->increment;
+    }
 
     __u32 key = 0;
     __u64 *counter = bpf_map_lookup_elem(&plugin_counter_map, &key);
     if (counter)
-        __sync_fetch_and_add(counter, 1);
-
-    // Hand the packet to the built-in End.
-    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
-    return XDP_DROP;
-}
+        __sync_fetch_and_add(counter, (__u64)step);
 ```
-
-`VINBERO_PLUGIN` マクロは `SEC("xdp")` のラッパーを生成し、すべての `return` が `tailcall_epilogue` を通る構造を強制します。
-本体は普通の int を返すだけで、統計の記録が保証されます。
-上の抜粋では aux の読み取りを省いています。実際の `plugin.c` は `plugin_counter_aux.increment` も読み、SID に aux が無ければ 1 ずつ加算します。`test.sh` は `--plugin-aux-json '{"increment": 10}'` を渡します。
-
-## クイックスタート
-
-```bash
-sudo ./setup.sh    # 環境構築
-sudo ./test.sh     # plugin のコンパイル → 登録 → テスト
-sudo ./teardown.sh # クリーンアップ
-```
-
-`test.sh` は `plugin_counter_map` を bpftool で読むので、実行中のカーネルで動く bpftool が必要です。
-Ubuntu では `linux-tools-generic` を入れます。
-Ubuntu の `/usr/sbin/bpftool` は実行中のカーネルに合う tools パッケージしか探さないため、見つからないときは `/usr/lib/linux-tools/*/bpftool` を使います。
-別の場所にある場合は、`BPFTOOL_BIN` にパスを指定します。
-
-## 手動実行
-
-### 1. plugin のコンパイル
-
-```bash
-make                        # plugin.o 生成
-```
-
-内部では `sdk/c/Makefile.plugin` を include し、SDK ヘッダの include パスを `../../c/include` に、コアのヘッダを `../../../src` に向けて clang を実行します。
-
-### 2. Vinbero の起動と plugin の登録
-
-```bash
-# Vinbero起動
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinberod -c vinbero_config.yaml &
-
-# plugin を slot 32 に登録
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  plugin register --type endpoint --index 32 --prog plugin.o --program plugin_counter
-
-# SID を plugin に向ける
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  sid create --trigger-prefix fc00:2::32/128 --action 32
-
-# router1 の encap の経路を plugin の SID に向ける
-sudo ip netns exec plgcnt-router1 ip -6 route replace fc00:3::/64 \
-  encap seg6 mode encap segs fc00:2::32,fc00:3::3 dev plgcnt-rt1rt2
-```
-
-### 3. テスト
-
-```bash
-sudo ip netns exec plgcnt-host1 ping6 -c 3 fc00:3::3
-```
-
-### 4. plugin が呼ばれた回数を確認する
-
-`enable_stats: true` を設定してあれば、`vinbero stats slot show` で slot ごとの呼び出しカウンタを見られます。
-
-```bash
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  stats slot show --type endpoint --plugin-only
-# MAP       SLOT  NAME                   PACKETS  BYTES
-# endpoint  32    plugin:plugin_counter  3        594
-```
-
-plugin の ELF が独自の map (`plugin_counter_map`) を持っている場合は、bpftool で直接読むこともできます。
-
-```bash
-MAP_ID=$(sudo ip netns exec plgcnt-router2 bpftool map show \
-    | awk '/name plugin_counter/ { sub(":","",$1); print $1; exit }')
-sudo ip netns exec plgcnt-router2 bpftool map dump id "$MAP_ID"
-```
-
-## plugin の開発について
 
 独自の plugin の開発方法は、[Plugin SDK ドキュメント](../../../docs/design/ja/plugin-sdk.md) を参照してください。
 
-### plugin の slot の範囲
+## plugin の slot の範囲
 
 | PROG_ARRAY | 組み込みと予約 | plugin |
 |---|---|---|

@@ -75,7 +75,8 @@ plugin は `VINBERO_PLUGIN(name)` マクロで書くことを推奨します。
 
 VINBERO_PLUGIN(my_plugin)
 {
-    if (err) return XDP_DROP;
+    if (tctx->l3_offset > 22)
+        return XDP_DROP;
     return XDP_PASS;
 }
 
@@ -379,7 +380,10 @@ plugin は、読み取り専用の `grants` host function で、登録で与え�
 そのため、設定には plugin 自身の選択だけを書けば足ります。
 grants は plugin のための情報です。
 host は grants とは関係なく、すべての宣言を登録内容と照らして検査します。
-この repository の Go plugin は、`schema_version` を持つ JSON の設定を使います。
+設定形式は plugin ごとに決まります。
+[送信元を照合する例](examples/cplane-custom-cdplane-behavior/README.ja.md) は `schema_version` 付きの JSON、[service chain](examples/cplane-service-chain/README.ja.md) はバージョン指定のない JSON を読みます。
+[Anycast](examples/cplane-anycast/README.ja.md) では次の転送先の IPv6 アドレスだけをテキストで渡します。
+[BGP observer](examples/cplane-bgp-observer/README.ja.md) には設定ファイルが要りません。
 [Go guest SDK](go/cplane/README.ja.md#設定と-grant) を参照してください。
 
 どの host function を link するかは、plugin に与えた capability で決まります。

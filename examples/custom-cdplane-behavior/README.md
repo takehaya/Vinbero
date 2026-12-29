@@ -24,6 +24,8 @@ The source-prefix policy is local to PE2; it is not advertised over BGP and is n
 
 Build a matching daemon, Cplane WASM module and Dplane ELF from this checkout:
 
+Use a dedicated Linux VM with no other Vinbero instance.
+
 ```sh
 mise install
 make build cplane-custom-cdplane-behavior
@@ -70,7 +72,7 @@ sudo ip netns exec cpdp-host1 ping -c 3 -W 1 10.2.0.10
 
 Expect three replies.
 The new daemon must include native implementation `custom-cdplane-behavior`; an older daemon will report that it is unavailable.
-PE1's policy is empty because its behavior and receive prefix come from its registration.
+PE1's registration specifies its behavior and receive prefix. In [pe1.json](pe1.json), `routing.headend_vrf` selects `vrf-cust` for the headend entry derived from that route.
 PE2's names only the advertised prefix, next hop, decap VRF and endpoint policy; its locator, VRF and slot come from its registration.
 
 To reject PE1's traffic, save a modified policy and apply it to PE2:
@@ -143,7 +145,7 @@ If several copies of the plugin are loaded, identify the correct map ID instead 
 ## Register on an existing deployment
 
 The lab wrapper expands to ordinary CLI commands.
-Run the following on PE1 and PE2 respectively, with the matching JSON files and an already configured daemon, BGP session, locator and VRF.
+Run the following at the repository root on PE1 and PE2 respectively, with an already configured daemon, BGP session, locator and VRF.
 Change the explicit grants as well as the policy when adapting the topology.
 Policy fields do not grant authority.
 
@@ -151,7 +153,7 @@ PE1:
 
 ```sh
 vinbero plugin cplane register --name custom-cdplane-behavior \
-  --config pe1.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
+  --config examples/custom-cdplane-behavior/pe1.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
   --capability headend --headend-prefix 10.2.0.0/24 --vrf vrf-cust
 ```
 
@@ -162,7 +164,7 @@ vinbero plugin register --type endpoint --index 32 \
   --prog sdk/examples/plugin-custom-cdplane-behavior/plugin.o \
   --program plugin_custom_cdplane_behavior
 vinbero plugin cplane register --name custom-cdplane-behavior \
-  --config pe2.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
+  --config examples/custom-cdplane-behavior/pe2.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
   --capability advertise --capability local_sid \
   --vrf vrf-cust --locator LOC2 --endpoint-slot 32
 ```
@@ -194,5 +196,5 @@ The automated test checks plugin withdrawal before stopping the daemons.
 
 The example reserves `cpdp-*` namespace names and refuses to replace existing namespaces.
 The lab stops only the daemon processes it started and preserves its unique `/tmp/vinbero_cpdp.*` logs and resource state.
-Plugin persistence and BPF map pinning are disabled because network namespaces share the filesystem.
+Control-plane plugin persistence and BPF map pinning are disabled. XDP registrations are recorded separately in `xdp-plugins/` beside the state file. The records survive Ctrl+C in interactive mode. Each run uses a new working directory.
 Teardown refuses to remove namespaces while processes remain.

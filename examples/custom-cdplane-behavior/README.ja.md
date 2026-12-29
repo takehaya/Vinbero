@@ -28,6 +28,8 @@ BGP では広告されず、暗号による認証でもありません。
 
 この checkout から、互いに対応する daemon、Cplane の WASM module、Dplane の ELF をビルドします。
 
+ほかの Vinbero が動いていない専用の Linux VM を使ってください。
+
 ```sh
 mise install
 make build cplane-custom-cdplane-behavior
@@ -78,7 +80,8 @@ sudo ip netns exec cpdp-host1 ping -c 3 -W 1 10.2.0.10
 応答が 3 つ返るはずです。
 新しい daemon には native の実装 `custom-cdplane-behavior` が含まれている必要があります。
 古い daemon では、その実装は使えないと報告されます。
-PE1 の behavior と受信する prefix は登録から決まるので、PE1 の policy は空です。
+PE1 の behavior と受信する prefix は登録時に指定します。
+[pe1.json](pe1.json) の `routing.headend_vrf` で、受信した経路の headend エントリを置く VRF に `vrf-cust` を指定します。
 PE2 の policy が指定するのは、広告する prefix、next hop、decap 先の VRF、endpoint の policy だけです。
 locator、VRF、slot は登録から決まります。
 
@@ -157,7 +160,7 @@ decision 0 は policy が許可した数を、decision 1 は拒否した数を�
 ## 既存の環境に登録する
 
 ラボの wrapper は、普通の CLI コマンドに展開されます。
-PE1 と PE2 でそれぞれ、対応する JSON ファイルを使って次のコマンドを実行します。
+PE1 と PE2 でそれぞれ、リポジトリのルートから次のコマンドを実行します。
 daemon、BGP の session、locator、VRF は設定済みとします。
 トポロジに合わせて変えるときは、policy だけでなく明示的な grant も変えます。
 policy の field は権限を与えません。
@@ -166,7 +169,7 @@ PE1 では次のように登録します。
 
 ```sh
 vinbero plugin cplane register --name custom-cdplane-behavior \
-  --config pe1.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
+  --config examples/custom-cdplane-behavior/pe1.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
   --capability headend --headend-prefix 10.2.0.0/24 --vrf vrf-cust
 ```
 
@@ -177,7 +180,7 @@ vinbero plugin register --type endpoint --index 32 \
   --prog sdk/examples/plugin-custom-cdplane-behavior/plugin.o \
   --program plugin_custom_cdplane_behavior
 vinbero plugin cplane register --name custom-cdplane-behavior \
-  --config pe2.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
+  --config examples/custom-cdplane-behavior/pe2.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
   --capability advertise --capability local_sid \
   --vrf vrf-cust --locator LOC2 --endpoint-slot 32
 ```
@@ -210,5 +213,7 @@ vinbero plugin unregister --type endpoint --index 32
 
 この example は `cpdp-*` という namespace の名前を予約し、既存の namespace の置き換えは拒否します。
 ラボが止めるのは自分で起動した daemon のプロセスだけで、ラボごとに一意な `/tmp/vinbero_cpdp.*` のログと資源の状態は残します。
-network namespace はファイルシステムを共有するので、plugin の永続化と BPF map の pin は無効にしています。
+制御プレーンの plugin の永続化と BPF map の pin は無効です。
+XDP plugin の登録は別に、状態ファイルと同じディレクトリにある `xdp-plugins/` に記録されます。
+対話モードを Ctrl+C で終えた後も記録は残りますが、次の実行では新しい作業ディレクトリを使います。
 teardown は、プロセスが残っている間は namespace の削除を拒否します。

@@ -1,13 +1,26 @@
 # BGP で受け取った転送先に IPv4 の通信を分散する
 
-vinberod を設定して起動し、PATH に CLI を置いて、リポジトリのルートで実行します。
+BGP 経路を受信する専用の実験環境で、`vinberod` を `--bgp-enabled` 付きで起動し、CLI を PATH に置きます。
+まず、次の 3 点がどれも使われていないことを確認してください。
+[Makefile](../../../Makefile) は登録名 `l4lb`、`headend_v4` の slot 16、global VRF の `198.51.100.1/32` を指定します。
+同じ slot や同じ登録名を使うと、すでに動いている plugin を置き換えます。
+
+```sh
+vinbero plugin list --type headend_v4
+vinbero plugin cplane list
+vinbero headend-v4 list
+```
+
+[Go の controller](../../go/cplane/l4lb/controller.go) も `headend_v4:16/maglev` を指定します。
+slot を変える場合は、controller の定義と登録時の指定をそろえてビルドし直します。
+3 点とも空いていれば、リポジトリのルートで次を実行します。
 
 ```sh
 make l4lb
 ```
 
 [XDP program](../plugin-l4lb/README.ja.md) と WASM controller をビルドして登録し、198.51.100.1/32 を headend_v4 の slot 16 に向けます。
-空いている slot と未使用の trigger を使ってください。
+対象の BGP 経路を受信するまで、転送先がないためパケットを破棄します。
 native でも同じ controller が動きます。
 native を有効にしてから、`vinbero plugin cplane register --name l4lb --family ipv6_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev` で差し替えます。
 
@@ -41,4 +54,4 @@ vinbero plugin cplane unregister --name l4lb
 vinbero plugin unregister --type headend_v4 --index 16
 ```
 
-この例のビルドと native と WASM の比較試験に使うため、どちらも不要になるまでこの directory を残してください。
+<!-- この例のビルドと native と WASM の比較試験に使うため、どちらも不要になるまでこの directory を残してください。 -->

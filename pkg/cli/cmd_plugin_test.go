@@ -48,6 +48,13 @@ func TestPluginRegisterAndUnregister(t *testing.T) {
 	})
 }
 
+func TestPluginListEmptyJSON(t *testing.T) {
+	list := &rpc[v1.PluginListRequest, v1.PluginListResponse]{procedure: vinberov1connect.PluginServicePluginListProcedure}
+	checkOutputs(t, vinberoCLI(t, list), []outputCase{
+		{[]string{"--json", "plugin", "list"}, "[]\n"},
+	})
+}
+
 func TestPluginList(t *testing.T) {
 	list := &rpc[v1.PluginListRequest, v1.PluginListResponse]{procedure: vinberov1connect.PluginServicePluginListProcedure,
 		resp: &v1.PluginListResponse{Plugins: []*v1.PluginInfo{
@@ -62,6 +69,8 @@ func TestPluginList(t *testing.T) {
 		{name: "one map type", args: []string{"plugin", "list", "--type", "endpoint"}, want: &v1.PluginListRequest{MapTypeFilter: "endpoint"}},
 	})
 	run := vinberoCLI(t, list)
+	checkJSON(t, run, list.resp.Plugins, "plugin", "list")
+	checkJSON(t, run, list.resp.Plugins, "plugin", "list", "-v")
 	out, _, err := run("plugin", "list")
 	if err != nil {
 		t.Fatal(err)

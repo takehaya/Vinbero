@@ -26,6 +26,7 @@ func TestCplanePluginListAndMutationCommands(t *testing.T) {
 
 	run := vinberoCLI(t, rpcs...)
 	checkOutputs(t, run, []outputCase{
+		{[]string{"--json", "plugin", "cplane", "list"}, "[]\n"},
 		{[]string{"plugin", "cplane", "unregister", "--name", "bgp-observer"}, "Unregistered control-plane plugin \"bgp-observer\"\n"},
 		{[]string{"plugin", "cplane", "forget", "--name", "bgp-observer"}, "Forgot control-plane plugin \"bgp-observer\"\n"},
 	})
@@ -38,6 +39,7 @@ func TestCplanePluginListAndMutationCommands(t *testing.T) {
 	}
 
 	list.resp = &v1.CplanePluginListResponse{Plugins: []*v1.CplanePluginInfo{{Name: "plugin-a"}, {Name: "plugin-b"}}}
+	checkJSON(t, run, list.resp.Plugins, "plugin", "cplane", "list")
 	out, _, err = run("plugin", "cplane", "list")
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +54,15 @@ func TestCplanePluginListAndMutationCommands(t *testing.T) {
 func TestCplanePluginStatsEmpty(t *testing.T) {
 	stats := &rpc[v1.CplanePluginStatsRequest, v1.CplanePluginStatsResponse]{procedure: vinberov1connect.PluginServiceCplanePluginStatsProcedure,
 		resp: &v1.CplanePluginStatsResponse{}}
-	out, _, err := vinberoCLI(t, stats)("plugin", "cplane", "stats")
+	run := vinberoCLI(t, stats)
+	checkOutputs(t, run, []outputCase{
+		{[]string{"--json", "plugin", "cplane", "stats"}, `{
+  "plugins": [],
+  "unrestored": []
+}
+`},
+	})
+	out, _, err := run("plugin", "cplane", "stats")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +107,7 @@ func TestCplanePluginStatsReport(t *testing.T) {
 				// A plugin with nothing granted or claimed still gets a row;
 				// the empty list-valued columns read "-" and the family
 				// subscription reads "all".
-				{Name: "p2", Backend: "native", NativeId: "impl", NativeVersion: "3", Dead: true, CleanupPending: true},
+				{Name: "p2", Backend: "native", NativeId: "impl", NativeVersion: "3", NativeIdentity: "impl-build", Dead: true, CleanupPending: true},
 				{Name: "p3", Since: timestamppb.New(since)},
 			},
 			Unrestored: []*v1.UnrestoredCplanePlugin{{Name: "dead", EndpointBehaviors: []uint32{0x8002}, Reason: "locator missing"}},
@@ -111,7 +121,9 @@ func TestCplanePluginStatsReport(t *testing.T) {
 			want: &v1.CplanePluginStatsRequest{}},
 	})
 
-	out, _, err := vinberoCLI(t, rpcs...)("plugin", "cplane", "stats")
+	run := vinberoCLI(t, rpcs...)
+	checkJSON(t, run, stats.resp, "plugin", "cplane", "stats")
+	out, _, err := run("plugin", "cplane", "stats")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,8 +157,13 @@ func TestCplanePluginStatsReport(t *testing.T) {
 
 func TestCplanePluginStatsUnrestoredOnly(t *testing.T) {
 	stats := &rpc[v1.CplanePluginStatsRequest, v1.CplanePluginStatsResponse]{procedure: vinberov1connect.PluginServiceCplanePluginStatsProcedure,
-		resp: &v1.CplanePluginStatsResponse{Unrestored: []*v1.UnrestoredCplanePlugin{{Name: "dead", Reason: "trap"}}}}
-	out, _, err := vinberoCLI(t, stats)("plugin", "cplane", "stats")
+		resp: &v1.CplanePluginStatsResponse{Unrestored: []*v1.UnrestoredCplanePlugin{{
+			Name: "dead", Reason: "trap",
+			WaitingDrains: []*v1.WaitingLocalSID{{Name: "local", Sid: "2001:db8::1", Phase: "held"}},
+		}}}}
+	run := vinberoCLI(t, stats)
+	checkJSON(t, run, stats.resp, "plugin", "cplane", "stats", "--name", "dead")
+	out, _, err := run("plugin", "cplane", "stats")
 	if err != nil {
 		t.Fatal(err)
 	}

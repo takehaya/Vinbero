@@ -10,29 +10,62 @@ exist yet; the site then shows a page that links to the Japanese page.
 
 [Introduction](docs/en/README.md)
 
-## Part 1: Usage
+## Part 1: Getting started
 
-- [Getting Started](docs/design/en/getting_started.md) | Build and start Vinbero, register SIDs and headends, and read the statistics
+- [How Vinbero works](docs/design/en/overview.md) | How vinberod selects routes and eBPF forwards packets
+- [Follow a packet](docs/design/en/packet_walk.md) | Compare the IPv6 header and SRH at ingress, transit and egress
+- [Connect sites with BGP](docs/design/en/route_walk.md) | Trace a VPN route from Osaka to Tokyo and a packet in the other direction
+- [Build and run Vinbero](docs/design/en/getting_started.md) | Build and start Vinbero, register SIDs and headends, and read the statistics
 - [Configuration (vinbero.yml)](docs/design/en/configuration.md) | Sections and fields of the vinberod YAML file
+- [Trace a missing ping reply](docs/design/en/diagnose_walk.md) | Check both directions of a two-site L3VPN
 - [Troubleshooting and statistics counters](docs/design/en/troubleshooting.md) | Find from the counters why packets were dropped or passed to the kernel
+- [Glossary](docs/design/en/glossary.md) | Find definitions, examples and design references
+
+### Interactive forwarding labs
+
+- [VRFs and longest match](docs/design/en/lab_vrf.md) | Change the ingress VRF and compare SIDs for one destination
+- [MAC learning in L2VPN](docs/design/en/lab_mac.md) | Send frames between three sites and inspect the FDB at each site
+- [ECMP path selection](docs/design/en/lab_ecmp.md) | Choose a path by weight, availability and source port
+- [SRH and path MTU](docs/design/en/lab_mtu.md) | Compare full and reduced encapsulation for different packet sizes
+- [Shifting uSIDs](docs/design/en/lab_usid.md) | Advance the IPv6 destination by 16 bits and match the final /128
+- [Check your understanding](docs/design/en/lab_review.md) | Predict the outcome of six forwarding scenarios
 
 ## Part 2: Design
 
+### Forwarding tables and VRFs
+
 - [Forwarding tables](docs/design/en/forwarding_model.md) | Which tables a packet meets, in which order, and what divides each table
 - [The VRF object](docs/design/en/vrf.md) | The VRF and its facets: ingress classification, kernel device, BGP policy and more
+
+### L2VPN and L3VPN
+
 - [L2VPN and L3VPN data plane](docs/design/en/fdb_vrf.md) | FDB and VRF processing on the XDP hot path, with the kernel bridge as slow path
 - [Bridge domains](docs/design/en/bridge_domain.md) | A separate MAC address table for each bridge domain
 - [BUM replication modes](docs/design/en/bum_mode.md) | Choose the hook that replicates BUM frames
+
+### Routing and SRv6
+
 - [ECMP path groups and fast reroute](docs/design/en/ecmp.md) | Spread headend traffic over several paths and switch paths with the prober
 - [uSID and REPLACE-C-SID](docs/design/en/usid.md) | Data plane and control plane of uN, uA, uT and REPLACE-C-SID
 - [SRv6 over BGP](docs/design/en/srv6_bgp.md) | How L3VPN, EVPN, SR Policy and MUP work over BGP
 - [SRv6 service programming](docs/design/en/service_programming.md) | End.AS, End.AD, End.AM and End.AN put services into an SRv6 chain
+
+### Operations and APIs
+
 - [Persistence and restart behavior](docs/design/en/persistence.md) | What survives a restart, what is lost and what comes back by itself
 - [Runtime device attach](docs/design/en/device_attach.md) | Attach and detach interfaces without stopping the daemon
 - [API call sequences](docs/design/en/api_sequence.md) | The order of API calls that sets up L2VPN, L3VPN, SR Policy and more
 
 ## Part 3: Extensibility
 
+- [Choose a plugin](docs/design/en/plugin_walk.md) | Choose where to advertise routes and where to inspect packets
+- [Try registration and replacement](docs/design/en/plugin_start.md) | Connect a SID to a slot and compare two counters in the browser
+- [Write an XDP plugin in C](docs/design/en/plugin_xdp_lab.md) | Change the increment and measure it in a dedicated VM
+- [Write a WASM plugin in Go](docs/design/en/plugin_wasm_lab.md) | Replay a route and log EVPN events
+- [Combine XDP and control-plane plugins](docs/design/en/plugin_pair.md) | Keep advertising a route while changing the IPv6 source filter
+- [Troubleshoot registration](docs/design/en/plugin_debug.md) | Check the ELF, SID, WASM module and restart state
+- [Check plugin status](docs/design/en/plugin_status.md) | Distinguish a stopped plugin from a restore failure and inspect stats JSON
+- [Examples by task](docs/design/en/plugin_examples.md) | Build and check 22 examples in C and Go
 - [XDP plugins](docs/design/en/plugin-sdk.md) | Register custom XDP programs in tail-call slots
 - [Control-plane plugins](docs/design/en/cplane-plugin.md) | Extend the running control plane with WASM modules
 - [Plugin SDK](sdk/README.md) | Slot ranges, the return contract, plugin aux, installation and build
@@ -47,6 +80,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [IPv6 source ACL](sdk/examples/simple-acl/README.md) | Drop outer IPv6 sources on a deny-list filled from userspace
 - [End as a plugin](sdk/examples/plugin-end/README.md) | An endpoint plugin that takes the steps of the built-in End
 - [H.Encaps as a plugin](sdk/examples/plugin-h-encaps/README.md) | A headend_v4 plugin that takes the steps of the built-in H.Encaps
+- [L4 load balancing in XDP](sdk/examples/plugin-l4lb/README.md) | Pick a destination MAC address for direct server return
 - [Split-horizon filter](sdk/examples/plugin-custom-sh/README.md) | A headend L2 plugin that compares ESIs on the sending side of EVPN multi-homing
 - [Custom endpoint behavior](sdk/examples/plugin-custom-behavior/README.md) | The data-plane half of the custom-behavior example
 - [Endpoint that accepts a source prefix](sdk/examples/plugin-custom-cdplane-behavior/README.md) | Hand only permitted outer IPv6 sources to End.DT4
@@ -64,9 +98,11 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [MUP route composition](sdk/examples/cplane-route-composition/README.md) | The mupcontroller shared by the native and WASM backends
 - [Service chain failover](sdk/examples/cplane-service-chain/README.md) | Probe two paths for one IPv4 prefix
 - [Anycast](sdk/examples/cplane-anycast/README.md) | Announce a service address while a link is up or a kernel route exists
+- [L4 load balancing controller](sdk/examples/cplane-l4lb/README.md) | Build a backend table from BGP routes
 
 ## Part 4: Kubernetes
 
+- [Connect Kubernetes pods](docs/design/en/cni_walk.md) | Choose between L3 and L2 for secondary networks
 - [CNI plugin](docs/design/en/cni.md) | Attach pods to Vinbero tenants as a Multus secondary network
 - [CNI plugin, L2 mode](examples/cni-l2/README.md) | Attach pods on two PEs to an EVPN bridge domain
 - [CNI plugin, L3 mode](examples/cni-l3/README.md) | Attach pods on two PEs to a VRF and advertise their /32 routes over VPNv4

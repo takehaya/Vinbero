@@ -1,37 +1,60 @@
 <div class="docs-home">
 <div class="docs-hero">
 
-<img src="../../design/prime.png" width="240" alt="">
-
 # Vinbero <span>ドキュメント</span>
 
-Vinbero は SRv6 の実装です。パケットはカーネル内の eBPF（XDP と TC）で転送し、GoBGP v4 を組み込んだ `vinberod` が BGP で VPNv4/VPNv6、EVPN、MUP、SR Policy の経路を扱います。
-XDP plugin と WASM の control plane plugin を使うと、`vinberod` を再ビルドせずに処理を追加できます。
+Vinbero は Linux で動く SRv6 ルーターです。
+BGP や CLI で受け取った経路を `vinberod` が転送表に書き込み、カーネル内の eBPF プログラムが XDP と TC でパケットを転送します。
 
-[Getting Started](../design/ja/getting_started.md)
-[設定ファイル](../design/ja/configuration.md)
+[クイックスタート](../design/ja/getting_started.md)
+[実験例](../../examples/README.ja.md)
+[用語集](../design/ja/glossary.md)
+
+</div>
+<figure class="route-plate">
+<div class="route-figure">
+<img src="../../design/packet-path.svg" alt="host1 から host2 までの経路。router1 から router3 までの区間で IPv6 と SRH を使います。" width="900" height="190">
+
+- [host1<small>IPv4</small>](../design/ja/packet_walk.md#host1)
+- [router1<small>H.Encaps</small>](../design/ja/packet_walk.md#router1)
+- [router2<small>End</small>](../design/ja/packet_walk.md#router2)
+- [router3<small>End.DX4</small>](../design/ja/packet_walk.md#router3)
+- [host2<small>IPv4</small>](../design/ja/packet_walk.md#host2)
+
+</div>
+<figcaption>host1 から host2 へ送る ping の経路です。機器を選ぶと、その地点のヘッダーが表示されます。</figcaption>
+</figure>
+
+## 使い方と仕組み
+
+<div class="guide-index">
+
+- [Vinbero の仕組み](../design/ja/overview.md) <span>制御プレーンとデータプレーンの役割</span>
+- [パケットの流れ](../design/ja/packet_walk.md) <span>3 台のルーターで宛先とヘッダーの変化を追う</span>
+- [BGP と L3VPN](../design/ja/route_walk.md) <span>東京と大阪の拠点を Vinbero と FRR でつなぐ</span>
+- [プラグインの開発](../design/ja/plugin_walk.md) <span>C でパケットを数え、Go で経路を記録する</span>
+- [疎通の確認](../design/ja/diagnose_walk.md) <span>ping の応答が戻らないとき、どこを調べるか</span>
 
 </div>
 
-## 最初に読むページを選ぶ
+## ブラウザで試す
 
-<div class="guide-grid">
+<div class="lab-directory">
 
-- <i class="fa fa-rocket" aria-hidden="true"></i> [動かしてみる](../design/ja/getting_started.md)\
-  ビルドして `vinberod` を起動し、SID と headend を登録します。
-- <i class="fa fa-sitemap" aria-hidden="true"></i> [転送の仕組みを知る](../design/ja/forwarding_model.md)\
-  パケットがどのテーブルをどの順に引くかを説明します。
-- <i class="fa fa-puzzle-piece" aria-hidden="true"></i> [機能を追加する](../design/ja/plugin-sdk.md)\
-  XDP plugin と control plane plugin で処理を追加します。
-- <i class="fa fa-flask" aria-hidden="true"></i> [実例を動かす](../../examples/README.ja.md)\
-  network namespace と containerlab で各機能を試します。
+- [VRF と最長一致](../design/ja/lab_vrf.md)
+- [L2VPN の MAC 学習](../design/ja/lab_mac.md)
+- [ECMP の経路選択](../design/ja/lab_ecmp.md)
+- [SRH と経路 MTU](../design/ja/lab_mtu.md)
+- [uSID の書き換え](../design/ja/lab_usid.md)
+- [転送の理解度チェック](../design/ja/lab_review.md)
 
 </div>
 
-## 実例とリファレンス
+## リファレンス
 
 ### 運用
 
+- [設定ファイル（vinbero.yml）](../design/ja/configuration.md)
 - [トラブルシューティングと統計カウンタ](../design/ja/troubleshooting.md)
 - [永続化と再起動時の挙動](../design/ja/persistence.md)
 - [Device の実行時 attach](../design/ja/device_attach.md)
@@ -48,6 +71,13 @@ XDP plugin と WASM の control plane plugin を使うと、`vinberod` を再ビ
 
 ### 拡張
 
+- [登録と差し替えを試す](../design/ja/plugin_start.md)
+- [C で XDP plugin を作る](../design/ja/plugin_xdp_lab.md)
+- [Go で WASM plugin を作る](../design/ja/plugin_wasm_lab.md)
+- [XDP と制御プレーンを組み合わせる](../design/ja/plugin_pair.md)
+- [plugin の登録を診断する](../design/ja/plugin_debug.md)
+- [plugin の稼働状態を読む](../design/ja/plugin_status.md)
+- [目的別のサンプル集](../design/ja/plugin_examples.md)
 - [Plugin SDK](../../sdk/README.ja.md)
 - [control plane plugin](../design/ja/cplane-plugin.md)
 - [Go の control plane plugin SDK](../../sdk/go/cplane/README.ja.md)
@@ -55,6 +85,7 @@ XDP plugin と WASM の control plane plugin を使うと、`vinberod` を再ビ
 
 ### Kubernetes と相互接続
 
+- [Pod の接続とモード選択](../design/ja/cni_walk.md)
 - [CNI plugin](../design/ja/cni.md)
 - [CNI plugin の L3 mode](../../examples/cni-l3/README.ja.md)
 - [CNI plugin の L2 mode](../../examples/cni-l2/README.ja.md)

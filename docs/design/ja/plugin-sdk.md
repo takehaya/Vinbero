@@ -564,7 +564,10 @@ vinbero -s http://127.0.0.1:8080 \
 vinbero -s http://127.0.0.1:8080 \
     sid create --trigger-prefix fc00:2::32/128 --action 32
 
-# 4. 解除
+# 4. この SID 宛ての送信を止め、SID を削除してから登録を解除する
+vinbero -s http://127.0.0.1:8080 \
+    sid delete --trigger-prefix fc00:2::32/128
+
 vinbero -s http://127.0.0.1:8080 \
     plugin unregister --type endpoint --index 32
 ```

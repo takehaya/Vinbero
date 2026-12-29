@@ -17,6 +17,7 @@ on:
       - 'scripts/go_test_shards.py'
       - 'scripts/cplane_test_seconds.json'
       - 'scripts/tests/test_go_test_shards.py'
+      - 'scripts/tests/test_plugin_counter.py'
       - 'scripts/install_build_tools.sh'
       - 'scripts/libs/install_utils.sh'
       - 'scripts/stage_sdk.sh'
@@ -40,6 +41,7 @@ on:
       - 'scripts/go_test_shards.py'
       - 'scripts/cplane_test_seconds.json'
       - 'scripts/tests/test_go_test_shards.py'
+      - 'scripts/tests/test_plugin_counter.py'
       - 'scripts/install_build_tools.sh'
       - 'scripts/libs/install_utils.sh'
       - 'scripts/stage_sdk.sh'
@@ -120,6 +122,9 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v4
+
+      - name: Test plugin counter setup and cleanup without privileges
+        run: python3 -m unittest scripts.tests.test_plugin_counter
 
       - name: Setup Go
         uses: actions/setup-go@v5

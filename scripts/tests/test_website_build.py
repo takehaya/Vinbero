@@ -287,6 +287,280 @@ class TestWebsiteBuild(unittest.TestCase):
                         build.normalize_and_verify_built_site(site, {"ja": ({}, set())})
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_forwarding_labs(self):
+        script = (WEBSITE_DIR / "lab-models.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", script + """
+const assert = require('node:assert/strict');
+const {lookup, send, flowHash, pick, encapsulate, container} = VinberoLabs;
+assert.equal(lookup('blue', '10.2.0.10', true).best, 1);
+assert.equal(lookup('blue', '10.2.0.10', false).best, 0);
+assert.equal(lookup('green', '10.2.0.10', true).best, 2);
+assert.equal(lookup('green', '10.9.0.10', true).best, -1);
+assert.equal(lookup('global', '10.9.0.10', true).best, 3);
+assert.equal(lookup('green', '10.256.1.1', true), null);
+const tables = {100: [{}, {}, {}], 200: [{}, {}, {}]};
+assert.deepEqual(send(tables, 100, 0, 1).peers, [1, 2]);
+assert.deepEqual(send(tables, 100, 1, 0).peers, [0]);
+assert.deepEqual(send(tables, 100, 0, 1).peers, [1]);
+assert.equal(tables[100][2][1], undefined);
+assert.deepEqual(send(tables, 100, 0, '*').peers, [1, 2]);
+assert.deepEqual(send(tables, 200, 0, 1).peers, [1, 2]);
+// Little-endian ecmp_jhash_3words for the example UDP flow.
+assert.equal(flowHash(49152), 4263131136);
+const hash = flowHash(49153);
+assert.equal(hash, 3259526458);
+const paths = ['A', 'B', 'C'].map((name, i) => ({name, weight: i ? 1 : 2, up: true}));
+assert.equal(pick(paths, hash, false).selected, 'B');
+paths[1].up = false;
+assert.equal(pick(paths, hash, false).selected, 'A');
+paths[0].primary = true;
+assert.equal(pick(paths, hash, false).total, 2);
+paths[0].up = false;
+assert.equal(pick(paths, hash, false).selected, 'C');
+paths[2].up = false;
+assert.equal(pick(paths, hash, false).selected, 'B');
+assert.equal(pick(paths, hash, true).selected, undefined);
+assert.equal(encapsulate(2, false, 1430, 1500).bytes, 1510);
+assert.equal(encapsulate(2, true, 1430, 1500).bytes, 1494);
+assert.equal(encapsulate(1, true, 1460, 1500).srh, 0);
+assert.equal(encapsulate(1, true, 1460, 1500).limit, 1460);
+for (const hops of [1, 2, 3]) {
+    assert.equal(container(hops, hops - 1).address, 'fd00:aaaa:b002:b003:d004::');
+    assert.equal(container(hops, hops).address, 'fd00:aaaa:b003:d004::');
+    assert.equal(container(hops, hops).terminal, true);
+}
+"""], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_plugin_counter_replacement(self):
+        script = (WEBSITE_DIR / "lab-models.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", script + """
+const assert = require('node:assert/strict');
+const {counter} = VinberoLabs;
+for (const count of [1, 3, 5]) {
+    for (const increment of [0, 1, 10]) {
+        const before = (increment || 1) * count;
+        const after = (increment === 10 ? 4 : 1) * count;
+        const phases = Array.from({length: 8}, (_, s) => counter(s, increment, count));
+        assert.deepEqual(phases.map(p => p.total), [null, 0, 0, before, 0, after, after, null]);
+        assert.deepEqual(phases.map(p => p.packets), [0, 0, 0, 1, 1, 2, 2, 2].map(n => n * count));
+        assert.deepEqual(phases.map(p => p.bound), [false, false, true, true, true, true, false, false]);
+    }
+}
+"""], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_plugin_status(self):
+        script = (WEBSITE_DIR / "lab-models.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", script + """
+const assert = require('node:assert/strict');
+const {pluginRows} = VinberoLabs;
+const base = {name: 'edge', dead: false, input_ready: false, input_fault: '', cleanup_pending: false};
+const sample = plugins => ({plugins, unrestored: []});
+const replay = {...base, input: {version: 1}};
+const lost = {...replay, input_fault: 'input: max_paths exceeded'};
+const pending = {...lost, cleanup_pending: true};
+const response = sample([base, replay, {...replay, input_ready: true},
+    lost, pending, {...pending, dead: true}]);
+response.unrestored.push({name: 'other', reason: 'missing locator'});
+assert.deepEqual(pluginRows(response).map(row => row.state),
+    ['running', 'replaying', 'running', 'input-incomplete', 'cleanup-pending', 'stopped', 'unrestored']);
+assert.deepEqual(pluginRows(sample([])), []);
+for (const malformed of [null, [], [base], {}, {plugins: []}, sample([null]), sample([{name:'edge'}]),
+        sample([{...base, dead: 'false'}]), sample([{...base, input: []}]),
+        {plugins: [], unrestored: [{name: 'other'}]}]) {
+    assert.equal(pluginRows(malformed), null);
+}
+"""], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_plugin_source_policy(self):
+        script = (WEBSITE_DIR / "lab-models.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", script + """
+const assert = require('node:assert/strict');
+const {prefixes, sourcePolicy} = VinberoLabs;
+for (const route of [true, false]) {
+    for (const [index, prefix] of prefixes.entries()) {
+        const {aux, allowed, reply} = sourcePolicy(index, route);
+        const reject = prefix === 'fd00:100::bad/128';
+        assert.equal(allowed, !reject);
+        assert.equal(reply, !reject && route);
+        const len = prefix.endsWith('/64') ? '40' : '80';
+        const addr = 'fd00010000000000000000000000' + (reject ? '0bad' : '0000');
+        assert.equal(Buffer.from(aux).toString('hex'),
+            '0100000000000000' + len + '00000000000000' + addr);
+    }
+}
+"""], check=True)
+
+    def test_plugin_build_examples(self):
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        for lang in ("ja", "en"):
+            text = (ROOT / f"docs/design/{lang}/plugin_examples.md").read_text(encoding="utf-8")
+            blocks = re.findall(r"```sh\n(.+?)\n```", text, re.DOTALL)
+            self.assertEqual(len(blocks), text.count('<details class="recipe"'))
+            self.assertGreater(len(blocks), 0)
+            for block in blocks:
+                self.assertNotIn("sudo ", block)
+                self.assertNotIn("plugin register", block)
+                if "plugin validate" in block:
+                    directory = re.search(r"make -C (\S+)", block).group(1)
+                    self.assertTrue((ROOT / directory / "plugin.c").is_file())
+                    name = Path(directory).name.replace("-", "_")
+                    self.assertIn(f"--prog {directory}/plugin.o --program {name}", block)
+                    self.assertIn("plugin validate --type ", block)
+                else:
+                    for target in re.findall(r"^make (\S+)$", block, re.MULTILINE):
+                        self.assertTrue(target.startswith("cplane-"))
+                        self.assertIn(f"\n{target}:", makefile)
+                    self.assertIn("test -s ", block)
+
+    def test_searcher_handles_paste_and_empty_results(self):
+        original = """searchbar.addEventListener('keyup', function(e) { searchbarKeyUpHandler(); }, false);
+function globalKeyHandler(e) {
+if (hasFocus() && e.keyCode === DOWN_KEYCODE) {}
+}
+showResults(false);
+function formatSearchMetric(count, searchterm) {}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "searcher.js"
+            path.write_text(original, encoding="utf-8")
+            build.adapt_searcher(path)
+            js = path.read_text(encoding="utf-8")
+            self.assertIn("addEventListener('input'", js)
+            self.assertIn("addEventListener('compositionend'", js)
+            self.assertIn("if (e.isComposing", js)
+            self.assertIn("&& searchresults.firstElementChild &&", js)
+            self.assertIn('current_searchterm = ""', js)
+            with self.assertRaisesRegex(ValueError, "mdBook version"):
+                build.adapt_searcher(path)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_reader_japanese_search_and_hop_navigation(self):
+        script = (WEBSITE_DIR / "reader.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", """
+const assert = require('node:assert/strict');
+const listeners = {};
+const diagram = {addEventListener(key, fn) { listeners[key] = fn; }};
+const translation = {};
+const radio = {name: 'hop'};
+const label = {id: 'router2', parentElement: diagram, querySelector() { return radio; }};
+radio.parentElement = label;
+const location = {hash: '#router2'};
+const history = {replaceState(state, title, hash) { location.hash = hash; }};
+const document = {
+    documentElement: {lang: 'ja'},
+    getElementById(id) {
+        if (id === label.id) return label;
+        return id.startsWith('search') ? {setAttribute() {}} : null;
+    },
+    querySelector(s) { return s === '.walk' ? diagram : translation; }
+};
+class Index {
+    search(query, options) { return [query, options]; }
+}
+const window = {elasticlunr: {Index}, addEventListener(key, fn) { listeners[key] = fn; }};
+""" + script + """
+const book = new Index();
+book.documentStore = {docs: {
+    1: {title: '例', body: 'IPv4 パケットの流れ'},
+    2: {title: 'パケットの流れを追う', body: 'IPv4'},
+    3: {title: 'パケットの流れ', body: 'IPv6'}
+}};
+assert.deepEqual(book.search('パケットの流れ ipv4').map(r => r.ref), ['2', '1']);
+assert.deepEqual(book.search('転送'), []);
+assert.deepEqual(book.search('IPv4', {expand: true}), ['IPv4', {expand: true}]);
+const handled = [];
+for (const key of ['ArrowLeft', 'ArrowRight', 'Tab']) {
+    listeners.keydown({key, stopPropagation() { handled.push(key); }});
+}
+assert.deepEqual(handled, ['ArrowLeft', 'ArrowRight']);
+assert.equal(radio.checked, true);
+assert.equal(translation.hash, 'router2');
+label.id = 'router3';
+listeners.change({target: radio});
+assert.equal(location.hash, '#router3');
+assert.equal(translation.hash, 'router3');
+location.hash = '#another-section';
+listeners.hashchange();
+assert.equal(translation.hash, '');
+"""], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_reader_restores_sidebar_when_resizing(self):
+        script = (WEBSITE_DIR / "reader.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", """
+const assert = require('node:assert/strict');
+function element() {
+    return {
+        setAttribute(k, v) { this[k] = String(v); },
+        addEventListener(k, f) { this[k] = f; },
+    };
+}
+const nav = element(), button = element(), checkbox = element(), media = element();
+const window = {};
+const document = {
+    documentElement: {lang: 'en'},
+    getElementById(id) {
+        return {sidebar: nav, 'sidebar-toggle': button, 'sidebar-toggle-anchor': checkbox}[id];
+    },
+    querySelector() { return null; }
+};
+const localStorage = {setItem(key, value) { this[key] = value; }};
+const matchMedia = () => media;
+checkbox.checked = media.matches = true;
+button.click = () => {
+    checkbox.checked = !checkbox.checked;
+    localStorage.setItem('mdbook-sidebar', checkbox.checked ? 'visible' : 'hidden');
+    checkbox.change();
+};
+""" + script + """
+function resize(wide) {
+    media.matches = wide;
+    media.change();
+}
+function key(key) { button.keydown({key, preventDefault() {}}); }
+resize(false);
+assert.equal(nav.inert, true);
+assert.equal(button['aria-expanded'], 'false');
+assert.equal(localStorage['mdbook-sidebar'], 'visible');
+resize(true);
+assert.equal(nav.inert, false);
+key('Enter');
+assert.equal(checkbox.checked, false);
+resize(false);
+key(' ');
+assert.equal(checkbox.checked, true);
+assert.equal(nav['aria-hidden'], 'false');
+assert.equal(localStorage['mdbook-sidebar'], 'hidden');
+resize(true);
+assert.equal(checkbox.checked, false);
+"""], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_reader_theme_switch_after_another_tab_changed_the_preference(self):
+        script = (WEBSITE_DIR / "reader.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", """
+const assert = require('node:assert/strict');
+const window = {};
+const options = ['light', 'navy', 'coal'].map(id => ({id}));
+const menu = {
+    addEventListener(key, fn) { this[key] = fn; },
+    querySelectorAll() { return options; }
+};
+const classes = new Set(['js', 'light', 'sidebar-visible', 'navy']);
+const document = {
+    documentElement: {lang: 'en', classList: {remove: name => classes.delete(name)}},
+    getElementById(id) { return id === 'theme-list' ? menu : null; },
+    querySelector() { return null; }
+};
+""" + script + """
+menu.click({target: {closest() { return options[1]; }}});
+assert.deepEqual([...classes], ['js', 'sidebar-visible', 'navy']);
+"""], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_printing_waits_for_the_diagrams(self):
         script = "const mermaidScript = '../mermaid.min.js';\n" + (WEBSITE_DIR / "mermaid-init.js").read_text()
         subprocess.run(["node", "-e", r"""
@@ -910,22 +1184,24 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
     def test_pull_requests_build_head_only(self):
         # "" is false in a GitHub expression: `cond && '' || x` always gives x.
         workflow = (ROOT / ".github/workflows/pages.yml").read_text()
-        self.assertIn("SITE_BUILD_FLAGS: ${{ github.event_name != 'pull_request' && '--all-versions' || '' }}",
-                      workflow)
-        # Pull requests and main run the same, single build step, and it
-        # fails on a parity difference.
-        self.assertEqual(workflow.count("docs/website/build.py"), 1)
-        self.assertIn("run: python3 docs/website/build.py --strict $SITE_BUILD_FLAGS", workflow)
+        self.assertIn("SITE_VERSIONS: ${{ github.event_name != 'pull_request' && '1' || '' }}", workflow)
+        self.assertEqual(workflow.count("run: make site-check"), 1)
+        # Both modes build once with strict parity and check the resulting books.
+        for versions, flags in (("", ""), ("1", " --all-versions")):
+            plan = subprocess.check_output(
+                ["make", "-n", "site-check", f"SITE_VERSIONS={versions}"], cwd=ROOT, text=True)
+            builds = [line.rstrip() for line in plan.splitlines() if "docs/website/build.py" in line]
+            self.assertEqual(builds, [f"python3 docs/website/build.py --strict{flags}"])
+            self.assertIn("python3 docs/website/check_site.py", plan)
 
     def test_deploys_publish_the_newest_main(self):
-        # One group for the runs of main, never cancelled while one runs:
-        # runs start in the order they were queued and the newest replaces
-        # the one waiting. A group per run lets an older main whose build
-        # ends later deploy over the newest; a manual run of another branch
-        # must not replace a waiting run of main.
+        # Pushes and manual publishes of main share a queue. A manual preview
+        # of main must not replace a pending deployment.
         workflow = (ROOT / ".github/workflows/pages.yml").read_text()
         head = workflow[workflow.index("\nconcurrency:"):workflow.index("\njobs:")]
-        self.assertIn("group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}", head)
+        self.assertIn("group: ${{ github.workflow }}-"
+                      "${{ github.event_name == 'workflow_dispatch' && !inputs.publish && 'preview-' || '' }}"
+                      "${{ github.event.pull_request.number || github.ref }}", head)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", head)
         self.assertNotIn("run_id", head)
         # A second, job-level group would again order the deploys by the

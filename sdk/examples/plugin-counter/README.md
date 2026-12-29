@@ -1,18 +1,57 @@
 # Packet counter plugin example
 
-This demo of Vinbero's plugin extension compiles a custom BPF program and registers it in a tail call slot from the CLI, adding functionality dynamically.
+On router2, [plugin.c](plugin.c) counts packets addressed to SID `fc00:2::32` and hands them to the built-in `End` behavior for forwarding.
+When three requests arrive in the automated test, endpoint slot 32 records three calls and the plugin counter reaches 30.
+To register the plugin manually and change the increment, follow the [XDP plugin replacement lab](../../../docs/design/en/plugin_xdp_lab.md).
 
-## Overview
+## Prerequisites for the automated test
 
-This example:
-1. Compiles the packet counter plugin (`plugin.c`) against the SDK header (`<vinbero/plugin.h>`).
-2. Registers it with Vinbero dynamically through the `vinbero plugin register` CLI.
-3. Sets the action of a SID entry to plugin slot 32.
-4. Verifies that packets addressed to that SID are dispatched to the plugin.
+Use a dedicated Linux VM with SRv6 support.
+In addition to the [build prerequisites](../../../docs/design/en/getting_started.md), install Bash, Clang 18, BPF development headers, `iproute2`, `ping -6`, `curl`, `flock` and `bpftool`.
+Ubuntu packages include `clang-18`, `libbpf-dev`, `libelf-dev`, `iputils-ping` and `linux-tools-generic`.
+Run `make build` as an ordinary user at the repository root, then check the script versions.
 
-See the [Plugin SDK documentation](../../../docs/design/en/plugin-sdk.md) for how to use the SDK headers and for the contract details, including the `VINBERO_PLUGIN` macro.
+```bash
+cd sdk/examples/plugin-counter
+test -r counter_lab.sh &&
+  grep -Fq 'state_path: /run/vinbero-plugin-counter-plgcnt-/state.json' vinbero_config.yaml &&
+  grep -Fl counter_lab.sh setup.sh test.sh teardown.sh
+```
 
-## Topology
+**Proceed only if all three script names appear.**
+Older scripts can delete existing namespaces with matching names or stop other daemons.
+If any file is missing, get the full source tree for this version of the page and build both the CLI and daemon from that tree.
+
+## Run the test and clean up
+
+[setup.sh](setup.sh) creates five network namespaces with the prefix `plgcnt-`.
+If setup fails because a name is in use, skip both the test and teardown and check who owns the existing lab.
+If setup fails partway through and prints `Setup failed` with cleanup instructions, run `sudo ./teardown.sh`.
+
+```bash
+sudo ./setup.sh && sudo env BPF_CLANG=clang-18 ./test.sh
+```
+
+[test.sh](test.sh) builds the plugin in a separate directory, starts the daemon and registers the plugin in slot 32.
+The test checks connectivity through the built-in `End` before switching the route to the plugin.
+It requires all three replies and a `PACKETS` count of 3 for slot 32.
+It uses `bpftool` to verify that the total across all CPUs equals ten times the `PACKETS` count from `stats slot show`.
+It also allocates a standalone aux, binds it to a SID, updates it and frees it.
+Check for `Failed: 0` and exit status 0.
+If the test cannot find `bpftool`, add `BPFTOOL_BIN=` followed by the absolute path to the executable after `BPF_CLANG=clang-18`.
+
+On exit the test restores the route, removes its SIDs and registration, and stops its daemon.
+On failure, check the `vinberod.log` path printed at startup before cleaning up.
+After a successful setup, run the following as the same user in the same checkout once the test exits, even if the test failed.
+[teardown.sh](teardown.sh) removes the lab namespaces and the lab directory under `/run`.
+If a namespace still contains a process, teardown stops.
+Check that the process belongs to this run and stop it in its original terminal before retrying.
+
+```bash
+sudo ./teardown.sh && ip netns list
+```
+
+## Packet path
 
 ```mermaid
 graph LR
@@ -21,115 +60,36 @@ graph LR
     router2 -->|SRv6| router3[router3<br/>fc00:3::3, decap]
 ```
 
-Packets flow in this order:
-1. host1 sends a ping6 to fc00:3::3.
-2. router1 encapsulates it with Linux's native H.Encaps, using the Segment List [fc00:2::32, fc00:3::3].
-3. router2 (Vinbero XDP) tail-calls into the plugin at fc00:2::32.
-   - `plugin_counter` counts the packet and tail-calls vinbero's built-in End in `sid_endpoint_progs`.
-   - End advances the segment list to fc00:3::3 and forwards the packet to router3.
-4. router3 owns fc00:3::3 and the segment list has ended, so its kernel decapsulates the packet and answers the ping.
+When host1 pings `fc00:3::3`, router1 uses Linux H.Encaps to send the packet through `fc00:2::32` and then `fc00:3::3`.
+On router2, action 32 on the first SID dispatches the packet to `plugin_counter`.
+After counting the packet, the plugin tail-calls `End` in `sid_endpoint_progs`, which advances the destination to `fc00:3::3`.
+Router3 decapsulates the packet and replies over plain IPv6.
 
-The plugin does not return `XDP_PASS`: that would hand the packet to router2's kernel with fc00:2::32 still its destination, and the kernel, which does not own the SID, would not process it.
+## Increment per packet
 
-## Plugin implementation
+The test sets `--plugin-aux-json '{"increment": 10}'` on the SID.
+This excerpt from [plugin.c](plugin.c) reads the configuration data (aux) and adds the increment to the per-CPU map.
+Omitting the aux or setting `increment` to zero leaves the increment at 1.
 
 ```c
-// plugin.c (excerpt)
-#include <vinbero/plugin.h>
-#include <vinbero/maps.h>
-
-VINBERO_PLUGIN(plugin_counter)
-{
-    if (tctx->l3_offset > 22)
-        return XDP_DROP;
+    __u32 step = 1;
+    TAILCALL_AUX_LOOKUP(tctx, aux);
+    if (aux) {
+        struct plugin_counter_aux *cfg =
+            VINBERO_PLUGIN_AUX_CAST(struct plugin_counter_aux, aux);
+        if (cfg->increment)
+            step = cfg->increment;
+    }
 
     __u32 key = 0;
     __u64 *counter = bpf_map_lookup_elem(&plugin_counter_map, &key);
     if (counter)
-        __sync_fetch_and_add(counter, 1);
-
-    // Hand the packet to the built-in End.
-    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
-    return XDP_DROP;
-}
+        __sync_fetch_and_add(counter, (__u64)step);
 ```
-
-The `VINBERO_PLUGIN` macro generates the `SEC("xdp")` wrapper and forces every `return` through `tailcall_epilogue`.
-The body only has to return a plain int, and statistics recording is guaranteed.
-The excerpt omits the aux lookup: `plugin.c` also reads `plugin_counter_aux.increment` and defaults the step to 1 when the SID has no aux (`test.sh` passes `--plugin-aux-json '{"increment": 10}'`).
-
-## Quick start
-
-```bash
-sudo ./setup.sh    # set up the environment
-sudo ./test.sh     # compile the plugin → register → test
-sudo ./teardown.sh # clean up
-```
-
-`test.sh` reads `plugin_counter_map` with bpftool, so it needs a bpftool that runs on the current kernel.
-On Ubuntu, install `linux-tools-generic`.
-Ubuntu's `/usr/sbin/bpftool` looks only for the tools package that matches the running kernel, so when it finds none, the test uses `/usr/lib/linux-tools/*/bpftool`.
-If bpftool is somewhere else, set its path in `BPFTOOL_BIN`.
-
-## Manual run
-
-### 1. Compile the plugin
-
-```bash
-make                        # builds plugin.o
-```
-
-Internally, the Makefile includes `sdk/c/Makefile.plugin` and runs clang with the SDK header include path set to `../../c/include` and the core header path set to `../../../src`.
-
-### 2. Start Vinbero and register the plugin
-
-```bash
-# Start Vinbero
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinberod -c vinbero_config.yaml &
-
-# Register the plugin in slot 32
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  plugin register --type endpoint --index 32 --prog plugin.o --program plugin_counter
-
-# Point the SID at the plugin
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  sid create --trigger-prefix fc00:2::32/128 --action 32
-
-# Point router1's encap route at the plugin SID
-sudo ip netns exec plgcnt-router1 ip -6 route replace fc00:3::/64 \
-  encap seg6 mode encap segs fc00:2::32,fc00:3::3 dev plgcnt-rt1rt2
-```
-
-### 3. Test
-
-```bash
-sudo ip netns exec plgcnt-host1 ping6 -c 3 fc00:3::3
-```
-
-### 4. Check how many times the plugin was invoked
-
-With `enable_stats: true` set, `vinbero stats slot show` shows the per-slot invocation counters.
-
-```bash
-sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  stats slot show --type endpoint --plugin-only
-# MAP       SLOT  NAME                   PACKETS  BYTES
-# endpoint  32    plugin:plugin_counter  3        594
-```
-
-When the plugin ELF has its own map, here `plugin_counter_map`, you can also read that map directly with bpftool.
-
-```bash
-MAP_ID=$(sudo ip netns exec plgcnt-router2 bpftool map show \
-    | awk '/name plugin_counter/ { sub(":","",$1); print $1; exit }')
-sudo ip netns exec plgcnt-router2 bpftool map dump id "$MAP_ID"
-```
-
-## Plugin development
 
 See the [Plugin SDK documentation](../../../docs/design/en/plugin-sdk.md) for how to develop your own plugin.
 
-### Plugin slot ranges
+## Plugin slot ranges
 
 | PROG_ARRAY | Built-in and reserved | Plugin |
 |---|---|---|
