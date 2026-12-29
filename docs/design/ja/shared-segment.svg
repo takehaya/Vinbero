@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="356" viewBox="0 0 480 356" role="img" aria-labelledby="title desc">
+  <title id="title">VLAN 100 を共有する 2 台の PE</title>
+  <desc id="desc">両方の PE が BUM フレームを受け取り、PE1 だけが VLAN 100 の CE へ転送します。</desc>
+  <style>
+    svg { --ink:#181e26; --rule:#80868e; --key:#005d98; --paper:#fff }
+    @media (prefers-color-scheme:dark) {svg { --ink:#f3f5fa; --rule:#9399a6; --key:#8fceff; --paper:#161923 } }
+    @media print { svg { --ink:black; --rule:#777; --key:black; --paper:white } }
+    text {font: 18px "Liberation Sans",Arial,"Noto Sans CJK JP",sans-serif; fill:var(--ink); font-variant-numeric:tabular-nums}
+    text.code {font: 16.5px "Liberation Mono",monospace;}
+    text.key {fill:var(--key)}
+    path {fill:none;stroke:var(--ink);stroke-width:1.6}
+    path.rule {stroke:var(--rule);stroke-width:1}
+    path.key {stroke:var(--key);stroke-width:1.6}
+  </style>
+  <rect width="100%" height="100%" fill="var(--paper)"/>
+  <text x="240" y="28" text-anchor="middle">遠端の PE · BUM フレーム 1 個</text>
+  <path d="M240 40v23H105v48m-5 -8 5 8 5 -8M240 63H375v48m-5 -8 5 8 5 -8"/>
+  <text x="176" y="94" text-anchor="middle" class="code">End.DT2M</text>
+  <text x="304" y="94" text-anchor="middle" class="code">End.DT2M</text>
+  <text x="105" y="139" text-anchor="middle" class="key">PE1 · rank 0</text>
+  <text x="375" y="139" text-anchor="middle">PE2 · rank 1</text>
+  <path d="M8 155H202M278 155H472" class="rule"/>
+  <text x="105" y="183" text-anchor="middle" class="code key">100 mod 2 = 0</text>
+  <text x="375" y="183" text-anchor="middle" class="code">100 mod 2 ≠ 1</text>
+  <path d="M105 198v74m-5 -8 5 8 5 -8" class="key"/>
+  <path d="M375 198v36m-11 0h22"/>
+  <text x="119" y="225" text-anchor="start" class="key">DF · 転送</text>
+  <text x="360" y="225" text-anchor="end">転送しない</text>
+  <path d="M375 242v34" class="rule"/>
+  <path d="M34 276H446M240 276v46m-5 -8 5 8 5 -8"/>
+  <text x="34" y="302" text-anchor="start">VLAN 100</text>
+  <text x="240" y="347" text-anchor="middle" class="key">CE · 1 個受信</text>
+</svg>

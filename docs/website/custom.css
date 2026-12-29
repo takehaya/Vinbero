@@ -551,6 +551,25 @@ body:has(.figure-viewer[open]) { overflow: hidden; }
     main table { overflow-wrap: anywhere; }
 }
 
+/* Keep the drawings at their intrinsic width on a wide page. */
+main img:is([src$="/packet-lookup.svg"], [src$="/vpn-route.svg"],
+            [src$="/shared-segment.svg"], [src$="/plugin-slot.svg"]) {
+    display: block;
+    margin: 1.4em auto 0;
+    /* mdBook leaves --color-scheme unset for Rust. */
+    color-scheme: var(--color-scheme, light);
+    max-width: 100%;
+    height: auto;
+    break-inside: avoid;
+}
+
+@media print {
+    main img:is([src$="/packet-lookup.svg"], [src$="/vpn-route.svg"],
+                [src$="/shared-segment.svg"], [src$="/plugin-slot.svg"]) {
+        color-scheme: light;
+    }
+}
+
 /* Mermaid diagrams: build.py turns each block into <pre class="mermaid">
    and mermaid-init.js draws it in the colors of the selected theme. Until
    then, or without JavaScript, the block shows the diagram's source. */
@@ -564,6 +583,7 @@ main pre.mermaid {
     break-inside: avoid;
 }
 main pre.mermaid[data-processed] {
+    padding-inline: 0;
     background: transparent;
     text-align: center;
 }

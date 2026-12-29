@@ -42,47 +42,28 @@ CSID 0x0000 is a reserved value that marks the end of a container, so neither a 
 uN / uA / uT work whether or not the packet has an SRH. The shift does not read the SRH, so both entry points lead into the same core function.
 
 - A packet with an SRH goes through `process_srv6_localsid`, which looks up `sid_function_map` and tail-calls the endpoint slot as `DISPATCH_LOCALSID`
-- A packet without an SRH enters at `process_srv6_decap_nosrh`. This path used to have a gate that decapsulated only when the inner protocol was IPIP / IPv6 / Ethernet. uSID carries any upper-layer protocol, so the lookup now comes first, and the gate lets the packet through when the hit entry is uN / uA / uT / uB6 / REPLACE-C-SID. Reachability of the other actions does not change
-- Either entry point admits only packets that the ingress front door classified into vrf_id 0. A packet from an AC of a tenant VRF goes on to the headend lookup without looking up the SID table ("Local SIDs and ACs" in [vrf.md](vrf.md)). The built-in endpoint programs also drop a packet when the context they receive by tail call has a vrf_id other than 0, as a guard against tail calls from plugins
+- `process_srv6_decap_nosrh` looks up the SID before checking the payload. Without an SRH, uN, uA, uT, uB6 and REPLACE-C-SID accept any upper-layer protocol. Other actions accept IPIP, IPv6 or Ethernet. End.M.GTP6.D with `segments` also accepts UDP to port 2152.
+- Both paths require VRF 0 and skip packets routed by IRB. A packet from an AC of a tenant VRF goes on to the headend lookup without looking up the SID table ("Local SIDs and ACs" in [vrf.md](vrf.md)). The built-in endpoint programs also drop a packet when the context they receive by tail call has a vrf_id other than 0, as a guard against tail calls from plugins
 
 `sid_function_map` is an LPM trie, so /48 and /64 locator prefix entries can live alongside /128 service SID entries for the ends of containers. At the terminal DA, the /128 wins by longest match, so terminal behaviors such as uDT4 work with their existing implementation.
 
-The figure below shows where tables are looked up and which branch each result decides. Boxes with round brackets are BPF maps.
+A miss or an ineligible payload at ingress continues to the IPv6 headend lookup.
+A held SID drops the packet.
+On a hit the action selects the slot in `sid_endpoint_progs`.
+If it is empty, packets the kernel would forward without the behavior drop.
+Slots 26, 27 and 28 read the uSID layout from `sid_aux_map`.
+An invalid block or C-SID length drops the packet.
 
-The tail call target is not fixed to uN / uA / uT; it is the slot of the hit entry's action. The two checks on the no-SRH path decide whether to tail-call at all, not which slot to jump to. uN / uA / uT / uB6 / REPLACE-C-SID go through whatever the upper-layer protocol is, and other actions go through only for tunnel payloads, as before. Packets that enter a slot other than uN / uA / uT are outside this figure, and the existing behaviors handle them unchanged.
+The diagram shows the uN and uT loop. After a shift, both look up the new destination again.
+uA uses its configured adjacency instead.
+For a link-local next hop with an output device, uA hands the packet directly to tc.
 
 ```mermaid
 flowchart TD
-    RX["ingress packet (XDP)"] --> S1{"nexthdr = 43 and<br/>SRH type = 4?"}
-    S1 -->|yes| L1[("sid_function_map (LPM)<br/>key = DA /128")]
-    S1 -->|no| L2[("sid_function_map (LPM)<br/>key = DA /128")]
-    L1 -->|miss| PASS0["XDP_PASS"]
-    L2 -->|miss| PASS0
-    L1 -->|hit| TC
-    L2 -->|hit| G{"action is uN / uA / uT / uB6 /<br/>REPLACE-C-SID?"}
-    G -->|yes| TC
-    G -->|no| GATE{"inner proto is<br/>IPIP / IPv6 / Ethernet?"}
-    GATE -->|yes| TC
-    GATE -->|no| PASS0
-    TC["tail call sid_endpoint_progs[entry->action]<br/>slot empty: drop what the kernel would forward"] -->|"slot 26 / 27 / 28"| AUX[("sid_aux_map[aux_index]<br/>usid variant")]
-    TC -->|"other slots"| OTHER["existing End-family behaviors<br/>(outside this figure)"]
-    AUX -->|"block_len_bytes / csid_len_bytes<br/>none of F3216 / F4816 / F3232"| DROP["XDP_DROP"]
-    AUX --> ARG{"Argument = 0?"}
-    ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS (a tunnel payload the kernel would forward: DECAP_PROTO_DROP)"]
-    ARG -->|no| ADV["shift the Argument past the locator block"]
-    ADV --> HL{"hop limit ≤ 1?"}
-    HL -->|yes| EXP{"untagged, nonlocal DA, ingress route,<br/>no VRF binding and token available?"}
-    EXP -->|yes| KERNEL["XDP_PASS with hop limit unchanged"]
-    EXP -->|no| DROP
-    HL -->|no| SHIFT["decrement hop limit by 1"]
-    SHIFT -->|uN / uT| RE[("sid_function_map lookup again<br/>key = DA after the shift")]
-    SHIFT -->|uA| FWD
-    RE -->|same entry| ARG
-    RE -->|another local entry| RD["re-dispatch by tail call to that slot<br/>XDP_PASS if not eligible without an SRH"]
-    RE -->|not local| FWD["bpf_fib_lookup<br/>uN and uT: DA / uA: nexthop in aux"]
-    FWD -->|REDIRECT| OUT["bpf_redirect"]
-    FWD -->|NO_NEIGH| NN["uN: restore hop limit, XDP_PASS<br/>uA: hand to tc with the lookup result<br/>uT: XDP_DROP"]
-    FWD -->|blackhole / unreachable / prohibit| DROP
+    A["Argument"] -->|zero| E["End / End.T"]
+    A -->|nonzero| S["Shift DA"]
+    S -->|uN / uT| L["SID lookup"]
+    L -->|"same action<br/>and aux"| A
 ```
 
 ## The shift algorithm
@@ -127,9 +108,9 @@ If uA shifted by 16 bits, it would forward without consuming the Function, and i
 
 ### Consecutive uSIDs of the same node
 
-A container may list several uSIDs of this node in a row. The DA after the shift then matches this node's prefix again, but handing the packet to the FIB does not bring it back into XDP, because it is addressed to the node itself, and it falls to the kernel. So after the shift the code looks up `sid_function_map` again and takes one of three courses.
+A container may list several uSIDs of this node in a row. The DA after the shift then matches this node's prefix again, but handing the packet to the FIB does not bring it back into XDP, because it is addressed to the node itself, and it falls to the kernel. So after the shift the code looks up `sid_function_map` again.
 
-- If the lookup hits the same entry again, it keeps shifting in a loop. The limit is 5 iterations, which follows from an F3216 container holding at most 6 uSIDs (4 iterations for F4816, 2 for F3232)
+- A held SID drops the packet. The loop continues if both action and `aux_index` match. The limit is 5 iterations, which follows from an F3216 container holding at most 6 uSIDs (4 iterations for F4816, 2 for F3232)
 - If it hits another local entry, it rewrites the tailcall context with that entry's action and aux and tail-calls the corresponding slot. Another uN and a terminal behavior are handled alike. If the slot is empty or writing the context fails, the packet is dropped (fail-closed)
 - Packets without an SRH are an exception. If the hit entry is none of uN / uA / uT / uB6 / REPLACE-C-SID, the inner protocol is none of IPIP / IPv6 / Ethernet, and the packet is not GTP-U for an End.M.GTP6.D with `segments`, the packet goes to the kernel instead of being tail-called. This is the same condition the no-SRH dispatcher uses. The built-in slots reached by the tail call also never read the upper-layer header of a packet without an SRH as an SRH. End, End.AN and End.T decapsulate with the USD flavor when the inner is IPIP / IPv6, and hand anything else to the kernel, a tunnel payload only when the kernel would not forward it (`DECAP_PROTO_DROP` otherwise). The other built-in slots either branch on whether there is an SRH, or drop the packet unless the IPv6 Next Header is a type 4 Routing header (SRH). Packets without an SRH reach plugin slots too, so a plugin has to tell them apart by the dispatch type (`DISPATCH_NOSRH`) or check both the Next Header and the Routing Type. The SDK's `TAILCALL_PARSE_SRH` drops anything that is not an SRH
 - If the DA is none of this node's SIDs, the packet is forwarded
@@ -144,11 +125,11 @@ Only `BPF_FIB_LKUP_RET_NO_NEIGH`, which means the neighbour is not resolved, is 
 
 - uN hands the packet to the kernel. uN's FIB lookup key is the shifted DA itself, so the kernel makes the same forwarding decision again, as for classic End. Just before handing the packet over, uN adds back the 1 it took off the hop limit in this run, because `ip6_forward` decrements it again; otherwise a packet with hop limit 2 would get Time Exceeded after one logical hop. The net consumption stays at 1 per logical hop
 - uA hands the packet to tc. uA forwards to a configured adjacency, so handing the packet to the kernel would forward it along the route for the DA instead. uA writes the egress device and next hop from the lookup into the metadata and returns XDP_PASS, and `vinbero_tc_ingress` sends the packet to the adjacency with `bpf_redirect_neigh`. The kernel resolves the adjacency's neighbour, and later packets go out through the XDP redirect. The hop limit uA decremented is not restored, because a packet sent from tc does not go through the kernel forwarding path and its hop limit is not decremented again. Details are in [Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency). A packet whose lookup fails for a reason other than an unresolved neighbour, such as no route to the adjacency, is dropped
-- uT drops as well. For a packet that arrived on an interface that is not in a VRF, the kernel looks up the route according to the ingress interface's VRF membership, so it cannot reproduce a lookup in the table bound to the SID. The uT path needs NDP resolved in advance. This rule covers the fall-through at SRH termination as well as the shift path: `endpoint_fib_redirect_core` drops an unresolved lookup whose fib ifindex differs from the ingress instead of passing it to the kernel, and the inner lookup after USD decap at SL=0 also uses the bound VRF table. Classic End.T goes through the same path, so behavior with a VRF binding is the same in both
+- After a shift or an SRH advance, uT always drops the packet on `NO_NEIGH`. The kernel cannot repeat the lookup in the VRF bound to the SID. Resolve the neighbour in that VRF in advance. After USD decapsulation at SL=0, the inner packet follows End.T instead. If the neighbour is unresolved, XDP hands the inner packet to tc with the egress device and next hop from the VRF lookup.
 
 ### When the container ends at this node
 
-When the Argument becomes zero, processing falls through to the classic behavior. With an SRH, it calls `process_end` or `process_end_x`. Without an SRH, it is a classic End with no segment list, so per RFC 8986 Sec.4.1 the packet goes to the upper layer, that is, the kernel. A tunnel payload (IPIP, IPv6 or Ethernet) that the SID does not decapsulate, because it has no USD flavor or because the payload is an Ethernet frame, goes to the kernel only when the kernel would not forward it, for an address of this node, say. The kernel would send it unchanged towards the route covering the SID, so then it is dropped as `DECAP_PROTO_DROP`. Classic End, End.T and End.X, the REPLACE-C-SID SIDs, End.B6, End.B6.Encaps, End.M.GTP6.D, End.M.GTP6.D.Di and a uB6 with no C-SID left to advance do the same without an SRH.
+When the Argument becomes zero, processing falls through to the classic behavior. With an SRH, uN calls `process_end`, uA calls `process_end_x` and uT calls `process_end_t`. Without an SRH, it is a classic End with no segment list, so per RFC 8986 Sec.4.1 the packet goes to the upper layer, that is, the kernel. A tunnel payload (IPIP, IPv6 or Ethernet) that the SID does not decapsulate, because it has no USD flavor or because the payload is an Ethernet frame, goes to the kernel only when the kernel would not forward it, for an address of this node, say. The kernel would send it unchanged towards the route covering the SID, so then it is dropped as `DECAP_PROTO_DROP`. Classic End, End.T and End.X, the REPLACE-C-SID SIDs, End.B6, End.B6.Encaps, End.M.GTP6.D, End.M.GTP6.D.Di and a uB6 with no C-SID left to advance do the same without an SRH.
 
 This path comes in two forms. In one, no shift happened at all and the DA is the uN SID itself. In the other, the container held only this node's uSIDs, and the DA has been shifted down to the uN SID. Either way the DA the kernel sees is this node's SID, so this is the only place where a rewritten packet may be handed over. This assumes the uN SID is configured as a local address of the node. Without that, the kernel tries to route the packet by the route for the locator prefix.
 
@@ -192,36 +173,13 @@ The nexthop sits at offset 0, so uA's fall-through can pass the aux to `process_
 
 ## Control plane
 
-Solid lines show writes and dashed lines show reads. The userspace allocator in `locator.Manager` tracks reservations and checks the index of `sid_function_map` keys before issuing a function.
+For a direct `SidFunctionCreate`, `protoToEntry` checks the length of `trigger_prefix`, the node and function C-SIDs, the next hop and the layout given by `usid_block_len` and `csid_len`.
+`claimLocatorFunction` reserves the function under a matching locator until the map write returns, including on error.
+The allocator in `locator.Manager` checks the index of existing SID keys.
+`LocatorCreate` takes in existing claims and saves the locator before publishing it.
 
-```mermaid
-flowchart LR
-    OP["operator (vinbero CLI)"] --> RPC1["SidFunctionService<br/>SidFunctionCreate"]
-    OP --> RPCD["SidFunctionService<br/>SidFunctionDelete"]
-    OP --> RPC2["LocatorService<br/>LocatorCreate"]
-
-    RPC1 --> VAL["protoToEntry<br/>validates prefix length / node CSID / function CSID<br/>nexthop / usid_block_len"]
-    VAL --> CLAIM["claimLocatorFunction<br/>reserves the function the entry's address names"]
-    VAL --> PUT["MapOperations.CreateSidFunction"]
-
-    RPCD --> DEL["removeOneSidFunction"]
-    MGR -.->|"check prefixes at the address"| SFM
-    DEL --> DPUT["MapOperations.RemoveSidFunction"]
-    DPUT --> SFM
-
-    RPC2 --> ADD["AddLocatorAndClaim<br/>publish the locator after saving"]
-
-    CLAIM --> MGR["locator.Manager<br/>allocator and reservations"]
-    ADD --> MGR
-    ADD -.->|"scan existing SIDs"| SFM
-
-    PUT --> SFM[("sid_function_map (LPM)<br/>prefix → action + aux_index")]
-    PUT --> SAM[("sid_aux_map<br/>usid variant: nexthop + block_len_bytes + csid_len_bytes")]
-    PUT --> OWN[("sid_function_owner_map<br/>aux_owner_map")]
-
-    SFM -.->|"lookup"| DP["data plane (XDP)"]
-    SAM -.->|"lookup"| DP
-```
+`CreateSidFunctionAs` writes the action and `aux_index` for the prefix to `sid_function_map`. The index points to the parameters in `sid_aux_map`. The SID and aux owners are recorded in `sid_function_owner_map` and `aux_owner_map`, respectively.
+`SidFunctionDelete` goes through `removeOneSidFunction` to remove the SID.
 
 Routes from BGP go into the headend maps through the applier in `pkg/bgp/apply`. See the "BGP integration" section for details.
 
@@ -441,6 +399,7 @@ A missing policy, incompatible blocks or too little room detected in the initial
 - Dedicate trigger prefixes to uSID. The /48 of uN and the /64 of uA are wildcards, so every address within the prefix except the SID itself is treated as a container, and is shifted and forwarded whatever its upper-layer protocol. If you number the node's loopback out of the locator, a common setup in classic SRv6, BGP and SSH traffic to that address gets rewritten in the data path and never arrives
 - Configure the uN / uA / uT SIDs themselves as local addresses of the node
 - uA's nexthop must be reachable by a route from the ingress interface. Packets are dropped when the nexthop has no route, is the node's own address, and so on. The neighbour does not need to be resolved in advance
+- For uT to forward after a shift or an SRH advance, resolve the neighbour in the bound VRF in advance.
 - Only a single flavor value is supported. Specifying several flavors at once, such as PSP with USP, is not supported, as in the existing classic implementation
 - NEXT-C-SID processing across IPv6 extension headers is not supported. The dispatcher recognizes only an SRH directly after the IPv6 header, so a packet with Hop-by-Hop or Destination Options in between takes the no-SRH path. uN / uA / uT shift and forward it as a container and do not process the Hop-by-Hop options. RFC 9800 asks for NEXT-C-SID processing after the SRH, Hop-by-Hop and Destination Options have been walked as well, so this is a deviation from the specification
 - The shift path does not validate the SRH, so it relays packets with a broken routing header unchanged. The RFC 9800 pseudocode does not look at the SRH when the Argument is non-zero, so this matches the specification. Before this change, the kernel took such packets and dropped them

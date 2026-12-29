@@ -30,24 +30,9 @@ Vinbero has an in-process BGP speaker, and PEs exchange VPNv4/VPNv6 routes with 
 
 ### Distinguishing and installing received routes
 
-A received VPN route is interpreted in this order.
-
-1. Distinguish by RD. Prefixes can overlap in the shared BGP table, so the NLRI is held as the pair `RD:prefix`. With different RDs, the same prefix coexists as separate routes without colliding. The RD does not decide membership, so this step does not choose the VRF to import into.
-2. Decide import by RT. A route is imported only when its RT matches the import RT of some registered VRF. Otherwise it is discarded. This RT check is what separates routes per customer.
-3. Install as an encap toward the service SID. An imported route carries an SRv6 service SID (End.DT4/DT6). Vinbero turns it into one forwarding instruction, "encapsulate packets for this prefix toward the service SID", and places it in the data plane as a headend encap entry.
-
-The RD makes routes unique and identifies withdrawals, and RT alone chooses the destination VRF. With this split, prefixes can overlap while routes stay separated per customer.
-
-```mermaid
-flowchart LR
-    R["Received VPN route<br/>RD 65000:100<br/>10.2.0.0/24<br/>RT 65000:200<br/>service SID S"]
-    Q{"RT matches the VRF's<br/>import RT?"}
-    INST["install:<br/>10.2.0.0/24 → encap to S<br/>(headend entry)"]
-    DROP["discard"]
-    R --> Q
-    Q -->|match| INST
-    Q -->|no match| DROP
-```
+1. The RD distinguishes identical prefixes in the shared BGP table. A withdrawal identifies a path by family, prefix, RD and source, even without RTs.
+2. Import depends on the address family. Until a binding declares an RT for that family, routes go to global VRF 0. Even an export-only RT ends that default. The applier then installs the route in every matching import VRF except those a plugin has taken over. If no binding imports the family, the applier drops every VPN route it receives for that family.
+3. For each destination VRF, the applier builds a path toward the service SID (End.DT4 or End.DT6). An update with no remaining import match or no usable SID removes the previous path. Other paths to that prefix can still forward.
 
 ### Writing RD and RT
 
@@ -74,31 +59,19 @@ Vinbero builds this distinguishing and installing out of the following component
 
 - BGP speaker: by default, gobgp running in-process. gobgp exchanges VPNv4/VPNv6 with peers and passes received routes to the route handler. The BGP speaker is a replaceable interface, and gobgp is its default implementation.
 - route handler (applier): extracts the RD, prefix, service SID, RT and next hop of each received route.
-- VRF-to-RT mapping: each VRF's RTs are registered beforehand through the config or RPC and kept in a map keyed by VRF name. Bindings registered over RPC are also saved in the state file, and on restart they are restored before BGP sessions start ([persistence.md](persistence.md#vrf-bgp-bindings)). A binding can hold RTs and an import/export direction per family (vpnv4 / vpnv6 / evpn / mup_ipv4 / mup_ipv6). The applier checks a route's RTs against the import RTs of that family and drops routes that match none of them.
-- encap entry generation: a matching route becomes an H.Encaps headend entry (segments = [service SID]) and is written into the eBPF LPM trie keyed by {vrf_id, prefix} (the headend map) under the vrf_id of every VRF whose import RT matched. If several VRFs import one route, it goes into each of them. Each destination has one ECMP group per {VRF, family, prefix}, and only paths from different PEs (RDs) that go into the same VRF share a group. RT alone decides the VRF; the RD only tells paths apart. While no binding declares the family with RTs, the default is allow and routes are written to vrf_id 0 (the global VRF). An RT of either direction counts as a declaration, so a binding that only exports vpnv4 also ends the default for vpnv4, and if no binding imports that family, every received route of it is dropped. Writes carry an owner tag so that a later withdraw removes exactly the routes of that owner. A withdraw carries no RT, so the applier records which VRFs it installed each path into and removes the path from all of them. The data plane looks up only entries of the VRF that the ingress AC classified, so attach the tenant CE through an access circuit of that VRF ([vrf.md](vrf.md#bindings-without-access-circuits)).
+- VRF-to-RT mapping: each VRF's RTs are registered beforehand through the config or RPC and kept in a map keyed by VRF name. Bindings registered over RPC are also saved in the state file, and on restart they are restored before BGP sessions start ([persistence.md](persistence.md#vrf-bgp-bindings)). A binding can hold RTs and an import/export direction per family (vpnv4 / vpnv6 / evpn / mup_ipv4 / mup_ipv6).
+- Headend entries. The applier groups paths by VRF, family and prefix, and writes an LPM entry for the VRF and prefix. It uses H.Encaps.Red for a NEXT-C-SID service and H.Encaps for a classic SID. It records the VRFs of each path so that a withdrawal removes it from all of them. The data plane looks up only entries of the VRF that the ingress AC classified, so attach the tenant CE through an access circuit of that VRF ([vrf.md](vrf.md#bindings-without-access-circuits)).
 - encap source: the outer source IPv6 address is taken from the prefix of the configured local locator. Locators registered with `vinbero locator create` are also saved in the state file and restored on restart before bindings are applied and BGP sessions start, so `bgp.global.source_locator` and a binding's `default_locator` resolve for the first route that arrives and the first auto-advertise ([persistence.md](persistence.md#locator)). The service SIDs of auto-advertise (End.DT4 / DT6 / DT2 / DT2M) are saved in `service_sids` in the state file and reused across restarts with the same VRF / bridge domain and locator ([persistence.md](persistence.md#auto-advertise-service-sids)).
 
 A BGP UPDATE implicitly replaces all attributes, so when a re-advertisement of a tracked NLRI arrives with unusable content, the applier removes the route just as it would for a withdraw. A re-advertisement whose service SID is no longer usable (empty, including values rejected as invalid by decode-time validation, or an address no remote PE can be reached at: `::`, loopback, link-local, multicast or IPv4-mapped) is skipped after the applier removes the L3VPN headend entry, the EVPN RT2 FDB / bd_peer, the RT3 flood bd_peer, the per-EVI A-D aliasing contribution, or the MUP ISD/DSD path received from that neighbor (the sessions are resolved again when the path the discovery uses changes, and the discovery itself goes with its last path). For EVPN RT1/RT2/RT3, a re-advertisement replaces only the earlier route received from the same neighbor. It replaces that route even when the next hop differs, and if routes from other neighbors exist, the applier switches to one of them (see "When EVPN routes arrive from several neighbors" below). MUP routes are handled in the same way (see "Route types and directions" under SRv6 MUP). Removal on a re-advertisement whose RT no longer matches any import filter applies to the route types that have a filter: L3VPN, EVPN RT2/RT3 and per-EVI A-D (bridge-domain binding mismatch), and MUP session routes (T1ST/T2ST). MUP discovery routes (ISD/DSD) deliberately bypass the import-RT filter for cross-VRF resolution, so an RT mismatch never removes them.
 
-```mermaid
-flowchart LR
-    PEER["BGP peer"]
-    subgraph VB["Vinbero (control plane)"]
-        SPK["BGP speaker<br/>(default: gobgp, in-process)"]
-        APP["route handler (applier)"]
-        VRFRT["VRF↔RT map<br/>VRF name → import/export RT"]
-        LOC["locator<br/>encap source prefix"]
-    end
-    HM["headend map<br/>eBPF LPM trie ({vrf_id, prefix} key)<br/>+ owner tag"]
-    XDP["XDP data plane<br/>H.Encaps / decap"]
+![RT 65000:200 selects VRF 3. The applier writes path 0, group 7 and then the prefix that refers to it.](vpn-route.svg)
 
-    PEER -->|VPNv4/v6 UPDATE| SPK
-    SPK -->|received route| APP
-    APP <-->|RT match| VRFRT
-    LOC -->|encap source| APP
-    APP -->|write encap entry| HM
-    HM -->|lookup| XDP
-```
+Even a single path gets an ECMP group.
+The headend entry stores the group ID and a copy of the first path, including its service SID and steering information.
+The owner has a separate entry in `headend_v4_owner_map`.
+If the prefix write fails, the group can already be present when the applier retries.
+Follow [a packet to 10.2.0.7](forwarding_model.md#the-forwarding-lookup-chain) through these maps in the opposite order.
 
 The advertising direction uses the same BGP speaker and sends local prefixes out as routes with a service SID. Receiving and advertising share the same data model.
 
@@ -382,7 +355,9 @@ Without another active candidate, traffic goes straight to the service SID.
 
 ### Binding routes to SR Policies
 
-When a received VPN route carries a color, {color, endpoint} is built from that color and the route's next hop, and the SR Policy with the same key is looked up. The endpoint must equal the route's next hop. SRv6 transport is IPv6, so the endpoint is IPv6 only. A route with an IPv4 next hop is not bound to an SR Policy and is forwarded straight to its service SID.
+A nonzero color and an IPv6 next hop identify an SR Policy by `{color, endpoint}`.
+The endpoint must equal the route’s next hop.
+With color zero or an invalid or non-IPv6 next hop, the path can still forward directly to its service SID.
 
 ### policy_id as an indirection
 
@@ -397,17 +372,10 @@ Both maps are pinned when pinning is enabled. Existing hash pins work with an em
 Before downgrading, convert operator policies that use `lists` to the single-list form. Older versions reject `state.json` containing that field.
 
 ```mermaid
-flowchart LR
-    VR["Colored VPN route<br/>color=100, next hop=PE2<br/>service SID=S"]
-    KEY["{color, endpoint}<br/>= {100, PE2}"]
-    PID["policy_id = N"]
-    HE["encap entry<br/>service SID=S<br/>policy_id=N"]
-    POL["transport table<br/>policy_id N → [T1, T2]"]
-
-    VR -->|build key from color and next hop| KEY
-    KEY -->|allocate| PID
-    PID -->|write on route side| HE
-    KEY -->|SR Policy content| POL
+flowchart TD
+    K["color 100 · PE2"] -->|ID| N["policy_id N"]
+    N -->|VPN| H["S · policy_id N"]
+    N -->|SR Policy| T["N → T1, T2"]
 ```
 
 Routes and SR Policies may arrive in either order. If the route comes first, a policy_id is reserved; the table is still empty at that point, so forwarding falls back to the service SID. When the SR Policy arrives later, its transport goes into the same policy_id, and steering starts without rewriting the route. The reverse order converges on the same number.
@@ -440,19 +408,9 @@ Each transport is written together with the free space in its last container, wi
 Older readers ignore the three reserved bytes, and older writers leave them zero.
 For the effect on liveness probes, see [ECMP](ecmp.md).
 
-```mermaid
-flowchart LR
-    T["transport (SR Policy)<br/>T1, T2"]
-    S["service SID (route)<br/>S = End.DT4"]
-    C["combined segment list<br/>T1, T2, S"]
-    W["packet<br/>outer destination = T1 (first hop)<br/>finally decap to the VRF at S"]
-
-    T --> C
-    S --> C
-    C --> W
-```
-
-The first transport hop becomes the packet's outer destination; the packet follows the segments one by one, reaches the service SID last, and is decapsulated into the VRF there. When the policy_id lookup finds no table entry (the SR Policy has not arrived, was withdrawn, or the combined list is too long), nothing is combined and forwarding falls back to going straight to the service SID.
+With transport SIDs `T1, T2` and service SID `S`, the packet visits `T1 → T2 → S`.
+The outer destination starts at T1 and S decapsulates into the VRF.
+If the policy is missing or the combined list would be too long, the headend sends directly to S.
 
 ## EVPN (L2VPN) over SRv6
 
@@ -484,13 +442,6 @@ EVPN splits roles by route type. Vinbero handles these five:
   The router MAC is optional here too.
   To resolve that gateway, each importing VRF needs an RT2 for the gateway IP with a usable L3 service SID.
   See [Installing received L3 routes](#installing-received-l3-routes-rt5--rt2-host-routes).
-
-```mermaid
-flowchart LR
-    RT2["RT2 MAC/IP"] --> DT2U["fdb_map[bd, MAC]<br/>→ bd_peer(End.DT2U SID)"]
-    RT3["RT3 Inclusive Mc"] --> DT2M["bd_peer(End.DT2M SID)<br/>+ PMSI Ingress Replication"]
-    RT4["RT4 Ethernet Segment"] --> ESI["write DF to esi_map<br/>(no service SID)"]
-```
 
 The receiving side derives the outer source of the advertising PE from the RT2 SID and uses it as the key for remote MAC learning (`bd_peer_reverse_map`). The outer source is the SID cut to the locator length. The length comes from the locator block and locator node of the SID Structure Sub-Sub-TLV, and is /48 when there is no SID Structure. For this reason Vinbero advertises RT2 SIDs with a SID Structure. RT1 (per-EVI) and RT3, which also carry SIDs, get the same SID Structure: Vinbero's receiving side uses only the RT2 outer source for this key, but the SID structure is the same whatever the route type. auto-advertise puts in the block, node and function lengths of the binding's `default_locator`; advertisements through the `vinbero bgp` RPCs put in those of the locator that allocated the SID, or of the longest registered locator containing the SID when no allocation was recorded. The argument length is 0, because End.DT2U and End.DT2M use no argument. The outer source Vinbero sends, however, is the prefix of `bgp.global.source_locator`, so if that prefix's address differs from the locator part of `default_locator`, it does not match the source the receiver derives. In that case a warning is logged when the bridge domain is enabled.
 
@@ -597,27 +548,6 @@ The RT2 ledger is keyed by `{RD, Ethernet Tag, MAC, IP}`, the same as the NLRI k
 The RT3 ledger is keyed by `{RD, Ethernet Tag, originating router's IP}`. Even when several PEs use the same RD, there is one flood bd_peer per PE. When several RT3s in the same bd point at the same End.DT2M SID, they share one flood bd_peer, which is removed when the last RT3 goes away. If a PE re-advertises with a changed originating router IP while its earlier route remains, BUM is still replicated only once.
 
 The RT-to-VRF mapping is registered beforehand through the config or RPC, and the VRF's bridge facet (vrf bridge-attach) is the only source of the bd. Routes that arrived and were dropped before the import side was complete are reapplied from a snapshot of the gobgp loc-rib when VrfBridgeAttach / vrf-bgp bind extends it (routes the node itself advertised are skipped as local-origin). This runs asynchronously, as the [re-evaluation after a binding change](#re-evaluation-when-bindings-or-locators-change) does. The advertising direction uses the same data model and sends local customer MACs as RT2 with an End.DT2U SID and flood destinations as RT3 with an End.DT2M SID.
-
-```mermaid
-flowchart LR
-    PEER["BGP peer"]
-    subgraph VB["Vinbero (control plane)"]
-        SPK["BGP speaker<br/>(default: gobgp, in-process)"]
-        APP["route handler (applier)"]
-        BIND["VRF↔RT binding<br/>import RT → VRF → bd of the bridge facet"]
-    end
-    FDB["fdb_map[bd, MAC]<br/>→ bd_peer(End.DT2U SID)"]
-    MC["bd_peer(End.DT2M SID)<br/>BUM flood"]
-    DP["XDP / TC data plane<br/>H.Encaps.L2 / flood"]
-
-    PEER -->|RT2 / RT3 UPDATE| SPK
-    SPK -->|received route| APP
-    APP <-->|RT match| BIND
-    APP -->|RT2: install MAC| FDB
-    APP -->|RT3: install flood destination| MC
-    FDB --> DP
-    MC --> DP
-```
 
 ### Installing received L3 routes (RT5 / RT2 host routes)
 
@@ -744,18 +674,12 @@ Only legacy mode accepts manual DF settings.
   - The control plane builds the port table (`bd_es_port_map`) from the BD's ACs. A table holds up to 32 devices and 8 segments. A BD whose ACs do not all have the same VLAN ID has no table either: the clones tc sends keep the tag of the sending AC, which is not the frame of a bridge that rewrites the tag. A BD without a table uses for the whole BD the verdict of the segment of its AC on a segment with the lowest (ifindex, VLAN), and a warning is logged.
   - On the sending side, a flood peer given an ESI with `bd-peer create --esi` is not copied to when the source AC is on the same segment. That ESI declares that all of the peer's ports in the BD are on that segment. RT3 (IMET) carries no ESI, so every flood peer made by BGP is copied to and the receiver decides which ports to leave out.
 
-```mermaid
-flowchart TB
-    SRC["BUM (from remote PE)"]
-    DF["End.DT2M (DF = pe1)"]
-    NDF["End.DT2M (non-DF = pe2)"]
-    CE["shared CE<br/>receives only once"]
-    DROP["not sent to the segment's ports<br/>(es_rx_verdict)"]
-    SRC -->|flood to both PEs via RT3| DF
-    SRC -->|flood to both PEs via RT3| NDF
-    DF -->|forward| CE
-    NDF --> DROP
-```
+![Two PEs receive a BUM frame. Only PE1 sends it to the shared CE on VLAN 100.](shared-segment.svg)
+
+Here both PEs have converged in RFC 7432 mode and the sender is outside the segment.
+RT3 supplies the two flood destinations.
+With two candidates, VLAN 100 selects rank 0 (PE1).
+On a second bridge domain with V = 101, PE2 would forward instead.
 
 ### DF election convergence (arrival order of RT4 and es create)
 
@@ -773,39 +697,21 @@ Legacy mode uses the following hold rule.
 
 Under graceful restart with `pin_maps`, `esi_map` and `esi_peer_map` keep the DF and the members of the previous run, and election holds the segment until the first End-of-RIB for EVPN from a peer, or the restart sweep when none comes, since the RT4s are not all back before then. While it is held, the members that the previous run left, and the DF it left unless that is the operator's recorded DF (which the operator's rule then keeps as at any start), count as candidates beside this PE and the RT4s received, and those members stay in `esi_peer_map`; a candidate whose RT4 is received and then withdrawn drops out. The end of the hold removes the members that no RT4 brought back and elects the DF from the RT4s received ([persistence.md](persistence.md#ethernet-segment)). A cold start needs no such wait: its DF is the operator's or none, and none forwards as this PE being the DF does.
 
-```mermaid
-flowchart TB
-    subgraph O1["RT4 first (before es create)"]
-        direction TB
-        A1["receive RT4"] --> A2["record in membership<br/>not attached, election deferred"]
-        A2 --> A3["es create"] --> A4["ReelectDF"]
-    end
-    subgraph O2["es create first"]
-        direction TB
-        B1["es create"] --> B2["election<br/>(no members yet)"]
-        B2 --> B3["receive RT4"] --> B4["election"]
-    end
-    A4 --> R["converge on the same DF<br/>write DF to esi_map"]
-    B4 --> R
-```
-
 ### Data plane responsibilities
 
-The control plane decides what to install, and the eBPF/XDP data plane executes it fast. The XDP headend applies H.Encaps.L2 toward the End.DT2U SID to unicast frames, and End.DT2 / End.DT2M decapsulate and hand frames to the bridge domain. BUM is replicated to each flood destination with one TC clone per peer, which vinbero_tc_ingress encapsulates on the copy device ([BUM forwarding](fdb_vrf.md#bum-forwarding)). The sending PE applies split-horizon before it clones, and the receiving PE leaves out the ports of a segment by the DF and its split-horizon at End.DT2M. For the interop test setups see `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) and `evpn-multihoming` (RT4 DF + split-horizon).
+After learning the source, XDP checks the destination MAC.
+A gateway MAC enters IRB.
+For a remote unicast, the FDB selects a peer and XDP encapsulates toward End.DT2U.
+If that peer is missing, the kernel gets the frame.
+For a local unicast, the bridge delivers it unless XDP serves the BD directly.
+In that case XDP redirects to the learned port and drops a frame that would return to the ingress port.
 
-```mermaid
-flowchart LR
-    F["customer frame (bd)"]
-    Q{"destination MAC<br/>resolved in fdb_map?"}
-    U["unicast<br/>H.Encaps.L2 to End.DT2U"]
-    B["BUM<br/>replicate to all End.DT2M peers<br/>with one TC clone per peer"]
-    EU["egress: decap with End.DT2 → bd"]
-    EB["egress: decap with End.DT2M<br/>only DF forwards / split-horizon suppresses"]
-
-    F --> Q
-    Q -->|"resolved (unicast)"| U --> EU
-    Q -->|"unresolved / BUM"| B --> EB
-```
+A group address or FDB miss triggers [BUM forwarding](fdb_vrf.md#bum-forwarding) toward End.DT2M.
+In tc mode, `vinbero_tc_ingress` encapsulates copies on the copy device.
+XDP mode can replicate directly.
+The sender applies split horizon before replication.
+After decap, the receiver checks split horizon before DF and leaves out the affected ports.
+For the interop test setups see `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) and `evpn-multihoming` (RT4 DF + split-horizon).
 
 ## SRv6 MUP (mobile user plane)
 
@@ -844,14 +750,6 @@ If another path remains, Vinbero uses the best remaining path.
 With two route reflectors, a withdrawal from one can therefore leave forwarding in place.
 Vinbero removes the route when its last path disappears.
 Paths outside the first 32 can return on a new advertisement or a replay of the local MUP routing table (Loc-RIB).
-
-```mermaid
-flowchart LR
-    T1ST["T1ST (downlink)"] --> ISD["ISD (advertised by MUP-GW)<br/>SID resolved by endpoint"]
-    T2ST["T2ST (uplink)"] --> DSD["DSD (advertised by MUP-PE)<br/>SID resolved by segment id"]
-    ISD --> ENC["MUP-PE: H.Encaps<br/>to UE prefix (interwork SID)"]
-    DSD --> FTE["MUP-GW: F-TEID lookup<br/>(direct SID)"]
-```
 
 ### Importing session routes
 
@@ -1007,12 +905,17 @@ These GTP-U conversions have four limits. H.M.GTP4.D does not put the IPv4 sourc
 
 For the interop test setup see `examples/interop-clab/scenarios/mup-2site`. It emulates MUP-C, MUP-GW, MUP-PE, a gNB and a DN; the controller advertises T1ST/T2ST without SIDs, each gateway/PE advertises ISD/DSD with SIDs, and the test verifies that GTP-U ⇄ SRv6 works in both directions through resolution alone. It also asserts that the downlink outer source embeds the UPF anchor with the per-VRF prefix, and that the TEID and QFI of the downlink GTP-U reaching the gNB equal the T1ST's values.
 
+For IPv4, the GW looks up the F-TEID of a GTP-U packet from the gNB.
+The direct SID takes the packet to End.DT4 on the PE for delivery to the data network.
+An F-TEID miss passes the packet to the kernel.
+For the UE prefix the PE encapsulates toward End.M.GTP4.E on the GW, which uses the session arguments to send GTP-U to the gNB.
+
 ```mermaid
-flowchart LR
-    UP["uplink: gNB GTP-U"] --> GW["MUP-GW<br/>gate + F-TEID lookup"]
-    GW -->|SRv6 with direct SID| PE["MUP-PE<br/>End.DT4 → DN"]
-    DN["downlink: DN → UE prefix"] --> PE2["MUP-PE<br/>H.Encaps (interwork SID)"]
-    PE2 -->|SRv6 with Args.Mob.Session| GW2["MUP-GW<br/>End.M.GTP4.E → gNB GTP-U"]
+sequenceDiagram
+    participant G as MUP-GW
+    participant P as MUP-PE
+    G->>P: direct SID (End.DT4)
+    P->>G: interwork SID (GTP4.E)
 ```
 
 ## Advertising direction

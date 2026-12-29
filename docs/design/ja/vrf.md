@@ -8,26 +8,12 @@ Vinbero の VRF は 1 つの一級オブジェクトです。`pkg/vrf` の Manag
 
 - name。全 facet を結ぶ唯一の join key です。
 - vrf_id。data plane の数値 id です。0 は global/default VRF (underlay) に予約され、tenant VRF には 1 以上が割り当てられます。
-- ingress access circuit (AC)。この VRF に属する {interface, VLAN} の集合です。
-- kernel device facet (任意)。End.DT4/DT6/DT46 が decap 後の FIB lookup に使う Linux VRF device です。持たない VRF (deviceless) も正当で、MUP gateway のように ingress 分類だけを使う構成がこれにあたります。
+- ingress access circuit (AC)。`ingress_vrf_map` で {interface, VLAN} の組をこの VRF の ID に対応付けます。
+- kernel device facet (任意)。End.DT4/DT6/DT46 が decap 後の FIB lookup に使う Linux VRF device です。`table_id` は経路表、`members` は所属する port の一覧、`ifindex` は device 自身を示します。持たない VRF (deviceless) も正当で、MUP gateway のように ingress 分類だけを使う構成がこれにあたります。
 - bridge facet (任意)。End.DT2/DT2M が decap したフレームを配送する Linux bridge と、FDB / EVPN 広告をスコープする bd_id です。L2 だけの EVI (kernel device なし) も正当です。
+- IRB (任意)。bridge のトラフィックを L3 VRF に渡してルーティングする設定です。
 
-```mermaid
-graph TD
-    V["VRF object (pkg/vrf)<br/>name + vrf_id + policy"]
-    AC["ingress facet<br/>ACs {interface, VLAN}<br/>→ ingress_vrf_map"]
-    DEV["kernel device facet<br/>table_id / members / ifindex<br/>→ Linux VRF device"]
-    BGP["BGP facet (pkg/vrfbgp)<br/>RD / RT policy / families"]
-    MUP["MUP uplink<br/>F-TEID を vrf_id でキー"]
-
-    BR["bridge facet<br/>bd_id / bridge device<br/>→ FDB / EVPN のスコープ"]
-
-    V --- AC
-    V --- DEV
-    V --- BR
-    BGP -->|"name で Ensure"| V
-    MUP -->|"vrf_id を参照"| V
-```
+この VRF オブジェクトに対し、BGP binding は名前をキーに既存の VRF を参照し、まだ存在しなければ新しく作成します。binding にはアドレス family ごとに route target を指定します。受信専用なら RD を省略できます。また MUP の上りでは、異なる VRF にある同じ F-TEID を `vrf_id` で区別します。
 
 ## identity と vrf_id
 

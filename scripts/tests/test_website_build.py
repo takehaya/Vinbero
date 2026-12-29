@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -163,6 +164,50 @@ class TestWebsiteBuild(unittest.TestCase):
         text = "- Item\n\n  ~~~mermaid\n  graph LR\n    A --> B\n  ~~~\n"
         rendered = build.transform_markdown(text, "docs/design/en/x.md", "x.md", {}, links, src)
         self.assertIn('  <pre class="mermaid">\n  graph LR\n    A --&gt; B\n  </pre>', rendered)
+
+    def test_design_drawings_match_across_languages(self):
+        # Markdown parity checks fences. Compare the actual drawings too,
+        # allowing translated labels but keeping the example and its geometry.
+        drawings = {
+            "packet-lookup": "forwarding_model",
+            "vpn-route": "srv6_bgp",
+            "shared-segment": "srv6_bgp",
+            "plugin-slot": "cplane-plugin",
+        }
+        translations = {
+            "miss": "該当なし", "1 path": "経路 1 本", "Outer IPv6 destination": "外側の IPv6 宛先",
+            "BPF map writes in order": "BPF map への書き込み順",
+            "Remote PE · 1 BUM frame": "遠端の PE · BUM フレーム 1 個",
+            "DF · forward": "DF · 転送", "suppress": "転送しない", "CE · 1 copy": "CE · 1 個受信",
+            "Destination": "宛先", "Return via": "終了時に呼ぶ関数",
+        }
+        for name, page in drawings.items():
+            with self.subTest(drawing=name):
+                en, labels = self.drawing("en", page, name)
+                ja, translated = self.drawing("ja", page, name)
+                self.assertEqual(en, ja)
+                self.assertEqual([translations.get(t, t) for t in labels], translated)
+
+    def drawing(self, lang, page, name):
+        folder = ROOT / "docs/design" / lang
+        source = (folder / (page + ".md")).read_text()
+        image = re.search(r"!\[([^\]]+)\]\(" + re.escape(name + ".svg") + r"\)", source)
+        self.assertIsNotNone(image)
+        data = (folder / (name + ".svg")).read_text()
+        self.assertNotRegex(data, r"@import|url\(|\bhref\s*=|<script\b")
+        root = ET.fromstring(data)
+        self.assertIn("viewBox", root.attrib)
+        for label in (image[1], root.findtext("{*}title"), root.findtext("{*}desc")):
+            self.assertTrue(label and label.strip())
+            self.assertEqual(bool(parity.JAPANESE_RE.search(label)), lang == "ja")
+        self.assertTrue((root.findtext("{*}style") or "").strip())
+        localized = {"title", "desc", "text"}
+        geometry = [(e.tag, e.attrib, None if e.tag.split("}")[-1] in localized else e.text)
+                    for e in root.iter()]
+        labels = [e.text for e in root.iterfind(".//{*}text")]
+        if lang == "en":
+            self.assertNotRegex(" ".join(labels), parity.JAPANESE_RE)
+        return geometry, labels
 
     def test_images_are_copied_into_the_book(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -30,24 +30,9 @@ Vinbero は in-process の BGP speaker を持ち、PE 同士で VPNv4/VPNv6 の�
 
 ### 受信経路の区別とインストール
 
-受信した VPN 経路は、次の順に解釈します。
-
-1. RD で区別する。共有 BGP テーブルでは prefix が重複しうるので、NLRI は `RD:prefix` の組で持ちます。RD が違えば同じ prefix でも別経路として共存し、衝突しません。RD は所属を決めないので、ここでは取り込み先 VRF を判断しません。
-2. RT で取り込み可否を決める。経路の RT が、登録済みのどれかの VRF の import RT に一致したときだけ取り込みます。一致しなければ破棄します。これが顧客ごとの経路分離の実体です。
-3. service SID へ向ける encap として install する。取り込む経路には SRv6 service SID (End.DT4/DT6) が添えられています。Vinbero はこれを、この prefix 宛のパケットを service SID へ encap するという 1 つの転送指示に変換し、headend の encap エントリとして data plane に置きます。
-
-RD は経路を一意にして取り消しを識別するために使い、転送先 VRF の判断には使いません。判断は RT だけで行います。この役割分担で、重複 prefix と経路分離を同時に実現します。
-
-```mermaid
-flowchart LR
-    R["受信 VPN 経路<br/>RD 65000:100<br/>10.2.0.0/24<br/>RT 65000:200<br/>service SID S"]
-    Q{"RT が VRF の<br/>import RT に一致?"}
-    INST["install:<br/>10.2.0.0/24 → S へ encap<br/>(headend エントリ)"]
-    DROP["破棄"]
-    R --> Q
-    Q -->|一致| INST
-    Q -->|不一致| DROP
-```
+1. 共有の BGP テーブルに同じ prefix が並んでも、RD で別の経路として区別します。withdraw に RT がなくても、family、prefix、RD、送り元の組で path を特定できます。
+2. 取り込み先はアドレス family ごとに RT で決めます。その family の RT を持つ binding がない間は global VRF 0 に取り込みますが、export 専用であっても RT が 1 つ設定されるとこの既定動作は終わります。それ以降は、import RT が一致するすべての VRF のうち、plugin が引き継いだ VRF を除いて取り込みます。その family の経路を取り込む binding が 1 つもなければ、applier はその family で受信した VPN 経路をすべて破棄します。
+3. 取り込み先の VRF ごとに、applier が service SID (End.DT4 または End.DT6) へ向かう path を作ります。再広告で一致する取り込み先がなくなったり SID が使えなくなったりした場合は元の path を撤去しますが、同じ prefix 宛てのほかの path は転送を続けられます。
 
 ### RD と RT の書き方
 
@@ -74,31 +59,15 @@ route policy では、`ext_community` の defined set の entry と `ext_communi
 
 - BGP speaker: default では gobgp を in-process で動かして実現します。gobgp が peer と VPNv4/VPNv6 を交換し、受信した経路を route handler へ渡します。BGP speaker は差し替え可能な interface で、gobgp はその default 実装です。
 - route handler (applier): 受信経路ごとに RD・prefix・service SID・RT・next hop を取り出します。
-- VRF と RT の対応: VRF ごとの RT は config か RPC で事前に登録し、VRF 名を鍵にした map で保持します。RPC で登録した binding は state file にも保存し、再起動では BGP session の起動より前に戻します ([persistence.md](persistence.md#vrf-の-bgp-binding))。binding は family (vpnv4 / vpnv6 / evpn / mup_ipv4 / mup_ipv6) ごとに RT と import/export の方向を持てます。applier は経路の RT を該当 family の import RT と照合し、どれにも一致しない経路を落とします。
-- encap entry の生成: 一致した経路を H.Encaps の headend エントリ (segments = [service SID]) に変換し、{vrf_id, prefix} を鍵にした eBPF の LPM trie (headend map) へ、import RT が一致したすべての VRF の vrf_id で書きます。1 つの経路を複数の VRF が import すれば、それぞれの VRF に入ります。宛先は {VRF, family, prefix} ごとに 1 つの ECMP group を持ち、同じ VRF に入る別の PE (RD) の path だけが同じ group にまとまります。VRF の決定は RT だけで行い、RD は path を区別するためだけに使います。その family を RT 付きで宣言する binding が無い間は default-allow で、vrf_id 0 (global VRF) に書きます。RT は方向を問わず宣言として数えるので、vpnv4 を export するだけの binding でも vpnv4 の default-allow は終わります。そのとき vpnv4 を import する binding が無ければ、受信した vpnv4 の経路はすべて落とします。書き込みには owner tag を付け、後で同じ owner の経路だけを正確に withdraw できるようにします。withdraw は RT を運ばないので、applier は path ごとに入れた VRF を記録しておき、記録したすべての VRF から外します。data plane は入口の AC が分類した VRF の entry だけを引くので、tenant の CE の口はその VRF の access circuit にします ([vrf.md](vrf.md#access-circuit-の無い-binding))。
+- VRF と RT の対応: VRF ごとの RT は config か RPC で事前に登録し、VRF 名を鍵にした map で保持します。RPC で登録した binding は state file にも保存し、再起動では BGP session の起動より前に戻します ([persistence.md](persistence.md#vrf-の-bgp-binding))。binding は family (vpnv4 / vpnv6 / evpn / mup_ipv4 / mup_ipv6) ごとに RT と import/export の方向を持てます。
+- headend entry: applier は VRF、family、prefix ごとに path をまとめ、VRF と prefix をキーに LPM の表へ書きます。service SID が NEXT-C-SID なら H.Encaps.Red、classic なら H.Encaps を使います。withdraw 時にすべての取り込み先から外せるよう path ごとに取り込んだ VRF を記録しておきます。data plane は入口の AC が分類した VRF の entry だけを引くので、tenant の CE の口はその VRF の access circuit にします ([vrf.md](vrf.md#access-circuit-の無い-binding))。
 - encap source: outer の送信元 IPv6 は、設定したローカル locator の prefix から取ります。`vinbero locator create` で登録した locator も state file に保存し、再起動では binding の適用と BGP session の起動より前に戻すので、`bgp.global.source_locator` と binding の `default_locator` は最初に届いた経路と最初の auto-advertise から解決できます ([persistence.md](persistence.md#locator))。auto-advertise の service SID (End.DT4 / DT6 / DT2 / DT2M) は state file の `service_sids` に保存し、再起動でも同じ VRF / bridge domain と locator で再利用します ([persistence.md](persistence.md#auto-advertise-の-service-sid))。
 
 BGP の UPDATE は属性全体の暗黙の置換なので、applier は追跡済み NLRI の再広告が使えない内容になったときも withdraw と同じ撤去を行います。service SID が使えなくなった再広告 (空のほか、remote PE に届かないアドレス、つまり `::`、loopback、link-local、multicast、IPv4-mapped。空には decode 時の検証で不正と判定された場合を含む) は、L3VPN の headend エントリ、EVPN RT2 の FDB / bd_peer、RT3 の flood bd_peer、per-EVI A-D の aliasing 寄与、MUP ISD/DSD ではその neighbor から受けた path を撤去してから読み飛ばします (discovery が使う path が変わると、そこから SID を解決していたセッションを解決し直し、最後の path が消えると discovery も消えます)。EVPN の RT1/RT2/RT3 では、再広告が置き換えるのは同じ neighbor から受けた前の経路だけです。next hop が前と違っていても置き換え、ほかの neighbor から受けた経路があればそれに切り替えます (後述の「EVPN の経路を複数の neighbor から受けた場合」)。MUP の経路も同じです (SRv6 MUP の「route type と方向」)。RT がどの import filter にも一致しなくなった再広告の撤去は、filter を持つ経路種別、つまり L3VPN、EVPN RT2/RT3 と per-EVI A-D (bridge-domain binding 不一致)、MUP の session route (T1ST/T2ST) に適用します。MUP の discovery route (ISD/DSD) は cross-VRF 解決のため import-RT filter を意図的に迂回するので、RT 不一致による撤去はありません。
 
-```mermaid
-flowchart LR
-    PEER["BGP peer"]
-    subgraph VB["Vinbero (control plane)"]
-        SPK["BGP speaker<br/>(default: gobgp, in-process)"]
-        APP["route handler (applier)"]
-        VRFRT["VRF↔RT map<br/>VRF 名 → import/export RT"]
-        LOC["locator<br/>encap source prefix"]
-    end
-    HM["headend map<br/>eBPF LPM trie ({vrf_id, prefix} 鍵)<br/>+ owner tag"]
-    XDP["XDP data plane<br/>H.Encaps / decap"]
+![RT 65000:200 で VRF 3 が選ばれ、applier が path 0、group 7、それを参照する prefix の順に書き込みます。](vpn-route.svg)
 
-    PEER -->|VPNv4/v6 UPDATE| SPK
-    SPK -->|受信経路| APP
-    APP <-->|RT 照合| VRFRT
-    LOC -->|encap source| APP
-    APP -->|encap エントリを書く| HM
-    HM -->|参照| XDP
-```
+applier は path が 1 本だけでも ECMP group を作り、path、group、prefix の順に書き込みます。headend の entry には group ID とあわせて、service SID や steering の情報を含む先頭 path の写しも格納し、owner は別の `headend_v4_owner_map` に記録します。最後に書く prefix の登録で失敗した場合は、再試行の時点ですでに group が存在していることがあります。転送時の [10.2.0.7 宛てのパケット](forwarding_model.md#転送の-lookup-chain) は、書き込みとは逆の順でこれらの map を引きます。
 
 広報方向も同じ BGP speaker を使い、ローカル prefix を service SID 付きで経路として出します。受信と広報で同じ data model を共有します。
 
@@ -382,7 +351,7 @@ JSON で intent を渡し、`sr_policy` を許可すると、指定した admini
 
 ### 経路と SR Policy を結ぶ
 
-受信した VPN 経路に color が付いていると、その color と経路の next hop から {color, endpoint} を作り、同じ鍵を持つ SR Policy を探します。endpoint は経路の next hop と一致する必要があります。SRv6 の transport は IPv6 なので、endpoint は IPv6 に限ります。next hop が IPv4 の経路は SR Policy に結び付けず、service SID へそのまま転送します。
+受信経路に 0 以外の color と IPv6 の next hop があれば、`{color, endpoint}` をキーにして SR Policy を特定します。SR Policy の endpoint は経路の next hop と一致していなければなりません。color が 0 の場合や、next hop が不正か IPv6 でない場合でも、path はそのまま service SID へ直接転送できます。
 
 ### policy_id という間接参照
 
@@ -397,17 +366,10 @@ pin を有効にすると、両方の map を pin します。旧版で pin し�
 旧版の vinberod は `lists` を含む `state.json` を読み込めません。旧版に戻す前に、運用者が `lists` で設定した policy を list が 1 本の形式に直してください。
 
 ```mermaid
-flowchart LR
-    VR["color 付き VPN 経路<br/>color=100, next hop=PE2<br/>service SID=S"]
-    KEY["{color, endpoint}<br/>= {100, PE2}"]
-    PID["policy_id = N"]
-    HE["encap エントリ<br/>service SID=S<br/>policy_id=N"]
-    POL["transport テーブル<br/>policy_id N → [T1, T2]"]
-
-    VR -->|color と next hop から鍵を作る| KEY
-    KEY -->|割り当て| PID
-    PID -->|経路側に書く| HE
-    KEY -->|SR Policy の中身| POL
+flowchart TD
+    K["color 100 · PE2"] -->|ID| N["policy_id N"]
+    N -->|VPN| H["S · policy_id N"]
+    N -->|SR Policy| T["N → T1, T2"]
 ```
 
 経路と SR Policy の到着順は問いません。経路が先なら policy_id を予約し、その時点ではテーブルが空なので転送は service SID へ fallback します。後から SR Policy が来れば同じ policy_id に transport が入り、経路を書き換えずに steering が始まります。逆順でも同じ番号に収束します。
@@ -441,19 +403,7 @@ policy 自体が見つからない場合は、従来どおり service SID に直
 予約済みの 3 byte は古い版では読み飛ばし、書くときは 0 を入れます。
 死活監視への影響は [ECMP](ecmp.md) を参照してください。
 
-```mermaid
-flowchart LR
-    T["transport (SR Policy)<br/>T1, T2"]
-    S["service SID (経路)<br/>S = End.DT4"]
-    C["合成 segment list<br/>T1, T2, S"]
-    W["パケット<br/>outer 宛先 = T1 (最初の hop)<br/>最後に S で VRF へ decap"]
-
-    T --> C
-    S --> C
-    C --> W
-```
-
-最初の transport hop がパケットの外側の宛先になり、segment を 1 つずつ辿って最後に service SID へ着き、そこで VRF に decap します。policy_id を引いてテーブルが無い場合 (SR Policy 未着、取り消し、合成が長すぎる) は、合成せず service SID へ直行する fallback になります。
+たとえば transport SID が `T1, T2`、service SID が `S` なら、パケットは `T1 → T2 → S` の順に転送されます。送出時の外側宛先は T1 で、終端の S が decap して VRF に渡します。対応する policy がない場合や、合成後のリストが長すぎる場合は、headend から S へ直接送ります。
 
 ## EVPN (L2VPN) over SRv6
 
@@ -485,13 +435,6 @@ EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が�
   この場合も router MAC は省略できます。
   gateway を解決するには、RT5 を取り込む VRF ごとに、その IP と有効な L3 service SID を持つ RT2 を取り込む必要があります。
   [受信した L3 経路のインストール](#受信した-l3-経路のインストール-rt5--rt2-の-host-route) を参照してください。
-
-```mermaid
-flowchart LR
-    RT2["RT2 MAC/IP"] --> DT2U["fdb_map[bd, MAC]<br/>→ bd_peer(End.DT2U SID)"]
-    RT3["RT3 Inclusive Mc"] --> DT2M["bd_peer(End.DT2M SID)<br/>+ PMSI Ingress Replication"]
-    RT4["RT4 Ethernet Segment"] --> ESI["esi_map に DF を書く<br/>(service SID なし)"]
-```
 
 受信側は、RT2 の SID から広報した PE の outer source を導き、remote MAC の学習 (`bd_peer_reverse_map`) の鍵にします。outer source は SID を locator の長さで切ったアドレスで、長さは SID Structure Sub-Sub-TLV の locator block と locator node から取り、SID Structure が無ければ /48 とします。そのため Vinbero は RT2 の SID に SID Structure を付けて広報します。SID を運ぶ RT1 (per-EVI) と RT3 にも同じ SID Structure を付けます。Vinbero の受信側がこの鍵に使うのは RT2 の outer source だけですが、SID の構造は経路の種類によらず同じだからです。auto-advertise では binding の `default_locator` の、`vinbero bgp` の RPC による広報では SID を払い出した locator (払い出しの記録が無ければ、SID を含む登録済みの locator のうち最も長いもの) の block、node、function の長さを載せ、argument 長は End.DT2U と End.DT2M が argument を使わないので 0 にします。Vinbero が実際に送る outer source は `bgp.global.source_locator` の prefix なので、その prefix のアドレスが `default_locator` の locator 部分と異なると、受信側の導く送信元と一致しません。この場合 bridge domain を有効にするときに warning を出します。
 
@@ -587,36 +530,15 @@ service SID は保存したものを優先し、使えなければ割り当て�
 
 受信した RT2/RT3 は、L3VPN と同じ流れで bd へ落とします。
 
-1. RD で区別する。同じ MAC でも RD が違えば別経路として共存します。
-2. RT で取り込み先の VRF を決め、その VRF の bridge facet から bd を得る。経路の RT が binding の import RT に一致し、かつ binding の VRF に bridge facet が付いているときだけ取り込みます (facet の無い binding は fail-closed で match しません)。RT を import する bridge facet 付きの VRF が複数あるときは、経路は VRF 名が最小の VRF の bridge domain にだけ入ります (一致するすべての VRF に入れる L3VPN と違います)。
-3. service SID へ向ける install にする。RT2 なら相手の End.DT2U SID を segment に持つ bd_peer を作り、`fdb_map[bd, MAC]` をその peer へ向けます。以後その MAC 宛ての L2 フレームは XDP headend が SID へ H.Encaps.L2 します。RT3 なら相手の End.DT2M SID への flood 用 bd_peer を作り、BUM をそこへ複製します。
+1. RD で区別します。同じ MAC でも RD が違えば別経路として共存します。
+2. RT で取り込み先の VRF を決め、その VRF の bridge facet から bd を得ます。経路の RT が binding の import RT に一致し、かつ binding の VRF に bridge facet が付いているときだけ取り込みます (facet の無い binding は fail-closed で match しません)。RT を import する bridge facet 付きの VRF が複数あるときは、経路は VRF 名が最小の VRF の bridge domain にだけ入ります (一致するすべての VRF に入れる L3VPN と違います)。
+3. service SID へ向かう転送先として install します。RT2 なら相手の End.DT2U SID を segment に持つ bd_peer を作り、`fdb_map[bd, MAC]` をその peer へ向けます。以後その MAC 宛ての L2 フレームは XDP headend が SID へ H.Encaps.L2 で送ります。RT3 なら相手の End.DT2M SID への flood 用 bd_peer を作り、BUM をそこへ複製します。
 
 RT2 の台帳の鍵は NLRI の鍵と同じ `{RD, Ethernet Tag, MAC, IP}` です。MAC だけの RT2 と、同じ MAC に host の IP を付けた RT2 は別の経路として数え、片方が withdraw されても、もう片方があれば `fdb_map[bd, MAC]` を残します。`fdb_map[bd, MAC]` は、その MAC の行き先を変える広告が最後に届いた経路のものです。別の経路が withdraw されても、エントリは書き換えません。その経路が withdraw されたときは、残りの経路のうち、広告が最後に届いたもので書き直します。
 
 RT3 の台帳の鍵は `{RD, Ethernet Tag, originating router の IP}` です。複数の PE が同じ RD を使っていても、flood 用 bd_peer は PE ごとに持ちます。同じ bd で同じ End.DT2M SID を指す RT3 が複数あるときは、1 つの flood 用 bd_peer を共有し、最後の RT3 が消えたときに撤去します。PE が originating router の IP を変えて広告し直し、前の経路が残っていても、BUM は 1 部だけ複製します。
 
 RT と VRF の対応は config か RPC で事前に登録し、bd はその VRF の bridge facet (vrf bridge-attach) が唯一の出所です。import 面がそろう前に届いて drop された route は、VrfBridgeAttach / vrf-bgp bind が面を広げると gobgp loc-rib の snapshot から再適用されます (自 node が広告した route は local-origin として skip)。[binding の変更による評価し直し](#binding-と-locator-の変更による再評価) と同じく非同期に行います。広報方向も同じ data model で、ローカルの顧客 MAC を End.DT2U SID 付きで RT2、flood 宛先を End.DT2M SID 付きで RT3 として出します。
-
-```mermaid
-flowchart LR
-    PEER["BGP peer"]
-    subgraph VB["Vinbero (control plane)"]
-        SPK["BGP speaker<br/>(default: gobgp, in-process)"]
-        APP["route handler (applier)"]
-        BIND["VRF↔RT binding<br/>import RT → VRF → bridge facet の bd"]
-    end
-    FDB["fdb_map[bd, MAC]<br/>→ bd_peer(End.DT2U SID)"]
-    MC["bd_peer(End.DT2M SID)<br/>BUM flood"]
-    DP["XDP / TC data plane<br/>H.Encaps.L2 / flood"]
-
-    PEER -->|RT2 / RT3 UPDATE| SPK
-    SPK -->|受信経路| APP
-    APP <-->|RT 照合| BIND
-    APP -->|RT2: MAC を install| FDB
-    APP -->|RT3: flood 宛先を install| MC
-    FDB --> DP
-    MC --> DP
-```
 
 ### 受信した L3 経路のインストール (RT5 / RT2 の host route)
 
@@ -749,18 +671,9 @@ DF を手動で指定できるのは `legacy` のときだけです。
   - control plane は BD の AC から port の表 (`bd_es_port_map`) を作ります。表に入るのは 32 device、8 segment までです。AC の VLAN ID が揃っていない BD も表を持ちません。tc が送る clone は送信元の AC の tag のままで、bridge が tag を書き換える構成の frame と同じにならないためです。表を持たない BD は、segment にある AC のうち (ifindex, VLAN) が最も小さいものの segment の判定を BD 全体に使い、警告を記録します。
   - 送信側は、`bd-peer create --esi` で ESI を付けた flood peer を、送信元 AC と同じ segment なら複製しません。この ESI は、その peer の BD の port がすべてその segment にあることを宣言します。RT3 (IMET) は ESI を運ばないので、BGP で作る flood peer はどれも複製し、外す port は受信側が決めます。
 
-```mermaid
-flowchart TB
-    SRC["BUM (remote PE から)"]
-    DF["End.DT2M (DF = pe1)"]
-    NDF["End.DT2M (非 DF = pe2)"]
-    CE["共有 CE<br/>1 回だけ受信"]
-    DROP["segment の port へは送らない<br/>(es_rx_verdict)"]
-    SRC -->|RT3 で両 PE へ flood| DF
-    SRC -->|RT3 で両 PE へ flood| NDF
-    DF -->|forward| CE
-    NDF --> DROP
-```
+![2 台の PE が BUM フレームを受け取り、PE1 だけが VLAN 100 の共有 CE へ転送します。](shared-segment.svg)
+
+この図は、2 台の PE が RFC 7432 モードで DF 選出を終えた状態で、segment 外の PE から BUM フレームが届く例です。送信元の PE は RT3 で得た 2 台の宛先へフレームを複製して送りますが、候補が 2 台なので VLAN 100 では rank 0 の PE1 だけが共有 CE へ転送します。V = 101 を使う別の bridge domain があれば、そちらは PE2 が転送します。
 
 ### DF election の収束 (RT4 と es create の到着順)
 
@@ -778,39 +691,11 @@ segment の差し替えでも保持を終了します。すでに順位が決ま
 
 `pin_maps` を有効にした graceful restart では、`esi_map` と `esi_peer_map` が前回の run の DF と member を保ち、election は、peer から EVPN の End-of-RIB が最初に届くまで (届かないときは restart の掃除まで) その segment を保持します。それより前には、RT4 がすべて戻るとは限らないためです。保持している間は、自 PE と受信した RT4 に加えて、前回の run が残した member と、operator が記録した DF でなければ前回の run が残した DF を候補に数え (記録した DF なら operator の規則がほかの起動と同じくそれを保ちます)、その member を `esi_peer_map` に残します。RT4 を受けたあと取り下げられた候補は外れます。保持が終わると、どの RT4 も戻さなかった member を消し、受信した RT4 から DF を選びます ([persistence.md](persistence.md#ethernet-segment))。cold start にこの待ちは要りません。DF は operator が決めたものか無しで、無しは自 PE が DF のときと同じく転送するためです。
 
-```mermaid
-flowchart TB
-    subgraph O1["RT4 が先 (es create より前)"]
-        direction TB
-        A1["RT4 受信"] --> A2["membership に記録<br/>未 attach なので election は保留"]
-        A2 --> A3["es create"] --> A4["ReelectDF"]
-    end
-    subgraph O2["es create が先"]
-        direction TB
-        B1["es create"] --> B2["election<br/>(member まだ無し)"]
-        B2 --> B3["RT4 受信"] --> B4["election"]
-    end
-    A4 --> R["同じ DF に収束<br/>esi_map に DF を書く"]
-    B4 --> R
-```
-
 ### data plane の分担
 
-control plane は何を install するかを決め、eBPF/XDP の data plane がそれを高速に実行します。XDP headend が unicast フレームを End.DT2U SID へ H.Encaps.L2 し、End.DT2 / End.DT2M で decap して bridge domain へ渡します。BUM は peer ごとの TC の clone で各 flood 先へ複製し、copy device 上の vinbero_tc_ingress が encap します ([BUM 転送](fdb_vrf.md#bum転送))。送信側の PE は clone の前に split-horizon を効かせ、受信側の PE は End.DT2M で DF と split-horizon により segment の port を外します。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) と `evpn-multihoming` (RT4 DF + split-horizon) を参照してください。
+入口の XDP は送信元 MAC を学習したあと、宛先 MAC に応じて転送先を振り分けます。宛先が gateway MAC なら IRB に進みます。遠端の unicast なら FDB から対向の peer を引いて End.DT2U に向けて encap し、peer が見つからなければ kernel へ渡します。ローカルの unicast は通常 bridge が配送しますが、XDP が直接配送するモードの BD では学習済みの port へ redirect し、受信 port に戻るフレームは drop します。
 
-```mermaid
-flowchart LR
-    F["顧客フレーム (bd)"]
-    Q{"宛先 MAC を<br/>fdb_map で解決?"}
-    U["unicast<br/>End.DT2U へ H.Encaps.L2"]
-    B["BUM<br/>peer ごとの TC clone で<br/>全 End.DT2M peer へ複製"]
-    EU["egress: End.DT2 で decap → bd"]
-    EB["egress: End.DT2M で decap<br/>DF だけ転送 / split-horizon で抑制"]
-
-    F --> Q
-    Q -->|"解決 (unicast)"| U --> EU
-    Q -->|"未解決 / BUM"| B --> EB
-```
+グループアドレス宛てのフレームや FDB に一致しないフレームは、End.DT2M に向けて [BUM 転送](fdb_vrf.md#bum転送) します。tc モードでは copy device 上の `vinbero_tc_ingress` が複製したフレームを encap し、XDP モードでは直接複製できます。送信側は複製の前に split horizon を適用し、受信側は decap 後に split horizon、DF の順で調べて対象外の port を外します。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) と `evpn-multihoming` (RT4 DF + split-horizon) を参照してください。
 
 ## SRv6 MUP (mobile user plane)
 
@@ -849,14 +734,6 @@ long-lived graceful restart で保持していることを示す community `LLGR
 このため route reflector が 2 台あれば、片方から撤回が届いても転送を続けられます。
 最後の path が消えると経路を撤去します。
 先頭の 32 本に入らなかった path は、再広報かローカルの MUP 経路表 (Loc-RIB) の再処理で戻ることがあります。
-
-```mermaid
-flowchart LR
-    T1ST["T1ST (downlink)"] --> ISD["ISD (MUP-GW 広報)<br/>endpoint で SID 解決"]
-    T2ST["T2ST (uplink)"] --> DSD["DSD (MUP-PE 広報)<br/>segment id で SID 解決"]
-    ISD --> ENC["MUP-PE: UE prefix へ<br/>H.Encaps (interwork SID)"]
-    DSD --> FTE["MUP-GW: F-TEID lookup<br/>(direct SID)"]
-```
 
 ### セッション経路の取り込み
 
@@ -1019,12 +896,14 @@ End.M.GTP6.D が変換するのは 160 byte までの SRH です (9 segment と�
 
 interop の検証構成は `examples/interop-clab/scenarios/mup-2site` を参照してください。MUP-C・MUP-GW・MUP-PE・gNB・DN を模し、controller が SID なしの T1ST/T2ST を、各 gateway/PE が SID 付きの ISD/DSD を広報して、解決だけで双方向の GTP-U ⇄ SRv6 が通ることを検証します。downlink の outer 送信元が per-VRF prefix で UPF anchor を embed していることと、gNB に届く downlink GTP-U の TEID と QFI が T1ST の値と一致することも、ここで assert します。
 
+次の図は IPv4 での上りと下りの転送例です。上りでは、MUP-GW が gNB から届いた GTP-U パケットの F-TEID を引き、一致すれば direct SID で MUP-PE の End.DT4 へ送ってそこから DN に渡します (F-TEID に一致しなければ kernel へ渡します)。下りでは、MUP-PE が UE prefix 宛てのパケットを MUP-GW の End.M.GTP4.E に向けて encap し、受け取った MUP-GW がセッションの引数を使って gNB へ GTP-U パケットを送ります。
+
 ```mermaid
-flowchart LR
-    UP["uplink: gNB GTP-U"] --> GW["MUP-GW<br/>gate + F-TEID lookup"]
-    GW -->|direct SID で SRv6| PE["MUP-PE<br/>End.DT4 → DN"]
-    DN["downlink: DN → UE prefix"] --> PE2["MUP-PE<br/>H.Encaps (interwork SID)"]
-    PE2 -->|Args.Mob.Session で SRv6| GW2["MUP-GW<br/>End.M.GTP4.E → gNB GTP-U"]
+sequenceDiagram
+    participant G as MUP-GW
+    participant P as MUP-PE
+    G->>P: direct SID (End.DT4)
+    P->>G: interwork SID (GTP4.E)
 ```
 
 ## 広報方向

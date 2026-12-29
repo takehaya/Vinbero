@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="441" viewBox="0 0 480 441" role="img" aria-labelledby="title desc">
+  <title id="title">IPv4 の宛先を VRF 3 で引く</title>
+  <desc id="desc">eth1 の VLAN 100 に届いたパケットは、VRF 3 の group 7 をたどって fd00:2::4 へ向かいます。</desc>
+  <style>
+    svg { --ink:#181e26; --rule:#80868e; --key:#005d98; --paper:#fff }
+    @media (prefers-color-scheme:dark) {svg { --ink:#f3f5fa; --rule:#9399a6; --key:#8fceff; --paper:#161923 } }
+    @media print { svg { --ink:black; --rule:#777; --key:black; --paper:white } }
+    text {font: 18px "Liberation Sans",Arial,"Noto Sans CJK JP",sans-serif; fill:var(--ink); font-variant-numeric:tabular-nums}
+    text.code {font: 16.5px "Liberation Mono",monospace;}
+    text.key {fill:var(--key)}
+    path {fill:none;stroke:var(--ink);stroke-width:1.6}
+    path.rule {stroke:var(--rule);stroke-width:1}
+    path.key {stroke:var(--key);stroke-width:1.6}
+  </style>
+  <rect width="100%" height="100%" fill="var(--paper)"/>
+  <text x="8" y="29" text-anchor="start">eth1 · VLAN 100</text>
+  <text x="200" y="29" text-anchor="start">192.0.2.8</text>
+  <path d="M295 23h56m-8 -5 8 5 -8 5"/>
+  <text x="469" y="29" text-anchor="end" class="key">10.2.0.7</text>
+  <path d="M8 44H472"/>
+  <text x="8" y="73" text-anchor="start" class="code">ingress_vrf_map</text>
+  <text x="469" y="73" text-anchor="end" class="key">vrf_id = 3</text>
+  <text x="8" y="101" text-anchor="start" class="code">service_ingress_map</text>
+  <text x="469" y="101" text-anchor="end">該当なし</text>
+  <text x="8" y="129" text-anchor="start" class="code">headend_l2_map</text>
+  <text x="469" y="129" text-anchor="end">該当なし</text>
+  <path d="M8 146H472" class="rule"/>
+  <text x="8" y="174" text-anchor="start" class="code">headend_v4_map</text>
+  <text x="469" y="174" text-anchor="end" class="key">VRF 3  /  10.2.0.7</text>
+  <text x="39" y="206" text-anchor="start">VRF</text>
+  <text x="122" y="206" text-anchor="start">Prefix</text>
+  <text x="354" y="206" text-anchor="start">ECMP</text>
+  <path d="M8 215H472M8 308H472M100 215V308M331 215V308" class="rule"/>
+  <text x="74" y="237" text-anchor="end">0</text>
+  <text x="122" y="237" text-anchor="start">10.2.0.7/32</text>
+  <text x="354" y="237" text-anchor="start">group 2</text>
+  <path d="M9 262H32m-8 -5 8 5 -8 5" class="key"/>
+  <text x="74" y="268" text-anchor="end" class="key">3</text>
+  <text x="122" y="268" text-anchor="start" class="key">10.2.0.0/24</text>
+  <text x="354" y="268" text-anchor="start" class="key">group 7</text>
+  <text x="74" y="299" text-anchor="end">3</text>
+  <text x="122" y="299" text-anchor="start">10.0.0.0/8</text>
+  <text x="354" y="299" text-anchor="start">group 9</text>
+  <text x="8" y="338" text-anchor="start" class="code">ecmp_group_map[7]</text>
+  <text x="469" y="338" text-anchor="end">経路 1 本</text>
+  <text x="8" y="366" text-anchor="start" class="code">ecmp_path_map[7, 0]</text>
+  <text x="469" y="366" text-anchor="end">H.Encaps</text>
+  <path d="M8 382H472"/>
+  <text x="8" y="416" text-anchor="start">外側の IPv6 宛先</text>
+  <path d="M226 410H332m-8 -5 8 5 -8 5"/>
+  <text x="469" y="416" text-anchor="end" class="key">fd00:2::4</text>
+</svg>

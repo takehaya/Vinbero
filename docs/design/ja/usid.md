@@ -42,47 +42,21 @@ CSID 0x0000 は container の終端を示す予約値です。node CSID にも f
 uN / uA / uT は SRH の有無に関係なく動きます。shift 処理は SRH を読まないので、両方の入口から同じ core 関数へ入ります。
 
 - SRH ありのパケットは `process_srv6_localsid` が `sid_function_map` を引き、`DISPATCH_LOCALSID` として endpoint slot へ tail call します
-- SRH なしのパケットは `process_srv6_decap_nosrh` が入口です。この経路には従来、inner protocol が IPIP / IPv6 / Ethernet のときだけ decap するという gate がありました。uSID は任意の upper-layer protocol を運ぶため、lookup を先に行い、hit した entry が uN / uA / uT / uB6 / REPLACE-C-SID なら gate を通す形に変えています。他の action の到達性は変わりません
-- どちらの入口も、ingress front door が vrf_id 0 に分類したパケットだけが通ります。tenant VRF の AC から来たパケットは SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md) の「local SID と AC」)。built-in の endpoint program も、tail call で受けた context の vrf_id が 0 でなければ drop します (plugin からの tail call に備えたものです)
+- SRH なしのパケットは `process_srv6_decap_nosrh` が payload を調べるより前に SID を引きます。uN、uA、uT、uB6、REPLACE-C-SID は上位の protocol を問わず受け付け、それ以外の action は IPIP、IPv6、Ethernet を受け付けます (`segments` を持つ End.M.GTP6.D は宛先 port 2152 の UDP も受け付けます)
+- どちらも VRF 0 で IRB を経由しないパケットだけが対象です。tenant VRF の AC から来たパケットは SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md) の「local SID と AC」)。組み込みの endpoint program も、plugin からの tail call に備えて、受けた context の vrf_id が 0 でなければ drop します
 
 `sid_function_map` は LPM trie なので、/48 や /64 の locator prefix エントリと、container 終端の /128 service SID エントリが同居できます。終端 DA では /128 が longest match で勝つため、uDT4 のような terminal behavior は従来の実装のまま動きます。
 
-どこで table を引き、その結果がどの分岐を決めるかを図にすると次のようになります。丸括弧付きの箱が BPF map です。
+入口の検索で SID に一致しない場合や、payload が対象外の場合は IPv6 headend の lookup に進みます。一致した SID が保持中ならその場で drop し、有効なら action が指す `sid_endpoint_progs` の slot を選びます。その slot が空のときは、kernel に渡すと behavior を経ずに転送されてしまうパケットを drop します。uSID の slot (26、27、28) は `sid_aux_map` から形式を読み取り、block 長や C-SID 長が不正なら drop します。
 
-tail call の飛び先は uN / uA / uT 固定ではなく、hit した entry の action の slot です。SRH なし経路の 2 つの判定は、どの slot へ飛ぶかではなく、そもそも tail call するかどうかを決めています。uN / uA / uT / uB6 / REPLACE-C-SID は upper-layer protocol を問わず通し、それ以外の action は従来どおり tunnel payload のときだけ通します。uN / uA / uT 以外の slot に入ったパケットはこの図の対象外で、既存の behavior がそのまま処理します。
+次の図は uN と uT の loop を示します。アドレスを shift したあと、uN と uT は新しい宛先で再び SID を引きます。一方 uA は再検索を行わず、設定された adjacency を使います。出力先 device を指定した link-local の next hop であれば、uA はパケットを直接 tc に渡します。
 
 ```mermaid
 flowchart TD
-    RX["ingress packet (XDP)"] --> S1{"nexthdr = 43 かつ<br/>SRH type = 4 か"}
-    S1 -->|yes| L1[("sid_function_map (LPM)<br/>key = DA /128")]
-    S1 -->|no| L2[("sid_function_map (LPM)<br/>key = DA /128")]
-    L1 -->|miss| PASS0["XDP_PASS"]
-    L2 -->|miss| PASS0
-    L1 -->|hit| TC
-    L2 -->|hit| G{"action は uN / uA / uT / uB6 /<br/>REPLACE-C-SID か"}
-    G -->|yes| TC
-    G -->|no| GATE{"inner proto が<br/>IPIP / IPv6 / Ethernet か"}
-    GATE -->|yes| TC
-    GATE -->|no| PASS0
-    TC["tail call sid_endpoint_progs[entry->action]<br/>slot が空なら kernel が転送するものは drop"] -->|"slot 26 / 27 / 28"| AUX[("sid_aux_map[aux_index]<br/>usid variant")]
-    TC -->|"それ以外の slot"| OTHER["既存の End 系 behavior<br/>(この図の対象外)"]
-    AUX -->|"block_len_bytes / csid_len_bytes が<br/>F3216 / F4816 / F3232 のどれでもない"| DROP["XDP_DROP"]
-    AUX --> ARG{"Argument = 0 か"}
-    ARG -->|yes| TERM["classic End / End.X / End.T へ fall through<br/>SRH 無しなら、USD で中身が IPv4 / IPv6 のとき decap、<br/>それ以外は XDP_PASS (kernel が転送する tunnel の payload は DECAP_PROTO_DROP)"]
-    ARG -->|no| ADV["Argument を locator block の直後へ shift"]
-    ADV --> HL{"hop limit ≤ 1 か"}
-    HL -->|yes| EXP{"VLAN tag がなく、DA は他ノードあてで入口に経路があり、<br/>VRF の指定がなく token があるか"}
-    EXP -->|yes| KERNEL["hop limit を保って XDP_PASS"]
-    EXP -->|no| DROP
-    HL -->|no| SHIFT["hop limit を 1 減らす"]
-    SHIFT -->|uN / uT| RE[("sid_function_map 再 lookup<br/>key = shift 後の DA")]
-    SHIFT -->|uA| FWD
-    RE -->|同じ entry| ARG
-    RE -->|別の local entry| RD["その slot へ tail call で再 dispatch<br/>SRH 無しで不適格なら XDP_PASS"]
-    RE -->|local に無し| FWD["bpf_fib_lookup<br/>uN と uT は DA / uA は aux の nexthop"]
-    FWD -->|REDIRECT| OUT["bpf_redirect"]
-    FWD -->|NO_NEIGH| NN["uN は hop limit を戻して XDP_PASS<br/>uA は lookup の答えを付けて tc へ渡す<br/>uT は XDP_DROP"]
-    FWD -->|blackhole / unreachable / prohibit| DROP
+    A["Argument"] -->|ゼロ| E["End / End.T"]
+    A -->|非ゼロ| S["宛先を shift"]
+    S -->|uN / uT| L["SID を再検索"]
+    L -->|"action と aux<br/>が同じ"| A
 ```
 
 ## shift アルゴリズム
@@ -127,9 +101,9 @@ uA を 16 bit shift にすると Function を消費しないまま転送し、co
 
 ### 同一ノードに連続する uSID
 
-container に自ノードの uSID が連続して並ぶことがあります。この場合 shift 後の DA が再び自ノードの prefix にマッチしますが、FIB に返しても自分宛なので XDP には再入せず kernel に落ちてしまいます。そこで shift 後に `sid_function_map` を引き直し、次の 3 通りに分けます。
+container に自ノードの uSID が連続して並ぶことがあります。この場合 shift 後の DA が再び自ノードの prefix にマッチしますが、FIB に返しても自分宛なので XDP には再入せず kernel に落ちてしまいます。そこで shift 後に `sid_function_map` を引き直します。
 
-- 同じ entry に再ヒットした場合は loop 内で続けて shift します。上限は 5 回で、F3216 の container が最大 6 uSID を持つことから導かれます (F4816 は 4 回、F3232 は 2 回)
+- 再検索した先が保持中の SID なら drop します。現在の SID と action および `aux_index` が両方とも一致すれば、そのまま loop 内で shift を続けます。上限は 5 回で、F3216 の container が最大 6 uSID を持つことから導かれます (F4816 は 4 回、F3232 は 2 回)
 - 別の local entry にヒットした場合は、その entry の action と aux で tailcall context を書き直し、対応する slot へ tail call します。別の uN でも、terminal behavior でも同じ扱いです。slot が空か context の書き込みに失敗した場合は fail-closed で drop します
 - ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT / uB6 / REPLACE-C-SID のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもなく、`segments` を持つ End.M.GTP6.D あての GTP-U でもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher と同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ただし tunnel の payload は、kernel が転送するなら `DECAP_PROTO_DROP` として drop します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot にも SRH の無いパケットが届くので、plugin が dispatch type (`DISPATCH_NOSRH`) で見分けるか、Next Header と Routing Type の両方を調べる必要があります。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
 - 自ノードのどの SID でもない場合は転送します
@@ -144,11 +118,11 @@ neighbour 未解決を表す `BPF_FIB_LKUP_RET_NO_NEIGH` だけは扱いが分�
 
 - uN は kernel に渡します。uN の FIB lookup のキーは shift 後の DA そのものなので、kernel は同じ転送判断をやり直します。classic End と同じ動作です。kernel に渡す直前に、この実行で減らした hop limit を 1 戻します。`ip6_forward` がもう一度減らすためで、戻さないと hop limit 2 のパケットが 1 論理 hop で Time Exceeded になります。結果として消費は論理 hop あたり 1 のままです
 - uA は tc に渡します。uA は設定した adjacency へ転送する behavior なので、kernel に渡すと DA 側の経路で転送されてしまいます。そこで lookup が答えた出口の device と next hop を metadata に書いて XDP_PASS し、`vinbero_tc_ingress` が `bpf_redirect_neigh` で adjacency へ送ります。kernel が adjacency の neighbour を解決し、その後のパケットは XDP の redirect で送ります。uA で減らした hop limit は戻しません。tc からの送信は kernel の転送経路を通らず、hop limit がもう一度減らないためです。詳しくは [adjacency への転送](forwarding_model.md#adjacency-への転送) にあります。adjacency に経路が無いなど、neighbour の未解決以外の理由で引けないパケットは drop します
-- uT も drop します。VRF に属さない interface に届いたパケットに対して、kernel は ingress interface の VRF 所属で経路を引くため、SID に bind した table での lookup を再現できません。uT の経路では NDP の事前解決が必要です。この規則は shift 経路だけでなく SRH 終端の fall-through にも共通で、`endpoint_fib_redirect_core` は fib ifindex が ingress と異なる lookup の未解決を kernel へ渡さず drop し、SL=0 の USD decap 後の inner lookup も bind した VRF table で行います (classic End.T も同じ経路を通るため、VRF 束縛時の挙動はこの形に統一されています)
+- uT は shift 後や SRH を進めたあとの lookup で `NO_NEIGH` が返ると、必ずパケットを drop します。kernel に渡しても、SID の bind 先の VRF での lookup を再現できないためです。その VRF であらかじめ neighbour を解決してください。SL=0 で USD decap を行ったあとは、End.T と同じく bind 先の VRF で inner パケットを引きます。このとき neighbour が未解決なら、XDP は VRF で得た出力先 device と next hop を添えて inner パケットを tc に渡します。
 
 ### container がこのノードで終わる場合
 
-Argument がゼロになったら classic behavior へ fall through します。SRH があれば `process_end` または `process_end_x` を呼びます。SRH がなければ segment list のない classic End なので、RFC 8986 Sec.4.1 に従って upper layer、つまり kernel に渡します。ただし、SID が decapsulate しない tunnel の payload (IPIP、IPv6、Ethernet) は、kernel が転送しないとき (この node のアドレスあてなど) だけ kernel に渡します。USD flavor が無いときと、payload が Ethernet フレームのときがこれにあたります。kernel はそのパケットを変えずに SID を覆う経路へ送るので、転送するときは `DECAP_PROTO_DROP` として drop します。classic の End、End.T、End.X、REPLACE-C-SID の SID、End.B6、End.B6.Encaps、End.M.GTP6.D、End.M.GTP6.D.Di と、進める C-SID が残っていない uB6 も、SRH が無ければ同じように扱います。
+Argument がゼロになったら classic behavior へ fall through します。SRH があれば、uN は `process_end`、uA は `process_end_x`、uT は `process_end_t` を呼びます。SRH がなければ segment list のない classic End なので、RFC 8986 Sec.4.1 に従って upper layer、つまり kernel に渡します。ただし、SID が decapsulate しない tunnel の payload (IPIP、IPv6、Ethernet) は、kernel が転送しないとき (この node のアドレスあてなど) だけ kernel に渡します。USD flavor が無いときと、payload が Ethernet フレームのときがこれにあたります。kernel はそのパケットを変えずに SID を覆う経路へ送るので、転送するときは `DECAP_PROTO_DROP` として drop します。classic の End、End.T、End.X、REPLACE-C-SID の SID、End.B6、End.B6.Encaps、End.M.GTP6.D、End.M.GTP6.D.Di と、進める C-SID が残っていない uB6 も、SRH が無ければ同じように扱います。
 
 この経路には 2 つの形があります。1 つは shift を 1 回も行わなかった場合で、DA は uN SID そのものです。もう 1 つは container が自ノードの uSID だけで構成されていた場合で、DA は shift されて uN SID まで縮んでいます。どちらも kernel が見る DA は自ノードの SID なので、書き換え済みのパケットを渡してよいのはここだけです。ただしこれは uN SID がノードのローカルアドレスとして設定されていることを前提にします。設定がないと kernel は locator prefix の経路でルーティングを試みます。
 
@@ -192,36 +166,9 @@ nexthop を offset 0 に置いているので、uA の fall-through が `process
 
 ## コントロールプレーン
 
-実線は書き込み、破線は読み取りを表します。`locator.Manager` は userspace で割り当てと予約を管理します。割り当ての際には `sid_function_map` の key の index を参照します。
+`SidFunctionCreate` で prefix を直接指定すると、まず `protoToEntry` が `trigger_prefix` の prefix 長、node と function の C-SID、next hop、`usid_block_len` と `csid_len` で決まる形式を検査します。一致する locator があれば、`claimLocatorFunction` が map への書き込みが終わるまでその function を仮確保し、エラー時を含めて書き込みから戻った時点で解放します。書き込み後は `locator.Manager` の allocator が既存の SID キーの index を参照して使用状況を確かめるためです。`LocatorCreate` は既存の予約を取り込み、locator を保存してから公開します。
 
-```mermaid
-flowchart LR
-    OP["operator (vinbero CLI)"] --> RPC1["SidFunctionService<br/>SidFunctionCreate"]
-    OP --> RPCD["SidFunctionService<br/>SidFunctionDelete"]
-    OP --> RPC2["LocatorService<br/>LocatorCreate"]
-
-    RPC1 --> VAL["protoToEntry<br/>prefix 長 / node CSID / function CSID<br/>nexthop / usid_block_len を検証"]
-    VAL --> CLAIM["claimLocatorFunction<br/>エントリの address が指す function を予約"]
-    VAL --> PUT["MapOperations.CreateSidFunction"]
-
-    RPCD --> DEL["removeOneSidFunction"]
-    MGR -.->|"同じ address の prefix を確認"| SFM
-    DEL --> DPUT["MapOperations.RemoveSidFunction"]
-    DPUT --> SFM
-
-    RPC2 --> ADD["AddLocatorAndClaim<br/>保存後に locator を公開"]
-
-    CLAIM --> MGR["locator.Manager<br/>allocator と予約"]
-    ADD --> MGR
-    ADD -.->|"既存 SID を走査"| SFM
-
-    PUT --> SFM[("sid_function_map (LPM)<br/>prefix → action + aux_index")]
-    PUT --> SAM[("sid_aux_map<br/>usid variant: nexthop + block_len_bytes + csid_len_bytes")]
-    PUT --> OWN[("sid_function_owner_map<br/>aux_owner_map")]
-
-    SFM -.->|"lookup"| DP["data plane (XDP)"]
-    SAM -.->|"lookup"| DP
-```
+実際の登録では、`CreateSidFunctionAs` が prefix に対応する action と `aux_index` を `sid_function_map` に書き込みます。`aux_index` は `sid_aux_map` に格納したパラメータを指します。SID の owner は `sid_function_owner_map` に、aux の owner は `aux_owner_map` に記録します。削除時は `SidFunctionDelete` が `removeOneSidFunction` を通じて SID を取り除きます。
 
 BGP からの経路は `pkg/bgp/apply` の applier 経由で headend map に入ります。詳細は BGP 統合の節を参照してください。
 
@@ -443,6 +390,7 @@ policy が無い場合や、block の不一致や空き不足が最初の検査�
 - trigger prefix は uSID 専用にしてください。uN の /48 と uA の /64 は wildcard なので、その prefix に入るアドレスは SID 自身を除いてすべて container とみなされ、upper-layer protocol に関係なく shift されて転送されます。classic SRv6 でよくある、locator の中にノードの loopback も採番する構成にすると、そのアドレス宛の BGP や SSH が data path 側で書き換えられて到達しなくなります
 - uN / uA / uT の SID 自身はノードのローカルアドレスとして設定してください
 - uA の nexthop は、入口の interface から経路で引ける必要があります。経路が無い、ノード自身のアドレスである、などの nexthop へのパケットは drop します。neighbour は事前に解決しておく必要はありません
+- uT で shift 後や SRH を進めたあとに転送するには、bind 先の VRF であらかじめ neighbour を解決してください。
 - flavor は単一値のみです。PSP と USP の組み合わせのような複数 flavor の同時指定は、既存の classic 実装と同じく未対応です
 - IPv6 拡張ヘッダを挟んだ NEXT-C-SID 処理は未対応です。dispatcher は IPv6 ヘッダの直後にある SRH しか認識しないので、Hop-by-Hop や Destination Options を挟んだパケットは SRH 無しの経路に入ります。uN / uA / uT はそれを container として shift して転送し、Hop-by-Hop の option は処理しません。RFC 9800 は SRH と Hop-by-Hop と Destination Options をたどった後にも NEXT-C-SID を実行するよう求めているので、ここは仕様との差です
 - shift 経路は SRH を検証しないので、壊れた routing header を持つパケットもそのまま中継します。RFC 9800 の疑似コードは Argument が非ゼロのとき SRH を見ないため、この点は仕様どおりです。変更前は kernel が受け取って落としていました

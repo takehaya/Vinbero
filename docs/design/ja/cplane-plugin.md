@@ -32,37 +32,26 @@ operator が独自の SRv6 endpoint behavior を持ち込み、ネットワー�
    有効な場合です (local SID と daemon 再起動の節)。
 4. plugin がその SID を SID TLV に自分の codepoint を載せて広告します。
 5. 対向でその経路を受けた plugin が headend の状態を宣言します。
-6. Vinbero 自身の applier はその経路を見ません ([behavior の claim](#behavior-の-claim))。
+6. [behavior の claim](#behavior-の-claim) により、対象の VRF では組み込みの applier がこの VPN prefix を扱いません。
 
 これで両ノードは Vinbero も BGP も知らない behavior で通信します。実例は
 `sdk/examples/cplane-custom-behavior` にあり、この 6 段を実装しています。
 
-この 6 段を 2 ノードに割り付けると次の流れになります。node A が behavior を
-実装して広告する側、node B がそれを受けて headend を張る側です。
+2 台のノードの間では次のように動きます。ノード A が behavior を広告すると、ノード B の plugin がその経路を event として受け取り、A へ向かう通信の headend を宣言します。同じ経路を購読しているほかの plugin があれば、そちらも経路を受け取れます。
 
 ```mermaid
 sequenceDiagram
-    participant OpA as operator (node A)
-    participant PA as cplane plugin (node A)
-    participant VA as vinberod (node A)
-    participant BGP as BGP session
-    participant VB as vinberod (node B)
-    participant PB as cplane plugin (node B)
-
-    OpA->>VA: data plane half を endpoint slot に register
-    OpA->>VA: cplane half を register (capability と scope と behavior claim)
-    Note over VA: claim 済み codepoint の経路は built-in applier に配らない
-    PA->>VA: local SID を宣言 (名前と locator と slot)
-    VA->>VA: locator から address を確保し dispatch entry を書く
-    VA-->>PA: 確保した address を event で返す
-    PA->>VA: その SID を自分の codepoint 付きの SID TLV で広告を宣言
-    VA->>BGP: VPN 経路として advertise
-    BGP->>VB: 経路が届く
-    Note over VB: built-in applier には配らず plugin だけに配送
-    VB-->>PB: event として配送
-    PB->>VB: headend の状態を宣言 (encap 先 = node A の SID)
-    Note over VB,VA: node B の customer traffic が encap され node A の SID に届き dispatch entry が plugin の slot へ渡す
+    participant A as PE A
+    participant B as PE B
+    A->>B: VPN · SID + 0x8001
+    B->>A: IPv6 · fd00:2::4
 ```
+
+PE 間の BGP UPDATE が運ぶのは codepoint `0x8001` で、endpoint の slot 32 はノード A の内部だけで使う番号です。たとえば host が `fd00:2::4` を割り当て、運用者がその slot 32 に `my_counter` を登録したとします。
+
+![PE A では SID fd00:2::4 から action 32 が選ばれ、endpoint slot 32 の my_counter が呼ばれます。](plugin-slot.svg)
+
+host は program の FD を `sid_endpoint_progs[32]` に、SID の action を `sid_function_map` に書き込みます。SRH 付きのパケットが届くと、その action を添字にして tail call します。この例では `my_counter` が `tailcall_epilogue()` を通って戻ります。slot の範囲と戻りの契約は [plugin の登録](api_sequence.md#plugin-拡張) を参照してください。
 
 新しい AFI/SAFI は要りません。endpoint behavior は SID TLV の中の 16bit
 codepoint なので、独自 codepoint の広告は vpnv4 や EVPN といった既存
@@ -70,44 +59,11 @@ family にそのまま載ります。
 
 ## 全体像
 
-```mermaid
-flowchart LR
-    subgraph kernel
-        MAPS[(BPF maps)]
-        NL[netlink events]
-    end
+登録時は `vinbero plugin cplane register` で backend を選び、capability と scope を付与します。入力側では demux が GoBGP を 1 回だけ購読して自ノード発の経路を除き、claim に応じて組み込みの applier と各 plugin の queue へ経路更新を振り分けます。
 
-    subgraph vinberod
-        GOBGP[gobgp session]
-        DEMUX[event demux<br>single Subscribe<br>local-origin filter + claim]
-        APPLIER[built-in applier]
-        OPS[capability ops<br>scope + quota + lifecycle]
-        HEADEND[shared headend reconciler<br>owner ごとの排他 + lease]
-        subgraph CM[cplane manager]
-            Q[plugin ごとの worker queue]
-            SELECT{登録済み backend}
-            W1[WASM instance / wazero]
-            N1[native adapter / 静的リンク済み controller]
-        end
-        GOBGP --> DEMUX
-        NL --> DEMUX
-        DEMUX --> APPLIER
-        DEMUX --> Q
-        Q --> SELECT
-        SELECT -->|WASM| W1
-        SELECT -->|native| N1
-        APPLIER -->|headend 増分更新| HEADEND
-        APPLIER -->|その他の転送状態| MAPS
-        W1 -->|host function| OPS
-        N1 -->|host adapter| OPS
-        OPS -->|headend desired set| HEADEND
-        HEADEND --> MAPS
-        OPS -->|local SID| MAPS
-        OPS -->|広告| GOBGP
-    end
+`--observe` で指定した状態は、これとは別に `HostFeed` が伝えます。link と経路の情報は netlink を通じて kernel から、BGP peer の状態は BGP session から取得します。
 
-    CLI[vinbero plugin cplane register] --> CM
-```
+出力側では、WASM の host 関数と native adapter が共通の host 操作を呼び出します。host は capability、scope、quota、稼働状態を検査してから、BPF map への local SID の書き込みや GoBGP を通じた広告を実行します。
 
 各 plugin は登録時に選んだ backend で動き、event はその plugin の queue から実行先へ渡します。
 WASM なら登録時に送られた module を使い、native なら daemon に静的リンク済みの実装を使います。
@@ -1106,25 +1062,14 @@ replay の先頭には start of replay の event を置きます。replay は何
 end of replay まで待ちます。replay の最中に空集合を宣言すると、その間だけ
 転送が落ちるためです。
 
-drop から修復までの流れをまとめます。
+live event の queue があふれると、修復のための replay が始まります。先に待っている更新を後続の更新が追い越さないよう、worker は保留分を queue へ流し出す間も新着の event をいったん保留に入れます。この流し出しでは queue の空きを待ちますが、最後の 1 回だけは空きを待たずに進みます。保留分があふれた場合は、host が公開を見送り、間を置いてやり直します。
 
 ```mermaid
-sequenceDiagram
-    participant D as demux (BGP watch goroutine)
-    participant R as replay (snapshot の作り手)
-    participant Q as plugin worker queue
-    participant G as plugin instance
-
-    D->>Q: live event を積む (block しない)
-    Q->>G: 順に配送
-    D--xQ: queue が満杯なら drop して snapshot debt を記録
-    Note over R: debt を見て replay を plugin ごとに 1 本だけ起動
-    R->>Q: 保留開始。以後の live event は pending に貯める
-    R->>Q: start of replay
-    R->>Q: rib の copy を block しながら積む
-    R->>Q: end of replay
-    R->>Q: 保留解除。pending を流し、収まらない分は drop して debt に戻す
-    Q->>G: start で view を破棄し end まで宣言を保留して再構築
+flowchart TD
+    H["新着を保留"] -->|開始| R["RIB を再送"]
+    R -->|終了| D["保留順に配送"]
+    D -->|完了| P["公開"]
+    D -->|欠落| W["後で再試行"]
 ```
 
 ### BGP-LS の topology を受け取る
@@ -2694,65 +2639,17 @@ operator から見える制限は次の 3 つです。
 
 ### 状態遷移図
 
-ここまでの遷移と部分失敗を 1 つの状態機械にまとめます。各状態が manifest と
-registry と claim をどう持つかは図の下の凡例に書きます。
+upgrade でも owner tag は変わりません。公開より前に失敗した場合は新しい claim を巻き戻し、前の instance が動き続けます。引継ぎより前に失敗した差し替え用の instance はすぐに停止します。稼働中の owner で trap や実行予算の超過が起きると、host は instance を作り直して snapshot を再送しますが、作り直しに失敗するか連続失敗の回数が上限を超えると plugin を停止します。
 
 ```mermaid
-stateDiagram-v2
-    state "未登録" as Absent
-    state "保存済み未起動" as Stored
-    state "稼働中" as Running
-    state "稼働中 persist 未確立" as VolatileRunning
-    state "fail-static で停止" as Dead
-    state "restore 失敗" as Unrestored
-    state "稼働中かつ unrestored 表示" as RunningUnrestored
-    state "flush 済み manifest 残存" as FlushedStored
-    state "forget 後の残存 state" as Forgotten
-    state "claim 予約なしの pinned state" as Orphaned
-
-    [*] --> Absent
-
-    Absent --> Running: register 成功
-    Absent --> Absent: publish 前の失敗は claim を巻き戻す
-    Absent --> VolatileRunning: publish 後の persist 失敗
-
-    Running --> Running: upgrade 成功。owner tag を保って instance 交換
-    Running --> Running: upgrade の publish 前失敗。claim を前の集合へ戻し旧 instance を維持
-    Running --> VolatileRunning: upgrade の publish 後 persist 失敗
-    Running --> Running: trap や budget 超過。instance を作り直し snapshot から収束
-    Running --> Dead: 連続失敗が上限を超える。input policy なしは fail-static、ありは状態を削除
-    Running --> Dead: instance の作り直し自体に失敗。上限を待たず止める
-    Running --> Stored: daemon shutdown。flush しない
-    Running --> Absent: unregister。flush 成功
-    Running --> FlushedStored: unregister。flush 成功後の store 削除失敗
-    Running --> Dead: unregister の flush 失敗。dead として registry に戻す
-
-    Dead --> Stored: daemon restart。manifest から再試行
-    Dead --> Absent: unregister の retry 成功
-    Dead --> Dead: retry の flush 失敗。部分削除は rollback しない
-    Dead --> Dead: input policy ありで状態の削除に失敗。worker の timer で再試行
-
-    Stored --> Running: restore 成功
-    Stored --> Unrestored: restore の publish 前失敗
-    Stored --> RunningUnrestored: restore の publish 後 persist 失敗
-
-    Unrestored --> Running: 再登録または次回 restore の成功で unrestored を消す
-    Unrestored --> Forgotten: inventory 無しで forget 成功。store から削除し、claim と委譲と scope の予約を解放
-    Unrestored --> Unrestored: forget の store 削除失敗。予約はすべて残り retry できる
-
-    RunningUnrestored --> Running: 登録の retry 成功で unrestored を消す
-    RunningUnrestored --> RunningUnrestored: forget は running のため拒否
-    RunningUnrestored --> Absent: unregister。unrestored の記録も消す
-
-    FlushedStored --> Running: 次回起動の restore。空の state から再開
-    FlushedStored --> Unrestored: 次回起動の restore が manifest を拒否。claim と委譲を再び予約
-    FlushedStored --> Absent: unregister の retry 成功
-
-    VolatileRunning --> Running: 登録の retry で manifest を揃える
-    VolatileRunning --> Stored: daemon restart で残った版の manifest を読む
-    VolatileRunning --> Orphaned: daemon restart で manifest が見えない
-    VolatileRunning --> Absent: unregister。flush 成功
+flowchart TD
+    A["未登録"] -->|登録| R["稼働中"]
+    R -->|daemon 停止| S["保存済み"]
+    S -->|復元| R
+    R -->|登録解除| F["撤去して削除"]
 ```
+
+daemon の停止時は転送状態や保存済みの記録をそのまま残します。登録解除の途中で失敗した場合は、すでに削除できた分は元に戻さず、後から再試行できるよう停止した plugin とその claim を registry に残します。起動時の復元が公開前に失敗した plugin は unrestored として記録され、その後の登録か復元に成功すると記録が消えます。`forget` は対象の条件を満たし、かつ store からの削除に成功したときだけ予約を解放します。
 
 非自明な状態の中身は次のとおりです。
 
@@ -2768,7 +2665,7 @@ stateDiagram-v2
   dead として registry に残り、unrestored だった plugin は unrestored のまま
   残ります。どちらも unregister を retry できます。restart は残った manifest で
   restore をやり直し、その結果は [lifecycle](#lifecycle) の unregister の flush と同じです。
-  unlink 後の失敗なら manifest は無いので未登録と同じです。
+  manifest の unlink 後に失敗した場合も、再試行が成功するまで現在の process は予約を保ちますが、次の起動時には復元する manifest が残っていません。
 
 restore 中に publish 後の persist 失敗が起きたときの二重表示は、instance が
 動いたまま restore 側が一律に失敗を記録するためです。実害は表示の混乱に

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="377" viewBox="0 0 480 377" role="img" aria-labelledby="title desc">
+  <title id="title">Dispatch to endpoint slot 32</title>
+  <desc id="desc">The SID selects action 32. The program registered in slot 32 handles the packet.</desc>
+  <style>
+    svg { --ink:#181e26; --rule:#80868e; --key:#005d98; --paper:#fff }
+    @media (prefers-color-scheme:dark) {svg { --ink:#f3f5fa; --rule:#9399a6; --key:#8fceff; --paper:#161923 } }
+    @media print { svg { --ink:black; --rule:#777; --key:black; --paper:white } }
+    text {font: 18px "Liberation Sans",Arial,"Noto Sans CJK JP",sans-serif; fill:var(--ink); font-variant-numeric:tabular-nums}
+    text.code {font: 16.5px "Liberation Mono",monospace;}
+    text.key {fill:var(--key)}
+    path {fill:none;stroke:var(--ink);stroke-width:1.6}
+    path.rule {stroke:var(--rule);stroke-width:1}
+    path.key {stroke:var(--key);stroke-width:1.6}
+  </style>
+  <rect width="100%" height="100%" fill="var(--paper)"/>
+  <text x="8" y="29" text-anchor="start">PluginRegister</text>
+  <text x="469" y="29" text-anchor="end">endpoint · 32</text>
+  <text x="8" y="58" text-anchor="start" class="code">my_counter.o</text>
+  <path d="M161 52h120m-8 -5 8 5 -8 5"/>
+  <text x="469" y="58" text-anchor="end" class="code">my_counter</text>
+  <path d="M8 81H472"/>
+  <text x="8" y="109" text-anchor="start">XDP</text>
+  <text x="469" y="109" text-anchor="end">IPv6 · SRH</text>
+  <text x="8" y="145" text-anchor="start">Destination</text>
+  <text x="469" y="145" text-anchor="end" class="key">fd00:2::4</text>
+  <path d="M8 162H472" class="rule"/>
+  <text x="8" y="190" text-anchor="start" class="code">sid_function_map</text>
+  <text x="469" y="190" text-anchor="end" class="code">fd00:2::4/128</text>
+  <text x="469" y="220" text-anchor="end" class="code key">action = 32</text>
+  <path d="M411 232v42m-5 -8 5 8 5 -8" class="key"/>
+  <text x="396" y="258" text-anchor="end">tail call</text>
+  <text x="8" y="302" text-anchor="start" class="code">sid_endpoint_progs</text>
+  <text x="242" y="302" text-anchor="start" class="code key">[32]</text>
+  <text x="469" y="302" text-anchor="end" class="code key">my_counter</text>
+  <path d="M8 319H472" class="rule"/>
+  <text x="8" y="351" text-anchor="start">Return via</text>
+  <text x="469" y="351" text-anchor="end" class="code">tailcall_epilogue()</text>
+</svg>
