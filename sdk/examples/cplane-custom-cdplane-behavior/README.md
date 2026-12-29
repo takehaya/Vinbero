@@ -72,7 +72,7 @@ The combined example grants the receiver only headend writes and the advertiser 
 
 The filter matches the source of the encapsulated IPv6 packet, not the original customer source or necessarily the BGP next hop.
 In the combined topology, PE1's headend source is `fd00:100::`, derived from its locator.
-Check `headend-v4 list` when adapting the policy to a different deployment.
+On PE1, run `headend-v4 list --vrf vrf-cust` and check `SRC ADDR` for `10.2.0.0/24`. Omitting `--vrf` selects only the global VRF.
 
 ## Build and backend selection
 

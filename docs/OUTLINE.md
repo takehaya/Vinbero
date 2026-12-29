@@ -9,29 +9,62 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 
 [はじめに](docs/ja/README.md)
 
-## Part 1: 使い方
+## Part 1: 入門と使い方
 
-- [Getting Started](docs/design/ja/getting_started.md) | ビルドと起動、SID と headend の登録、統計の確認
+- [Vinbero の全体像](docs/design/ja/overview.md) | 経路を決める vinberod とパケットを転送する eBPF の役割
+- [パケットの流れを追う](docs/design/ja/packet_walk.md) | 入口と中継点と出口で IPv6 ヘッダーと SRH を比較する
+- [BGP で拠点をつなぐ](docs/design/ja/route_walk.md) | 東京と大阪の L3VPN で、経路の受信から転送までを追う
+- [クイックスタート](docs/design/ja/getting_started.md) | ビルドと起動、SID と headend の登録、統計の確認
 - [設定ファイル（vinbero.yml）](docs/design/ja/configuration.md) | vinberod の YAML の各セクションとフィールド
+- [ping の経路診断](docs/design/ja/diagnose_walk.md) | 東京と大阪の経路を往路と復路に分けて調べる
 - [トラブルシューティングと統計カウンタ](docs/design/ja/troubleshooting.md) | ドロップとカーネルへのフォールバックの原因をカウンタから切り分ける
+- [用語集](docs/design/ja/glossary.md) | 略語や処理名から解説と設計資料を探す
+
+### ブラウザで転送実験
+
+- [VRF と最長一致](docs/design/ja/lab_vrf.md) | 宛先を固定し、入口の VRF だけを変えて SID を比較する
+- [L2VPN の MAC 学習](docs/design/ja/lab_mac.md) | 3 拠点の FDB と複製先をフレームごとに確認する
+- [ECMP の経路選択](docs/design/ja/lab_ecmp.md) | 経路の重み、稼働状態、送信元ポートから選択結果を求める
+- [SRH と経路 MTU](docs/design/ja/lab_mtu.md) | SID の数とパケット長を変えて、通常形式と短縮形式を比べる
+- [uSID の書き換え](docs/design/ja/lab_usid.md) | 16 ビットずつ進む IPv6 宛先と出口の /128 を追う
+- [転送の理解度チェック](docs/design/ja/lab_review.md) | パケットと経路表から転送結果を予測する 6 問
 
 ## Part 2: 設計
 
+### 転送テーブルと VRF
+
 - [転送テーブルのメンタルモデル](docs/design/ja/forwarding_model.md) | どのテーブルをどの順に引き、テーブルが何で分かれているか
 - [VRF オブジェクト](docs/design/ja/vrf.md) | VRF と、それに付く ingress 分類、kernel device、BGP policy などの facet
+
+### L2VPN と L3VPN
+
 - [L2VPN / L3VPN のデータプレーン](docs/design/ja/fdb_vrf.md) | XDP の hot path とカーネル bridge による FDB と VRF の処理
 - [Bridge Domain](docs/design/ja/bridge_domain.md) | BD ごとに分かれる MAC アドレステーブル
 - [BUM 複製モード](docs/design/ja/bum_mode.md) | BUM フレームを複製する hook の選び方
+
+### 経路制御と SRv6
+
 - [ECMP path group と fast reroute](docs/design/ja/ecmp.md) | headend の転送先の分散と、prober による path の切り替え
 - [uSID と REPLACE-C-SID](docs/design/ja/usid.md) | uN、uA、uT と REPLACE-C-SID のデータプレーンとコントロールプレーン
 - [SRv6 over BGP](docs/design/ja/srv6_bgp.md) | L3VPN、EVPN、SR Policy、MUP を BGP で扱う仕組み
 - [SRv6 Service Programming](docs/design/ja/service_programming.md) | サービスを SRv6 chain に組み込む End.AS、End.AD、End.AM、End.AN
+
+### 運用と API
+
 - [永続化と再起動時の挙動](docs/design/ja/persistence.md) | 再起動の後に残る状態、消える状態、自動で戻る状態
 - [Device の実行時 attach](docs/design/ja/device_attach.md) | daemon を止めずに interface を attach、detach する
 - [API 利用シーケンス](docs/design/ja/api_sequence.md) | L2VPN、L3VPN、SR Policy などを組むときの API の呼び出し順
 
 ## Part 3: 拡張
 
+- [plugin の選び方](docs/design/ja/plugin_walk.md) | 経路広告とパケットごとの判定をどこに実装するか
+- [登録と差し替えを試す](docs/design/ja/plugin_start.md) | ブラウザで SID と slot を結び、2 種類のカウンタを比べる
+- [C で XDP plugin を作る](docs/design/ja/plugin_xdp_lab.md) | パケットごとの加算量を変更し、専用 VM で測定する
+- [Go で WASM plugin を作る](docs/design/ja/plugin_wasm_lab.md) | 経路を再生して試し、EVPN の経路をログに出す
+- [XDP と制御プレーンを組み合わせる](docs/design/ja/plugin_pair.md) | 経路を広告したまま外側 IPv6 の受信条件を変える
+- [plugin の登録を診断する](docs/design/ja/plugin_debug.md) | ELF、SID、WASM と再起動後の状態を確認する
+- [plugin の稼働状態を読む](docs/design/ja/plugin_status.md) | 停止と復元失敗を見分け、手元の stats の JSON を確認する
+- [目的別のサンプル集](docs/design/ja/plugin_examples.md) | C と Go の 22 例からビルドと検査のコマンドを探す
 - [XDP plugin](docs/design/ja/plugin-sdk.md) | tail call の slot にカスタム XDP プログラムを登録する
 - [control plane plugin](docs/design/ja/cplane-plugin.md) | WASM module で稼働中の control plane を拡張する
 - [Plugin SDK](sdk/README.ja.md) | slot の範囲、戻り値の規約、plugin aux、インストールとビルド
@@ -46,6 +79,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [IPv6 送信元の ACL](sdk/examples/simple-acl/README.ja.md) | userspace から入れた拒否リストで外側 IPv6 の送信元を落とす
 - [End を plugin で書く](sdk/examples/plugin-end/README.ja.md) | 組み込みの End と同じ手順の endpoint plugin
 - [H.Encaps を plugin で書く](sdk/examples/plugin-h-encaps/README.ja.md) | 組み込みの H.Encaps と同じ手順の headend_v4 plugin
+- [L4 負荷分散の XDP 処理](sdk/examples/plugin-l4lb/README.ja.md) | 転送先の MAC アドレスを選んでフレームを送り出す
 - [Split-Horizon フィルタ](sdk/examples/plugin-custom-sh/README.ja.md) | EVPN multi-homing の送信側で ESI を比べる headend L2 plugin
 - [独自の endpoint behavior](sdk/examples/plugin-custom-behavior/README.ja.md) | custom-behavior の data plane 側
 - [送信元 prefix で受け付ける endpoint](sdk/examples/plugin-custom-cdplane-behavior/README.ja.md) | 許可した外側 IPv6 送信元だけを End.DT4 に渡す
@@ -63,9 +97,11 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [MUP の経路合成](sdk/examples/cplane-route-composition/README.ja.md) | native と WASM で共有する mupcontroller
 - [service chain の切り替え](sdk/examples/cplane-service-chain/README.ja.md) | 1 つの IPv4 prefix の 2 本の path を監視する
 - [Anycast](sdk/examples/cplane-anycast/README.ja.md) | link が up の間、または kernel に経路がある間だけサービスのアドレスを広告する
+- [L4 負荷分散の制御](sdk/examples/cplane-l4lb/README.ja.md) | BGP で受信した経路から転送先を選ぶ表を作る
 
 ## Part 4: Kubernetes
 
+- [Pod の接続とモード選択](docs/design/ja/cni_walk.md) | Pod の追加ネットワークで L3 と L2 を使い分ける
 - [CNI plugin](docs/design/ja/cni.md) | Multus の secondary network として pod を Vinbero のテナントに接続する
 - [CNI plugin の L2 mode](examples/cni-l2/README.ja.md) | 2 台の PE で pod を EVPN の bridge domain に接続する
 - [CNI plugin の L3 mode](examples/cni-l3/README.ja.md) | 2 台の PE で pod を VRF に接続し、/32 を VPNv4 で広告する

@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 190" width="900" height="190">
+  <title>host1 → router1 (H.Encaps) → router2 (End) → router3 (End.DX4) → host2</title>
+  <style>
+    @media (max-width: 640px) { text { font-size: 22px } }
+    @media (max-width: 415px) { text { font-size: 27px; transform: translateY(-6px) } }
+    @media (prefers-color-scheme: dark) {
+      [fill="#205477"], [fill="#296a97"] { fill: #95d3ff }
+      [stroke="#296a97"] { stroke: #95d3ff }
+      [fill="#b73509"], [fill="#d74918"] { fill: #ffa079 }
+      [stroke="#d74918"] { stroke: #ffa079 }
+      #grid path { stroke: #38536a }
+      #shade path { stroke: #64acd1 }
+      #router, #laptop { stroke: #609ab8 }
+    }
+  </style>
+  <defs>
+    <pattern id="grid" width="52" height="26" patternUnits="userSpaceOnUse">
+      <path d="M0 0l52 26M0 26L52 0" fill="none" stroke="#dce6ed" stroke-width=".75"/>
+    </pattern>
+    <radialGradient id="paper">
+      <stop offset=".28" stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="edges"><ellipse cx="450" cy="111" rx="570" ry="121" fill="url(#paper)"/></mask>
+    <pattern id="shade" width="3" height="3" patternUnits="userSpaceOnUse">
+      <path d="M0 3L3 0" stroke="#144a71" stroke-width=".9"/>
+    </pattern>
+    <g id="jack">
+      <path d="M0 0h10v9H0z" fill="#fff" stroke-width="1"/>
+      <path d="M1.4 1.4h7.2v4.7H7v1.5H3V6.1H1.4z" fill="#143751" stroke="none"/>
+      <path d="M3 1.7v2m2-2v2m2-2v2" stroke="#ffd7a1" stroke-width=".65"/>
+    </g>
+    <g id="vents" fill="none" stroke="#143751" stroke-width="1.3">
+      <path d="M0 0v7m3-7v7m3-7v7m3-7v7m3-7v7m3-7v7m3-7v7m3-7v7"/>
+    </g>
+    <g id="router" stroke="#153951" stroke-linejoin="round" stroke-width="1.6">
+      <path d="M-71 12l64-32 85 42-64 32z" fill="url(#shade)" opacity=".54" stroke="none"/>
+      <path d="M-59-12L-4-40l63 32v23L4 43l-63-32z" fill="#fcfdff"/>
+      <path d="M-59-12L-4-40l63 32L4 20z" fill="#edf7fc"/>
+      <path d="M4 20L59-8v23L4 43z" fill="#4588b3"/>
+      <path d="M4 22l55-28v18L4 40z" fill="url(#shade)" stroke="none"/>
+      <g transform="matrix(1 .508 0 1 -59 -12)">
+        <path d="M1 2h61M1 20.5h61" stroke="#6793af" stroke-width=".9"/>
+        <circle cx="5" cy="10" r="1.6" fill="#ec541f" stroke="none"/>
+        <circle cx="5" cy="15" r="1.6" fill="#2084ad" stroke="none"/>
+        <use xlink:href="#jack" x="12" y="7"/><use xlink:href="#jack" x="24" y="7"/>
+        <use xlink:href="#jack" x="36" y="7"/><use xlink:href="#jack" x="48" y="7"/>
+      </g>
+      <g transform="matrix(1 -.508 0 1 4 20)">
+        <use xlink:href="#vents" x="7" y="7"/>
+        <path d="M35 7h14v7H35z" fill="#123957" stroke="none"/>
+        <path d="M39 8v5m3-5v5m3-5v5" stroke-width=".8" stroke="#7fbde0"/>
+      </g>
+      <g fill="#146394" stroke="none" transform="translate(0 -10) scale(1 .52)">
+        <path id="out" d="M-7-4h-19v-6l-14 10 14 10V4h19z"/>
+        <use xlink:href="#out" transform="rotate(180)"/>
+        <path id="in" d="M-4-33h8v15h6L0-5l-10-13h6z"/>
+        <use xlink:href="#in" transform="rotate(180)"/>
+      </g>
+    </g>
+    <g id="prompt" stroke="#fff" stroke-width="1.8" fill="none">
+      <path d="M0 3l4 4-4 4m8 0h6M1 20h10m5 0h23M1 26h26" stroke="#c4e6ff"/>
+      <path d="M1 34l4 4-4 4m8 0h7"/>
+    </g>
+    <g id="laptop" stroke="#153951" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.65">
+      <path d="M-65 10L-2-22l73 36L8 46z" fill="url(#shade)" stroke="none" opacity=".58"/>
+      <path d="M-57 2l62-31L57-3v10L-5 38l-52-26Z" fill="#c4e2f3"/>
+      <path d="M-57 2L-71-56l4-3L-5-90l4 2 11 59-64 33z" fill="#91bfd7"/>
+      <path d="M-54 3l-13-59 66-32 12 59z" fill="#f7fbff"/>
+      <path d="M-51-3l-11-50 58-28 10 50z" fill="#123957"/>
+      <path d="M-57 3L6-28 57-3-5 29z" fill="#edf7fc"/>
+      <path d="M-5 29L57-3v9L-5 38z" fill="#6ea7ca"/>
+      <path d="M-22 22l-11-5m54 3 11-5m9-5 7-4" stroke-width="2.3"/>
+      <g transform="matrix(1 -.5 1 .5 -47 3)">
+        <path d="M0 0h51v25H0z" fill="#235170" stroke-width="1"/>
+        <path d="M0 6h51M0 12h51M0 18h51M7 0v25M14 0v25M21 0v18M28 0v18M35 0v18M42 0v25M48 0v25" stroke="#eff8ff" stroke-width="1.1"/>
+        <path d="M17 29h18v10H17z" fill="#c1dae9" stroke-width=".8"/>
+      </g>
+    </g>
+    <g id="v4">
+      <path d="M0 0l83 41.5h97" stroke="#296a97" stroke-width="3" fill="none"/>
+      <path d="M88 35.5l13 6-13 6z" fill="#296a97"/>
+    </g>
+  </defs>
+  <path d="M0 0H900V190H0z" fill="url(#grid)" mask="url(#edges)"/>
+  <g fill="none" stroke="#8ea6b3" stroke-width="1" stroke-dasharray="2 3">
+    <path d="M90 135v52m180-16v16m180-82v82m180-16v16m180-52v52"/>
+  </g>
+  <use xlink:href="#v4" transform="translate(90 89)"/>
+  <path d="M630 130.5h97L810 89" stroke="#296a97" stroke-width="3" fill="none"/>
+  <path d="M712 124.5l13 6-13 6z" fill="#296a97"/>
+  <path d="M270 129l134-67h92l134 67" fill="none" stroke="#d74918" stroke-width="3.4" stroke-linejoin="round"/>
+  <path d="M-6-6.5l15 6.5-15 6.5z" transform="translate(375 76.5) rotate(-26.565)" fill="#d74918"/>
+  <path d="M-6-6.5l15 6.5-15 6.5z" transform="translate(558 93) rotate(26.565)" fill="#d74918"/>
+  <use xlink:href="#laptop" transform="translate(90 99)"/>
+  <use xlink:href="#router" transform="translate(270 126)"/>
+  <use xlink:href="#router" transform="translate(450 58)"/>
+  <use xlink:href="#router" transform="translate(630 126)"/>
+  <use xlink:href="#laptop" transform="translate(810 99) scale(-1 1)"/>
+  <use xlink:href="#prompt" transform="matrix(1 -.49 .2 .91 33 49)"/>
+  <use xlink:href="#prompt" transform="matrix(1 .49 -.2 .91 819 26)"/>
+  <g fill="#205477" text-anchor="middle" font-size="15" font-weight="600" font-family="monospace">
+    <text x="183" y="97">IPv4</text><text x="717" y="97">IPv4</text>
+    <g fill="#b73509">
+      <text x="295" y="53">IPv6 + SRH</text><text x="605" y="53">IPv6 + SRH</text>
+    </g>
+  </g>
+</svg>

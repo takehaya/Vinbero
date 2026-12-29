@@ -50,8 +50,8 @@ WEBSITE_DIR = ROOT / "docs" / "website"
 # The site's storage grows only with release books: the newest eight are built.
 MAX_VERSIONS = 8
 TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
-THEME_FILES = ("custom.css", "home.css", "sidebar-fold.js", "figures.js")
-VERSIONED_ASSETS = (*THEME_FILES, "toc.js", "version-switcher.js", "mermaid-init.js", "favicon.png")
+THEME_FILES = ("custom.css", "home.css", "labs.css", "sidebar-fold.js", "reader.js", "lab-models.js", "labs.js", "figures.js")
+VERSIONED_ASSETS = (*THEME_FILES, "toc.js", "searcher.js", "version-switcher.js", "mermaid-init.js", "favicon.png")
 # The site branding comes from design/ of the current tree for all releases.
 BRAND = {"brand-b.png": "logo.png", "brand-w.png": "logo-w.png"}
 FAVICON = "prime.png"
@@ -479,6 +479,36 @@ def transform_markdown(
     return "\n".join(out_lines) + "\n"
 
 
+def adapt_searcher(path: Path) -> None:
+    """Fix input and keyboard handling in the pinned mdBook 0.4.43 search UI."""
+    script = path.read_text(encoding="utf-8")
+    patches = (
+        # Input covers paste and the native clear button. Do not interrupt IME conversion.
+        ("searchbar.addEventListener('keyup', function(e) { searchbarKeyUpHandler(); }, false);",
+         """searchbar.addEventListener('input', function(e) {
+            if (!e.isComposing) searchbarKeyUpHandler();
+        });
+        searchbar.addEventListener('compositionend', searchbarKeyUpHandler);"""),
+        ("function globalKeyHandler(e) {",
+         """function globalKeyHandler(e) {
+        if (e.isComposing || e.keyCode === 229) return;"""),
+        ("hasFocus() && e.keyCode === DOWN_KEYCODE",
+         "hasFocus() && searchresults.firstElementChild && e.keyCode === DOWN_KEYCODE"),
+        # Clearing removes the rows. Repeating the previous query must rebuild them.
+        ("showResults(false);", 'current_searchterm = "";\n            showResults(false);'),
+        ("function formatSearchMetric(count, searchterm) {",
+         """function formatSearchMetric(count, searchterm) {
+        if (document.documentElement.lang === 'ja') {
+            return '「' + searchterm + '」の検索結果　' + count + ' 件を表示';
+        }"""),
+    )
+    for old, new in patches:
+        if script.count(old) != 1:
+            raise ValueError(f"Unexpected searcher.js in {path}, check the mdBook version: {old}")
+        script = script.replace(old, new)
+    path.write_text(script, encoding="utf-8")
+
+
 def version_asset_urls(book_dir: Path, referenced_svgs: set[str]) -> None:
     """Keep a newly deployed book from loading an older cached theme or diagram.
 
@@ -897,8 +927,8 @@ create-missing = false
 no-section-label = true
 site-url = "{site_url}"
 git-repository-url = "{REPO_URL}"
-additional-css = ["custom.css", "home.css"]
-additional-js = ["version-switcher.js", "sidebar-fold.js", "figures.js", "mermaid-init.js"]
+additional-css = ["custom.css", "home.css", "labs.css"]
+additional-js = ["version-switcher.js", "sidebar-fold.js", "reader.js", "lab-models.js", "labs.js", "figures.js", "mermaid-init.js"]
 theme = "theme"
 default-theme = "light"
 preferred-dark-theme = "navy"
@@ -961,6 +991,7 @@ def build_version(
         )
     normalize_and_verify_built_site(version_dir, books)
     for lang, (_, svgs) in books.items():
+        adapt_searcher(version_dir / lang / "searcher.js")
         version_asset_urls(version_dir / lang, svgs)
     sitepages.write_version_files(version_dir, src.ref, list(outlines), page_map)
     return list(outlines)

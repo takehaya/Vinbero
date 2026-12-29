@@ -82,7 +82,7 @@ Main commands:
 | `stats` | Show XDP statistics (global + per-slot) |
 | `plugin` | Validate / register / unregister BPF plugins; `plugin cplane` for control-plane plugins |
 
-Run `vinbero --help` for the remaining commands (`es`, `sr-policy`, `mup`, `headend-group`, `prober`, `completion`). Global flag: `--json` switches the output to JSON.
+Run `vinbero --help` for the remaining commands (`es`, `sr-policy`, `mup`, `headend-group`, `prober`, `completion`). Commands such as `sid list` support the global `--json` flag. With `--json`, `plugin list` and `plugin cplane list` return arrays. `plugin cplane stats` returns an object with separate arrays for registrations and restore failures. The [status exercise](plugin_status.md) shows how to find stopped plugins.
 
 ## Example: L2VPN (P2MP) setup
 

@@ -82,7 +82,11 @@ export VINBERO_SERVER=http://localhost:8080
 | `stats` | XDP 統計表示 (global + per-slot) |
 | `plugin` | BPF plugin の validate / register / unregister と `plugin cplane` による control plane plugin 管理 |
 
-残りのコマンド (`es`、`sr-policy`、`mup`、`headend-group`、`prober`、`completion`) は `vinbero --help` で確認できます。グローバルフラグ `--json` を付けると JSON 出力に切り替わります。
+残りのコマンド (`es`、`sr-policy`、`mup`、`headend-group`、`prober`、`completion`) は `vinbero --help` で確認できます。
+`sid list` などの対応するコマンドでは、グローバルフラグ `--json` で JSON 出力に切り替えられます。
+`plugin list` と `plugin cplane list` は配列を返します。
+`plugin cplane stats` は登録と復元失敗を別々の配列で返します。
+[稼働状態の演習](plugin_status.md)では、JSON から停止中の登録を見つける方法を説明します。
 
 ## L2VPN (P2MP) のセットアップ例
 

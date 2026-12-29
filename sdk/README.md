@@ -94,7 +94,8 @@ through `tailcall_epilogue`:
 
 VINBERO_PLUGIN(my_plugin)
 {
-    if (err) return XDP_DROP;
+    if (tctx->l3_offset > 22)
+        return XDP_DROP;
     return XDP_PASS;
 }
 
@@ -424,8 +425,11 @@ plugin can also read what its registration granted -- capabilities,
 families, claimed behaviors and scope -- through the read-only `grants`
 host function, so the configuration need only carry the plugin's own
 choices. The grants are information for the plugin: the host checks every
-declaration against the registration regardless. Go plugins in this
-repository use JSON configuration with a `schema_version`; see the
+declaration against the registration regardless. Each plugin defines its own configuration format.
+[Source filtering](examples/cplane-custom-cdplane-behavior/README.md) reads JSON with a `schema_version`, while the [service chain](examples/cplane-service-chain/README.md) reads JSON without a version field.
+[Anycast](examples/cplane-anycast/README.md) expects a plain IPv6 next hop.
+The [BGP observer](examples/cplane-bgp-observer/README.md) needs no configuration file.
+For a versioned format, see the
 [Go guest SDK](go/cplane/README.md#configuration-and-grants).
 
 Which host functions are linked depends on the capabilities the plugin was

@@ -80,7 +80,8 @@ endpoint は、`decap_vrf` と `endpoint` を与えて広告の field を与え�
 filter が照合するのは、encapsulate された IPv6 パケットの source です。
 顧客の元の source ではなく、BGP の next hop と一致するとも限りません。
 組み合わせた例のトポロジでは、PE1 の headend の source は locator から導いた `fd00:100::` です。
-policy を別の配備に合わせるときは `headend-v4 list` で確認します。
+PE1 で `headend-v4 list --vrf vrf-cust` を実行し、`10.2.0.0/24` の `SRC ADDR` を確認します。
+`--vrf` を省くと global VRF のみが表示されます。
 
 ## ビルドと backend の選択
 

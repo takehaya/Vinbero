@@ -84,7 +84,8 @@ grant と矛盾する設定値は `Configure` から報告します。
 これを提供しない host は、import する guest を登録時、`Configure` の実行前に拒否します。
 
 host は設定の bytes を decode せずにそのまま渡します。
-設定には `schema_version` key を持つ JSON を使い、`jsonconfig.Decode` で decode します。
+設定形式は plugin が決めます。
+以下の例では `schema_version` key を持つ JSON を使い、`jsonconfig.Decode` で decode します。
 `jsonconfig.Decode` は期待する version の object がちょうど 1 つあることを求め、`null`、重複した key、対象の json 名と完全には一致しない key をどの階層でも (配列の中と map の値の中でも) 拒否し、固定長の配列より多い要素も拒否します。
 そのため綴りを誤った key があると、既定値が使われずに登録が失敗します。
 `jsonconfig` は、両方の compiler で動く `encoding/json` を使います。
