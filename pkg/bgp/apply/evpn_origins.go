@@ -22,6 +22,8 @@ type segmentOrigins struct {
 	paths    map[esPathKey]originPath
 	refs     map[netip.Addr]int
 	mismatch int
+	warned   bool
+	mixed    bool
 }
 
 type originPath struct {

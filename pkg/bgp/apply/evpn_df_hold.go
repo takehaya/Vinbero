@@ -44,6 +44,12 @@ func (a *Applier) KeepEarlierDF(esis [][bpf.ESILen]byte) {
 	defer a.evpn.esMu.Unlock()
 	if inv, ok := a.fdbBd.(esPeerInventory); ok && !a.adoptEarlierESPeersLocked(inv) {
 		a.evpn.esPeersUnlisted = true
+		// The installed RFC rank is independent of the peer inventory.
+		for _, esi := range esis {
+			if e, err := a.fdbBd.GetEsi(esi); err == nil && e.DfMode == bpf.DFRFC7432 {
+				a.holdEarlierLocked(esi)
+			}
+		}
 		return
 	}
 	for _, esi := range esis {

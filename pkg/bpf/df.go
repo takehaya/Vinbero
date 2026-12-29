@@ -1,5 +1,7 @@
 package bpf
 
+import "github.com/cilium/ebpf"
+
 // DFRFC7432 occupies a former padding byte. Old pinned entries use zero.
 const DFRFC7432 = 1
 
@@ -37,4 +39,10 @@ func domainDF(acs []bdAC, esi [ESILen]byte) DomainDF {
 		}
 	}
 	return d
+}
+
+// WriteDFRank replaces the whole value in one operation. A deleted ESI
+// must never be recreated by a late election.
+func (m *MapOperations) WriteDFRank(esi [ESILen]byte, entry *EsiEntry) error {
+	return m.objs.EsiMap.Update(&EsiKey{Esi: esi}, entry, ebpf.UpdateExist)
 }

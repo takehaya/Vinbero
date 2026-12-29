@@ -74,6 +74,7 @@ type fdbBdOps interface {
 	// the elected DF's source address. RT4 never creates an ES locally; the
 	// operator declares attachment via `vbctl es create --local-attached`.
 	GetEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error)
+	WriteDFRank(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) error
 	SetEsiDfPe(esi [bpf.ESILen]byte, dfAddr [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error)
 }
 
@@ -311,6 +312,7 @@ type evpnTable struct {
 	// Guarded by esMu.
 	esWriting *esWrite
 	esOrigins originTable
+	dfTimers  dfTimers
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
@@ -1787,6 +1789,7 @@ func (a *Applier) reelectDFLocked(esi [bpf.ESILen]byte) {
 	// PE's RT4 is there to elect from.
 	delete(a.evpn.esElected, esi)
 	a.endHoldLocked(esi)
+	a.evpn.dfTimers.cancel(esi)
 	entry := a.syncESAttachmentLocked(esi)
 	a.electDF(esi, entry)
 }
@@ -1974,20 +1977,8 @@ func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 	return entry
 }
 
-// electDF elects the DF of an ESI and writes the winner to esi_map. It is a
-// no-op unless this PE locally attaches the ESI. The candidate set is the union
-// of the RT4 next hops of the member PEs and this PE's own local source; the
-// DF is the numerically lowest of them, for the whole segment -- deterministic
-// and identical across PEs that see the same membership. esi_map holds one DF
-// per ESI. This is not the default DF election of RFC 7432 section 8.5, which
-// orders the candidates by the RT4's Originating Router's IP Address and
-// elects per VLAN V the candidate with ordinal (V mod N). The two agree only
-// when every RT4 carries the same IPv6 address as originating IP and next hop
-// and V mod N is 0 for the value each other PE uses as V (the service VLAN, or
-// in some implementations the EVI or a configured ID), so a segment shared with
-// another implementation can end up with two DFs or none. entry is esi's
-// esi_map entry as refreshESLocal read it (nil when the read failed). The
-// caller must hold a.evpn.esMu (it reads esMembers).
+// electDF publishes a rank among RT4 origins in RFC mode. Legacy
+// elects the lowest next hop for the whole segment. Caller holds esMu.
 func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	// Noted also when the entry read is not attached: an operator's write
 	// in flight may have removed the entry it puts back when it fails.
@@ -2006,6 +1997,10 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 		return
 	}
 
+	if entry.DfMode == bpf.DFRFC7432 {
+		a.electRFCLocked(esi, entry, local)
+		return
+	}
 	cands := append([]netip.Addr{local}, a.otherESMembers(esi, local)...)
 	slices.SortFunc(cands, func(x, y netip.Addr) int { return x.Compare(y) })
 
@@ -2068,6 +2063,7 @@ func (a *Applier) keptOperatorDF(esi [bpf.ESILen]byte, cands int) ([bpf.IPv6Addr
 // removed. OperatorDF is the DF the operator gave the segment, which
 // election keeps until it has another PE's RT4 to elect from.
 type esDFBook interface {
+	WriteDFRank(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) error
 	WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error
 	OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool)
 }
