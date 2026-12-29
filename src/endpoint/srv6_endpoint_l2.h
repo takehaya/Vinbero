@@ -462,12 +462,13 @@ static __always_inline int dt2m_bum_filter(
             es->t = t;
             es->masks = m;
             __builtin_memcpy(es->bd_esi.esi, lv->esi, ESI_LEN);
+            es->bd_esi.df_id = lv->df_id;
             return DT2M_FILTER_CONTINUE;
         }
         // The table is being replaced: the first segment's verdict.
     }
 
-    int v = es_rx_verdict(lv->esi, -1, bd_id, es->sender.addr);
+    int v = es_rx_verdict(lv->esi, -1, bd_id, lv->df_id, es->sender.addr);
     if (v == ES_RX_SPLIT_HORIZON) {
         STATS_INC(STATS_SPLIT_HORIZON_RX, pkt_len);
         return XDP_DROP;

@@ -90,10 +90,13 @@ type EVPNRoute struct {
 	// SRv6SID, zero when none is signalled. A receiver takes the advertising
 	// PE's locator length from it (see RemoteSrc), so a route originated
 	// from a locator that is not /48 must carry it.
-	SIDStructure       SIDStructure
-	EndpointBehavior   uint16
-	NextHop            string
-	ESImportRT         string
+	SIDStructure     SIDStructure
+	EndpointBehavior uint16
+	NextHop          string
+	ESImportRT       string
+	// DFEC marks a single RFC 8584 DF Election community on an RT4.
+	DFEC               bool
+	DFNonDefault       bool // peer requests another algorithm or capabilities
 	SingleActive       bool
 	RemoteSrc          string
 	Prefix             string

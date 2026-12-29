@@ -43,6 +43,7 @@ func (l *ManagedLocator) UnmarshalJSON(data []byte) error {
 // the designated forwarder the operator set (EsCreate, EsSetDf, EsClearDf);
 // one the BGP election chose is not recorded.
 type ManagedEthernetSegment struct {
+	DFElection    string `json:"df_election,omitempty"`
 	ESI           string `json:"esi"`
 	LocalAttached bool   `json:"local_attached,omitempty"`
 	// RedundancyMode is the EsiRedundancyMode enum name, or the number for a

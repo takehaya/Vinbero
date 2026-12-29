@@ -30,6 +30,7 @@ type l2CircuitBook interface {
 
 // HeadendL2Server implements the HeadendL2ServiceHandler interface
 type HeadendL2Server struct {
+	dfMu   *sync.Mutex
 	mapOps *bpf.MapOperations
 	// circuits defaults to one over mapOps that saves nothing; SetCircuits
 	// installs the daemon's, which saves them in the state file.
@@ -244,8 +245,8 @@ func (s *HeadendL2Server) createCircuits(headends []*v1.HeadendL2, resp *v1.Head
 
 		// The book reads the interface again after the write: one deleted
 		// in between would not have its entry removed by the link watcher.
-		ckt := vinbero.L2Circuit{Link: link, VLAN: uint16(headend.VlanId), Entry: entry, ESI: esi}
-		err = s.circuits.Create(ckt)
+		ckt := vinbero.L2Circuit{Link: link, VLAN: uint16(headend.VlanId), Entry: entry, ESI: esi, DFID: headend.DfId}
+		err = s.createCircuit(ckt)
 		if err != nil {
 			reason := err.Error()
 			if errors.Is(err, vinbero.ErrL2InterfaceGone) {
@@ -262,6 +263,14 @@ func (s *HeadendL2Server) createCircuits(headends []*v1.HeadendL2, resp *v1.Head
 		created = append(created, ckt)
 	}
 	return created
+}
+
+func (s *HeadendL2Server) createCircuit(c vinbero.L2Circuit) error {
+	if s.dfMu != nil {
+		s.dfMu.Lock()
+		defer s.dfMu.Unlock()
+	}
+	return s.circuits.Create(c)
 }
 
 // HeadendL2Delete deletes Headend L2 entries
@@ -444,8 +453,11 @@ func (s *HeadendL2Server) entryToProto(key bpf.HeadendL2Key, entry *bpf.HeadendE
 		InterfaceName: ifaceName,
 		Mode:          v1.Srv6HeadendBehavior(entry.Mode),
 	}
-	if esi, err := s.mapOps.GetHeadendL2Esi(key.Ifindex, key.VlanId); err == nil {
-		out.Esi = bpf.FormatESI(esi)
+	if ext, err := s.mapOps.GetHeadendL2Ext(key.Ifindex, key.VlanId); err == nil {
+		out.Esi = bpf.FormatESI(ext.Esi)
+		if ext.DfId != 0 {
+			out.DfId = &ext.DfId
+		}
 	}
 	return out
 }

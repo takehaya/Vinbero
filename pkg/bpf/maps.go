@@ -3838,6 +3838,11 @@ func (m *MapOperations) DeleteEcmpLive(groupID uint32) error {
 // single-homing and skips the side-table write. The BD's local ESI and port
 // table are derived from its ACs (see deriveBdLocalEsi).
 func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte) error {
+	return m.CreateHeadendL2WithDF(ifindex, vlanID, entry, esi, 0)
+}
+
+// CreateHeadendL2WithDF stores an optional service ID alongside the circuit ESI.
+func (m *MapOperations) CreateHeadendL2WithDF(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte, id uint32) error {
 	defer m.encapWrote(headendDst(entry)...)
 	key := buildHeadendL2Key(ifindex, vlanID)
 	touched := []uint16{entry.BdId}
@@ -3862,7 +3867,7 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	var zero [ESILen]byte
 	var errs []error
 	if esi != zero {
-		if err := m.objs.HeadendL2ExtMap.Put(key, &BpfHeadendL2ExtVal{Esi: esi}); err != nil {
+		if err := m.objs.HeadendL2ExtMap.Put(key, &BpfHeadendL2ExtVal{Esi: esi, DfId: id}); err != nil {
 			errs = append(errs, fmt.Errorf("failed to put headend L2 ESI ext: %w", err))
 		}
 	} else if err := deleteMapKey(m.objs.HeadendL2ExtMap, key); err != nil {
@@ -4015,16 +4020,21 @@ func (m *MapOperations) DeleteHeadendL2Where(match func(ifindex uint32) bool) (i
 // A missing entry means single-homing and returns a zero ESI with no error;
 // any other lookup failure is returned.
 func (m *MapOperations) GetHeadendL2Esi(ifindex uint32, vlanID uint16) ([ESILen]byte, error) {
-	var out [ESILen]byte
+	ext, err := m.GetHeadendL2Ext(ifindex, vlanID)
+	return ext.Esi, err
+}
+
+// GetHeadendL2Ext reads both the ESI and the configured service ID.
+func (m *MapOperations) GetHeadendL2Ext(ifindex uint32, vlanID uint16) (BpfHeadendL2ExtVal, error) {
 	key := buildHeadendL2Key(ifindex, vlanID)
 	var ext BpfHeadendL2ExtVal
 	if err := m.objs.HeadendL2ExtMap.Lookup(key, &ext); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return out, nil // missing entry == single-homing
+			return ext, nil // missing entry == single-homing
 		}
-		return out, fmt.Errorf("failed to lookup headend L2 ESI ext: %w", err)
+		return ext, fmt.Errorf("failed to lookup headend L2 ESI ext: %w", err)
 	}
-	return ext.Esi, nil
+	return ext, nil
 }
 
 // GetHeadendL2 retrieves a headend L2 entry from the map

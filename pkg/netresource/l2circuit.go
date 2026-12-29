@@ -15,6 +15,7 @@ import (
 // after a rename the daemon saw. A restart restores the circuit only on an
 // interface that still has that ifindex, name and address.
 type ManagedL2Circuit struct {
+	DFID      uint32 `json:"df_id,omitempty"`
 	Interface string `json:"interface"`
 	Ifindex   uint32 `json:"ifindex"`
 	MAC       string `json:"mac,omitempty"`

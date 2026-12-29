@@ -192,6 +192,9 @@ func segmentRecord(esi [bpf.ESILen]byte, e *bpf.EsiEntry, rd string) netresource
 		RedundancyMode: v1.EsiRedundancyMode(e.RedundancyMode).String(),
 		RD:             rd,
 	}
+	if e.DfMode == bpf.DFRFC7432 {
+		r.DFElection = "rfc7432"
+	}
 	if e.LocalPeSrcAddr != zero {
 		r.LocalPeSrcAddr = bpf.FormatIPv6(e.LocalPeSrcAddr)
 	}
@@ -226,12 +229,23 @@ func SegmentEntry(r netresource.ManagedEthernetSegment) ([bpf.ESILen]byte, *bpf.
 	if err != nil {
 		return esi, nil, fmt.Errorf("df_pe_src_addr: %w", err)
 	}
-	return esi, bpf.NewEsiEntry(bpf.EsiConfig{
+	entry := bpf.NewEsiEntry(bpf.EsiConfig{
 		LocalAttached:  r.LocalAttached,
 		RedundancyMode: uint8(mode),
 		LocalPeSrcAddr: local,
 		DfPeSrcAddr:    df,
-	}), nil
+	})
+	switch r.DFElection {
+	case "", "legacy":
+	case "rfc7432":
+		if r.DfPeSrcAddr != "" {
+			return esi, nil, errors.New("rfc7432 cannot have a static DF")
+		}
+		entry.DfMode = bpf.DFRFC7432
+	default:
+		return esi, nil, fmt.Errorf("unknown df_election %q", r.DFElection)
+	}
+	return esi, entry, nil
 }
 
 func indexOfSegment(recs []netresource.ManagedEthernetSegment, esi [bpf.ESILen]byte) int {
@@ -258,6 +272,11 @@ func (s *EthernetSegments) replace(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) (*
 		return nil, fmt.Errorf("read the Ethernet Segment: %w", err)
 	}
 	if entry != nil {
+		// Reapplying the same attachment ends a hold but is not a cold attach.
+		if prev != nil && entry.DfMode == bpf.DFRFC7432 && prev.DfMode == entry.DfMode &&
+			entry.IsLocalAttached() && prev.IsLocalAttached() && entry.LocalPeSrcAddr == prev.LocalPeSrcAddr {
+			entry.DfReady, entry.DfCount, entry.DfRank = prev.DfReady, prev.DfCount, prev.DfRank
+		}
 		return prev, s.maps.CreateEsi(esi, entry)
 	}
 	if prev == nil {
@@ -499,11 +518,17 @@ func (s *EthernetSegments) keepDFLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntr
 		return false
 	}
 	same := *prev
+	if entry.DfMode == bpf.DFRFC7432 {
+		if prev.DfReady != 1 || prev.DfCount > 33 || prev.DfRank >= prev.DfCount {
+			return false
+		}
+		same.DfReady, same.DfCount, same.DfRank = 0, 0, 0
+	}
 	same.DfPeSrcAddr = entry.DfPeSrcAddr
 	if same != *entry {
 		return false
 	}
-	entry.DfPeSrcAddr = prev.DfPeSrcAddr
+	*entry = *prev
 	return true
 }
 
@@ -516,4 +541,20 @@ func (s *EthernetSegments) KeptDF() [][bpf.ESILen]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.kept)
+}
+
+// WriteDFRank publishes under the same lock as segment replacement.
+// An election cannot overwrite a different attachment or resurrect one.
+func (s *EthernetSegments) WriteDFRank(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.maps.GetEsi(esi)
+	if err != nil {
+		return err
+	}
+	if cur.DfMode != bpf.DFRFC7432 || !cur.IsLocalAttached() || cur.LocalPeSrcAddr != entry.LocalPeSrcAddr {
+		return ebpf.ErrKeyNotExist
+	}
+	cur.DfReady, cur.DfCount, cur.DfRank = entry.DfReady, entry.DfCount, entry.DfRank
+	return s.maps.CreateEsi(esi, cur)
 }

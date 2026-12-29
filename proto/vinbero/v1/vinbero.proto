@@ -629,7 +629,7 @@ message EthernetSegment {
   // and RT4 need; without BGP any IP address other than ::. Ignored
   // otherwise.
   string local_pe_src_addr = 3;
-  // df_pe_src_addr names the current Designated Forwarder for this ES. Empty
+  // In legacy mode df_pe_src_addr names the current DF for this ES. Empty
   // means "no DF configured yet" (all attached PEs forward BUM, DF=implicit);
   // otherwise, with BGP on, it is a routable IPv6 address, as
   // local_pe_src_addr.
@@ -648,6 +648,19 @@ message EthernetSegment {
   // ES-Import route target is derived from the ESI). Empty disables RT4
   // auto-advertise for this ES.
   string rd = 6;
+  // Omission keeps the previous mode, defaulting to legacy on creation.
+  // In RFC mode df_pe_src_addr stays empty. Read the domain rows instead.
+  DfElection df_election = 7;
+  // Output only. During a restart hold count and rank describe the previous
+  // election while origins lists the candidates learned so far, including self.
+  repeated DomainDf domain_dfs = 8;
+  repeated string origins = 9;
+  uint32 df_count = 10;
+  uint32 df_rank = 11;
+  bool df_ready = 12;
+  bool df_held = 13;
+  // Output only. Why an attached RFC segment is still non-DF.
+  string df_not_ready_reason = 14;
 }
 
 message EsCreateRequest {
@@ -669,6 +682,7 @@ message EsDeleteResponse {
 message EsListRequest {}
 message EsListResponse {
   repeated EthernetSegment entries = 1;
+  bool supports_df_election = 2;
 }
 
 message EsSetDfRequest {
@@ -847,6 +861,8 @@ message HeadendL2 {
   // is selected by the mode of a BdPeer.
   Srv6HeadendBehavior mode = 6;
   string esi = 7; // RFC 7432 Ethernet Segment Identifier of the local AC (empty=single-homing)
+  // Omission preserves the circuit override. Zero restores automatic selection.
+  optional uint32 df_id = 8;
 }
 
 message HeadendL2CreateRequest {
@@ -1091,4 +1107,19 @@ message VrfShowRequest {
 message VrfShowResponse {
   repeated Vrf vrfs = 1; // both facets (kernel device + ingress membership)
   VrfPolicy policy = 2;
+}
+
+enum DfElection {
+  DF_ELECTION_UNSPECIFIED = 0;
+  DF_ELECTION_LEGACY = 1;
+  DF_ELECTION_RFC7432 = 2;
+}
+
+message DomainDf {
+  uint32 bd_id = 1;
+  uint32 df_id = 2;
+  bool explicit_id = 3;
+  bool local_df = 4;
+  // When per-port filtering cannot represent the BD, the first ESI decides.
+  string fallback_esi = 5;
 }

@@ -575,3 +575,14 @@ func TestApplier_EVPNDFFailedWriteKeepsTheElectionFromBefore(t *testing.T) {
 		t.Errorf("DF = %s at the next RT4, want this PE fd00:1:1::", got)
 	}
 }
+
+func (b *fakeDFBook) WriteDFRank(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
+	return b.fh.WriteDFRank(esi, e)
+}
+func (f *fakeHeadend) WriteDFRank(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
+	cur, err := f.GetEsi(esi)
+	if err == nil {
+		*cur = *e
+	}
+	return err
+}

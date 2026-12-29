@@ -20,10 +20,11 @@ import (
 // l2CircuitMaps is the headend_l2 surface the circuits are written to.
 // *bpf.MapOperations satisfies it.
 type l2CircuitMaps interface {
-	CreateHeadendL2(ifindex uint32, vlanID uint16, entry *bpf.HeadendEntry, esi [bpf.ESILen]byte) error
+	CreateHeadendL2WithDF(ifindex uint32, vlanID uint16, entry *bpf.HeadendEntry, esi [bpf.ESILen]byte, id uint32) error
+	CheckCircuitDF(bpf.HeadendL2Key, uint16, [bpf.ESILen]byte, uint32) error
 	DeleteHeadendL2(ifindex uint32, vlanID uint16) error
 	GetHeadendL2(ifindex uint32, vlanID uint16) (*bpf.HeadendEntry, error)
-	GetHeadendL2Esi(ifindex uint32, vlanID uint16) ([bpf.ESILen]byte, error)
+	GetHeadendL2Ext(ifindex uint32, vlanID uint16) (bpf.BpfHeadendL2ExtVal, error)
 	HasHeadendL2(ifindex uint32) (bool, error)
 	DeleteHeadendL2Where(match func(ifindex uint32) bool) (int, error)
 	ListHeadendL2() (map[bpf.HeadendL2Key]*bpf.HeadendEntry, error)
@@ -54,6 +55,7 @@ type L2Circuit struct {
 	VLAN  uint16
 	Entry *bpf.HeadendEntry
 	ESI   [bpf.ESILen]byte
+	DFID  *uint32 // nil preserves the previous override
 }
 
 // ErrL2InterfaceGone is returned by Create when the interface was deleted
@@ -112,6 +114,9 @@ func circuitRecord(c L2Circuit) netresource.ManagedL2Circuit {
 		BdID:      c.Entry.BdId,
 		ESI:       bpf.FormatESI(c.ESI),
 	}
+	if c.DFID != nil {
+		r.DFID = *c.DFID
+	}
 	if len(c.Link.MAC) > 0 {
 		r.MAC = c.Link.MAC.String()
 	}
@@ -169,16 +174,23 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("read the entry the circuit replaces: %w", err)
 	}
-	var prevESI [bpf.ESILen]byte
+	var ext bpf.BpfHeadendL2ExtVal
 	if prev != nil {
-		if prevESI, err = c.maps.GetHeadendL2Esi(ifindex, vlan); err != nil {
+		if ext, err = c.maps.GetHeadendL2Ext(ifindex, vlan); err != nil {
 			return fmt.Errorf("read the ESI of the entry the circuit replaces: %w", err)
 		}
+	}
+	if ckt.DFID == nil {
+		ckt.DFID = &ext.DfId
+	}
+	key := bpf.HeadendL2Key{Ifindex: ifindex, VlanId: vlan}
+	if err := c.maps.CheckCircuitDF(key, ckt.Entry.BdId, ckt.ESI, *ckt.DFID); err != nil {
+		return err
 	}
 	undo := func(cause error) error {
 		var uerr error
 		if prev != nil {
-			uerr = c.maps.CreateHeadendL2(ifindex, vlan, prev, prevESI)
+			uerr = c.maps.CreateHeadendL2WithDF(ifindex, vlan, prev, ext.Esi, ext.DfId)
 		} else if uerr = c.maps.DeleteHeadendL2(ifindex, vlan); errors.Is(uerr, ebpf.ErrKeyNotExist) {
 			uerr = nil
 		}
@@ -187,7 +199,7 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 		}
 		return cause
 	}
-	if err := c.maps.CreateHeadendL2(ifindex, vlan, ckt.Entry, ckt.ESI); err != nil {
+	if err := c.maps.CreateHeadendL2WithDF(ifindex, vlan, ckt.Entry, ckt.ESI, *ckt.DFID); err != nil {
 		return undo(err)
 	}
 	// The interface can vanish between the lookup and the write, and the
@@ -452,7 +464,7 @@ func (c *L2Circuits) restoreOne(r netresource.ManagedL2Circuit) (bool, error) {
 		c.logger.Warn("L2 headend circuit in the state file has an ESI that BGP peers would reject; it is restored but the ESI is not advertised (delete the circuit and create it again with a valid ESI)",
 			zap.String("interface", r.Interface), zap.Uint16("vlan", r.VLAN), zap.String("esi", r.ESI), zap.Error(err))
 	}
-	if err := c.maps.CreateHeadendL2(r.Ifindex, r.VLAN, entry, esi); err != nil {
+	if err := c.maps.CreateHeadendL2WithDF(r.Ifindex, r.VLAN, entry, esi, r.DFID); err != nil {
 		return false, fmt.Errorf("restore the L2 circuit on %s VLAN %d: %w", r.Interface, r.VLAN, err)
 	}
 	return true, nil

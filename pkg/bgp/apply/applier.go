@@ -325,6 +325,13 @@ func (a *Applier) Close() {
 	// Finish a failed walk even if shutdown cancelled the tracked retry.
 	// If it still fails, the next startup sweeps dangling learned MACs
 	// before reuse, including holds in a shared allocator on reload.
+	if a.evpn != nil {
+		a.evpn.esMu.Lock()
+		for esi := range a.evpn.dfTimers {
+			a.evpn.dfTimers.cancel(esi)
+		}
+		a.evpn.esMu.Unlock()
+	}
 	a.evpnMu.Lock()
 	if a.evpn != nil && (len(a.evpn.learnedBehind) != 0 || a.evpn.learnedDangling) {
 		a.removeLearnedBehind()

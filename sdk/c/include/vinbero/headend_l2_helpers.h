@@ -190,11 +190,12 @@ static __always_inline int vinbero_l2_dst_peer_esi(const struct xdp_md *ctx, __u
  *      decides per port.
  *   2. That ESI is registered in esi_map with local_attached=1
  *      (this PE actually attaches to the ES).
- *   3. esi_map[esi].df_pe_src_addr is set (DF election has completed —
+ *   3. In RFC mode, the first segment is ready and this PE wins for the BD.
+ *      In legacy mode, esi_map[esi].df_pe_src_addr is set (DF election has completed —
  *      all-zero is treated as "not yet configured" and returns false to
  *      fail closed for plugins; the built-in NON_DF filter fails open
  *      in this state, the SDK contract is stricter on purpose).
- *   4. df_pe_src_addr == local_pe_src_addr (this PE is the active DF).
+ *   4. In legacy mode, df_pe_src_addr == local_pe_src_addr.
  *
  * bd_id==0 (no BD) returns false. Callers don't need to pre-lookup the
  * ESI; this helper handles the entire chain. */
@@ -213,6 +214,9 @@ static __always_inline bool vinbero_l2_is_df(__u16 bd_id)
     struct esi_entry *e = bpf_map_lookup_elem(&esi_map, &ek);
     if (!e || !e->local_attached)
         return false;
+
+    if (e->df_mode)
+        return esi_rfc_df(e, lv->df_id);
 
     if (vinbero_l2_ipv6_is_zero(e->df_pe_src_addr))
         return false;

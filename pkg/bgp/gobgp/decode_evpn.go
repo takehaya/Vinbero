@@ -95,7 +95,7 @@ func decodeESILabel(attrs []gobgppkt.PathAttributeInterface) (uint32, bool, bool
 
 // decodeEVPNEthernetSegment decodes an RT4 Ethernet Segment route (RFC 7432
 // §7.6). RT4 carries no SRv6 SID; it signals ES membership with the ES-Import
-// route target. The ESI and the originating router IP (the next hop) identify
+// route target. The ESI and the originating router IP identify
 // which PE attaches to the segment, the inputs to DF election.
 func decodeEVPNEthernetSegment(p *apiutil.Path, rt *gobgppkt.EVPNEthernetSegmentRoute) *bgp.EVPNRoute {
 	r := &bgp.EVPNRoute{
@@ -105,6 +105,7 @@ func decodeEVPNEthernetSegment(p *apiutil.Path, rt *gobgppkt.EVPNEthernetSegment
 		ESImportRT: decodeESImportRT(p.Attrs),
 		NextHop:    decodeNextHop(p.Attrs),
 	}
+	r.DFEC, r.DFNonDefault = decodeDFEC(p.Attrs)
 	r.RD = rdString(rt.RD)
 	return r
 }
@@ -339,4 +340,29 @@ func esiToArray(esi gobgppkt.EthernetSegmentIdentifier) [10]byte {
 	out[0] = byte(esi.Type)
 	copy(out[1:], esi.Value)
 	return out
+}
+
+// RFC 8584 treats multiple DF Election communities as absent.
+func decodeDFEC(attrs []gobgppkt.PathAttributeInterface) (present, nonDefault bool) {
+	for _, attr := range attrs {
+		ecs, ok := attr.(*gobgppkt.PathAttributeExtendedCommunities)
+		if !ok {
+			continue
+		}
+		for _, ec := range ecs.Value {
+			typ, sub := ec.GetTypes()
+			if typ != gobgppkt.EC_TYPE_EVPN || sub != 6 {
+				continue
+			}
+			if present {
+				return false, false
+			}
+			b, err := ec.Serialize()
+			if err == nil && len(b) == 8 {
+				present = true
+				nonDefault = b[2]&31 != 0 || b[3] != 0 || b[4] != 0
+			}
+		}
+	}
+	return
 }

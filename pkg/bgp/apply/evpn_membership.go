@@ -45,7 +45,7 @@ func esRouteKey(ev bgp.RouteEvent) esPathKey {
 // idempotent, and withdrawing one RD or reflected path cannot remove another
 // path's membership. esMu also serializes RPC-triggered ReelectDF.
 //
-// The exact IPv6 next hop is the existing DF identity. RX membership matches
+// The exact IPv6 next hop is the legacy DF identity. RX membership matches
 // only when the remote uses that same address as its encapsulation source
 // (as in the Vinbero multihoming fixture); no locator-length guess is made.
 func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
@@ -61,6 +61,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 	}()
 	defer a.handESReplayOwedLocked()
 	k := esRouteKey(ev)
+	a.trackOriginLocked(k, ev, local)
 	addr, err := netip.ParseAddr(r.NextHop)
 	valid := err == nil && addr.Is6() && !addr.Is4In6() &&
 		!addr.IsUnspecified() && !addr.IsMulticast() && addr.Zone() == "" && r.ESI != [bpf.ESILen]byte{}
@@ -79,7 +80,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 		return
 	}
 	if !valid {
-		a.logger.Warn("EVPN RT4 has invalid ESI or IPv6 member; skipping", zap.String("rd", r.RD), zap.String("pe", r.NextHop))
+		a.logger.Warn("EVPN RT4 has invalid ESI or IPv6 next hop, skipping source membership", zap.String("rd", r.RD), zap.String("pe", r.NextHop))
 		return
 	}
 	if !a.esAdmits(peer, local) {
@@ -220,6 +221,9 @@ func (a *Applier) attachedLocked(esi [bpf.ESILen]byte) {
 // It counts as refused, so attaching the segment again replays it. The walk
 // runs only when a segment is detached. Caller holds esMu.
 func (a *Applier) forgetDetachedOverLimitLocked(esi [bpf.ESILen]byte) {
+	if a.evpn.esOrigins.trim(esi) {
+		a.evpn.esRefusedForeign = true
+	}
 	if _, tracked := a.evpn.esMembers[esi]; !tracked ||
 		(len(a.evpn.esMembers) <= maxTrackedESIs && len(a.evpn.esPaths) <= maxESPaths) {
 		return

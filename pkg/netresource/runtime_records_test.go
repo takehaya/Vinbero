@@ -101,7 +101,7 @@ func TestRuntimeRecords_OlderFile(t *testing.T) {
 func TestRuntimeRecords_UnknownFieldIsRefused(t *testing.T) {
 	for _, data := range []string{
 		`{"runtime_locators":[{"name":"L","prefix":"fd00::/48","block_len":32,"node_len":16,"function_len":16,"argument_len":64,"behavior":"classic","function_auto_start":0,"function_auto_end":0,"flavor":"psp"}]}`,
-		`{"runtime_ethernet_segments":[{"esi":"01:00:00:00:00:00:00:00:00:01","redundancy_mode":"ESI_REDUNDANCY_MODE_ALL_ACTIVE","df_election":"preference"}]}`,
+		`{"runtime_ethernet_segments":[{"esi":"01:00:00:00:00:00:00:00:00:01","redundancy_mode":"ESI_REDUNDANCY_MODE_ALL_ACTIVE","df_preference":100}]}`,
 		`{"runtime_vrf_policy":{"default_deny":true,"deny_action":"drop","log":true}}`,
 		`{"service_sids":[{"sid":"fd00:1:1:10::","vrf":"a","behavior":"End.DT4","vrf_id":3}]}`,
 	} {
@@ -257,5 +257,37 @@ func TestRuntimeLocatorsKeepRenamedState(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("writes=%d, want a retry after directory sync failed", calls)
+	}
+}
+
+func TestRuntimeRecords_DFElectionDowngrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	m := reload(t, path)
+	segments := sampleSegments()[:1]
+	circuits := sampleCircuits()[:1]
+	circuits[0].ESI = segments[0].ESI
+	save := func() {
+		t.Helper()
+		if err := m.SaveEthernetSegments(segments); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.SaveL2Circuits(circuits); err != nil {
+			t.Fatal(err)
+		}
+		m = reload(t, path)
+		if !reflect.DeepEqual(m.EthernetSegments(), segments) || !reflect.DeepEqual(m.L2Circuits(), circuits) {
+			t.Fatalf("DF settings lost after reload: %+v, %+v", m.EthernetSegments(), m.L2Circuits())
+		}
+	}
+	segments[0].DFElection, circuits[0].DFID = "rfc7432", 70001
+	save()
+	segments[0].DFElection, circuits[0].DFID = "", 0
+	save()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"df_election"`) || strings.Contains(string(data), `"df_id"`) {
+		t.Fatalf("older daemons would reject this file: %s", data)
 	}
 }

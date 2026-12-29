@@ -437,3 +437,42 @@ func TestEthernetSegmentsOperatorDFOfAdvertisedSegment(t *testing.T) {
 		t.Error("the RD taken away by es create still counts")
 	}
 }
+
+func TestRFCDFReuse(t *testing.T) {
+	m := fakeEsiMap{}
+	s := &EthernetSegments{maps: m}
+	want := esEntry(true, 2, "fd00::1", "")
+	want.DfMode = bpf.DFRFC7432
+	prev := *want
+	prev.DfReady, prev.DfCount, prev.DfRank = 1, 3, 2
+	for _, tc := range []struct {
+		mode, ready, n, rank uint8
+		keep                 bool
+	}{
+		{0, 0, 0, 0, false}, {1, 0, 3, 2, false}, {1, 1, 3, 3, false}, {1, 1, 34, 0, false}, {1, 1, 3, 2, true},
+	} {
+		old := prev
+		old.DfMode, old.DfReady, old.DfCount, old.DfRank = tc.mode, tc.ready, tc.n, tc.rank
+		m[esi2] = old
+		next := *want
+		if s.keepDFLocked(esi2, &next) != tc.keep || (tc.keep && next != prev) || (!tc.keep && next != *want) {
+			t.Fatalf("%+v got %+v", tc, next)
+		}
+	}
+}
+
+func TestRFCDFInvalidRecord(t *testing.T) {
+	saved := segmentRecord(esi2, esEntry(true, 2, "fd00::1", ""), "65000:1")
+	saved.DFElection = "preference"
+	if _, _, err := SegmentEntry(saved); err == nil {
+		t.Fatal("restored an unsupported election mode")
+	}
+	saved.DFElection = "rfc7432"
+	if _, _, err := SegmentEntry(saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.DfPeSrcAddr = "fd00::2"
+	if _, _, err := SegmentEntry(saved); err == nil {
+		t.Fatal("restored a static DF in RFC mode")
+	}
+}

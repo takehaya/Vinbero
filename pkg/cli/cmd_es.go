@@ -31,7 +31,8 @@ func esCommand() *cli.Command {
 					&cli.StringFlag{Name: "esi", Required: true, Usage: esiUsage},
 					&cli.BoolFlag{Name: "local-attached", Usage: "This PE attaches to the ES"},
 					&cli.StringFlag{Name: "local-pe", Usage: "Local PE IPv6 (required when --local-attached, used for DF judgement)"},
-					&cli.StringFlag{Name: "df-pe", Usage: "Initial Designated Forwarder IPv6 (optional; set later with df-set). With BGP, it stays until an RT4 of another PE for the segment is received (with --rd and EVPN auto-advertise, DF election decides at create, at start and on each RT4); DF election decides from then on, until the next es create or df-set of the segment or a restart"},
+					&cli.StringFlag{Name: "df-election", Usage: "legacy (default for new segments) or rfc7432 (automatic DF per BD). Omit to keep the mode"},
+					&cli.StringFlag{Name: "df-pe", Usage: "Initial Designated Forwarder IPv6 in legacy mode. Omit to set later with df-set. With BGP, it stays until an RT4 of another PE for the segment is received (with --rd and EVPN auto-advertise, DF election decides at create, at start and on each RT4); DF election decides from then on, until the next es create or df-set of the segment or a restart"},
 					&cli.StringFlag{Name: "mode", Value: "ALL_ACTIVE", Usage: "Redundancy mode: SINGLE_HOMING, ALL_ACTIVE, SINGLE_ACTIVE. SINGLE_ACTIVE is recorded but forwards as ALL_ACTIVE: a non-DF PE stops only BUM and still forwards known unicast"},
 					&cli.StringFlag{Name: "rd", Usage: "Route distinguisher for RT4 auto-advertise (with --local-attached; ES-Import RT is derived from the ESI). Empty = no RT4 auto-advertise"},
 				},
@@ -41,7 +42,12 @@ func esCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					election, err := parseDFElection(c)
+					if err != nil {
+						return err
+					}
 					entry := &v1.EthernetSegment{
+						DfElection:     election,
 						Esi:            c.String("esi"),
 						LocalAttached:  c.Bool("local-attached"),
 						LocalPeSrcAddr: c.String("local-pe"),
@@ -89,19 +95,7 @@ func esCommand() *cli.Command {
 					if useJSON(c) {
 						return printJSON(resp.Msg.Entries)
 					}
-					headers := []string{"ESI", "LOCAL_ATTACHED", "LOCAL_PE", "DF_PE", "MODE", "RD"}
-					var rows [][]string
-					for _, e := range resp.Msg.Entries {
-						rows = append(rows, []string{
-							e.Esi,
-							fmt.Sprintf("%t", e.LocalAttached),
-							e.LocalPeSrcAddr,
-							e.DfPeSrcAddr,
-							formatEsiMode(e.RedundancyMode),
-							e.Rd,
-						})
-					}
-					printTable(headers, rows)
+					printESList(resp.Msg.Entries)
 					return nil
 				},
 			},

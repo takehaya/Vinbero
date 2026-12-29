@@ -842,7 +842,7 @@ func run(cliCtx *cli.Context) error {
 		}
 	}()
 
-	if err := vin.InitResourceManager(); err != nil {
+	if err := initRuntimeState(vin, bgpEnabled, cfg.BGP.Global.EVPNAutoAdvertise); err != nil {
 		return fmt.Errorf("init resource manager: %w", err)
 	}
 	// Register configured opaque families before loading saved or config VRF
@@ -1616,11 +1616,7 @@ func startBGPExporters(
 	// before the session started, so a received RT4 elected their DF; this
 	// elects it once more, as EsCreate does, and advertises their RT4s. A
 	// segment KeepEarlierDF holds stays held.
-	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte) error
-	if bc.evpnExporter != nil {
-		enableES = bc.evpnExporter.EnableES
-	}
-	resumeSegments(vin.GetResourceManager().EthernetSegments(), bc.applier.ElectRestoredDF, enableES, lg)
+	bc.resumeEthernetSegments(vin.GetResourceManager().EthernetSegments(), lg)
 	return cleanups, nil
 }
 

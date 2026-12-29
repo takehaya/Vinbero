@@ -48,9 +48,10 @@ type Server struct {
 	evpnAdv      bgp.EVPNController
 	mupAdv       bgp.MUPController
 	srPolicyCtrl srPolicyController
-	vrfExporter  VrfExporter                // runtime auto-advertise hook; nil when off
-	evpnCoord    *EvpnCoordinator           // EVPN RT2/RT3 BD lifecycle (device + binding axes); nil when off
-	evpnES       EvpnEsHook                 // EVPN RT4 auto-advertise ES hook; nil when off
+	vrfExporter  VrfExporter      // runtime auto-advertise hook; nil when off
+	evpnCoord    *EvpnCoordinator // EVPN RT2/RT3 BD lifecycle (device + binding axes); nil when off
+	evpnES       EvpnEsHook       // EVPN RT4 auto-advertise ES hook; nil when off
+	dfController dfController
 	esReElectDF  func(esi [bpf.ESILen]byte) // applier DF re-election; nil when BGP is off
 	mupSrc       MupBindingReconciler       // MUP binding-state reconcile hook; nil when BGP is off
 	irbNeigh     IRBNeighborSyncer          // SVI permanent neighbor sync/clear hook; nil when BGP is off
@@ -162,6 +163,7 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 	}
 	if srPolicyApplier != nil {
 		s.srPolicyCtrl = srPolicyApplier
+		s.dfController = srPolicyApplier
 		s.esReElectDF = srPolicyApplier.ReelectDF
 		s.esWrite = srPolicyApplier.WriteOperatorES
 		s.esDFWrite = srPolicyApplier.WriteOperatorDF
@@ -532,6 +534,9 @@ func (s *Server) Setup() {
 	if s.segments != nil {
 		esServer.SetSegments(s.segments)
 	}
+	esServer.df = s.dfController
+	// Serialize circuit validation and insertion with a switch to RFC mode.
+	headendL2Server.dfMu = &esServer.opMu
 	esServer.SetOperatorWrite(s.esWrite)
 	esServer.SetOperatorDFWrite(s.esDFWrite)
 	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer, limit)

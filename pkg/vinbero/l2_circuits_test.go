@@ -23,6 +23,7 @@ type circuitKey struct {
 
 // fakeL2Maps is headend_l2 and its ESI side table in memory.
 type fakeL2Maps struct {
+	ids       map[circuitKey]uint32
 	entries   map[circuitKey]bpf.HeadendEntry
 	esi       map[circuitKey][bpf.ESILen]byte
 	failPut   int // the put that fails, counting from 1; 0 = none
@@ -35,7 +36,7 @@ type fakeL2Maps struct {
 }
 
 func newFakeL2Maps() *fakeL2Maps {
-	return &fakeL2Maps{entries: map[circuitKey]bpf.HeadendEntry{}, esi: map[circuitKey][bpf.ESILen]byte{}}
+	return &fakeL2Maps{ids: map[circuitKey]uint32{}, entries: map[circuitKey]bpf.HeadendEntry{}, esi: map[circuitKey][bpf.ESILen]byte{}}
 }
 
 func (f *fakeL2Maps) CreateHeadendL2(ifindex uint32, vlan uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte) error {
@@ -61,6 +62,7 @@ func (f *fakeL2Maps) DeleteHeadendL2(ifindex uint32, vlan uint16) error {
 	if _, ok := f.entries[k]; !ok {
 		return fmt.Errorf("failed to delete headend L2 entry: %w", ebpf.ErrKeyNotExist)
 	}
+	delete(f.ids, k)
 	delete(f.entries, k)
 	delete(f.esi, k)
 	return nil
@@ -486,6 +488,7 @@ func TestL2CircuitsRestore(t *testing.T) {
 		rec("reused0", 14, macA, 0, 100),  // ifindex 14 has the name, another address
 		rec("del0", 15, macA, 0, 100),     // its delete had not finished
 	}
+	saved[0].DFID = 70001
 	saved[6].Deleting = true
 	links := map[uint32]LinkID{
 		10: {Name: "same0", Ifindex: 10, MAC: macA},
@@ -519,6 +522,9 @@ func TestL2CircuitsRestore(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("pinned=%v: entries %v, want %v", pinned, got, want)
+		}
+		if m.ids[circuitKey{10, 0}] != 70001 || m.ids[circuitKey{10, 20}] != 0 {
+			t.Errorf("pinned=%v: restored service IDs %v", pinned, m.ids)
 		}
 		if m.esi[circuitKey{10, 0}] != esi1 || m.esi[circuitKey{10, 20}] != esi1 {
 			t.Errorf("pinned=%v: ESI not restored: %v", pinned, m.esi)
@@ -556,5 +562,47 @@ func TestL2CircuitsRestoreRefuses(t *testing.T) {
 	s.mem = []netresource.ManagedL2Circuit{good}
 	if err := c.restore(); err == nil {
 		t.Error("restore guessed past a failed lookup")
+	}
+}
+
+func (f *fakeL2Maps) CreateHeadendL2WithDF(i uint32, v uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte, id uint32) error {
+	if err := f.CreateHeadendL2(i, v, e, esi); err != nil {
+		return err
+	}
+	f.ids[circuitKey{i, v}] = id
+	return nil
+}
+func (f *fakeL2Maps) CheckCircuitDF(bpf.HeadendL2Key, uint16, [bpf.ESILen]byte, uint32) error {
+	return nil
+}
+func (f *fakeL2Maps) GetHeadendL2Ext(i uint32, v uint16) (bpf.BpfHeadendL2ExtVal, error) {
+	k := circuitKey{i, v}
+	return bpf.BpfHeadendL2ExtVal{Esi: f.esi[k], DfId: f.ids[k]}, nil
+}
+
+func TestDFCircuitPersistence(t *testing.T) {
+	l := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}
+	c, m, s := newTestCircuits(map[uint32]LinkID{7: l})
+	ac := circuitOn(l, 100, 1, esi1)
+	id := uint32(70001)
+	ac.DFID = &id
+	if err := c.Create(ac); err != nil {
+		t.Fatal(err)
+	}
+	ac.DFID = nil
+	if err := c.Create(ac); err != nil {
+		t.Fatal(err)
+	}
+	k := circuitKey{7, 100}
+	if s.file[0].DFID != id || m.ids[k] != id {
+		t.Fatal("omission cleared ID")
+	}
+	ac.DFID = new(uint32)
+	s.failSave = 1
+	if err := c.Create(ac); err == nil || m.ids[k] != id {
+		t.Fatal("undo lost ID")
+	}
+	if err := c.Create(ac); err != nil || s.file[0].DFID != 0 || m.ids[k] != 0 {
+		t.Fatalf("auto: %v", err)
 	}
 }

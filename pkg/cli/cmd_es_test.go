@@ -98,3 +98,53 @@ func TestEsDfCommandsFailOnMissingUpdatedEntry(t *testing.T) {
 		})
 	}
 }
+
+func TestDFOptions(t *testing.T) {
+	const esi = "01:aa:bb:cc:00:00:01:00:05:00"
+	create := &rpc[v1.EsCreateRequest, v1.EsCreateResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsCreateProcedure}
+	hl2 := &rpc[v1.HeadendL2CreateRequest, v1.HeadendL2CreateResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2CreateProcedure}
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
+	run := vinberoCLI(t, create, hl2, list)
+	args := []string{"es", "create", "--esi", esi, "--df-election", "rfc7432"}
+	if _, _, err := run(args...); err == nil || create.calls != 0 {
+		t.Fatal("sent to an old daemon")
+	}
+	list.resp = &v1.EsListResponse{SupportsDfElection: true, Entries: []*v1.EthernetSegment{{Esi: esi, DfElection: v1.DfElection_DF_ELECTION_RFC7432, DfCount: 2, DfRank: 1, DfReady: true, Origins: []string{"fd00::1", "fd00::2"}, DomainDfs: []*v1.DomainDf{{BdId: 4, DfId: 100}, {BdId: 5, DfId: 70101, ExplicitId: true, LocalDf: true}}}}}
+	if _, _, err := run(args...); err != nil || create.got.Entries[0].DfElection != v1.DfElection_DF_ELECTION_RFC7432 {
+		t.Fatalf("mode %v %v", err, create.got)
+	}
+	for _, id := range []string{"auto", "70101", "0", "4294967295", "-1"} {
+		_, _, err := run("hl2", "create", "--interface", "ac1", "--vlan-id", "0", "--src-addr", "fd00::2", "--bd-id", "5", "--esi", esi, "--df-id", id)
+		if id != "auto" && id != "70101" {
+			if err == nil {
+				t.Errorf("accepted %s", id)
+			}
+			continue
+		}
+		if err != nil || hl2.got.HeadendL2S[0].DfId == nil || dfIDString(*hl2.got.HeadendL2S[0].DfId) != id {
+			t.Fatalf("ID %s, %v %v", id, err, hl2.got)
+		}
+	}
+	out, _, err := run("es", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows(t, out, []map[string]string{{"N": "2", "RANK": "1", "BD": "4", "V": "100", "SOURCE": "vlan", "ROLE": "non-DF"}, {"V": "70101", "SOURCE": "--df-id", "ROLE": "DF"}})
+	checkJSON(t, run, list.resp.Entries, "es", "list")
+}
+
+func TestDFStatus(t *testing.T) {
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
+	run := vinberoCLI(t, list)
+	for _, reason := range []string{"waiting", "RT4 not advertised", "map write failed"} {
+		entry := &v1.EthernetSegment{Esi: "01:aa:bb:cc:00:00:01:00:05:00", LocalAttached: true, DfElection: v1.DfElection_DF_ELECTION_RFC7432, DfNotReadyReason: reason}
+		list.resp = &v1.EsListResponse{Entries: []*v1.EthernetSegment{entry}}
+		for _, domains := range [][]*v1.DomainDf{nil, {{BdId: 1, DfId: 101}}} {
+			entry.DomainDfs = domains
+			out, _, err := run("es", "list")
+			if err != nil || !strings.Contains(out, "DF_STATUS") || !strings.Contains(out, reason) {
+				t.Fatalf("reason=%q: %s %v", reason, out, err)
+			}
+		}
+	}
+}
