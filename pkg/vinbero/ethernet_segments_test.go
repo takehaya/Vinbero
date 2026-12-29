@@ -460,3 +460,19 @@ func TestRFCDFReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestRFCDFInvalidRecord(t *testing.T) {
+	saved := segmentRecord(esi2, esEntry(true, 2, "fd00::1", ""), "65000:1")
+	saved.DFElection = "preference"
+	if _, _, err := SegmentEntry(saved); err == nil {
+		t.Fatal("restored an unsupported election mode")
+	}
+	saved.DFElection = "rfc7432"
+	if _, _, err := SegmentEntry(saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.DfPeSrcAddr = "fd00::2"
+	if _, _, err := SegmentEntry(saved); err == nil {
+		t.Fatal("restored a static DF in RFC mode")
+	}
+}
