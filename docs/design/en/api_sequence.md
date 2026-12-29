@@ -370,12 +370,22 @@ At every exit, a plugin must either return through `tailcall_epilogue()`, which 
 
 When the plugin author declares `struct <program>_aux { ... };` in C and anchors it with the `VINBERO_PLUGIN_AUX_TYPE` macro, the type stays in BTF. When a SID is created, the server encodes the JSON into bytes through the BTF and writes them to `sid_aux_entry.plugin_raw`.
 
-For this example, use `PluginRegister` with `map_type=endpoint`, `index=32`, `program=my_plugin` and the ELF bytes in `bpf_elf`. The program declares the BTF type `my_plugin_aux`.
-In `SidFunctionCreate` set `trigger_prefix=fc00:1::100/128` and `action=32`. Pass `{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}` as a string in `plugin_aux_json`.
-The server looks up the type by map type and slot. Missing BTF or a struct larger than 256 bytes makes the item fail.
-Choose only one of `plugin_aux_json`, `plugin_aux_raw` and `plugin_aux_index`.
+To pass plugin settings in `SidFunctionCreate`, choose one of these three fields.
 
-For the well-known typedefs (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`), the encoder parses the string forms (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` and so on) automatically. This is mutually exclusive with `plugin_aux_raw` (raw hex).
+| RPC field | Type and value | `vinbero sid create` option |
+|---|---|---|
+| `plugin_aux_json` | string (the server encodes the JSON using BTF) | `--plugin-aux-json` or `--plugin-aux-json-file` |
+| `plugin_aux_raw` | bytes (up to 256 bytes) | `--plugin-aux-hex` |
+| `plugin_aux_index` | uint32 (the standalone aux index returned by `PluginAuxAlloc`) | `--plugin-aux-index` |
+
+With `--plugin-aux-hex` the CLI decodes the hexadecimal string before calling the RPC.
+The size limit applies to the decoded bytes.
+
+For example, use `PluginRegister` with `map_type=endpoint`, `index=32`, `program=my_plugin` and the ELF bytes in `bpf_elf`. The program declares the BTF type `my_plugin_aux`.
+In `SidFunctionCreate` set `trigger_prefix=fc00:1::100/128` and `action=32`. Pass `{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}` as a string in `plugin_aux_json`.
+The server looks up the type by map type and slot. Missing BTF or a struct larger than the limit for `plugin_aux_raw` makes that SID creation fail.
+
+For the well-known typedefs (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`), the encoder parses the string forms (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` and so on) automatically.
 
 ---
 

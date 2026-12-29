@@ -58,6 +58,10 @@ jobs:
             golangci-lint-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
             golangci-lint-${{ runner.os }}-
 
+      # A docs-only change does not trigger the full Go test workflow.
+      - name: Check the documented plugin aux limit against the SDK
+        run: go test -run '^TestEveryDocumentedAuxLimitMatchesTheConstant$' ./sdk/go/plugin
+
       - name: Install lint tools
         run: |
           make install-lint-tools
