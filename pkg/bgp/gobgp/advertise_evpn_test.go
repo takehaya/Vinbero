@@ -356,3 +356,39 @@ func TestEncodeEVPNMacPath_MACMobility(t *testing.T) {
 		})
 	}
 }
+
+func TestRT4DFCommunity(t *testing.T) {
+	r := bgp.EVPNRoute{RD: "65000:1", ESI: [10]byte{0, 1, 2, 3, 4, 5, 6}, NextHop: "2001:db8::1", ESImportRT: "01:02:03:04:05:06"}
+	for _, enabled := range []bool{false, true} {
+		r.DFEC = enabled
+		path, err := encodeEVPNEthernetSegmentPath(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := decodeEVPNRoute(path)
+		if got.DFEC != enabled || got.DFNonDefault || got.ESImportRT != r.ESImportRT {
+			t.Fatalf("decoded %+v", got)
+		}
+		if !enabled {
+			continue
+		}
+		ecs := path.Attrs[1].(*gobgppkt.PathAttributeExtendedCommunities)
+		b, err := ecs.Value[1].Serialize()
+		if err != nil || !bytes.Equal(b, []byte{6, 6, 0, 0, 0, 0, 0, 0}) {
+			t.Fatalf("%x %v", b, err)
+		}
+		b[2] = 1
+		ec, err := gobgppkt.ParseExtended(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ecs.Value[1] = ec
+		if !decodeEVPNRoute(path).DFNonDefault {
+			t.Fatal("HRW not recognized")
+		}
+		ecs.Value = append(ecs.Value, ec)
+		if decodeEVPNRoute(path).DFEC {
+			t.Fatal("duplicate community accepted")
+		}
+	}
+}

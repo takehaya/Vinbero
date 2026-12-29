@@ -295,6 +295,11 @@ type esAdvert struct {
 // already advertised is replaced. A push failure is returned (the caller logs
 // it; the ES data-plane entry is unaffected).
 func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte) error {
+	return e.EnableESWithDF(esi, rd, localPE, false)
+}
+
+// EnableESWithDF adds the algorithm 0 community for RFC 7432 segments.
+func (e *EVPNExporter) EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc bool) error {
 	if err := evpn.ValidateESI(esi); err != nil {
 		return fmt.Errorf("ESI %s is not advertised: %w", bpf.FormatESI(esi), err)
 	}
@@ -333,7 +338,8 @@ func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IP
 		RD:         rd,
 		ESI:        esi,
 		ESImportRT: esImportRT,
-		NextHop:    src.String(),
+		IPAddr:     src.String(), DFEC: rfc,
+		NextHop: src.String(),
 	}
 	// Push the new RT4 FIRST. gobgp AddPath supersedes a same-NLRI path, so for an
 	// unchanged RD and address this replaces the prior advertisement in place; for a

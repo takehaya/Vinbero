@@ -61,6 +61,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 	}()
 	defer a.handESReplayOwedLocked()
 	k := esRouteKey(ev)
+	a.trackOriginLocked(k, ev, local)
 	addr, err := netip.ParseAddr(r.NextHop)
 	valid := err == nil && addr.Is6() && !addr.Is4In6() &&
 		!addr.IsUnspecified() && !addr.IsMulticast() && addr.Zone() == "" && r.ESI != [bpf.ESILen]byte{}
@@ -220,6 +221,9 @@ func (a *Applier) attachedLocked(esi [bpf.ESILen]byte) {
 // It counts as refused, so attaching the segment again replays it. The walk
 // runs only when a segment is detached. Caller holds esMu.
 func (a *Applier) forgetDetachedOverLimitLocked(esi [bpf.ESILen]byte) {
+	if a.evpn.esOrigins.trim(esi) {
+		a.evpn.esRefusedForeign = true
+	}
 	if _, tracked := a.evpn.esMembers[esi]; !tracked ||
 		(len(a.evpn.esMembers) <= maxTrackedESIs && len(a.evpn.esPaths) <= maxESPaths) {
 		return

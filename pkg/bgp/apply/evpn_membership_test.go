@@ -331,7 +331,9 @@ func TestEVPNMembershipReplayOnlyWhenRoomFreed(t *testing.T) {
 	seedLocalEsi(f, testESI, "fd00:ff::1")
 	asks := replayAsks(a)
 	viaRR := func(pe, rr string) bgp.RouteEvent {
-		return bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, pe), Source: bgp.PathSource{Peer: netip.MustParseAddr(rr)}}
+		r := rt4(testESI, pe)
+		r.IPAddr = pe
+		return bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r, Source: bgp.PathSource{Peer: netip.MustParseAddr(rr)}}
 	}
 	for i := 0; i < maxMembersPerESI; i++ {
 		pe := fmt.Sprintf("fd00:10::%x", i+1)
@@ -655,5 +657,39 @@ func TestEVPNMembershipOwedMatchesAFullWalk(t *testing.T) {
 				t.Fatalf("seed %d step %d (%s): applied %v, esi_peer_map %v", seed, step, op, applied, fh.esPeers)
 			}
 		}
+	}
+}
+
+func TestRT4OriginsIndependent(t *testing.T) {
+	a, f := evpnApplier(t)
+	local := netip.MustParseAddr("2001:db8::1")
+	seedLocalEsi(f, testESI, local.String())
+	x, y, z := esPath("1:1", "192.0.2.1", 1), esPath("1:2", "192.0.2.1", 2), esPath("1:3", "192.0.2.1", 3)
+	x.EVPN.IPAddr = "192.0.2.5"
+	z.EVPN.NextHop = ""
+	check := func(want string, peers int) {
+		t.Helper()
+		if got := fmt.Sprint(a.evpn.esOrigins.candidates(testESI, local)); got != want || len(f.esPeers) != peers {
+			t.Fatalf("origins %s, peers %v", got, f.esPeers)
+		}
+	}
+	for _, ev := range []bgp.RouteEvent{x, y, z, x} {
+		a.Apply(ev)
+	}
+	check("[192.0.2.5 2001:db8::1 fd00:2::]", 1)
+	x.EVPN.NextHop = "fd00:5::"
+	a.Apply(x)
+	check("[192.0.2.5 2001:db8::1 fd00:2::]", 2)
+	for _, ev := range []bgp.RouteEvent{x, y, z} {
+		ev.IsWithdraw = true
+		ev.EVPN.NextHop = ""
+		a.Apply(ev)
+		if ev.EVPN == y.EVPN {
+			check("[2001:db8::1 fd00:2::]", 0)
+		}
+	}
+	check("[2001:db8::1]", 0)
+	if a.evpn.esOrigins.paths != 0 {
+		t.Fatal("origin paths leaked")
 	}
 }

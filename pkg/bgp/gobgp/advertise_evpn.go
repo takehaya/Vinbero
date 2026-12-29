@@ -521,9 +521,14 @@ func encodeEVPNEthernetSegmentPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 			IPAddress:       nh,
 		},
 	)
+	ecs := []gobgppkt.ExtendedCommunityInterface{esImport}
+	if r.DFEC {
+		// RFC 8584 section 2.2, subtype 6, algorithm 0, no capabilities.
+		ecs = append(ecs, gobgppkt.NewUnknownExtended(gobgppkt.EC_TYPE_EVPN, []byte{6, 0, 0, 0, 0, 0, 0}))
+	}
 	attrs := []gobgppkt.PathAttributeInterface{
 		gobgppkt.NewPathAttributeOrigin(0),
-		gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{esImport}),
+		gobgppkt.NewPathAttributeExtendedCommunities(ecs),
 	}
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
 		gobgppkt.RF_EVPN, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)

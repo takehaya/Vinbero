@@ -310,6 +310,7 @@ type evpnTable struct {
 	// esWriting is the operator's write in flight, nil when there is none.
 	// Guarded by esMu.
 	esWriting *esWrite
+	esOrigins originTable
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
