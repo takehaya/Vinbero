@@ -41,9 +41,10 @@ type BpfBdEsPorts struct {
 	Nplain uint8
 	Pad    uint8
 	Esi    [8]struct {
-		_   structs.HostLayout
-		Esi [10]uint8
-		Pad [2]uint8
+		_    structs.HostLayout
+		Esi  [10]uint8
+		Pad  [2]uint8
+		DfId uint32
 	}
 	Port [32]struct {
 		_       structs.HostLayout
@@ -72,7 +73,8 @@ type BpfBdLocalEsiVal struct {
 	_     structs.HostLayout
 	Esi   [10]uint8
 	Flags uint8
-	Pad   [5]uint8
+	Pad   uint8
+	DfId  uint32
 }
 
 type BpfBdPeerKey struct {
@@ -173,7 +175,11 @@ type BpfEsiEntry struct {
 	_              structs.HostLayout
 	LocalAttached  uint8
 	RedundancyMode uint8
-	Pad            [6]uint8
+	DfMode         uint8
+	DfReady        uint8
+	DfCount        uint8
+	DfRank         uint8
+	Pad            [2]uint8
 	DfPeSrcAddr    [16]uint8
 	LocalPeSrcAddr [16]uint8
 }
@@ -247,9 +253,10 @@ type BpfHeadendEntry struct {
 }
 
 type BpfHeadendL2ExtVal struct {
-	_   structs.HostLayout
-	Esi [10]uint8
-	Pad [6]uint8
+	_    structs.HostLayout
+	Esi  [10]uint8
+	Pad  [2]uint8
+	DfId uint32
 }
 
 type BpfHeadendL2Key struct {
