@@ -3838,6 +3838,11 @@ func (m *MapOperations) DeleteEcmpLive(groupID uint32) error {
 // single-homing and skips the side-table write. The BD's local ESI and port
 // table are derived from its ACs (see deriveBdLocalEsi).
 func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte) error {
+	return m.CreateHeadendL2WithDF(ifindex, vlanID, entry, esi, 0)
+}
+
+// CreateHeadendL2WithDF stores an optional service ID alongside the circuit ESI.
+func (m *MapOperations) CreateHeadendL2WithDF(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte, id uint32) error {
 	defer m.encapWrote(headendDst(entry)...)
 	key := buildHeadendL2Key(ifindex, vlanID)
 	touched := []uint16{entry.BdId}
@@ -3862,7 +3867,7 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	var zero [ESILen]byte
 	var errs []error
 	if esi != zero {
-		if err := m.objs.HeadendL2ExtMap.Put(key, &BpfHeadendL2ExtVal{Esi: esi}); err != nil {
+		if err := m.objs.HeadendL2ExtMap.Put(key, &BpfHeadendL2ExtVal{Esi: esi, DfId: id}); err != nil {
 			errs = append(errs, fmt.Errorf("failed to put headend L2 ESI ext: %w", err))
 		}
 	} else if err := deleteMapKey(m.objs.HeadendL2ExtMap, key); err != nil {

@@ -192,7 +192,7 @@ func TestBdLocalEsiOverflowWarning(t *testing.T) {
 	}
 
 	// Past the derivation: BD 400 has no bd_local_esi entry.
-	for _, ac := range []bdAC{{HeadendL2Key{Ifindex: 15, VlanId: 100}, es1}, {HeadendL2Key{Ifindex: 15, VlanId: 200}, plain}} {
+	for _, ac := range []bdAC{{HeadendL2Key{Ifindex: 15, VlanId: 100}, es1, 0}, {HeadendL2Key{Ifindex: 15, VlanId: 200}, plain, 0}} {
 		must(t, "put headend_l2", h.objs.HeadendL2Map.Put(&ac.key, entry(400)))
 		if ac.esi != plain {
 			must(t, "put headend_l2 ESI", h.objs.HeadendL2ExtMap.Put(&ac.key, &BpfHeadendL2ExtVal{Esi: ac.esi}))
@@ -468,5 +468,58 @@ func TestXDPProgEndDT2MDropsWhenEveryPortIsLeftOut(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDomainDF(t *testing.T) {
+	a, b := [ESILen]byte{1}, [ESILen]byte{2}
+	acs := []bdAC{{HeadendL2Key{Ifindex: 1, VlanId: 101}, a, 0}, {HeadendL2Key{Ifindex: 2, VlanId: 99}, a, 0}, {HeadendL2Key{Ifindex: 3, VlanId: 1}, b, 0}}
+	if got := planBdLocalEsi(acs); got.id != 99 || got.table != nil {
+		t.Fatalf("fallback %+v", got)
+	}
+	if got := planBdLocalEsi(append(acs[:1:1], acs[2])); got.id != 101 {
+		t.Fatalf("minimum removal %+v", got)
+	}
+	for i := range acs {
+		acs[i].key.VlanId = 0
+	}
+	acs[0].id = 70001
+	if domainDF(acs, a).ID != 0 {
+		t.Fatal("partial override")
+	}
+	acs[1].id = 70002
+	if domainDF(acs, a).ID != 0 {
+		t.Fatal("conflicting overrides")
+	}
+	acs[1].id = 70001
+	acs[2].id = 100
+	got := planBdLocalEsi(acs)
+	if got.id != 70001 || got.table.Esi[0].DfId != 70001 || got.table.Esi[1].DfId != 100 {
+		t.Fatalf("mixed ports %+v", got)
+	}
+}
+
+func TestDT2MRFC7432(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		h := newXDPTestHelperWithConstants(t, xdpStatsConstants)
+		acs := [][ESILen]byte{{0, 0xe1, 1}}
+		if mixed {
+			acs = append(acs, [ESILen]byte{})
+		}
+		c := newEsPortCase(t, h, acs...)
+		h.createFdbEntry(100, net.HardwareAddr{0, 0, 0, 0, 0, 2}, 11)
+		e := &EsiEntry{LocalAttached: 1, LocalPeSrcAddr: c.local, DfMode: DFRFC7432, DfCount: 2}
+		for _, noSRH := range []bool{false, true} {
+			for _, tc := range []struct {
+				ready, rank uint8
+				want        uint32
+			}{{0, 0, XDP_DROP}, {1, 1, XDP_DROP}, {1, 0, XDP_REDIRECT}} {
+				e.DfReady, e.DfRank = tc.ready, tc.rank
+				must(t, "create ESI", h.mapOps.CreateEsi(c.es1, e))
+				if ret, _ := c.run(t, c.frame(t, noSRH)); ret != tc.want {
+					t.Fatalf("mixed=%v noSRH=%v %+v got %d", mixed, noSRH, tc, ret)
+				}
+			}
+		}
 	}
 }

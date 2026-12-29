@@ -24,6 +24,7 @@ const (
 type bdAC struct {
 	key HeadendL2Key
 	esi [ESILen]byte
+	id  uint32
 }
 
 // bdLocalEsi is what deriveBdLocalEsi writes for one BD: the ESI of its AC
@@ -33,6 +34,7 @@ type bdAC struct {
 // per-port filter cannot take them (overflow, the reason), which leaves the
 // verdict of esi for the whole BD.
 type bdLocalEsi struct {
+	id       uint32
 	ok       bool
 	esi      [ESILen]byte
 	table    *BpfBdEsPorts
@@ -57,6 +59,7 @@ func planBdLocalEsi(acs []bdAC) bdLocalEsi {
 		return out
 	}
 	out.ok, out.esi = true, acs[i].esi
+	out.id = domainDF(acs, out.esi).ID
 	if !slices.ContainsFunc(acs, func(ac bdAC) bool { return ac.esi != out.esi }) {
 		return out
 	}
@@ -88,6 +91,9 @@ func buildBdEsTable(acs []bdAC) (*BpfBdEsPorts, string) {
 			return nil, fmt.Sprintf("more than %d Ethernet Segments", bdEsMaxESIs)
 		}
 		t.Port[i].Es = uint8(es)
+	}
+	for i := range int(t.Nesis) {
+		t.Esi[i].DfId = domainDF(acs, t.Esi[i].Esi).ID
 	}
 	return t, ""
 }
@@ -125,7 +131,7 @@ func (m *MapOperations) bdACs(keep func(bd uint16) bool) (map[uint16][]bdAC, err
 		var ext BpfHeadendL2ExtVal
 		switch err := m.objs.HeadendL2ExtMap.Lookup(&key, &ext); {
 		case err == nil:
-			ac.esi = ext.Esi
+			ac.esi, ac.id = ext.Esi, ext.DfId
 		case !errors.Is(err, ebpf.ErrKeyNotExist):
 			return nil, fmt.Errorf("read headend_l2 ESI ext of ifindex %d vlan %d: %w", key.Ifindex, key.VlanId, err)
 		}
@@ -186,7 +192,7 @@ func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
 	if !plan.ok {
 		return errors.Join(deleteMapKey(m.objs.BdLocalEsiMap, &bdKey), m.deleteBdEsPorts(bdKey))
 	}
-	val := BpfBdLocalEsiVal{Esi: plan.esi}
+	val := BpfBdLocalEsiVal{Esi: plan.esi, DfId: plan.id}
 	if plan.table != nil {
 		if err := m.objs.BdEsPortMap.Put(&bdKey, plan.table); err != nil {
 			// Without the table the BD keeps one verdict for all of its
