@@ -74,6 +74,51 @@ func TestStoreGet(t *testing.T) {
 	}
 }
 
+func TestHostIfindexRecordCompatibility(t *testing.T) {
+	// The fields an older plugin reads to identify the attachment and veth.
+	type oldRecord struct {
+		ContainerID string `json:"containerId"`
+		IfName      string `json:"ifName"`
+		Mode        string `json:"mode"`
+		HostVeth    string `json:"hostVeth"`
+		HostMAC     string `json:"hostMac"`
+		PodMAC      string `json:"podMac"`
+	}
+	s := &Store{Dir: t.TempDir()}
+	host, _ := vethNames("c1", "net1")
+	old := oldRecord{"c1", "net1", ModeL2, host, hostMAC.String(), podMAC.String()}
+	data, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := s.path("c1", "net1")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, ok, err := s.Get("c1", "net1")
+	if err != nil || !ok || !a.isL2() || a.HostIfindex != 0 || a.HostMAC != old.HostMAC {
+		t.Fatalf("read old record = %+v, %t, %v", a, ok, err)
+	}
+	if data, err := json.Marshal(a); err != nil || strings.Contains(string(data), "hostIfindex") {
+		t.Errorf("record without an ifindex = %s, %v", data, err)
+	}
+	a.HostIfindex = 17
+	if err := s.Put(a); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got oldRecord
+	if err := json.Unmarshal(data, &got); err != nil || got != old {
+		t.Errorf("old reader got %+v, %v, want %+v", got, err, old)
+	}
+	if got, ok, err := s.Get("c1", "net1"); err != nil || !ok || got.HostIfindex != 17 {
+		t.Errorf("stored ifindex = %d, %t, %v", got.HostIfindex, ok, err)
+	}
+}
+
 // A record that cannot be read is an error, not an empty store: DEL must not
 // mistake it for an attachment that was never recorded.
 func TestStoreGetUnreadableRecord(t *testing.T) {

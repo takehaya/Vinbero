@@ -10,6 +10,7 @@ import (
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
+	"github.com/vishvananda/netlink"
 )
 
 // testArgsL2 builds CmdArgs for an L2 attachment. extra is appended raw.
@@ -62,7 +63,7 @@ func TestAddL2WiresInOrder(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("record: %v %v", ok, err)
 	}
-	if !a.isL2() || a.Bridge != "br-l2" || a.BdID != 100 || a.TableID != 0 ||
+	if !a.isL2() || a.Bridge != "br-l2" || a.BdID != 100 || a.TableID != 0 || a.HostIfindex != fakeHostIfindex ||
 		a.Address != netip.MustParsePrefix("10.200.1.5/24") || a.PodMAC != podMAC.String() {
 		t.Errorf("record = %+v", a)
 	}
@@ -161,6 +162,155 @@ func TestAddL2RollbackEachStep(t *testing.T) {
 	}
 }
 
+func TestDelL2CircuitIdentity(t *testing.T) {
+	original := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: fakeHostIfindex, HardwareAddr: hostMAC}}
+	changed := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: fakeHostIfindex, HardwareAddr: podMAC}}
+	other := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: fakeHostIfindex + 1, HardwareAddr: hostMAC}}
+	dummy := &netlink.Dummy{LinkAttrs: original.LinkAttrs}
+	for _, tc := range []struct {
+		name                              string
+		link                              netlink.Link
+		replaceAfter                      string
+		legacy, noMAC, retry              bool
+		wantCircuitDelete, wantVethDelete bool
+	}{
+		{name: "same ifindex with a new MAC", link: changed, wantCircuitDelete: true, wantVethDelete: true},
+		{name: "new ifindex with the old MAC", link: other},
+		{name: "another device", link: dummy},
+		{name: "vanished"},
+		{name: "retry after link down failed", link: other, retry: true},
+		{name: "replaced before circuit delete", link: other, replaceAfter: "fdb-del "},
+		{name: "replaced after circuit delete", link: other, replaceAfter: "rpc bridge-member-remove", wantCircuitDelete: true},
+		{name: "legacy MAC matches", link: other, legacy: true, wantCircuitDelete: true, wantVethDelete: true},
+		{name: "legacy MAC differs", link: changed, legacy: true},
+		{name: "no MAC and another device", link: dummy, legacy: true, noMAC: true},
+		{name: "no MAC and still a veth", link: changed, legacy: true, noMAC: true, wantCircuitDelete: true, wantVethDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+			args := testArgsL2("c1", "")
+			if _, err := p.Add(args); err != nil {
+				t.Fatal(err)
+			}
+			store := &Store{Dir: dir}
+			a, ok, err := store.Get("c1", "net1")
+			if err != nil || !ok {
+				t.Fatalf("attachment = %v, %v", ok, err)
+			}
+			if tc.legacy {
+				a.HostIfindex = 0
+				if tc.noMAC {
+					a.HostMAC, a.PodMAC = "", ""
+				}
+				if err := store.Put(a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.retry {
+				r.fail = "link-down"
+				if err := p.Del(args); err == nil {
+					t.Fatal("DEL succeeded with link-down failing")
+				}
+				r.fail = ""
+			}
+			r.calls = nil
+			r.linkByName = func(string) (netlink.Link, error) {
+				if tc.link == nil {
+					return nil, netlink.LinkNotFoundError{}
+				}
+				if tc.replaceAfter != "" && callIndex(r.calls, tc.replaceAfter) < 0 {
+					return original, nil
+				}
+				return tc.link, nil
+			}
+			log := captureStderr(t, func() {
+				if err := p.Del(args); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if deleted := slices.Contains(r.calls, "rpc hl2-delete "+a.HostVeth); deleted != tc.wantCircuitDelete {
+				t.Errorf("circuit deleted = %t: %v", deleted, r.calls)
+			}
+			if !tc.wantCircuitDelete && strings.Count(log, "skip circuit delete on "+a.HostVeth) != 1 {
+				t.Errorf("want one explanation of the skipped delete, got %q", log)
+			}
+			if deleted := callIndex(r.calls, "veth-del ") >= 0; deleted != tc.wantVethDelete {
+				t.Errorf("veth deleted = %t: %v", deleted, r.calls)
+			}
+			if len(r.ipamDels) != 1 {
+				t.Errorf("IPAM releases = %v, want one", r.ipamDels)
+			}
+		})
+	}
+}
+
+func TestL2CircuitNameReuse(t *testing.T) {
+	for _, step := range []string{"derived DEL", "forget after absence", "sweep", "repeated ADD", "rollback after create"} {
+		t.Run(step, func(t *testing.T) {
+			p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+			args := testArgsL2("c1", "")
+			host, _ := vethNames(args.ContainerID, args.IfName)
+			d := p.Daemon("").(*fakeDaemon)
+			replace := func() {
+				d.circuits = map[string]uint32{host: 200}
+				r.links = map[string]bool{host: true}
+				r.linkByName = func(string) (netlink.Link, error) {
+					return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: host}}, nil
+				}
+			}
+			switch step {
+			case "derived DEL":
+				replace()
+				if err := p.Del(args); err != nil {
+					t.Fatal(err)
+				}
+			case "forget after absence":
+				r.before = func(call string) error {
+					if strings.HasPrefix(call, "ipam-del ") {
+						replace()
+					}
+					return nil
+				}
+				if err := p.Del(args); err != nil {
+					t.Fatal(err)
+				}
+			case "rollback after create":
+				r.fail = "rpc device-attach"
+				r.before = func(call string) error {
+					if strings.HasPrefix(call, r.fail) {
+						replace()
+					}
+					return nil
+				}
+				if _, err := p.Add(args); err == nil {
+					t.Fatal("ADD succeeded despite attach failure")
+				}
+			default:
+				if _, err := p.Add(args); err != nil {
+					t.Fatal(err)
+				}
+				replace()
+				if step == "sweep" {
+					// The dump missed the replacement. The lookup by name sees it.
+					r.links = nil
+					done, _, err := p.sweepOne(t.Context(), &Store{Dir: dir}, d, "c1", "net1", sweepAsk)
+					if err != nil || !done {
+						t.Fatalf("sweep = %t, %v", done, err)
+					}
+				} else {
+					r.fail = "ipam-add"
+					if _, err := p.Add(args); err == nil {
+						t.Fatal("repeated ADD succeeded despite IPAM failure")
+					}
+				}
+			}
+			if d.circuits[host] != 200 || slices.Contains(r.calls, "rpc hl2-delete "+host) {
+				t.Errorf("lost the replacement's circuit: %v", r.calls)
+			}
+		})
+	}
+}
+
 func TestDelL2Idempotent(t *testing.T) {
 	p, r, dir := newTestPlugin(t, "10.200.1.5/24")
 	args := testArgsL2("c1", "")
@@ -197,6 +347,9 @@ func TestDelL2Idempotent(t *testing.T) {
 	}
 	if !slices.Contains(r.calls, "rpc ac-remove tenant-l2 "+host) || !slices.Contains(r.calls, "ipam-del host-local") {
 		t.Errorf("repeated DEL did not undo the derived wiring: %v", r.calls)
+	}
+	if slices.Contains(r.calls, "rpc hl2-delete "+host) {
+		t.Errorf("repeated DEL deleted a circuit after finding no veth: %v", r.calls)
 	}
 }
 

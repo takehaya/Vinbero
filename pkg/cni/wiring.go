@@ -240,8 +240,7 @@ func (p *Plugin) undoPrevious(ctx context.Context, daemon Daemon, store *Store, 
 }
 
 // releaseUnusedAttachment releases the IPAM lease and removes the store record
-// when CreateVeth failed without leaving a newly created veth, avoiding
-// teardown or deletion of an unrelated host interface.
+// without tearing down an unrelated host interface.
 func (p *Plugin) releaseUnusedAttachment(ctx context.Context, store *Store, a Attachment, u undo) error {
 	if err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner); err != nil {
 		return err
@@ -249,7 +248,7 @@ func (p *Plugin) releaseUnusedAttachment(ctx context.Context, store *Store, a At
 	return store.Delete(a.ContainerID, a.IfName)
 }
 
-// createVeth creates the pair, records its MACs and, unless the network
+// createVeth creates the pair, records its identity and, unless the network
 // keeps TX checksum offload, turns it off on the pod end before the pod
 // interface comes up.
 func (p *Plugin) createVeth(store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string) (Veth, error) {
@@ -258,6 +257,9 @@ func (p *Plugin) createVeth(store *Store, conf *NetConf, args *skel.CmdArgs, a *
 		return Veth{}, err
 	}
 	a.PodMAC, a.HostMAC = veth.PodMAC.String(), veth.HostMAC.String()
+	if a.isL2() {
+		a.HostIfindex = veth.HostIfindex
+	}
 	if err := store.Put(*a); err != nil {
 		return Veth{}, fmt.Errorf("record attachment: %w", err)
 	}
@@ -653,13 +655,12 @@ func (p *Plugin) teardownUnrecorded(ctx context.Context, daemon Daemon, store *S
 	return unreachable, err
 }
 
-// neverWired reports whether the record has no veth MACs: ADD stopped (or
-// failed) before it created the veth, so nothing of the attachment but,
-// perhaps, its lease was made on the node, unless the veth is there after
-// all (ADD killed between creating it and recording its MACs). Older plugins
-// recorded the MACs at the same point. An attachment readRecord derived
-// without a record has none either.
-func (a Attachment) neverWired() bool { return a.HostMAC == "" && a.PodMAC == "" }
+// neverWired reports whether the record has neither a host ifindex nor
+// veth MACs. ADD may have stopped before it created the pair or just
+// before it recorded it. A derived attachment has neither field either.
+func (a Attachment) neverWired() bool {
+	return a.HostIfindex == 0 && a.HostMAC == "" && a.PodMAC == ""
+}
 
 // releaseUnwired undoes an attachment that was never wired (neverWired)
 // and whose host veth is not there: the ADD stopped before it created the
@@ -707,11 +708,8 @@ func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment, 
 		func() error { return daemon.RemoveAC(dctx, a.VRF, a.HostVeth) },
 	}
 	if a.isL2() {
-		steps = []func() error{
-			func() error { return daemon.DeleteL2Circuit(dctx, a.HostVeth) },
-			steps[0], steps[1],
-			func() error { return daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth) },
-		}
+		warnf("skip circuit delete on %s: host veth is gone", a.HostVeth)
+		steps = append(steps, func() error { return daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth) })
 	}
 	var errs []error
 	for _, step := range steps {

@@ -28,6 +28,9 @@ type Attachment struct {
 	Bridge   string `json:"bridge,omitempty"`
 	BdID     uint32 `json:"bdId,omitempty"`
 	HostVeth string `json:"hostVeth"`
+	// HostIfindex identifies the L2 port even if its MAC changes. Older
+	// records have only the host MAC, or just the name.
+	HostIfindex int `json:"hostIfindex,omitempty"`
 	// Address is the pod address with the prefix length IPAM handed out. In
 	// L3 mode the pod interface carries it as a /32; in L2 mode it carries
 	// the whole prefix on-link.

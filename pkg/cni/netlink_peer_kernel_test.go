@@ -627,6 +627,34 @@ func assertNoHostTeardownRPCs(t *testing.T, calls []string) {
 	}
 }
 
+func TestDelL2AfterHostMACChange(t *testing.T) {
+	args := testArgsL2("changed-mac", "")
+	args.Netns = withHostAndPodNetns(t)
+	p, r, dir := newKernelTestPlugin(t, "10.200.1.5/24")
+	host, tmp := vethNames(args.ContainerID, args.IfName)
+	a := Attachment{ContainerID: args.ContainerID, IfName: args.IfName, Mode: ModeL2, HostVeth: host, VRF: "tenant-l2"}
+	if _, err := p.createVeth(&Store{Dir: dir}, &NetConf{MTU: 1422, TxChecksumOffload: true}, args, &a, tmp); err != nil {
+		t.Fatal(err)
+	}
+	link, err := netlink.LinkByName(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := link.Attrs().HardwareAddr
+	mac[5] ^= 1
+	if err := netlink.LinkSetHardwareAddr(link, mac); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Del(args); err != nil {
+		t.Fatal(err)
+	}
+	assertHostLinkAbsent(t, host)
+	assertPodLinkAbsent(t, args.Netns, args.IfName)
+	if callIndex(r.calls, "rpc hl2-delete "+host) < 0 || len(r.ipamDels) != 1 {
+		t.Errorf("DEL did not remove the circuit and release the lease: %v", r.calls)
+	}
+}
+
 func TestPluginAddPreservesForeignHostVeth(t *testing.T) {
 	for _, mode := range []string{"l3", "l2"} {
 		t.Run(mode+"_same_netns_foreign_veth", func(t *testing.T) {

@@ -20,8 +20,9 @@ var podGateway = netip.MustParseAddr("169.254.1.1")
 
 // Veth is the pair ADD creates.
 type Veth struct {
-	HostMAC net.HardwareAddr
-	PodMAC  net.HardwareAddr
+	HostIfindex int
+	HostMAC     net.HardwareAddr
+	PodMAC      net.HardwareAddr
 }
 
 // PodConfig is the pod side of an attachment.
@@ -77,6 +78,9 @@ type Netops interface {
 	HasHostLink(name string) (bool, error)
 
 	// --- L2 mode ---
+	// HostVeth reports whether the name exists and whether it is the
+	// recorded veth. Without an ifindex, check the MAC if available.
+	HostVeth(name string, ifindex int, mac string) (present, matches bool, err error)
 	// LinkUp brings a host interface up; a missing one is an error.
 	LinkUp(ifname string) error
 	// LinkDown takes a host veth down; a missing one succeeds.
@@ -242,8 +246,9 @@ func (k kernelNetops) CreateVeth(netnsPath, podIf, hostIf, tmpIf string, mtu int
 		return Veth{}, k.failAfterLinkAdd(err, hostIf, veth.Index)
 	}
 	return Veth{
-		HostMAC: hostLink.Attrs().HardwareAddr,
-		PodMAC:  podLink.Attrs().HardwareAddr,
+		HostIfindex: hostLink.Attrs().Index,
+		HostMAC:     hostLink.Attrs().HardwareAddr,
+		PodMAC:      podLink.Attrs().HardwareAddr,
 	}, nil
 }
 

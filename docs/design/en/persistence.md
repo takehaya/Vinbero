@@ -149,6 +149,8 @@ Binding RPCs return success only when the write to state.json succeeds. An RPC w
 
 Circuits created with `vinbero hl2 create` (`HeadendL2Create`, including those created by CNI) are saved in `runtime_l2_circuits`. `hl2 delete`, `hl2 flush` and interface deletion (the link watcher deletes the whole circuit) also remove them from here.
 
+Each entry in `headend_l2_map`, `dx2v_map` and `esi_map` belongs to the last writer through the API, and CNI manages only the VLAN 0 circuit on its own host veth.
+
 ```json
 "runtime_l2_circuits": [
   {

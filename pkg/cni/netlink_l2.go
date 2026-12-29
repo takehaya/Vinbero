@@ -140,6 +140,23 @@ func (kernelNetops) CheckBridgeHardening(bridge string, ifindex uint32) error {
 	return nil
 }
 
+func (k kernelNetops) HostVeth(name string, ifindex int, mac string) (present, matches bool, err error) {
+	l, err := k.hostLink(name)
+	if linkGone(err) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("look up host veth %s: %w", name, err)
+	}
+	if _, ok := l.(*netlink.Veth); !ok {
+		return true, false, nil
+	}
+	if ifindex != 0 {
+		return true, l.Attrs().Index == ifindex, nil
+	}
+	return true, mac == "" || strings.EqualFold(l.Attrs().HardwareAddr.String(), mac), nil
+}
+
 func (kernelNetops) LinkUp(ifname string) error {
 	l, err := netlink.LinkByName(ifname)
 	if err != nil {
