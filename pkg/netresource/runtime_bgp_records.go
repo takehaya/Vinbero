@@ -334,8 +334,8 @@ func (m *ResourceManager) RuntimeBgpRoutes() *ManagedBgpRoutes {
 // SaveRuntimeBgpRoutes records operator BGP advertisements in deterministic
 // order and writes the state file atomically, reverting on write failure.
 func (m *ResourceManager) SaveRuntimeBgpRoutes(routes *ManagedBgpRoutes) error {
-	c := normalizeBgpRoutes(routes)
-	return saveReverting(m, func(s *ManagedState) **ManagedBgpRoutes { return &s.RuntimeBgpRoutes }, c, "BGP routes")
+	_, err := m.SaveBgpRouteSnapshot(routes)
+	return err
 }
 
 func cloneSrPolicies(in []ManagedSrPolicy) []ManagedSrPolicy {
@@ -431,9 +431,7 @@ func normalizeBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 	if c == nil {
 		return nil
 	}
-	slices.SortFunc(c.VPN, func(a, b ManagedBgpVpnRoute) int {
-		return cmp.Or(cmp.Compare(a.Family, b.Family), cmp.Compare(a.RD, b.RD), cmp.Compare(a.Prefix, b.Prefix))
-	})
+	slices.SortFunc(c.VPN, compareBgpVpn)
 	slices.SortFunc(c.Unicast, func(a, b ManagedBgpUnicastRoute) int {
 		return cmp.Compare(a.Prefix, b.Prefix)
 	})

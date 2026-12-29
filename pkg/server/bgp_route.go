@@ -99,6 +99,9 @@ func (s *BgpRouteServer) advertiseOneVpnLocked(ctx context.Context, b *routeBatc
 		return v.Family == fam.String() && canonicalPrefix(v.Prefix) == prefix && canonicalizeRD(s.advertiser, v.RD) == rd
 	}
 	persistBgpUpsert(b, s.persist, s.persist.vpn, key, rec, &s.persist.unrestored.VPN, matchVPN, s.rollbackVPN)
+	if len(b.changes) == 1 {
+		b.saveOne = func() error { return s.saveVpnChange(rec, false) }
+	}
 	return nil
 }
 
@@ -240,6 +243,9 @@ func (s *BgpRouteServer) withdrawVPNRouteLocked(ctx context.Context, b *routeBat
 		return v.Family == fam.String() && canonicalPrefix(v.Prefix) == normPrefix && canonicalizeRD(s.advertiser, v.RD) == rd
 	}
 	d := persistBgpDelete(b, s.persist, s.persist.vpn, key, &s.persist.unrestored.VPN, matchVPN)
+	if d.hadPrev && len(b.changes) == 1 {
+		b.saveOne = func() error { return s.saveVpnChange(d.prev, true) }
+	}
 	if d.repeat {
 		return nil
 	}
