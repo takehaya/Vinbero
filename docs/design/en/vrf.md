@@ -8,26 +8,13 @@ A VRF has the following:
 
 - name. The only join key that ties the facets together.
 - vrf_id. The numeric id in the data plane. 0 is reserved for the global/default VRF (underlay), and tenant VRFs get 1 or higher.
-- ingress access circuits (ACs). The set of {interface, VLAN} that belong to this VRF.
-- kernel device facet (optional). The Linux VRF device that End.DT4/DT6/DT46 use for the FIB lookup after decap. A VRF without one (deviceless) is also valid; a configuration that uses only ingress classification, such as a MUP gateway, is an example.
+- ingress access circuits (ACs). Each {interface, VLAN} pair maps to this VRF’s ID in `ingress_vrf_map`.
+- kernel device facet (optional). The Linux VRF device that End.DT4/DT6/DT46 use for the FIB lookup after decap. `table_id` selects its routing table, `members` lists its ports and `ifindex` identifies the device. A VRF without one (deviceless) is also valid; a configuration that uses only ingress classification, such as a MUP gateway, is an example.
 - bridge facet (optional). The Linux bridge to which End.DT2/DT2M deliver the frames they decapsulate, and the bd_id that scopes the FDB and EVPN advertisements. An L2-only EVI (no kernel device) is also valid.
+- IRB (optional). A bridge can route traffic through an L3 VRF.
 
-```mermaid
-graph TD
-    V["VRF object (pkg/vrf)<br/>name + vrf_id + policy"]
-    AC["ingress facet<br/>ACs {interface, VLAN}<br/>→ ingress_vrf_map"]
-    DEV["kernel device facet<br/>table_id / members / ifindex<br/>→ Linux VRF device"]
-    BGP["BGP facet (pkg/vrfbgp)<br/>RD / RT policy / families"]
-    MUP["MUP uplink<br/>F-TEIDs keyed by vrf_id"]
-
-    BR["bridge facet<br/>bd_id / bridge device<br/>→ FDB / EVPN scope"]
-
-    V --- AC
-    V --- DEV
-    V --- BR
-    BGP -->|"Ensure by name"| V
-    MUP -->|"refers to vrf_id"| V
-```
+A BGP binding uses the VRF name to find or create this object. It sets the route targets for each address family. A receive-only binding can omit the RD.
+The MUP uplink uses its `vrf_id` to distinguish identical F-TEIDs in different VRFs.
 
 ## Identity and vrf_id
 

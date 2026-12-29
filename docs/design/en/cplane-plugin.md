@@ -33,38 +33,34 @@ working as a network with nothing but plugins.
    the cplane store is enabled (see the local SIDs and daemon restart section).
 4. The plugin advertises that SID with its own codepoint in the SID TLV.
 5. On the remote node, a plugin that receives the route declares headend state.
-6. Vinbero's own applier does not see that route ([Behavior claims](#behavior-claims)).
+6. The [behavior claim](#behavior-claims) keeps this VPN prefix out of the built-in applier in the affected VRFs.
 
 With this, both nodes communicate using a behavior that neither Vinbero nor BGP
 knows. A worked example in `sdk/examples/cplane-custom-behavior` implements
 these six steps.
 
-Mapped onto two nodes, the six steps run as follows. Node A implements and
-advertises the behavior; node B receives it and sets up the headend.
+Node A advertises the behavior.
+On B the plugin receives the route as an event and declares the headend for traffic back to A.
+Other plugins that subscribe to the route can receive it too.
 
 ```mermaid
 sequenceDiagram
-    participant OpA as operator (node A)
-    participant PA as cplane plugin (node A)
-    participant VA as vinberod (node A)
-    participant BGP as BGP session
-    participant VB as vinberod (node B)
-    participant PB as cplane plugin (node B)
-
-    OpA->>VA: register the data plane half in an endpoint slot
-    OpA->>VA: register the cplane half (capabilities, scope and behavior claim)
-    Note over VA: routes with a claimed codepoint are not delivered to the built-in applier
-    PA->>VA: declare a local SID (name, locator and slot)
-    VA->>VA: allocate an address from the locator and write the dispatch entry
-    VA-->>PA: return the allocated address in an event
-    PA->>VA: declare an advertisement of that SID with its own codepoint in the SID TLV
-    VA->>BGP: advertise as a VPN route
-    BGP->>VB: the route arrives
-    Note over VB: delivered only to the plugin, not to the built-in applier
-    VB-->>PB: delivered as an event
-    PB->>VB: declare headend state (encap destination = node A's SID)
-    Note over VB,VA: node B's customer traffic is encapsulated and reaches node A's SID, and the dispatch entry hands it to the plugin's slot
+    participant A as PE A
+    participant B as PE B
+    A->>B: VPN · SID + 0x8001
+    B->>A: IPv6 · fd00:2::4
 ```
+
+The BGP UPDATE carries codepoint `0x8001`.
+Slot 32 is local to A.
+Suppose the host allocates `fd00:2::4` and the operator registers `my_counter` in that slot.
+
+![On PE A the SID fd00:2::4 selects action 32, which calls my_counter in endpoint slot 32.](plugin-slot.svg)
+
+The host writes the program FD to `sid_endpoint_progs[32]` and the SID’s action to `sid_function_map`.
+The packet arriving with an SRH uses that action as the index for the tail call.
+Here `my_counter` returns through `tailcall_epilogue()`.
+See [plugin registration](api_sequence.md#plugin-extensions) for the slot ranges and return contract.
 
 No new AFI/SAFI is needed. The endpoint behavior is a 16-bit codepoint inside
 the SID TLV, so an advertisement with a custom codepoint rides on existing
@@ -72,44 +68,12 @@ families such as vpnv4 and EVPN as they are.
 
 ## Overview
 
-```mermaid
-flowchart LR
-    subgraph kernel
-        MAPS[(BPF maps)]
-        NL[netlink events]
-    end
+`vinbero plugin cplane register` selects a backend and grants capabilities and scope.
+The demux subscribes to GoBGP once, filters local routes and delivers updates to the built-in applier and plugin queues according to claims.
+Separately, `HostFeed` supplies the state requested with `--observe`. Link and route information comes from the kernel through netlink. BGP peer state comes from the BGP session.
 
-    subgraph vinberod
-        GOBGP[gobgp session]
-        DEMUX[event demux<br>single Subscribe<br>local-origin filter + claim]
-        APPLIER[built-in applier]
-        OPS[capability ops<br>scope + quota + lifecycle]
-        HEADEND[shared headend reconciler<br>per-owner exclusion + lease]
-        subgraph CM[cplane manager]
-            Q[per-plugin worker queue]
-            SELECT{registered backend}
-            W1[WASM instance / wazero]
-            N1[native adapter / statically linked controller]
-        end
-        GOBGP --> DEMUX
-        NL --> DEMUX
-        DEMUX --> APPLIER
-        DEMUX --> Q
-        Q --> SELECT
-        SELECT -->|WASM| W1
-        SELECT -->|native| N1
-        APPLIER -->|incremental headend updates| HEADEND
-        APPLIER -->|other forwarding state| MAPS
-        W1 -->|host function| OPS
-        N1 -->|host adapter| OPS
-        OPS -->|headend desired set| HEADEND
-        HEADEND --> MAPS
-        OPS -->|local SID| MAPS
-        OPS -->|advertisements| GOBGP
-    end
-
-    CLI[vinbero plugin cplane register] --> CM
-```
+WASM host functions and native adapters use the same host operations.
+The host checks capabilities, scope, quotas and lifecycle before writing local SIDs to BPF maps or advertising through GoBGP.
 
 Each plugin runs on the backend chosen at registration, and events pass from that plugin's queue to where it runs.
 WASM uses the module sent at registration; native uses the implementation already statically linked into the daemon.
@@ -1136,25 +1100,17 @@ about that source and rebuilds from the events that follow. This makes replay a 
 not a merge. Declarations wait until end of replay. Declaring an empty set in the middle of
 a replay would drop forwarding for that interval.
 
-The flow from a drop to its repair:
+A full live queue triggers a replay.
+The worker holds new events through the drain so a later update cannot overtake one already waiting.
+Only the last drain attempt runs without waiting for room.
+If the hold overflows, the host skips publication and retries after a delay.
 
 ```mermaid
-sequenceDiagram
-    participant D as demux (BGP watch goroutine)
-    participant R as replay (snapshot producer)
-    participant Q as plugin worker queue
-    participant G as plugin instance
-
-    D->>Q: enqueue live event (never blocks)
-    Q->>G: deliver in order
-    D--xQ: if the queue is full, drop and record snapshot debt
-    Note over R: on debt, start only one replay per plugin
-    R->>Q: start holding. Later live events accumulate in pending
-    R->>Q: start of replay
-    R->>Q: enqueue copies from the rib, blocking as needed
-    R->>Q: end of replay
-    R->>Q: stop holding. Flush pending, dropping what does not fit back into debt
-    Q->>G: discard the view at start, hold declarations until end, and rebuild
+flowchart TD
+    H["Hold live events"] -->|start| R["Replay RIB"]
+    R -->|end| D["Drain in order"]
+    D -->|complete| P["Publish"]
+    D -->|loss| W["Retry later"]
 ```
 
 ### BGP-LS topology input
@@ -2741,65 +2697,26 @@ There are three limits an operator sees.
 
 ### State transition diagram
 
-The transitions and partial failures so far, combined into one state machine. How each state holds
-the manifest, registry and claim is given in the legend below the diagram.
+An upgrade keeps the owner tag.
+Failure before publication rolls back the new claims and leaves the previous instance running.
+A replacement that fails before takeover stops immediately.
+For the current owner, a trap or budget overrun triggers recreation and snapshot replay.
+The plugin stops if recreation fails or the number of consecutive failures exceeds the limit.
 
 ```mermaid
-stateDiagram-v2
-    state "not registered" as Absent
-    state "stored, not started" as Stored
-    state "running" as Running
-    state "running, persist not established" as VolatileRunning
-    state "stopped fail-static" as Dead
-    state "restore failed" as Unrestored
-    state "running and shown as unrestored" as RunningUnrestored
-    state "flushed, manifest remains" as FlushedStored
-    state "leftover state after forget" as Forgotten
-    state "pinned state without claim reservation" as Orphaned
-
-    [*] --> Absent
-
-    Absent --> Running: register succeeds
-    Absent --> Absent: a failure before publish rolls back the claim
-    Absent --> VolatileRunning: persist failure after publish
-
-    Running --> Running: upgrade succeeds. Instance swapped, owner tag kept
-    Running --> Running: upgrade fails before publish. Claim back to the previous set, old instance kept
-    Running --> VolatileRunning: upgrade persist failure after publish
-    Running --> Running: trap or budget exceeded. Instance recreated, converges from snapshot
-    Running --> Dead: consecutive failures exceed the limit. Fail-static without input policy, state deleted with one
-    Running --> Dead: recreating the instance itself fails. Stops without waiting for the limit
-    Running --> Stored: daemon shutdown. No flush
-    Running --> Absent: unregister. Flush succeeds
-    Running --> FlushedStored: unregister. Store deletion fails after a successful flush
-    Running --> Dead: unregister flush fails. Put back into the registry as dead
-
-    Dead --> Stored: daemon restart. Retried from the manifest
-    Dead --> Absent: unregister retry succeeds
-    Dead --> Dead: retry flush fails. Partial deletions are not rolled back
-    Dead --> Dead: state deletion fails with input policy. Retried on the worker timer
-
-    Stored --> Running: restore succeeds
-    Stored --> Unrestored: restore fails before publish
-    Stored --> RunningUnrestored: restore persist failure after publish
-
-    Unrestored --> Running: re-registration or the next restore succeeds and clears unrestored
-    Unrestored --> Forgotten: forget succeeds without inventory. Deleted from the store, claim, delegation and scope reservations released
-    Unrestored --> Unrestored: forget store deletion fails. All reservations remain, and forget can be retried
-
-    RunningUnrestored --> Running: registration retry succeeds and clears unrestored
-    RunningUnrestored --> RunningUnrestored: forget refused because running
-    RunningUnrestored --> Absent: unregister. The unrestored record is cleared too
-
-    FlushedStored --> Running: restore at the next startup. Restarts from empty state
-    FlushedStored --> Unrestored: restore at the next startup refuses the manifest. Claim and delegation reserved again
-    FlushedStored --> Absent: unregister retry succeeds
-
-    VolatileRunning --> Running: registration retry brings the manifest in line
-    VolatileRunning --> Stored: daemon restart reads the manifest of the surviving version
-    VolatileRunning --> Orphaned: daemon restart sees no manifest
-    VolatileRunning --> Absent: unregister. Flush succeeds
+flowchart TD
+    A["Absent"] -->|register| R["Running"]
+    R -->|stop daemon| S["Stored"]
+    S -->|restore| R
+    R -->|unregister| F["Flush and remove"]
 ```
+
+Shutdown leaves state in place.
+A failed unregister leaves the stopped plugin and its claims in the registry for retry.
+Successful deletions stand.
+A failed restore before publication leaves an unrestored record.
+A successful registration or restore clears it.
+`forget` releases the reservations only if the plugin is eligible and store removal succeeds.
 
 The non-obvious states are as follows.
 
@@ -2815,7 +2732,7 @@ The non-obvious states are as follows.
   registry as dead, and a plugin that was unrestored stays unrestored. Either way, unregister can be
   retried. A restart redoes the restore with the remaining manifest, with the same result as in the
   unregister flush item above.
-  If the failure was after the unlink, there is no manifest, so it is the same as not registered.
+  After unlink, the current process still holds the reservations until a successful retry, but the next startup has no manifest to restore.
 
 The double listing when a persist failure after publish happens during restore arises because the
 instance keeps running while the restore side records every failure the same way. The actual harm

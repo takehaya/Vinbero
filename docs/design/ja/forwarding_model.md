@@ -14,43 +14,19 @@ control plane (Go、in-memory) は何を install するかを決め、data plane
 
 受信パケットは XDP で外側ヘッダにより分類され、テーブルを順に辿って転送先が決まります。
 
-```mermaid
-flowchart TD
-    PKT["受信パケット (XDP)"]
-    FD["ingress front door<br/>ingress_vrf_map {ifindex, vlan} → vrf_id<br/>(tailcall_ctx.vrf_id に保持)"]
-    SR["service-return front door<br/>service_ingress_map {ifindex, vlan}"]
-    L2["L2 回線の lookup<br/>headend_l2_map {ifindex, vlan}"]
-    Q{"L3 ヘッダで分類"}
-    PKT --> FD
-    FD --> SR
-    SR -->|"miss"| L2
-    L2 -->|"BD / P2P"| L2F["fdb_map {bd, MAC} / bd_peer_map / encap"]
-    L2 -->|"IRB gateway MAC<br/>(symmetric と asymmetric の切り替え: vrf_id = IRB VRF)"| Q
-    L2 -->|"回線なし"| Q
-    Q -->|"IPv6、vrf_id 0、非 IRB"| SIDT["sid_function_map (LPM)<br/>SID prefix → behavior + aux_index / held"]
-    Q -->|"IPv4、または SID に該当しない IPv6"| HE["headend_v4/v6_map (LPM)<br/>{vrf_id, prefix} → H.Encaps エントリ / gate"]
+![eth1 の VLAN 100 に届いたパケットは、VRF 3 の group 7 をたどって fd00:2::4 へ向かいます。](packet-lookup.svg)
 
-    SIDT -->|"保持中の SID"| HDROP["XDP_DROP"]
-    SIDT --> AUX["sid_aux_map (aux_index)<br/>behavior ごとのパラメータ"]
-    AUX --> BHV{"behavior"}
-    BHV -->|"End.DT4/6/46"| KVRF["kernel VRF (vrf_ifindex)<br/>per-VRF FIB lookup"]
-    BHV -->|"End.DT2 / DT2M"| BD["fdb_map {bd, MAC} / flood"]
-    BHV -->|"End / End.X / GTP*.E"| GLOB["global next hop / GTP 再 encap"]
-
-    HE --> HEK{"entry mode"}
-    HEK -->|"H.Encaps (color 付き)"| SRP["sr_policy_map (policy_id)<br/>transport SID を合成"]
-    HEK -->|"MUP gate"| FTE["mup_uplink_v4/v6_map<br/>{vrf_id, endpoint, TEID} → direct SID"]
-```
+この図では、eth1 の VLAN 100 に届いた 10.2.0.7 宛てのパケットを追っています。入口の分類で VRF 3 が選ばれるため、VRF 0 にある /32 は検索の対象に入りません。VRF 3 の中では /8 と /24 の両方が宛先に一致し、より長い /24 から group 7 が選ばれます。group 7 が書き込まれるまでの順序は [VPN 経路の取り込み](srv6_bgp.md#vinbero-での実装) を参照してください。
 
 パケットはまず ingress front door を通ります。`ingress_vrf_map` を `{ifindex, vlan}` で引いて `vrf_id` を決め、`tailcall_ctx.vrf_id` に載せて以降の段階へ渡します。front door が無効なら全パケットが global VRF (`vrf_id` 0、underlay) になります。default-deny (`vrfs.default_deny: true`) の下では、未分類の AC は `vrfs.deny_action` に従い、既定では drop (`VRF_DENY_DROP`)、`deny_action` が `pass` なら kernel へ渡します (`XDP_PASS`)。default-deny が無効なら、未分類の AC は `vrf_id` 0 になります。ただし untagged の AC が tenant VRF に属する port に AC の無い VLAN tag が届いた場合だけは、設定済みの service-return か L2 の回線に一致しなければ drop します (`VLAN_UNMAPPED_DROP`、[vrf.md](vrf.md#ingress-facet))。
 
-続いて `{ifindex, vlan}` をキーとする回線の lookup が 2 段走ります。まず `try_service_return` が `service_ingress_map` を調べます。service proxy の `IFACE-IN` の復路は L2 と headend の段階より優先しますが、proxy に入るのは回線の payload の種類に一致するフレームだけです。それ以外のフレーム (IPv4 回線の ARP、LLDP など) は kernel へ渡し、L3 回線ではさらに IPv6 の Neighbor Discovery、link-local 宛て、multicast 宛て、IPv4 の 224.0.0.0 以上の宛先も kernel へ渡します ([service_programming.md](service_programming.md))。次に `try_l2_headend` が `headend_l2_map` を調べます。`bd_id` 0 の回線はフレームをそのまま直接 encap し、bridge domain の回線は送信元 MAC を学習し (BD の学習上限まで)、`fdb_map` を引きます。bridge domain のユニキャストフレームが EVPN IRB の anycast gateway MAC 宛てのときは、symmetric IRB が `vrf_id` を IRB の L3 VRF に切り替えて L3 headend の段階へ直接進みます。asymmetric IRB は VRF FIB で解決して出力 SVI から転送しますが、FIB の結果が UNREACHABLE、BLACKHOLE、PROHIBIT のどれかである場合や出力先に SVI の対応が無い場合は、同じく IRB の L3 VRF に切り替えて L3 headend の段階へ進み、一致する RT5 が encap できます。IRB の VRF に blackhole route を置いても、一致する RT5 があればパケットはリモートの PE へ送られます。
+続いて `{ifindex, vlan}` をキーとする回線の lookup が 2 段走ります。まず `try_service_return` が `service_ingress_map` を調べます。service proxy の `IFACE-IN` の復路は L2 と headend の段階より優先しますが、proxy に入るのは回線の payload の種類に一致するフレームだけです。それ以外のフレーム (IPv4 回線の ARP、LLDP など) は kernel へ渡し、L3 回線ではさらに IPv6 の Neighbor Discovery、link-local 宛て、multicast 宛て、IPv4 の 224.0.0.0 以上の宛先も kernel へ渡します ([service_programming.md](service_programming.md))。次に `try_l2_headend` が `headend_l2_map` を調べます。`bd_id` が 0 の回線はフレームをそのまま直接 encap し、bridge domain の回線は送信元 MAC を BD の学習上限まで学習したうえで `fdb_map` を引きます。bridge domain のユニキャストフレームが EVPN IRB の anycast gateway MAC 宛てのときは、symmetric IRB が `vrf_id` を IRB の L3 VRF に切り替えて L3 headend の段階へ直接進みます。asymmetric IRB は VRF FIB で解決して出力 SVI から転送しますが、FIB の結果が UNREACHABLE、BLACKHOLE、PROHIBIT のどれかである場合や出力先に SVI の対応が無い場合は、同じく IRB の L3 VRF に切り替えて L3 headend の段階へ進み、一致する RT5 で encap できます。そのため、IRB の VRF に blackhole route を置いても、一致する RT5 があればパケットはリモートの PE へ送られます。
 
-`sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB で転送するパケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md#local-sid-と-ac))。`/48` 以上の SID を削除すると `settings.sid_hold_time_sec` のあいだ `sid_function_map` に保持状態の entry が残り (既定の `0` では保持しません)、一致したパケットは behavior も覆う headend も動かさずに drop します (`vinbero sid hold list` / `release`、[troubleshooting.md](troubleshooting.md))。保持中でなければ `sid_function_map` で behavior を引き、`sid_aux_map` のパラメータで配送先が決まります。decap 系 (End.DT4/DT6/DT46) は aux の `vrf_ifindex` が指す kernel VRF へ渡し、kernel の per-VRF FIB が転送します ([decap 後の転送](#decap-後の転送))。End.DT2/DT2M は bridge domain へ、End や End.X や GTP behavior は global の next hop へ向かいます。uSID の `uN`、`uA`、`uT` も同じ `sid_function_map` に `/128` でなく locator prefix の entry として載り、DA を書き換えながら転送します。F3216、F4816、F3232 の順に、`uN` / `uT` は `/48`、`/64`、`/64`、`uA` は `/64`、`/80`、`/96` を使います ([usid.md](usid.md))。
+`sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB で転送するパケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md#local-sid-と-ac))。`/48` 以上の SID を削除すると `settings.sid_hold_time_sec` のあいだ `sid_function_map` に保持状態の entry が残り (既定の `0` では保持しません)、それに一致したパケットは SID の behavior も、そのアドレスを含む headend entry も動かさずに drop します (`vinbero sid hold list` / `release` で確認・解除、[troubleshooting.md](troubleshooting.md))。保持中でなければ `sid_function_map` で behavior を引き、追加のパラメータが必要なときだけ `sid_aux_map` を引きます。decap 系 (End.DT4/DT6/DT46) は aux の `vrf_ifindex` が指す kernel VRF へ渡し、kernel の per-VRF FIB が転送します ([decap 後の転送](#decap-後の転送))。End.DT2/DT2M は bridge domain へ、End、End.X、GTP behavior は global の next hop へ向かいます。uSID の `uN`、`uA`、`uT` も同じ `sid_function_map` に `/128` ではなく locator prefix の entry として載り、DA を書き換えながら転送します。プレフィックス長は F3216、F4816、F3232 の順に、`uN` と `uT` が `/48`、`/64`、`/64`、`uA` が `/64`、`/80`、`/96` です ([usid.md](usid.md))。
 
 End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなく、`segments` を持つ End.M.GTP6.D あての GTP-U でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
 
-L3 headend の段階に進んだパケットは、front door が決めた `vrf_id` (symmetric IRB と、asymmetric IRB から切り替わった場合の IRB の L3 VRF) を使って `headend_v4/v6_map` を `{vrf_id, prefix}` で引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF を引き直しません。AC の無い入口のパケットは global VRF (`vrf_id` 0) を引きます。BGP applier は取り込んだ VPN 経路を各 import 先 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF、[vrf.md](vrf.md#headend-entry-の-vrf)) に書くため、同じ prefix でも VRF ごとに別の転送先を持てます。一致した entry が ECMP group への参照のこともあります。パケットの flow hash が live な path を優先して重み付きで 1 本選び、フォールバックの segments を持たない参照が解決できないときはパケットを drop します (`ECMP_DEAD_DROP`、[ecmp.md](ecmp.md))。
+L3 headend の段階に進んだパケットは、front door が決めた `vrf_id` (symmetric IRB と、asymmetric IRB から切り替わった場合の IRB の L3 VRF) を使って `headend_v4/v6_map` を `{vrf_id, prefix}` で引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF を引き直しません。AC の無い入口のパケットは global VRF (`vrf_id` 0) を引きます。BGP applier は取り込んだ VPN 経路を各 import 先 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF、[vrf.md](vrf.md#headend-entry-の-vrf)) に書くため、同じ prefix でも VRF ごとに別の転送先を持てます。一致した entry が ECMP group を参照している場合は、パケットの flow hash と重みから live な path を優先して 1 本選びます。group や path を解決できなくても、headend entry 自身に segment があればそれを使って転送し、参照だけの entry で解決できなければパケットを drop します (`ECMP_DEAD_DROP`、[ecmp.md](ecmp.md))。headend の表自体に一致する entry がないパケットは kernel へ渡します。
 
 一致した entry が H.Encaps なら service SID へ encap します。color が付いていれば、H.Encaps と H.Encaps.Red は `sr_policy_map` を `policy_id` で引き、有効な policy が見つかり、合計が 10 segment 以内に収まるときだけ transport SID を前置します。それ以外は entry 自身の segment list を使います。MUP の gate なら `mup_uplink_v4/v6_map` を `{vrf_id, endpoint, TEID}` で引いて direct SID を得るため、複数の VRF が同じ N3 endpoint と TEID 空間を使っても衝突しません。headend に一致しなかったパケットは kernel へ渡し (`XDP_PASS`)、入口が VRF device に enslave されていれば kernel の VRF table が引きます。Vinbero が管理する VRF の table は unreachable default で終わるので、table に無い宛先は main table へ進みません。ただし TBID が無効なとき、VRF が除外を選んだとき、起動時に L2 回線のために table を開いたときは、その default が無いため main table へ進むことがあります。
 

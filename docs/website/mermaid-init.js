@@ -24,10 +24,25 @@
         // redraws and printing still run.
         drawing = drawing.then(async () => {
             try {
+                const paper = isDark ? '#161923' : '#ffffff';
+                const ink = isDark ? '#f3f5fa' : '#181e26';
+                const rule = isDark ? '#9399a6' : '#80868e';
                 window.mermaid.initialize({
                     startOnLoad: false,
                     securityLevel: 'strict',
-                    theme: isDark ? 'dark' : 'default',
+                    theme: 'base',
+                    themeVariables: {
+                        darkMode: isDark, background: paper, textColor: ink, lineColor: ink,
+                        primaryColor: paper, primaryTextColor: ink, primaryBorderColor: rule,
+                        secondaryColor: paper, secondaryTextColor: ink, secondaryBorderColor: rule,
+                        tertiaryColor: paper, tertiaryTextColor: ink, tertiaryBorderColor: rule,
+                        edgeLabelBackground: paper, clusterBkg: paper, clusterBorder: rule,
+                        actorBkg: paper, actorBorder: rule, actorTextColor: ink, actorLineColor: rule,
+                        signalColor: ink, signalTextColor: ink, noteBkgColor: paper,
+                        noteBorderColor: rule, noteTextColor: ink,
+                    },
+                    flowchart: {nodeSpacing: 26, padding: 10},
+                    sequence: {mirrorActors: false, width: 96, height: 38, actorMargin: 44},
                     fontFamily: getComputedStyle(document.body).fontFamily,
                 });
                 for (const [block, source] of sources) {
