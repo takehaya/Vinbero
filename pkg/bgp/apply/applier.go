@@ -348,8 +348,9 @@ func (a *Applier) Close() {
 func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 
 // CleanupFIB removes every kernel FIB route Vinbero installed for
-// BGP-learned prefixes. It is meant for graceful shutdown so those
-// routes do not outlive the process. Nothing stays recorded, so neither a
+// BGP-learned prefixes. Call it at shutdown after draining route delivery
+// and stopping the kernel watcher. No new announcements may arrive while
+// the kernel routes are removed. Nothing stays recorded, so neither a
 // unicast pass still running nor a late withdraw installs a route again after
 // it. It lists the routes until a listing has none it has not removed or
 // tried to (listUntilNoneLeft), since a listing can miss one, and then
@@ -362,6 +363,8 @@ func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
 	recorded := a.unicast.recordedPrefixesLocked()
 	a.unicast.forget()
+	a.unicast.mu.Unlock()
+
 	var errs []error
 	tried := make(map[netip.Prefix]struct{})
 	remove := func(p netip.Prefix) bool {
@@ -390,7 +393,6 @@ func (a *Applier) CleanupFIB() error {
 		errs = append(errs, fmt.Errorf("list BGP FIB routes (removing the %d this run recorded; any other is not checked): %w",
 			len(recorded), err))
 	}
-	a.unicast.mu.Unlock()
 	if irbErr := a.cleanupIRBNeighbors(); irbErr != nil {
 		errs = append(errs, irbErr)
 	}
