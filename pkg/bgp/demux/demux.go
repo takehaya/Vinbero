@@ -18,9 +18,9 @@
 //   - A consumer only sees the families it declared, so an unrelated
 //     family never reaches it.
 //
-// Delivery is level-triggered: a consumer that registers after Start gets
-// a loc-rib snapshot before it starts seeing live updates, and may see the
-// same route from both. Consumers must be idempotent per NLRI.
+// Delivery is level-triggered. A consumer that registers after Start can
+// see live updates before its loc-rib snapshot and may see the same route
+// from both. Consumers must be idempotent per NLRI.
 package demux
 
 import (
@@ -53,8 +53,9 @@ type consumer struct {
 	// A plugin consumer sees everything its families cover, claimed or not:
 	// it may well need the unclaimed routes for context.
 	builtin bool
-	// view reconciles delivery when claims change, including rollback.
-	view *builtinView
+	// Ordinary unicast has no forwarding group in common with VPN or
+	// EVPN. All delivery paths use viewFor to choose exactly one history.
+	view, unicast *builtinView
 }
 
 // wants reports whether this consumer subscribed to fam. Non-builtin (plugin)
@@ -200,8 +201,16 @@ func (d *Demux) register(name string, families []bgp.Family, handler bgp.RouteHa
 	}
 	c := &consumer{name: name, handler: handler, builtin: builtin}
 	if builtin {
-		c.view = d.newBuiltinView(handler)
-		c.handler = c.view.handle
+		// Keep calls to a handler serial even when the two views progress
+		// independently. A snapshot holds this lock for one action at a time.
+		var call sync.Mutex
+		c.handler = func(ev bgp.RouteEvent) {
+			call.Lock()
+			defer call.Unlock()
+			handler(ev)
+		}
+		c.view = d.newBuiltinView(c.handler)
+		c.unicast = d.newBuiltinView(c.handler)
 	}
 	if len(families) > 0 {
 		c.families = make(map[bgp.Family]struct{}, len(families))
@@ -220,6 +229,11 @@ func (d *Demux) register(name string, families []bgp.Family, handler bgp.RouteHa
 		}
 	}
 
+	// A live handler can reuse the caller's slice as soon as we publish c.
+	names := familyNames(families)
+	if wantReplay {
+		families = c.replayFamilies(families)
+	}
 	d.mu.Lock()
 	id := d.nextID
 	d.nextID++
@@ -230,7 +244,7 @@ func (d *Demux) register(name string, families []bgp.Family, handler bgp.RouteHa
 
 	d.logger.Info("BGP demux consumer registered",
 		zap.String("consumer", name),
-		zap.Strings("families", familyNames(families)),
+		zap.Strings("families", names),
 		zap.Bool("replay", replay))
 
 	// Replay after the consumer is live so an update between the two is
@@ -366,7 +380,7 @@ func (d *Demux) dispatch(ev bgp.RouteEvent) {
 		for _, c := range targets {
 			if c.builtin == builtin {
 				if c.view != nil {
-					c.view.handleWithClaim(ev, ev.IsWithdraw && wasClaimed)
+					c.viewFor(ev.Family).handleWithClaim(ev, ev.IsWithdraw && wasClaimed)
 				} else {
 					c.handler(ev)
 				}
@@ -404,7 +418,7 @@ func (d *Demux) SnapshotTo(families []bgp.Family, h bgp.RouteHandler) error {
 	}
 	for _, fam := range want {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {
-			if ev.Source.IsLocal() {
+			if ev.Family != fam || ev.Source.IsLocal() {
 				return
 			}
 			h(ev)
@@ -448,11 +462,12 @@ func (d *Demux) RetractClaimedFromBuiltins() {
 	if !started || len(builtins) == 0 {
 		return
 	}
-	scans := make(map[*consumer]*builtinScan, len(builtins))
+	scans := make(map[*builtinView]*builtinScan, 2*len(builtins))
 	for _, c := range builtins {
-		scan := c.view.beginScan()
-		scans[c] = scan
-		defer scan.close()
+		for _, v := range []*builtinView{c.view, c.unicast} {
+			scans[v] = v.beginScan()
+			defer scans[v].close()
+		}
 	}
 
 	var retracted int
@@ -473,7 +488,7 @@ func (d *Demux) RetractClaimedFromBuiltins() {
 						continue
 					}
 				}
-				scans[c].retract(ev)
+				scans[c.viewFor(ev.Family)].retract(ev)
 			}
 			retracted++
 		})
@@ -485,7 +500,8 @@ func (d *Demux) RetractClaimedFromBuiltins() {
 	// VPN and EVPN RT5 paths of one prefix can occur in different
 	// families. Finish the walk before deciding each group once.
 	for _, c := range builtins {
-		scans[c].finish()
+		scans[c.view].finish()
+		scans[c.unicast].finish()
 	}
 	if retracted > 0 {
 		d.logger.Info("retracted routes from the built-in appliers because their behavior is now claimed",
@@ -501,7 +517,7 @@ func (d *Demux) RefreshBuiltinClaims() {
 	var views []*builtinView
 	for _, c := range d.consumers {
 		if c.view != nil {
-			views = append(views, c.view)
+			views = append(views, c.view, c.unicast)
 		}
 	}
 	d.mu.RUnlock()
@@ -535,7 +551,7 @@ func (d *Demux) ReleaseBuiltinClaims(codepoints []uint16) {
 	var views []*builtinView
 	for _, c := range d.consumers {
 		if c.view != nil {
-			views = append(views, c.view)
+			views = append(views, c.view, c.unicast)
 		}
 	}
 	d.mu.RUnlock()
@@ -548,8 +564,8 @@ func (d *Demux) ReleaseBuiltinClaims(codepoints []uint16) {
 // In particular, EVPN import-surface rescue must retain the same path history
 // as live delivery so a later claim retracts every installed sibling path.
 //
-// The view lock spans the RIB read and delivery. Live events then follow the
-// replay, as they do in the applier's own replay path. ListRoutes must not wait
+// Each replayed view stays locked across the RIB read and delivery. Live
+// events in that view then follow the replay. ListRoutes must not wait
 // for a live handler to finish; GoBGP's management loop and watch queue satisfy
 // this contract. Call without holding any lock the applier's handler needs.
 func (d *Demux) ReplayBuiltin(name string, families []bgp.Family) error {
@@ -557,10 +573,9 @@ func (d *Demux) ReplayBuiltin(name string, families []bgp.Family) error {
 }
 
 // ReplayBuiltinScoped is ReplayBuiltin with the delivery run inside scope,
-// which is called with the view lock held, so live events are held off for
-// all of it. The applier uses it to tell the failures of the replay's own
-// deliveries from those of live ones (apply.ReplayScope). A nil scope
-// delivers directly.
+// which holds off live delivery of the tracked families throughout (see
+// apply.ReplayScope). Ordinary unicast can proceed between callbacks unless
+// the replay includes unicast. A nil scope delivers directly.
 func (d *Demux) ReplayBuiltinScoped(name string, families []bgp.Family, scope func(deliver func() error) error) error {
 	if d == nil {
 		return nil
@@ -580,16 +595,12 @@ func (d *Demux) ReplayBuiltinScoped(name string, families []bgp.Family, scope fu
 	if target == nil {
 		return fmt.Errorf("demux: unknown built-in consumer %q", name)
 	}
-	target.view.mu.Lock()
-	defer target.view.mu.Unlock()
-	want := families
-	if len(want) == 0 {
-		want = append(bgp.WildcardFamilies(), bgp.FamilyIPv4Unicast)
-	}
+	want := target.replayFamilies(families)
+	defer target.lockReplay(want)()
 	deliver := func() error {
 		return d.SnapshotTo(want, func(ev bgp.RouteEvent) {
 			if !ev.IsWithdraw && target.wants(ev.Family) {
-				target.view.handleLocked(ev, false)
+				target.viewFor(ev.Family).handleLocked(ev, false)
 			}
 		})
 	}
@@ -632,30 +643,21 @@ func (d *Demux) isClaimed(ev bgp.RouteEvent) bool {
 	return false
 }
 
-// replay feeds c a loc-rib snapshot of the given families, or of every
-// family c subscribed to when the list is empty. Failures are logged, not
-// returned: a consumer that misses the snapshot still converges from live
-// updates, and before the session is up there is nothing to replay.
-func (d *Demux) replay(c *consumer, families []bgp.Family) {
+// replay feeds c a loc-rib snapshot of the families selected at registration.
+// Failures are logged. A consumer that misses the snapshot still converges
+// from live updates.
+func (d *Demux) replay(c *consumer, want []bgp.Family) {
 	if d.lister == nil {
 		return
 	}
 	handler := c.handler
 	if c.view != nil {
-		c.view.mu.Lock()
-		defer c.view.mu.Unlock()
-		handler = func(ev bgp.RouteEvent) { c.view.handleLocked(ev, false) }
-	}
-	want := families
-	if len(want) == 0 {
-		want = bgp.WildcardFamilies()
-		if c.builtin {
-			want = append(want, bgp.FamilyIPv4Unicast)
-		}
+		defer c.lockReplay(want)()
+		handler = func(ev bgp.RouteEvent) { c.viewFor(ev.Family).handleLocked(ev, false) }
 	}
 	for _, fam := range want {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {
-			if ev.Source.IsLocal() {
+			if ev.Family != fam || ev.Source.IsLocal() {
 				return // defense in depth; ListRoutes already skips these
 			}
 			// The snapshot applies the same claim rule as the live stream:

@@ -459,7 +459,7 @@ func (a *Applier) ApplyLocalSRPolicyCapped(p bgp.SRPolicy, max uint32) error {
 // one log line: VPN and EVPN RT5 routes no VRF imports, and EVPN RT1, RT2 and
 // RT3 routes no bridge domain imports. A loc-rib replay revisits every route
 // this PE does not import, so warning for each would repeat the whole rib.
-// replay must hold off live delivery for its duration, as ReplayBuiltin does.
+// replay must hold off live VPN and EVPN delivery, as ReplayBuiltin does.
 func (a *Applier) QuietVPNDenials(replay func() error) error {
 	a.vpnMu.Lock()
 	a.vpnQuiet, a.vpnQuietDenied = true, 0
@@ -486,8 +486,8 @@ func (a *Applier) QuietVPNDenials(replay func() error) error {
 }
 
 // ReplayScope runs deliver, the delivery of a loc-rib replay, and must call
-// it with live delivery held off (demux.ReplayBuiltinScoped does), so that
-// what fails inside it is the replay's own.
+// it with live delivery of tracked families held off (demux.ReplayBuiltinScoped
+// does). Unicast has its own retry pass (ReconcileUnicast).
 type ReplayScope func(deliver func() error) error
 
 // ReplayAndReconcile is the loc-rib replay the daemon runs off the RPC
