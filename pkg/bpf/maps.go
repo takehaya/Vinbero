@@ -218,6 +218,11 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// Only one ager walks the FDB at a time. Writers take only
+	// controlLifecycle, which guards fdbAgeWrites and fdbAgeRefused.
+	fdbAgeMu      sync.Mutex
+	fdbAgeWrites  map[FdbKey]struct{} // dynamic RPC entries written during the walk
+	fdbAgeRefused bool                // a refused insert supersedes the walk's count
 	// Both ageing and LearnFdb publish under controlLifecycle. The watcher
 	// can read the latest observation without holding that lock to log it.
 	fdbUsage atomic.Pointer[fdbObservation]
@@ -4198,8 +4203,8 @@ type AgedFdbEntry struct {
 // deleting entries already observed as fresh; refresh-versus-delete is not atomic.
 //
 // keep, when set, leaves the locally learned entries it selects; it is asked
-// with the key and the entry's port. A remote entry ages regardless, even if
-// its MAC is also kept locally.
+// with the key and port during the walk and again before deletion.
+// A remote entry ages regardless, even if its MAC is also kept locally.
 func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(k FdbKey, oif uint32) bool) ([]AgedFdbEntry, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
 		return keep == nil || e.IsRemote != 0 || !keep(k, e.Oif)
@@ -4229,16 +4234,25 @@ func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs
 }
 
 func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]AgedFdbEntry, error) {
+	m.fdbAgeMu.Lock()
+	defer m.fdbAgeMu.Unlock()
 	m.controlLifecycle.Lock()
-	defer m.controlLifecycle.Unlock()
-	now, toDelete, entries, err := m.agedFdbKeysLocked(maxAgeNs, scope)
+	m.fdbAgeWrites = make(map[FdbKey]struct{})
+	m.fdbAgeRefused = false
+	m.controlLifecycle.Unlock()
+	defer func() {
+		m.controlLifecycle.Lock()
+		m.fdbAgeWrites = nil
+		m.controlLifecycle.Unlock()
+	}()
+
+	toDelete, entries, err := m.agedFdbEntries(maxAgeNs, scope)
 	if err != nil {
 		return nil, err
 	}
-
 	deleted := make([]AgedFdbEntry, 0, len(toDelete))
-	for _, k := range toDelete {
-		aged, ok, err := m.deleteAgedFdbEntryLocked(k, now, maxAgeNs)
+	for i := range toDelete {
+		aged, ok, err := m.deleteAgedFdbEntry(&toDelete[i], scope)
 		if err != nil {
 			return deleted, err
 		}
@@ -4246,7 +4260,11 @@ func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEnt
 			deleted = append(deleted, aged)
 		}
 	}
-	m.observeFdbLocked(entries - len(deleted))
+	m.controlLifecycle.Lock()
+	if !m.fdbAgeRefused {
+		m.observeFdbLocked(entries - len(deleted))
+	}
+	m.controlLifecycle.Unlock()
 	return deleted, nil
 }
 
@@ -4260,6 +4278,9 @@ type fdbObservation struct {
 // sequence across walks so it can still report that failure before recovery.
 // The caller holds controlLifecycle.
 func (m *MapOperations) observeFdbLocked(entries int) {
+	if entries < 0 {
+		m.fdbAgeRefused = true
+	}
 	var seq uint64
 	if prev := m.fdbUsage.Load(); prev != nil {
 		if prev.entries == entries {
@@ -4282,53 +4303,73 @@ func (m *MapOperations) FdbMapUsage() (entries, capacity int, refusalSeq uint64)
 	return 0, 0, 0
 }
 
-// agedFdbKeysLocked counts all entries, including static and owned ones,
-// and selects dynamic entries older than maxAgeNs that scope accepts.
-// controlLifecycle serializes deletions. The count is best effort because
-// XDP can learn during the walk.
-func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, int, error) {
-	var key FdbKey
-	var entry FdbEntry
-	iter := m.objs.FdbMap.Iterate()
-
-	now := CurrentKtimeNs()
-	var toDelete []FdbKey
-	entries := 0
-	for iter.Next(&key, &entry) {
-		entries++
-		if entry.IsStatic != 0 || entry.LastSeen == 0 {
-			continue
-		}
-		if entry.LastSeen > now {
-			continue // clock skew or corruption
-		}
-		if age := now - entry.LastSeen; age > maxAgeNs && (scope == nil || scope(key, entry)) {
-			toDelete = append(toDelete, key)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return now, nil, 0, fmt.Errorf("failed to iterate fdb map: %w", err)
-	}
-	return now, toDelete, entries, nil
+type fdbAgeCandidate struct {
+	key   FdbKey
+	entry FdbEntry
 }
 
-// deleteAgedFdbEntryLocked deletes the FDB entry k and its owner record if
-// no owner other than the RPC holds it and it is still a dynamic entry
-// older than maxAgeNs at now. It reports whether it deleted the entry; the
-// error is that of the owner record. The caller holds controlLifecycle.
-func (m *MapOperations) deleteAgedFdbEntryLocked(k FdbKey, now, maxAgeNs uint64) (AgedFdbEntry, bool, error) {
-	tag, owned, oerr := m.fdbOwners.Lookup(&k)
-	if oerr != nil {
-		return AgedFdbEntry{}, false, oerr
+// agedFdbEntries counts all entries, including static and owned ones,
+// without blocking writers. Learning and deletion make this count best
+// effort. Finish the iteration before deleting any of its keys.
+func (m *MapOperations) agedFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]fdbAgeCandidate, int, error) {
+	// The batch cursor advances by hash bucket. A key cursor would
+	// restart the walk if a writer deleted its current key.
+	fdb := m.objs.FdbMap
+	var cursor ebpf.MapBatchCursor
+	keys := make([]FdbKey, 32)
+	values := make([]FdbEntry, len(keys))
+	now := CurrentKtimeNs()
+	var candidates []fdbAgeCandidate
+	entries := 0
+	for {
+		n, err := fdb.BatchLookup(&cursor, keys, values, nil)
+		if errors.Is(err, unix.ENOSPC) && len(keys) < int(fdb.MaxEntries()) {
+			// A batch must fit at least one whole bucket.
+			keys = make([]FdbKey, min(len(keys)*2, int(fdb.MaxEntries())))
+			values = make([]FdbEntry, len(keys))
+			continue
+		}
+		done := errors.Is(err, ebpf.ErrKeyNotExist)
+		if err != nil && !done {
+			return nil, 0, fmt.Errorf("failed to iterate fdb map: %w", err)
+		}
+		// The final batch can return entries together with ErrKeyNotExist.
+		for i, entry := range values[:n] {
+			entries++
+			if entry.IsStatic != 0 || entry.LastSeen == 0 || entry.LastSeen > now || now-entry.LastSeen <= maxAgeNs {
+				continue
+			}
+			if scope == nil || scope(keys[i], entry) {
+				candidates = append(candidates, fdbAgeCandidate{keys[i], entry})
+			}
+		}
+		if done {
+			return candidates, entries, nil
+		}
 	}
-	if owned && tag != OwnerRPC {
+}
+
+// Recheck one candidate under the writer lock. Equality includes LastSeen,
+// the port, peer and remote flag, so even a replacement old enough to expire
+// stays. An RPC can also take ownership without changing any of these fields.
+func (m *MapOperations) deleteAgedFdbEntry(c *fdbAgeCandidate, scope func(FdbKey, FdbEntry) bool) (AgedFdbEntry, bool, error) {
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	k := c.key
+	if _, written := m.fdbAgeWrites[k]; written {
 		return AgedFdbEntry{}, false, nil
 	}
+	tag, owned, err := m.fdbOwners.Lookup(&k)
+	if err != nil || owned && tag != OwnerRPC {
+		return AgedFdbEntry{}, false, err
+	}
+	if scope != nil && !scope(k, c.entry) {
+		return AgedFdbEntry{}, false, nil
+	}
+	// Keep the last lookup next to the delete. A scope check can wait
+	// on the watcher while XDP refreshes the entry.
 	var current FdbEntry
-	if err := m.objs.FdbMap.Lookup(&k, &current); err != nil {
-		return AgedFdbEntry{}, false, nil
-	}
-	if current.IsStatic != 0 || current.LastSeen == 0 || current.LastSeen > now || now-current.LastSeen <= maxAgeNs {
+	if err := m.objs.FdbMap.Lookup(&k, &current); err != nil || current != c.entry {
 		return AgedFdbEntry{}, false, nil
 	}
 	if err := m.objs.FdbMap.Delete(&k); err != nil {

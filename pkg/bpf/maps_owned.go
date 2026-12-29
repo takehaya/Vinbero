@@ -181,6 +181,9 @@ func (m *MapOperations) CreateFdbOwned(bdID uint16, mac net.HardwareAddr, entry 
 	if err := putControlEntry(m.objs.FdbMap, m.fdbOwners, key, &value, owner, false, m); err != nil {
 		return err
 	}
+	if m.fdbAgeWrites != nil && value.IsStatic == 0 {
+		m.fdbAgeWrites[*key] = struct{}{}
+	}
 	m.fdbLearnReplaced(bdID, hadDynamic, fdbDynamic(&value))
 	return nil
 }
