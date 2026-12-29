@@ -105,9 +105,14 @@ The [Documentation Pages workflow](.github/workflows/pages.yml) builds both lang
 | **Run workflow** with **publish** unchecked | Selected ref and recent releases | Downloadable preview |
 | Push to `main` or **Run workflow** on `main` with **publish** checked | Latest `main` and recent releases | [GitHub Pages](https://profile.takemio.net/Vinbero/) |
 
-For a preview, download `docs-preview-<attempt>` from the Actions run summary within seven days.
-Extract the ZIP into a fresh directory and pass that directory to `python3 docs/website/serve.py --prefix /Vinbero/`.
-The local links above work for the extracted preview too.
+For a preview, copy the command from the **Documentation Pages** run summary.
+Run it at the root of a trusted checkout with Python 3 and an authenticated GitHub CLI.
+The command downloads the selected run and attempt into a temporary directory and serves both books
+at the local links above. Press Ctrl+C to stop the server and remove the temporary copy.
+Your local `build/site` stays intact. Add `--port 8001` if port 8000 is busy.
+
+Without the GitHub CLI, download `docs-preview-<attempt>` from the summary within seven days.
+Extract the ZIP into a fresh directory and run `python3 docs/website/serve.py --prefix /Vinbero/ PATH_TO_EXTRACTED_DIRECTORY`.
 
 To republish the current remote `main`, run `make site-deploy` with an authenticated GitHub CLI
 and permission to run workflows. Local edits stay on your machine. If `main` advances during the

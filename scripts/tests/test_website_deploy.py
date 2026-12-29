@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ if str(WEBSITE_DIR) not in sys.path:
     sys.path.insert(0, str(WEBSITE_DIR))
 
 import check_site  # noqa: E402
+import serve  # noqa: E402
 import sitepages  # noqa: E402
 
 COMMIT = "a" * 40
@@ -92,6 +94,39 @@ class TestPublishedBooks(unittest.TestCase):
     def test_empty_deployment_url_does_not_check_local_files(self):
         with self.assertRaisesRegex(ValueError, "HTTP"):
             check_site.verify("", COMMIT, attempts=1)
+
+
+class TestPreview(unittest.TestCase):
+    @mock.patch.object(serve, "serve")
+    @mock.patch.object(subprocess, "run")
+    def test_preview_selects_one_attempt_and_cleans_up(self, run, start):
+        def download(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:-1], ["gh", "run", "download", "42", "--name", "docs-preview-3", "--dir"])
+            directory = Path(command[-1])
+            self.assertEqual(list(directory.iterdir()), [])
+            for name in ("versions.json", "ja/index.html", "en/index.html"):
+                path = directory / name
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+
+        run.side_effect = download
+        with mock.patch.object(sys, "argv", ["serve.py", "--preview", "42", "3", "--port", "8001"]):
+            serve.main()
+        directory = run.call_args.args[0][-1]
+        start.assert_called_once_with(directory, "127.0.0.1", 8001, "/Vinbero/")
+        self.assertFalse(Path(directory).exists())
+
+    @mock.patch.object(serve, "serve")
+    @mock.patch.object(subprocess, "run")
+    def test_missing_or_incomplete_artifact_never_serves_local_files(self, run, start):
+        for error in (FileNotFoundError(), subprocess.CalledProcessError(1, "gh"), None):
+            with self.subTest(error=error):
+                run.side_effect = error
+                with self.assertRaises(SystemExit):
+                    serve.preview(42, 1, 8000)
+                self.assertFalse(Path(run.call_args.args[0][-1]).exists())
+        start.assert_not_called()
 
 
 if __name__ == "__main__":

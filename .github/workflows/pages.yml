@@ -97,8 +97,11 @@ jobs:
           PREVIEW_URL: ${{ steps.preview.outputs.artifact-url }}
         run: |
           {
-            echo "Download the [documentation preview]($PREVIEW_URL) within 7 days."
-            echo 'Extract the ZIP, then run this command from the repository root.'
+            echo "Run from the repository root with Python 3 and an authenticated GitHub CLI."
+            echo '```sh'
+            echo "GH_REPO=$GITHUB_REPOSITORY python3 docs/website/serve.py --preview $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+            echo '```'
+            echo "Or [download the preview ZIP]($PREVIEW_URL) within 7 days and serve the extracted directory."
             echo '```sh'
             echo 'python3 docs/website/serve.py --prefix /Vinbero/ PATH_TO_EXTRACTED_DIRECTORY'
             echo '```'
