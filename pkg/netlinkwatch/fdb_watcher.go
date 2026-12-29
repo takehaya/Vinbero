@@ -468,7 +468,9 @@ func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 				w.syncAndNotify(sinks, ev.BdID, ev.MAC, int(ev.Oif), true)
 				continue
 			}
-			w.notifyMAC(sinks, ev.BdID, ev.MAC, true)
+			if ev.Kind == bpf.FdbEventAdd || ev.Kind == bpf.FdbEventMove {
+				w.notifyMAC(sinks, ev.BdID, ev.MAC, true)
+			}
 		}
 	})
 }

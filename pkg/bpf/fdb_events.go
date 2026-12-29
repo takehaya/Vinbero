@@ -24,30 +24,45 @@ const (
 	FdbEventAdd        uint8 = 1
 	FdbEventMove       uint8 = 2
 	FdbEventRemoteHeld uint8 = 3
+	// FdbEventTCHeld shares the held budget. The bridge may still have
+	// the MAC on this port. Check the circuit and RT2 before learning.
+	FdbEventTCHeld uint8 = 4
 )
 
 const fdbEventSize = 16
 
-// FdbEvent is a local MAC the XDP learner installed or moved in an
-// xdp-mode bridge domain (struct fdb_event).
+// FdbEvent is an observation from the XDP learner in either BUM mode (struct fdb_event).
 type FdbEvent struct {
-	BdID uint16
-	MAC  net.HardwareAddr
-	Oif  uint32
-	Kind uint8
+	BdID      uint16
+	MAC       net.HardwareAddr
+	Oif       uint32
+	Kind      uint8
+	PeerIndex uint8  // TC held only
+	VLAN      uint16 // TC held only
+	Dot1AD    bool   // TC held only
 }
 
-// ParseFdbEvent decodes one fdb_event_rb record (host byte order, which is
-// little endian on every architecture bpf2go builds this package for here).
+// ErrInvalidFdbEvent means the reader consumed an unrecognized record.
+// The next record is ready to read without a retry delay.
+var ErrInvalidFdbEvent = errors.New("invalid FDB event")
+
+// ParseFdbEvent decodes one fdb_event_rb record in host byte order.
 func ParseFdbEvent(raw []byte) (FdbEvent, error) {
-	if len(raw) < fdbEventSize {
-		return FdbEvent{}, fmt.Errorf("fdb event: short record (%d bytes)", len(raw))
+	if len(raw) != fdbEventSize {
+		return FdbEvent{}, fmt.Errorf("%w: record size %d", ErrInvalidFdbEvent, len(raw))
 	}
+	if raw[12] < FdbEventAdd || raw[12] > FdbEventTCHeld {
+		return FdbEvent{}, fmt.Errorf("%w: unknown kind %d", ErrInvalidFdbEvent, raw[12])
+	}
+	vlan := binary.NativeEndian.Uint16(raw[14:])
 	return FdbEvent{
-		BdID: binary.NativeEndian.Uint16(raw[0:2]),
-		MAC:  net.HardwareAddr(append([]byte(nil), raw[2:8]...)),
-		Oif:  binary.NativeEndian.Uint32(raw[8:12]),
-		Kind: raw[12],
+		BdID:      binary.NativeEndian.Uint16(raw[0:2]),
+		MAC:       net.HardwareAddr(append([]byte(nil), raw[2:8]...)),
+		Oif:       binary.NativeEndian.Uint32(raw[8:12]),
+		Kind:      raw[12],
+		PeerIndex: raw[13],
+		VLAN:      vlan & 0xfff,
+		Dot1AD:    vlan&0x8000 != 0,
 	}, nil
 }
 
