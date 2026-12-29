@@ -98,6 +98,8 @@ func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNR
 		if len(t.paths[k]) == 0 {
 			delete(t.paths, k)
 			delete(t.places, k)
+			trimDrainedIndex(&t.paths, &t.large.paths)
+			trimDrainedIndex(&t.places, &t.large.places)
 			t.countAD(k, -1)
 		}
 	case r != nil:
