@@ -163,7 +163,13 @@ To advertise separately, pass `color`, `endpoint`, `segments`, `distinguisher` a
 
 If the SR Policy has not arrived yet or has been withdrawn, the sr_policy_map lookup misses and the route falls back to the bare service SID. A policy_id keeps a reference count of the steering routes, and is reclaimed for reuse once neither references nor candidates are left.
 
-`SrPolicyCreate` also accepts `advertise: true` to advertise the local policy (as distinguisher 0) over BGP directly. For distinguisher 0 of the same `{color, endpoint}`, `SrPolicyCreate{advertise: true}` and `BgpAdvertiseSrPolicy` (as well as `BgpWithdrawSrPolicy`) refuse each other so only one service manages the advertisement. Advertising requires the in-process BGP speaker (`--bgp-enabled`) and a valid IPv6 `bgp.global.next_hop`. The local policy is applied before the advertisement is validated, so an advertisement error can be returned while the local policy stays installed. The first segment is the outer destination at a headend that installs the policy; when it is an address no other node can be reached at, such as a loopback, link-local or multicast address, the advertisement still goes out, and vinberod logs a warning at most once per address. A later segment may be a packed C-SID container and is not checked this way.
+`SrPolicyCreate` also accepts `advertise: true` to advertise the local policy (as distinguisher 0) over BGP directly. For distinguisher 0 of the same `{color, endpoint}`, `SrPolicyCreate{advertise: true}` and `BgpAdvertiseSrPolicy` (as well as `BgpWithdrawSrPolicy`) refuse each other so only one service manages the advertisement. Advertising requires the in-process BGP speaker (`--bgp-enabled`) and a valid IPv6 `bgp.global.next_hop`.
+
+If the first advertisement fails after vinberod installs the local policy, the policy stays local and vinberod saves it without route targets.
+If `SrPolicyCreate` or `SrPolicyUpdate` fails to replace or withdraw an existing advertisement, vinberod restores the previous local candidate and keeps its saved segments, preference and route targets.
+A restart then advertises the previous policy to the same headends.
+
+The first segment is the outer destination at a headend that installs the policy; when it is an address no other node can be reached at, such as a loopback, link-local or multicast address, the advertisement still goes out, and vinberod logs a warning at most once per address. A later segment may be a packed C-SID container and is not checked this way.
 
 > Note: FRR 10.2, the peer the advertisement is sent to here, does not receive SR Policy (SAFI 73). Interop for `BgpAdvertiseSrPolicy` works when the peer is an implementation that can receive SR Policy (Cisco IOS XR / Nokia SR OS / GoBGP / Vinbero).
 
