@@ -23,6 +23,7 @@ type DomainDF struct {
 	ID       uint32
 	Explicit bool
 	Fallback [ESILen]byte
+	LocalDF  bool
 }
 
 func domainDF(acs []bdAC, esi [ESILen]byte) DomainDF {
@@ -65,8 +66,20 @@ func groupACs(acs []bdAC) map[[ESILen]byte][]bdAC {
 	return out
 }
 
+// forwardsBUM mirrors the DF part of es_rx_verdict, including an absent
+// or legacy first segment on a BD that cannot use per-port verdicts.
+func (e *EsiEntry) forwardsBUM(v uint32) bool {
+	if e == nil || !e.IsLocalAttached() {
+		return true
+	}
+	if e.DfMode == 0 {
+		return e.DfPeSrcAddr == [IPv6AddrLen]byte{} || e.DfPeSrcAddr == e.LocalPeSrcAddr
+	}
+	return e.IsDF(v)
+}
+
 // DFDomains groups once for the entire list, independent of the number of ESes.
-func (m *MapOperations) DFDomains() (map[[ESILen]byte][]DomainDF, error) {
+func (m *MapOperations) DFDomains(entries map[[ESILen]byte]*EsiEntry) (map[[ESILen]byte][]DomainDF, error) {
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
 	rows, err := m.bdACs(func(bd uint16) bool { return bd != 0 })
@@ -76,12 +89,20 @@ func (m *MapOperations) DFDomains() (map[[ESILen]byte][]DomainDF, error) {
 	out := map[[ESILen]byte][]DomainDF{}
 	for _, bd := range slices.Sorted(maps.Keys(rows)) {
 		plan := planBdLocalEsi(rows[bd])
-		for esi, acs := range groupACs(rows[bd]) {
-			d := domainDF(acs, esi)
-			d.BD = bd
-			if plan.overflow != "" {
-				d.Fallback = plan.esi
+		groups := groupACs(rows[bd])
+		var fallback DomainDF
+		if plan.overflow != "" {
+			fallback = domainDF(groups[plan.esi], plan.esi)
+			fallback.Fallback = plan.esi
+			fallback.LocalDF = entries[plan.esi].forwardsBUM(fallback.ID)
+		}
+		for esi, acs := range groups {
+			d := fallback
+			if plan.overflow == "" {
+				d = domainDF(acs, esi)
+				d.LocalDF = entries[esi].forwardsBUM(d.ID)
 			}
+			d.BD = bd
 			out[esi] = append(out[esi], d)
 		}
 	}

@@ -132,3 +132,19 @@ func TestDFOptions(t *testing.T) {
 	checkRows(t, out, []map[string]string{{"N": "2", "RANK": "1", "BD": "4", "V": "100", "SOURCE": "vlan", "ROLE": "non-DF"}, {"V": "70101", "SOURCE": "--df-id", "ROLE": "DF"}})
 	checkJSON(t, run, list.resp.Entries, "es", "list")
 }
+
+func TestDFStatus(t *testing.T) {
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
+	run := vinberoCLI(t, list)
+	for _, reason := range []string{"waiting", "RT4 not advertised", "map write failed"} {
+		entry := &v1.EthernetSegment{Esi: "01:aa:bb:cc:00:00:01:00:05:00", LocalAttached: true, DfElection: v1.DfElection_DF_ELECTION_RFC7432, DfNotReadyReason: reason}
+		list.resp = &v1.EsListResponse{Entries: []*v1.EthernetSegment{entry}}
+		for _, domains := range [][]*v1.DomainDf{nil, {{BdId: 1, DfId: 101}}} {
+			entry.DomainDfs = domains
+			out, _, err := run("es", "list")
+			if err != nil || !strings.Contains(out, "DF_STATUS") || !strings.Contains(out, reason) {
+				t.Fatalf("reason=%q: %s %v", reason, out, err)
+			}
+		}
+	}
+}

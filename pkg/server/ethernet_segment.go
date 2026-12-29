@@ -384,7 +384,9 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 	}); err != nil {
 		return nil, err
 	}
-	s.afterCreate(esi, cfg, e, entry.DfMode == bpf.DFRFC7432)
+	if err := s.afterCreate(esi, cfg, e, entry.DfMode == bpf.DFRFC7432); err != nil {
+		return nil, err
+	}
 	return s.asCreated(esi, e), nil
 }
 
@@ -395,6 +397,7 @@ func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSe
 	out.DfElection = v1.DfElection_DF_ELECTION_LEGACY
 	out.Origins, out.DomainDfs = nil, nil
 	out.DfReady, out.DfHeld, out.DfCount, out.DfRank = false, false, 0, 0
+	out.DfNotReadyReason = ""
 	cur, err := s.getEsi(esi)
 	if err != nil {
 		return out
@@ -411,7 +414,7 @@ func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSe
 
 // afterCreate runs the hooks that follow a create that succeeded. Caller
 // holds opMu.
-func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiConfig, e *v1.EthernetSegment, rfc bool) {
+func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiConfig, e *v1.EthernetSegment, rfc bool) error {
 	if !cfg.LocalAttached {
 		s.warnCircuitsLeft(esi, "created as not attached")
 	}
@@ -420,23 +423,32 @@ func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiCon
 	}
 	// If EVPN auto-advertise is on and this ES is locally attached with an RD,
 	// originate its RT4 (Ethernet Segment route) for DF election, from the
-	// local_pe_src_addr this PE elects with. Non-fatal: the ES data-plane
+	// local_pe_src_addr this PE elects with. The ES data-plane
 	// entry is created regardless. EsCreate is an upsert, so re-creating with
 	// rd cleared or local_attached=false must withdraw any RT4 previously
 	// advertised for this ESI (DisableES is a no-op otherwise).
 	if s.evpn == nil {
-		return
+		return nil
 	}
 	if !cfg.LocalAttached || e.GetRd() == "" {
 		s.evpn.DisableES(esi)
-		return
+		return nil
 	}
 	if err := s.evpn.EnableESWithDF(esi, e.GetRd(), cfg.LocalPeSrcAddr, rfc); err != nil {
 		s.logger.Warn("enable EVPN RT4 auto-advertise for ethernet segment",
 			zap.String("esi", e.Esi), zap.Error(err))
+		if rfc {
+			// A replacement may still have the old RD advertised.
+			s.evpn.DisableES(esi)
+			if clearErr := s.df.RT4Failed(esi); clearErr != nil {
+				return fmt.Errorf("segment saved but RT4 advertisement failed (%w) and DF reset failed (%v). Correct both errors and repeat es create", err, clearErr)
+			}
+			return fmt.Errorf("segment saved as non-DF. RT4 advertisement failed (%w). Correct the error and repeat es create", err)
+		}
 	} else if rfc {
 		s.df.RT4Sent(esi)
 	}
+	return nil
 }
 
 func (s *EthernetSegmentServer) EsDelete(
@@ -500,7 +512,7 @@ func (s *EthernetSegmentServer) EsList(
 		out := s.entryToProto(esi, entry)
 		if entry.DfMode == bpf.DFRFC7432 {
 			if domains == nil && entry.IsLocalAttached() {
-				domains, err = s.mapOps.DFDomains()
+				domains, err = s.mapOps.DFDomains(entries)
 				if err != nil {
 					return nil, connect.NewError(connect.CodeInternal, err)
 				}

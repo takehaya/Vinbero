@@ -63,17 +63,23 @@ func dfIDString(id uint32) string {
 }
 
 func printESList(entries []*v1.EthernetSegment) {
-	headers := []string{"ESI", "LOCAL_ATTACHED", "LOCAL_PE", "DF_PE", "MODE", "RD", "DF_ELECTION", "N", "RANK", "ORIGINS", "BD", "V", "SOURCE", "ROLE", "FALLBACK_ESI"}
+	headers := []string{"ESI", "LOCAL_ATTACHED", "LOCAL_PE", "DF_PE", "MODE", "RD", "DF_ELECTION", "N", "RANK", "ORIGINS", "BD", "V", "SOURCE", "ROLE", "FALLBACK_ESI", "DF_STATUS"}
 	var rows [][]string
 	for _, e := range entries {
 		base := []string{e.Esi, fmt.Sprint(e.LocalAttached), e.LocalPeSrcAddr, e.DfPeSrcAddr, formatEsiMode(e.RedundancyMode), e.Rd}
 		if e.DfElection != v1.DfElection_DF_ELECTION_RFC7432 {
-			rows = append(rows, append(base, "legacy", "", "", "", "", "", "", "", ""))
+			rows = append(rows, append(base, "legacy", "", "", "", "", "", "", "", "", ""))
 			continue
 		}
 		base = append(base, "rfc7432", fmt.Sprint(e.DfCount), fmt.Sprint(e.DfRank), strings.Join(e.Origins, ","))
+		status := e.DfNotReadyReason
+		if e.DfHeld {
+			status = "held"
+		} else if e.DfReady {
+			status = "ready"
+		}
 		if len(e.DomainDfs) == 0 {
-			rows = append(rows, append(base, "", "", "", "", ""))
+			rows = append(rows, append(base, "", "", "", "", "", status))
 		}
 		for _, d := range e.DomainDfs {
 			src, role := "vlan", "non-DF"
@@ -86,12 +92,7 @@ func printESList(entries []*v1.EthernetSegment) {
 			if d.LocalDf {
 				role = "DF"
 			}
-			if e.DfHeld {
-				role += " (held)"
-			} else if !e.DfReady {
-				role += " (waiting)"
-			}
-			rows = append(rows, append(base[:len(base):len(base)], fmt.Sprint(d.BdId), fmt.Sprint(d.DfId), src, role, d.FallbackEsi))
+			rows = append(rows, append(base[:len(base):len(base)], fmt.Sprint(d.BdId), fmt.Sprint(d.DfId), src, role, d.FallbackEsi, status))
 		}
 	}
 	printTable(headers, rows)

@@ -659,6 +659,8 @@ message EthernetSegment {
   uint32 df_rank = 11;
   bool df_ready = 12;
   bool df_held = 13;
+  // Output only. Why an attached RFC segment is still non-DF.
+  string df_not_ready_reason = 14;
 }
 
 message EsCreateRequest {

@@ -14,7 +14,8 @@ import (
 
 type dfController interface {
 	RT4Sent([bpf.ESILen]byte)
-	DFOrigins([bpf.ESILen]byte, [16]byte) ([]netip.Addr, bool)
+	RT4Failed([bpf.ESILen]byte) error
+	DFOrigins([bpf.ESILen]byte, *bpf.EsiEntry) ([]netip.Addr, bool, string)
 }
 
 var errManualDF = errors.New("--df-pe, df-set and df-clear are unavailable in rfc7432 mode")
@@ -62,13 +63,13 @@ func (s *EthernetSegmentServer) describeDF(esi [bpf.ESILen]byte, e *bpf.EsiEntry
 	}
 	out.DfCount, out.DfRank, out.DfReady = uint32(e.DfCount), uint32(e.DfRank), e.DfReady == 1
 	if s.df != nil {
-		origins, held := s.df.DFOrigins(esi, e.LocalPeSrcAddr)
-		out.DfHeld = held
+		origins, held, reason := s.df.DFOrigins(esi, e)
+		out.DfHeld, out.DfNotReadyReason = held, reason
 		for _, addr := range origins {
 			out.Origins = append(out.Origins, addr.String())
 		}
 	}
 	for _, d := range domains {
-		out.DomainDfs = append(out.DomainDfs, &v1.DomainDf{BdId: uint32(d.BD), DfId: d.ID, ExplicitId: d.Explicit, LocalDf: e.IsDF(d.ID), FallbackEsi: bpf.FormatESI(d.Fallback)})
+		out.DomainDfs = append(out.DomainDfs, &v1.DomainDf{BdId: uint32(d.BD), DfId: d.ID, ExplicitId: d.Explicit, LocalDf: d.LocalDF, FallbackEsi: bpf.FormatESI(d.Fallback)})
 	}
 }

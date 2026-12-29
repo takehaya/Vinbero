@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 func TestRFCDFVectors(t *testing.T) {
@@ -82,6 +84,14 @@ func exchangeRT4(t *testing.T, n, legacy int, rewrite bool) {
 		}
 		if winners != want {
 			t.Fatalf("V=%d winners %d, want %d", v, winners, want)
+		}
+	}
+	if legacy < 0 {
+		// Withdrawing a lower origin must change both N and the local rank.
+		paths[0].IsWithdraw = true
+		peers[n-1].Apply(paths[0])
+		if e := fh[n-1].esis[testESI]; int(e.DfCount) != n-1 || int(e.DfRank) != n-2 {
+			t.Fatalf("lower origin withdrawn: %+v", e)
 		}
 	}
 	paths[n-1].IsWithdraw = true
@@ -195,5 +205,70 @@ func TestRFCDFOriginLimits(t *testing.T) {
 	}
 	if got := a.evpn.esOrigins.paths; got != maxMembersPerESI+maxPathsPerESMember-1 {
 		t.Fatalf("retained %d paths", got)
+	}
+}
+
+type retryRankBook struct {
+	*fakeDFBook
+	writes int
+}
+
+func (b *retryRankBook) WriteDFRank(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
+	b.writes++
+	if b.writes == 1 {
+		return errors.New("map unavailable")
+	}
+	return b.fakeDFBook.WriteDFRank(esi, e)
+}
+
+func TestRFCDFRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, f := evpnApplier(t)
+		seedLocalEsi(f, testESI, "fd00:3::")
+		e := f.esis[testESI]
+		e.DfMode = bpf.DFRFC7432
+		book := &retryRankBook{fakeDFBook: &fakeDFBook{fh: f}}
+		a.SetESBook(book)
+		check := func(want string, writes int) {
+			t.Helper()
+			synctest.Wait()
+			_, _, reason := a.DFOrigins(testESI, e)
+			a.evpn.esMu.Lock()
+			defer a.evpn.esMu.Unlock()
+			if reason != want || book.writes != writes || e.IsDF(100) != (want == "") {
+				t.Fatalf("reason=%q writes=%d entry=%+v, want %q and %d writes", reason, book.writes, e, want, writes)
+			}
+		}
+		check("RT4 not advertised", 0)
+		a.RT4Sent(testESI)
+		check("waiting", 0)
+		time.Sleep(3 * time.Second)
+		check("map write failed", 1)
+		time.Sleep(time.Second)
+		check("", 2)
+		time.Sleep(4 * time.Second)
+		check("", 2)
+	})
+}
+
+func TestRFCDFHoldWithoutPeerInventory(t *testing.T) {
+	err := errors.New("cannot list peers")
+	f := newFakeHeadend()
+	seedLocalEsi(f, testESI, "fd00:9:9::")
+	a := NewApplier(heldDFDP{fakeHeadend: f, listErr: &err}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	t.Cleanup(a.Close)
+	e := f.esis[testESI]
+	e.DfMode, e.DfCount, e.DfRank, e.DfReady = bpf.DFRFC7432, 3, 2, 1
+	e.DfPeSrcAddr = [16]byte{}
+	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+	a.ElectRestoredDF(testESI)
+	a.Apply(esPath("1:1", "192.0.2.1", 1))
+	if _, held, _ := a.DFOrigins(testESI, e); !held || e.DfCount != 3 || e.DfRank != 2 {
+		t.Fatalf("inventory failure lost rank: %+v", e)
+	}
+	err = nil
+	a.EVPNEndOfRIB()
+	if e.DfCount != 2 || e.DfRank != 1 {
+		t.Fatalf("EOR kept old rank: %+v", e)
 	}
 }
