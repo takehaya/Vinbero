@@ -136,13 +136,20 @@ struct {
 // have moved here (RFC 7432 section 15): the control plane decides whether
 // the MAC becomes local (pkg/netlinkwatch).
 #define FDB_EVENT_REMOTE_HELD 3
+// The bridge can silently refresh the same port in tc mode. The watcher
+// checks that the bridge could learn this source before claiming an RT2.
+#define FDB_EVENT_TC_HELD 4
+#define FDB_EVENT_8021AD (1U << 15)
+_Static_assert(BD_PEER_UNICAST_BASE + BD_PEER_UNICAST_COUNT <= 256,
+               "a held peer index must fit in fdb_event");
 
 struct fdb_event {
     __u16 bd_id;
     __u8 mac[ETH_ALEN];
     __u32 oif;
     __u8 kind;                // FDB_EVENT_*
-    __u8 _pad[3];
+    __u8 peer_index;          // FDB_EVENT_TC_HELD
+    __u16 vlan_id;            // TC held: AC VID and FDB_EVENT_8021AD
 } __attribute__((packed));
 
 _Static_assert(sizeof(struct fdb_event) == 16, "fdb_event ABI must remain 16 bytes");
@@ -152,7 +159,7 @@ struct {
     __uint(max_entries, 256 * 1024);
 } fdb_event_rb SEC(".maps");
 
-// When FDB_EVENT_REMOTE_HELD was last sent for a MAC of a BD: every frame
+// When a held event was last sent for a MAC of a BD: every frame
 // of a host that moved here meets its entry, and one event per
 // FDB_HELD_EVENT_INTERVAL_NS is enough for the control plane, which takes
 // the MAC over or lets the entry stand. An evicted MAC is reported again
@@ -348,11 +355,13 @@ static __always_inline __u8 bum_bd_mode(__u16 bd_id)
     return c->bum_mode;
 }
 
-static __always_inline void bum_fdb_event_emit(__u16 bd_id, const __u8 *mac, __u32 oif, __u8 kind)
+static __always_inline void bum_fdb_event_emit(__u16 bd_id, const __u8 *mac, __u32 oif,
+                                               __u8 kind, __u8 peer, __u16 vlan_id)
 {
     if (mac[0] & 0x01)
         return; // only unicast sources are advertised
-    struct fdb_event ev = { .bd_id = bd_id, .oif = oif, .kind = kind };
+    struct fdb_event ev = { .bd_id = bd_id, .oif = oif, .kind = kind,
+                            .peer_index = peer, .vlan_id = vlan_id };
     __builtin_memcpy(ev.mac, mac, ETH_ALEN);
     bpf_ringbuf_output(&fdb_event_rb, &ev, sizeof(ev), 0);
 }

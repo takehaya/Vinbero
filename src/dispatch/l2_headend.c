@@ -24,22 +24,29 @@ static __always_inline bool fdb_event_budget_take(void *budget_map, __u64 now, _
 }
 
 // Report a local frame from port (ifindex, vlan_id) whose source MAC has a
-// remote entry the learner may not replace (FDB_EVENT_REMOTE_HELD), at most
+// remote entry the learner may not replace, at most
 // once per FDB_HELD_EVENT_INTERVAL_NS per MAC and FDB_HELD_EVENTS_PER_CPU
 // per interval on each CPU: the control plane takes the MAC over or lets
 // the entry stand. A remote entry this PE learned from the core (dynamic)
 // is not reported for a port on a segment: a host on the segment also
 // reaches this PE through the other PE of the segment, whose frames would
-// turn the entry back into a remote one each time. Such an entry is left to
-// ageing (with fdb_aging_seconds above 0).
+// turn the entry back into a remote one each time. In tc mode leave even
+// static entries on a segment to live bridge learns. An automatic RT2
+// carries no ESI, so traffic through the other PE looks like a move.
 static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifindex, __u16 vlan_id,
-                                            bool dynamic)
+                                            union fdb_forward old, __u8 mode, __be16 proto)
 {
-    if (dynamic) {
+    if (!old.is_static || mode != BUM_MODE_XDP) {
         struct headend_l2_key ac = { .ifindex = ifindex, .vlan_id = vlan_id };
         struct headend_l2_ext_val *x = bpf_map_lookup_elem(&headend_l2_ext_map, &ac);
         if (x && !esi_is_zero(x->esi))
             return;
+    }
+    if (mode != BUM_MODE_XDP) {
+        if (!__builtin_memcmp(key->mac, (__u8[ETH_ALEN]){}, ETH_ALEN))
+            return;
+        if (proto == bpf_htons(ETH_P_8021AD))
+            vlan_id |= FDB_EVENT_8021AD;
     }
     __u64 now = bpf_ktime_get_ns();
     __u64 *last = bpf_map_lookup_elem(&fdb_held_event_map, key);
@@ -53,7 +60,10 @@ static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifi
         *last = now;
     else
         bpf_map_update_elem(&fdb_held_event_map, key, &now, BPF_ANY);
-    bum_fdb_event_emit(key->bd_id, key->mac, ifindex, FDB_EVENT_REMOTE_HELD);
+    if (mode == BUM_MODE_XDP)
+        bum_fdb_event_emit(key->bd_id, key->mac, ifindex, FDB_EVENT_REMOTE_HELD, 0, 0);
+    else
+        bum_fdb_event_emit(key->bd_id, key->mac, ifindex, FDB_EVENT_TC_HELD, old.peer_index, vlan_id);
 }
 
 static __always_inline void fdb_learn_source(
@@ -83,17 +93,17 @@ static __always_inline void fdb_learn_source(
             return;
         fdb_learn_counted(bd_id);
         if (bum_mode == BUM_MODE_XDP)
-            bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex, FDB_EVENT_ADD);
+            bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex, FDB_EVENT_ADD, 0, 0);
         return;
     }
 
     union fdb_forward old = fdb_read_forward(existing);
-    // In an xdp-mode BD no bridge sees the frame: report it when a remote
-    // entry stands in the learner's way. A static local entry is an
-    // operator's, which the control plane does not take over either.
+    // In tc the bridge may still know the source on this port, or the
+    // destination may bypass the bridge. Report a possible RT2 move in
+    // either mode. A static local entry stays with its operator.
     if (old.is_static) {
-        if (bum_mode == BUM_MODE_XDP && old.is_remote)
-            fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, false);
+        if (old.is_remote)
+            fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, old, bum_mode, eth->h_proto);
         return;
     }
     // A host that moves to another port, or to another circuit of the
@@ -107,14 +117,14 @@ static __always_inline void fdb_learn_source(
             if (bum_mode == BUM_MODE_XDP && old.oif != ctx->ingress_ifindex &&
                 fdb_event_budget_take(&fdb_move_budget_map, now, FDB_MOVE_EVENTS_PER_CPU))
                 bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex,
-                                   FDB_EVENT_MOVE);
+                                   FDB_EVENT_MOVE, 0, 0);
         }
     } else if (!old.is_remote) {
         existing->last_seen = bpf_ktime_get_ns();
     } else if (!bd_peer_index_is_es(old.peer_index) && bum_mode == BUM_MODE_XDP) {
         // A local frame is no sign of the remote host: last_seen stays, so
         // the entry of a host that moved here ages out while it sends.
-        fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, true);
+        fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, old, bum_mode, eth->h_proto);
     }
 }
 

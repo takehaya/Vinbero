@@ -207,7 +207,9 @@ func TestFDBWatcherXDPRemoteHeldEventClaims(t *testing.T) {
 	w, ops, c := newMobilityTestWatcher(t, sink, mac)
 	w.SetXDPLearnedBDs(xdpBD100)
 	src := newChanFdbEvents()
-	w.StartXDPEvents(src)
+	if err := w.StartXDPEvents(src); err != nil {
+		t.Fatal(err)
+	}
 	defer w.Stop()
 	src.ch <- bpf.FdbEvent{BdID: 100, MAC: mac, Oif: 3, Kind: bpf.FdbEventRemoteHeld}
 	deadline := time.Now().Add(2 * time.Second)

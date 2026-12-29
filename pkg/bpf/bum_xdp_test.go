@@ -433,7 +433,7 @@ func TestXDPBumLearningEvents(t *testing.T) {
 		}
 	})
 
-	t.Run("tc mode reports nothing", func(t *testing.T) {
+	t.Run("tc sends no add", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.bumAC(1)
 		rd := drainFdbEvents(t, h.objs)
@@ -540,18 +540,74 @@ func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
 			t.Fatalf("new interval: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
 		}
 	})
+}
 
-	t.Run("tc mode reports nothing", func(t *testing.T) {
+func TestTCHeldReport(t *testing.T) {
+	for _, mode := range []uint8{BumModeTC, BumModeTCFallback} {
 		h := newXDPTestHelper(t)
 		h.bumAC(1)
-		must(t, "put the entry", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, src),
-			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		must(t, "tc mode", h.mapOps.SetBdBumMode(bumTestBD, mode))
 		rd := drainFdbEvents(t, h.objs)
-		h.run(vlanFrame(t, bcast))
-		if ev, ok := nextFdbEvent(t, rd); ok {
-			t.Fatalf("tc mode must not emit events: got %+v", ev)
+		frame := vlanFrame(t, bcast)
+		dot1AD := mode == BumModeTCFallback
+		if dot1AD {
+			binary.BigEndian.PutUint16(frame[12:], 0x88a8)
 		}
-	})
+		src := net.HardwareAddr(frame[6:12])
+		remote := FdbEntry{IsStatic: 1, IsRemote: 1, PeerIndex: 127, BdId: bumTestBD, LastSeen: 19}
+		for _, test := range []struct {
+			src   net.HardwareAddr
+			entry FdbEntry
+		}{
+			{make(net.HardwareAddr, 6), remote},
+			{bcast, remote},
+			{src, FdbEntry{IsStatic: 1, Oif: 9}},
+			{src, FdbEntry{IsRemote: 1, PeerIndex: 4}},
+		} {
+			pkt := vlanFrame(t, bcast)
+			copy(pkt[6:], test.src)
+			must(t, "install entry", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, test.src), &test.entry))
+			h.run(pkt)
+			if ev, ok := nextFdbEvent(t, rd); ok {
+				t.Fatalf("%+v: unexpected event %+v", test, ev)
+			}
+		}
+		key := buildFdbKey(bumTestBD, src)
+		must(t, "install route", h.objs.FdbMap.Put(key, &remote))
+		report := func(want bool) {
+			t.Helper()
+			h.run(frame)
+			ev, ok := nextFdbEvent(t, rd)
+			if ok != want || ok && (ev.Kind != FdbEventTCHeld || ev.BdID != bumTestBD || ev.Oif != 1 || ev.VLAN != 100 || ev.Dot1AD != dot1AD || ev.PeerIndex != 127 || ev.MAC.String() != src.String()) {
+				t.Fatalf("mode %d: got %+v (%v), want held report %v", mode, ev, ok, want)
+			}
+			var got FdbEntry
+			must(t, "read remote", h.objs.FdbMap.Lookup(key, &got))
+			if got != remote {
+				t.Fatalf("source changed remote entry to %+v", got)
+			}
+		}
+		// Even a static RT2 with no ESI can be from another PE on
+		// this AC's segment. Suppress it before spending the budget.
+		ac := buildHeadendL2Key(1, 100)
+		must(t, "AC on a segment", h.objs.HeadendL2ExtMap.Put(ac, &BpfHeadendL2ExtVal{Esi: [ESILen]byte{0, 1}}))
+		report(false)
+		must(t, "remove the segment", h.objs.HeadendL2ExtMap.Delete(ac))
+		report(true)
+		report(false)
+		must(t, "expire last report", h.objs.FdbHeldEventMap.Put(key, CurrentKtimeNs()-2_000_000_000))
+		n, err := ebpf.PossibleCPU()
+		must(t, "count CPUs", err)
+		spent := make([]BpfFdbHeldBudget, n)
+		for i := range spent {
+			spent[i] = BpfFdbHeldBudget{Start: CurrentKtimeNs(), Sent: 64}
+		}
+		must(t, "spend budget", h.objs.FdbHeldBudgetMap.Put(uint32(0), spent))
+		report(false)
+		clear(spent)
+		must(t, "refill budget", h.objs.FdbHeldBudgetMap.Put(uint32(0), spent))
+		report(true)
+	}
 }
 
 // ===== replication plan and devmap egress program =====

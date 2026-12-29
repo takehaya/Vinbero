@@ -81,6 +81,11 @@ func attachedPrograms(t *testing.T, name string) (bool, int) {
 
 func newKernelVinbero(t *testing.T, statePath string, devices ...string) *Vinbero {
 	t.Helper()
+	return newKernelVinberoL2(t, statePath, config.L2Config{}, devices...)
+}
+
+func newKernelVinberoL2(t *testing.T, statePath string, l2 config.L2Config, devices ...string) *Vinbero {
+	t.Helper()
 	yaml := "internal:\n  bpf:\n    device_mode: generic\n  devices:\n"
 	for _, d := range devices {
 		yaml += fmt.Sprintf("    - %s\n", d)
@@ -92,6 +97,7 @@ func newKernelVinbero(t *testing.T, statePath string, devices ...string) *Vinber
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
+	cfg.Setting.L2 = l2
 	v, err := NewVinbero(cfg, zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewVinbero: %v", err)

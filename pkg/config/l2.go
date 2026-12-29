@@ -150,9 +150,8 @@ func (c *L2Config) BumModeOverrides() map[uint16]uint8 {
 	return out
 }
 
-// EffectiveBumMode returns the BUM_MODE_* value bdID runs with. It sits on
-// per-event paths (the FDB watcher), so it scans the overrides in place
-// rather than building BumModeOverrides.
+// EffectiveBumMode returns the BUM_MODE_* value bdID runs with. It
+// scans the overrides in place rather than building BumModeOverrides.
 func (c *L2Config) EffectiveBumMode(bdID uint16) uint8 {
 	for _, bd := range c.BridgeDomains {
 		if bd.BdID != bdID {
