@@ -393,6 +393,24 @@ for (const route of [true, false]) {
 }
 """], check=True)
 
+    def test_quick_start_builds_the_counter_and_removes_its_sid_first(self):
+        for lang in ("ja", "en"):
+            with self.subTest(lang=lang):
+                text = (ROOT / f"docs/design/{lang}/getting_started.md").read_text(encoding="utf-8")
+                blocks = re.findall(r"```bash\n(.+?)\n```", text, re.DOTALL)
+                validate = next(b for b in blocks if "vinbero plugin validate" in b)
+                install = next(b for b in blocks if "vinbero plugin register" in b)
+                remove = next(b for b in blocks if "vinbero plugin unregister" in b)
+                for block in (validate, install, remove):
+                    subprocess.run(["bash", "-n"], input=block, text=True, check=True)
+                self.assertIn("make -C sdk/examples/plugin-counter ", validate)
+                for block in (validate, install):
+                    self.assertIn("--prog sdk/examples/plugin-counter/plugin.o --program plugin_counter", block)
+                self.assertIn("--action 32", install)
+                self.assertIn("sid create --trigger-prefix fc00:2::32/128", install)
+                self.assertRegex(remove, r"sid delete --trigger-prefix fc00:2::32/128 &&\s+"
+                                         r"vinbero plugin unregister --type endpoint --index 32")
+
     def test_plugin_build_examples(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         for lang in ("ja", "en"):
