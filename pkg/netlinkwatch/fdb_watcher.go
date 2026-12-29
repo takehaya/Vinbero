@@ -488,6 +488,9 @@ func (w *FDBWatcher) handleXDPEvent(ev bpf.FdbEvent) {
 	if !xdp {
 		return
 	}
+	w.logger.Debug("XDP learned local MAC",
+		zap.Uint16("bd_id", ev.BdID), zap.String("mac", ev.MAC.String()),
+		zap.Uint32("oif", ev.Oif), zap.Uint8("kind", ev.Kind))
 	switch ev.Kind {
 	case bpf.FdbEventRemoteHeld:
 		w.syncAndNotify(sinks, ev.BdID, ev.MAC, int(ev.Oif), true)
