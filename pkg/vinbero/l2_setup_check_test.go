@@ -3,6 +3,7 @@ package vinbero
 import (
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"strings"
 	"testing"
 
@@ -186,5 +187,79 @@ func TestBridgeVlanPortsRetriesInterruptedDump(t *testing.T) {
 	list, calls = dumpFailing(1, errors.New("injected"))
 	if _, err := bridgeVlanPortsOf(list); err == nil || *calls != 1 {
 		t.Fatalf("another error: %v after %d calls, want it after one", err, *calls)
+	}
+}
+
+type bootCircuitSink struct{ up bool }
+
+func (s *bootCircuitSink) CircuitChanged(_ uint32, _, _ uint16, _ [bpf.ESILen]byte, up bool) {
+	s.up = up
+}
+func (*bootCircuitSink) CircuitPortChanged(uint32, bool) {}
+
+func TestCircuitSinkInterruptedDump(t *testing.T) {
+	c, m, logs := observedCircuits(t, nil, nil)
+	m.entries[circuitKey{7, 10}] = bpf.HeadendEntry{BdId: 1}
+	var sink bootCircuitSink
+	calls := 0
+	err := c.setCircuitSink(&sink, func() ([]netlink.Link, error) {
+		calls++
+		return []netlink.Link{&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 7, RawFlags: unix.IFF_RUNNING}}}, netlink.ErrDumpInterrupted
+	}, nil)
+	if err != nil || calls != linkDumpAttempts || !sink.up || logs.Len() != 1 {
+		t.Fatalf("boot with partial dump: %v calls=%d up=%v warnings=%d", err, calls, sink.up, logs.Len())
+	}
+}
+
+func TestCircuitSinkMissingLink(t *testing.T) {
+	for _, tc := range []struct {
+		err error
+		up  bool
+	}{{nil, true}, {netlink.LinkNotFoundError{}, false}, {unix.EINTR, true}} {
+		c, m, _ := observedCircuits(t, nil, nil)
+		m.entries[circuitKey{7, 10}] = bpf.HeadendEntry{BdId: 1}
+		m.entries[circuitKey{7, 20}] = bpf.HeadendEntry{BdId: 1}
+		var sink bootCircuitSink
+		calls := 0
+		err := c.setCircuitSink(&sink, func() ([]netlink.Link, error) { return nil, netlink.ErrDumpInterrupted }, func(i int) (netlink.Link, error) {
+			calls++
+			if i != 7 {
+				t.Fatal(i)
+			}
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: i, RawFlags: unix.IFF_RUNNING}}, tc.err
+		})
+		if err != nil || calls != 1 || sink.up != tc.up {
+			t.Fatalf("lookup %v: %v calls=%d up=%v", tc.err, err, calls, sink.up)
+		}
+	}
+}
+
+type interruptedCircuitMaps struct {
+	*fakeL2Maps
+	read int
+}
+
+func (m *interruptedCircuitMaps) GetHeadendL2Ext(i uint32, v uint16) (bpf.BpfHeadendL2ExtVal, error) {
+	m.read++
+	if m.read == 2 {
+		return bpf.BpfHeadendL2ExtVal{}, unix.EIO
+	}
+	return m.fakeL2Maps.GetHeadendL2Ext(i, v)
+}
+
+func TestCircuitSinkRetryClearsPartialSnapshot(t *testing.T) {
+	c, m, _ := observedCircuits(t, nil, nil)
+	c.maps = &interruptedCircuitMaps{fakeL2Maps: m}
+	m.entries[circuitKey{7, 10}] = bpf.HeadendEntry{BdId: 1}
+	m.entries[circuitKey{7, 20}] = bpf.HeadendEntry{BdId: 1}
+	var sink bootCircuitSink
+	list := func() ([]netlink.Link, error) {
+		return []netlink.Link{&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 7, RawFlags: unix.IFF_RUNNING}}}, nil
+	}
+	if err := c.setCircuitSink(&sink, list, nil); !errors.Is(err, unix.EIO) || sink.up || c.sink != nil {
+		t.Fatalf("failed dump left a circuit: err=%v up=%t", err, sink.up)
+	}
+	if err := c.setCircuitSink(&sink, list, nil); err != nil || !sink.up || len(c.published) != 2 {
+		t.Fatalf("retry: err=%v up=%t published=%d", err, sink.up, len(c.published))
 	}
 }

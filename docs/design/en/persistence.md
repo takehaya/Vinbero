@@ -254,6 +254,16 @@ Create checks the SID inventory, reserves the name and prefix, and saves `state.
 
 ### Ethernet Segment
 
+The record includes `auto_esi_routes` only when true. Clear it before downgrading to a version that cannot read the field.
+With this setting saved, vinberod refuses to start if BGP or `bgp.global.evpn_auto_advertise` is disabled.
+To recover, start vinberod with `--bgp-enabled` and `bgp.global.evpn_auto_advertise: true`.
+Repeat `vinbero es create` for each affected segment with its saved settings and `--auto-esi-routes=false`.
+If it uses RFC DF election, also pass `--df-election legacy` before disabling export.
+Verify the settings with `vinbero es list`, then disable export or BGP.
+With `auto_esi_routes` enabled, RT4 waits for a running circuit even in `legacy` mode unless the segment has a point-to-point circuit.
+At cold start the exporter rebuilds automatic routes from segments, circuits, bindings and local learns before the first End-of-RIB.
+A graceful restart reuses eligible pinned service SIDs. The automatic routes themselves are never saved.
+
 Ethernet Segments created with `vinbero es create` (`EsCreate`) are saved in `runtime_ethernet_segments` in ESI order. `es df-set` / `es df-clear` rewrite the recorded DF, and `es delete` removes the record from here.
 
 ```json

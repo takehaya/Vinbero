@@ -161,3 +161,14 @@ func (m *MapOperations) CheckCircuitDF(key HeadendL2Key, bd uint16, esi [ESILen]
 	acs := slices.DeleteFunc(rows[bd], func(ac bdAC) bool { return ac.key == key })
 	return checkDomainDF(bd, esi, append(acs, bdAC{key: key, esi: esi, id: id}))
 }
+
+// AutoESIRoutes uses the first reserved byte, preserving the 40-byte pinned
+// layout. Older entries have zero here. DF updates preserve both bytes.
+func (e *EsiEntry) AutoESIRoutes() bool { return e.Pad[0] == 1 }
+
+func (e *EsiEntry) SetAutoESIRoutes(on bool) {
+	e.Pad[0] = 0
+	if on {
+		e.Pad[0] = 1
+	}
+}

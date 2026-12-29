@@ -10,6 +10,7 @@ import (
 	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/netresource"
@@ -187,6 +188,7 @@ const SingleActiveWarning = "Ethernet Segment in SINGLE_ACTIVE mode forwards as 
 func segmentRecord(esi [bpf.ESILen]byte, e *bpf.EsiEntry, rd string) netresource.ManagedEthernetSegment {
 	var zero [bpf.IPv6AddrLen]byte
 	r := netresource.ManagedEthernetSegment{
+		AutoESIRoutes:  e.AutoESIRoutes(),
 		ESI:            bpf.FormatESI(esi),
 		LocalAttached:  e.IsLocalAttached(),
 		RedundancyMode: v1.EsiRedundancyMode(e.RedundancyMode).String(),
@@ -202,6 +204,20 @@ func segmentRecord(esi [bpf.ESILen]byte, e *bpf.EsiEntry, rd string) netresource
 		r.DfPeSrcAddr = bpf.FormatIPv6(e.DfPeSrcAddr)
 	}
 	return r
+}
+
+// ValidateAutoESI applies the same checks at create and restore.
+func ValidateAutoESI(esi [bpf.ESILen]byte, attached bool, mode v1.EsiRedundancyMode, rd string) error {
+	if err := evpn.ValidateESI(esi); err != nil {
+		return err
+	}
+	if esi == ([bpf.ESILen]byte{}) || !attached || mode != v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE || rd == "" {
+		return errors.New("auto_esi_routes requires a nonzero ESI, local attachment, ALL_ACTIVE and an RD")
+	}
+	if value, err := vpnid.Parse(rd); err != nil || value.RouteDistinguisher()[1] != 1 {
+		return errors.New("per-ES RT1 requires a Type 1 RD (IPv4:number) per RFC 7432 section 8.2.1")
+	}
+	return nil
 }
 
 // SegmentEntry is the ESI and the esi_map entry a record restores.
@@ -235,6 +251,12 @@ func SegmentEntry(r netresource.ManagedEthernetSegment) ([bpf.ESILen]byte, *bpf.
 		LocalPeSrcAddr: local,
 		DfPeSrcAddr:    df,
 	})
+	if r.AutoESIRoutes {
+		if err := ValidateAutoESI(esi, r.LocalAttached, v1.EsiRedundancyMode(mode), r.RD); err != nil {
+			return esi, nil, err
+		}
+		entry.SetAutoESIRoutes(true)
+	}
 	switch r.DFElection {
 	case "", "legacy":
 	case "rfc7432":

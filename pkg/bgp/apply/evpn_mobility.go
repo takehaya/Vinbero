@@ -15,15 +15,13 @@ import (
 
 // MAC Mobility (RFC 7432 Sec. 15). A MAC this PE learns on a local port
 // replaces the entry a received RT2 installed for it, and this PE advertises
-// it with a sequence number one above the highest the RT2s carry and the
-// highest it advertised for the MAC before. A received
+// it one above the previous maximum on a move. A learn on the same
+// nonzero ESI reuses the sequence. A received
 // RT2 replaces a local MAC only with a higher sequence number than the one
 // this PE advertises for it (0 for a MAC it never took over), or when it is
 // sticky. An RT2 whose ESI is a segment this PE attaches is not a move: the
 // host is local to both PEs (RFC 7432 Sec. 14.1), so it never writes over
-// a local MAC and a takeover from it counts no move. It still raises the
-// sequence number: GoBGP refuses a local RT2 whose number is not above that
-// of every RT2 it holds for the MAC from another PE. A MAC that
+// a local MAC and a takeover from it counts no move. A MAC that
 // moves macDupMoves times within macDupWindow is a duplicate: the RT2 holds
 // it, as an RT2 always did before, until the local entry is gone or no RT2
 // is left; the moves within macDupWindow still count after that.
@@ -43,10 +41,10 @@ type localFdbReader interface {
 // local after a takeover, has moved within macDupWindow, or is a duplicate.
 type macMobility struct {
 	// claimed is set while the MAC is local after this PE took it over from
-	// an RT2, and seq is the sequence number it advertises for it then.
+	// an RT2. The current sequence lives in mobilityTable.seqs.
 	claimed bool
-	seq     uint32
-	// lastSeq is the highest sequence number this PE advertised for the MAC.
+	// lastSeq records the takeover sequence, updated to the final advertised
+	// value when the claim ends. A restore can raise it in seqs meanwhile.
 	// GoBGP may still hold that RT2 after the MAC moved away (the exporter
 	// withdraws it in its next pass) and refuses a local RT2 with a lower
 	// number, or may have withdrawn it itself for a received RT2 with a
@@ -94,7 +92,10 @@ func (t *mobilityTable) watch(mk macDPKey) {
 func (t *mobilityTable) unwatch(mk macDPKey) {
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	delete(t.watched, mk)
+	if t.seqs[mk] == 0 {
+		delete(t.seqs, mk)
+		delete(t.watched, mk)
+	}
 }
 
 func (t *mobilityTable) isWatched(mk macDPKey) bool {
@@ -107,7 +108,12 @@ func (t *mobilityTable) isWatched(mk macDPKey) bool {
 func (t *mobilityTable) publish(mk macDPKey, seq uint32) {
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	if seq == 0 {
+	// An attached host can own sequence zero. Release is a separate
+	// state, including for a local learn a remote RT2 stood aside for.
+	if m := t.macs[mk]; seq == 0 && (m == nil || !m.claimed) {
+		if m != nil {
+			m.lastSeq = max(m.lastSeq, t.seqs[mk])
+		}
 		delete(t.seqs, mk)
 		return
 	}
@@ -165,22 +171,37 @@ func (t *mobilityTable) tidy(mk macDPKey) {
 }
 
 // LocalMACSeq returns the MAC Mobility sequence number this PE advertises for
-// a local MAC: the number it took the MAC over with (see ClaimLocalMAC), 0
+// a local MAC after takeover, including any increase upon restoration, or 0
 // for a MAC it did not take over. The EVPN exporter reads it for
 // each RT2 it pushes.
 func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
-	t := a.evpn.mobility
+	return a.evpn.mobility.sequence(macDPKey{bdID: bdID, mac: mac.String()})
+}
+
+func (t *mobilityTable) sequence(mk macDPKey) uint32 {
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	return t.seqs[macDPKey{bdID: bdID, mac: mac.String()}]
+	return t.seqs[mk]
+}
+
+// RecordRestoredMACSeq advances a still-local MAC, including sequence zero. The exporter
+// holds its lock here, so this must never acquire evpnMu or revive a claim
+// released while the advertisement was in flight.
+func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) {
+	t := a.evpn.mobility
+	mk := macDPKey{bdID: bdID, mac: mac.String()}
+	t.seqMu.Lock()
+	defer t.seqMu.Unlock()
+	if current, held := t.seqs[mk]; held && newSeq > oldSeq && current == oldSeq {
+		t.seqs[mk] = newSeq
+	}
 }
 
 // ClaimLocalMAC is how a MAC seen on a local port takes the place of the
 // entry an RT2 installed for it: the FDB watcher calls it when it could not
 // write the local entry over the RT2's. It removes that entry and has learn
 // write the local one, both under evpnMu so no RT2 write or release comes in
-// between, and records the sequence number the local RT2 is to carry: one
-// above the highest of the RT2s and of the numbers this PE advertised. If
+// between, and records the sequence number the local RT2 is to carry. If
 // learn writes nothing, the RT2's entry is put back. It refuses, and leaves
 // the entry, when no RT2 of this applier holds the MAC, an RT2 for it is
 // sticky, the sequence number cannot be raised, or the move makes the MAC a
@@ -231,7 +252,7 @@ func (a *Applier) claimSequenceLocked(mk macDPKey) (uint32, bool) {
 		if m.duplicate {
 			return 0, false
 		}
-		seq = max(seq, m.lastSeq)
+		seq = max(seq, m.lastSeq, a.evpn.mobility.sequence(mk))
 	}
 	return seq, !sticky && seq != math.MaxUint32
 }
@@ -253,7 +274,9 @@ func (a *Applier) claimLocalMAC(bdID uint16, mac net.HardwareAddr, peer *uint16,
 	if !ok {
 		return false
 	}
-	moves := !a.localSegment(a.evpn.fdb[holder].esi)
+	esi := a.evpn.fdb[holder].esi
+	segment := a.attachedSegment(esi)
+	moves := segment == nil
 	if moves && t.wouldBeDuplicate(m) {
 		t.moved(mk, m)
 		a.warnDuplicate(mk)
@@ -277,12 +300,23 @@ func (a *Applier) claimLocalMAC(bdID uint16, mac net.HardwareAddr, peer *uint16,
 	if moves {
 		t.moved(mk, m)
 	}
-	m.claimed, m.seq = true, seq+1
-	m.lastSeq = m.seq
-	t.publish(mk, m.seq)
+	// The legacy AddPath requires a higher sequence even on a local
+	// segment. Only an automatic segment can reuse its peer's number.
+	if moves || !segment.AutoESIRoutes() || !a.learnedOnSegment(bdID, mac, esi) {
+		seq++
+	}
+	m.claimed, m.lastSeq = true, seq
+	t.publish(mk, m.lastSeq)
 	a.logger.Info("EVPN MAC moved to a local port",
-		zap.Uint16("bd_id", bdID), zap.String("mac", mk.mac), zap.Uint32("seq", m.seq))
+		zap.Uint16("bd_id", bdID), zap.String("mac", mk.mac), zap.Uint32("seq", m.lastSeq))
 	return true
+}
+
+func (a *Applier) learnedOnSegment(bd uint16, mac net.HardwareAddr, esi [bpf.ESILen]byte) bool {
+	reader, ok := a.fdbBd.(interface {
+		LearnedOnSegment(uint16, net.HardwareAddr, [bpf.ESILen]byte) bool
+	})
+	return ok && reader.LearnedOnSegment(bd, mac, esi)
 }
 
 // putBackLocked writes the entry of holder again after a claim that did not
@@ -336,12 +370,10 @@ func (a *Applier) releaseLocalMAC(mk macDPKey, endDuplicate bool) {
 		return
 	}
 	if m := t.macs[mk]; m != nil {
-		if m.claimed {
-			m.claimed, m.seq = false, 0
-			t.publish(mk, 0)
-		}
+		m.claimed = false
 		m.duplicate = m.duplicate && !endDuplicate
 	}
+	t.publish(mk, 0)
 	t.tidy(mk)
 	if _, held := a.evpn.fdbFrom[mk]; !held {
 		if fk, st, ok := a.survivingContrib(mk, evpnFdbKey{}); ok && !a.installEVPNFdb(fk, st) {
@@ -408,13 +440,19 @@ func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool) {
 	return seq, sticky
 }
 
-// localSegment reports whether esi is a multi-homed segment this PE attaches.
-func (a *Applier) localSegment(esi [bpf.ESILen]byte) bool {
+func (a *Applier) attachedSegment(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 	if esi == ([bpf.ESILen]byte{}) {
-		return false
+		return nil
 	}
 	e, err := a.fdbBd.GetEsi(esi)
-	return err == nil && e != nil && e.LocalAttached != 0
+	if err != nil || e == nil || e.LocalAttached == 0 {
+		return nil
+	}
+	return e
+}
+
+func (a *Applier) localSegment(esi [bpf.ESILen]byte) bool {
+	return a.attachedSegment(esi) != nil
 }
 
 // localEntry reports whether fdb_map holds a local entry for mk that no
@@ -455,13 +493,15 @@ func (a *Applier) standsAside(st evpnFdbState) (aside, overLocal bool) {
 	if !a.localEntry(mk) {
 		return false, false
 	}
-	var local uint32
-	if m != nil && m.claimed {
-		local = m.seq
-	}
+	local := t.sequence(mk)
 	if a.localSegment(st.esi) || (!st.sticky && st.seq <= local) {
 		a.evpn.dropFDBSource(mk)
-		t.watch(mk)
+		t.seqMu.Lock()
+		t.watched[mk] = struct{}{}
+		if _, ok := t.seqs[mk]; !ok {
+			t.seqs[mk] = 0
+		}
+		t.seqMu.Unlock()
 		return true, false
 	}
 	return false, true
@@ -476,7 +516,7 @@ func (a *Applier) tookLocalMAC(st evpnFdbState) {
 	if t.moved(mk, m) {
 		a.warnDuplicate(mk)
 	}
-	m.claimed, m.seq = false, 0
+	m.claimed = false
 	t.publish(mk, 0)
 	a.logger.Info("EVPN MAC moved from a local port to another PE",
 		zap.Uint16("bd_id", mk.bdID), zap.String("mac", mk.mac), zap.Uint32("seq", st.seq), zap.Bool("sticky", st.sticky))

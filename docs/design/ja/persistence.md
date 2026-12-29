@@ -254,6 +254,16 @@ locator の作成時は SID 一覧を確認し、名前と prefix を予約し�
 
 ### Ethernet Segment
 
+`auto_esi_routes` は有効な場合だけ保存します。この項目を読めない旧版に戻す前に無効にしてください。
+この設定が保存されていると、BGP または `bgp.global.evpn_auto_advertise` が無効な場合に vinberod は起動を拒否します。
+復旧には、`--bgp-enabled` と `bgp.global.evpn_auto_advertise: true` を指定して vinberod を起動します。
+該当する segment ごとに、保存した設定に `--auto-esi-routes=false` を指定して `vinbero es create` を再実行します。
+RFC 方式で DF を選出している場合は、広告を止める前に `--df-election legacy` も指定します。
+`vinbero es list` で設定を確認してから、自動広告または BGP を無効にします。
+`auto_esi_routes` が有効で segment に point-to-point 回線がない場合は、`legacy` でも回線が稼働するまで RT4 を広告しません。
+通常の起動では、最初の End-of-RIB までに segment、回線、binding、学習済みの local MAC から自動広告する経路を組み立て直します。
+graceful restart では pin 済みの service SID のうち引き継げるものを使います。自動広告する経路自体は保存しません。
+
 `vinbero es create` (`EsCreate`) で作成した Ethernet Segment は `runtime_ethernet_segments` に ESI 順で保存します。`es df-set` と `es df-clear` は記録上の DF を更新し、`es delete` は記録を削除します。
 
 ```json

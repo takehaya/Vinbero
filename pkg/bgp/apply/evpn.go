@@ -794,13 +794,13 @@ func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutco
 	holder, held := a.evpn.fdbFrom[mk]
 	switch {
 	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale || demoted || a.outranked(mk, fk, st)):
-		to, toSt, ok = a.survivingContrib(mk, fk)
+		to, toSt, ok = a.otherContrib(mk, fk, evpnFdbKey{})
 		ok = ok && a.evpn.later(to, fk, mk.bdID)
 	case held && holder != fk && !ok && a.lapsed(holder, fk, mk):
-		to, toSt, ok = a.survivingContrib(mk, fk)
+		to, toSt, ok = a.otherContrib(mk, fk, evpnFdbKey{})
 		ok = ok && to != holder
 	case !held && !ok:
-		to, toSt, ok = a.survivingContrib(mk, fk)
+		to, toSt, ok = a.otherContrib(mk, fk, evpnFdbKey{})
 	}
 	if ok && !a.installEVPNFdb(to, toSt) {
 		return esFailed
@@ -808,12 +808,11 @@ func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutco
 	return esDone
 }
 
-// outranked reports whether another installed RT2 for mk that is not
-// LLGR_STALE, or is and so is st, has a higher MAC Mobility sequence number
-// than fk with st.
+// A replacement can lose priority without a sequence change, for
+// instance when the incumbent's next hop changes.
 func (a *Applier) outranked(mk macDPKey, fk evpnFdbKey, st evpnFdbState) bool {
-	_, other, ok := a.survivingContrib(mk, fk)
-	return ok && (!other.llgrStale || st.llgrStale) && other.seq > st.seq
+	best, other, ok := a.otherContrib(mk, fk, evpnFdbKey{})
+	return ok && a.evpn.laterState(best, other, fk, st, mk.bdID)
 }
 
 // lapsed reports whether the FDB entry of mk, from holder, may not be from the
@@ -846,7 +845,7 @@ func (a *Applier) takesMac(fk evpnFdbKey, fkSt evpnFdbState, mk macDPKey) bool {
 		return false
 	}
 	if !held || a.lapsed(holder, fk, mk) {
-		holder, _, held = a.survivingContrib(mk, fk)
+		holder, _, held = a.otherContrib(mk, fk, evpnFdbKey{})
 	}
 	return !held || a.evpn.laterState(fk, fkSt, holder, a.evpn.fdb[holder], mk.bdID)
 }
@@ -860,13 +859,44 @@ func (t *evpnTable) later(x, y evpnFdbKey, bdID uint16) bool {
 	return t.laterState(x, t.fdb[x], y, t.fdb[y], bdID)
 }
 
-// laterState is later for x and y with the states xs and ys.
+// Use one tie breaker across all contributions for a MAC. Choosing
+// by recency within one ESI and by address across ESIs in the same
+// election would let three contributions form a cycle.
+func (t *evpnTable) mixedSegments(mk macDPKey, gone evpnFdbKey) bool {
+	var first [bpf.ESILen]byte
+	found := false
+	for fk := range t.macContribs[mk] {
+		if fk == gone {
+			continue
+		}
+		esi := t.fdb[fk].esi
+		if found && first != esi {
+			return true
+		}
+		first, found = esi, true
+	}
+	return false
+}
+
 func (t *evpnTable) laterState(x evpnFdbKey, xs evpnFdbState, y evpnFdbKey, ys evpnFdbState, bdID uint16) bool {
+	mixed := xs.esi != ys.esi || t.mixedSegments(macDPKey{bdID, x.mac}, evpnFdbKey{})
+	return t.preferMAC(x, xs, y, ys, bdID, mixed)
+}
+
+func (t *evpnTable) preferMAC(x evpnFdbKey, xs evpnFdbState, y evpnFdbKey, ys evpnFdbState, bdID uint16, mixed bool) bool {
 	if xs.llgrStale != ys.llgrStale {
 		return !xs.llgrStale
 	}
 	if xs.seq != ys.seq {
 		return xs.seq > ys.seq
+	}
+	// RFC 7432 §15. A reflector's address does not identify the PE.
+	if mixed && xs.pe != ys.pe {
+		xp, xe := netip.ParseAddr(xs.pe)
+		yp, ye := netip.ParseAddr(ys.pe)
+		if xe == nil && ye == nil && xp != yp {
+			return xp.Less(yp)
+		}
 	}
 	seq := func(k evpnFdbKey) uint64 {
 		if p := t.places[k.route()]; p.bdID == bdID {
@@ -1579,6 +1609,12 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 	return a.withdrawEVPNMacAs(fk, st, true)
 }
 
+// A withdrawal can restore recency as the tie breaker even if the
+// departing route did not hold the FDB entry.
+func (t *evpnTable) endsSegmentTie(mk macDPKey, gone evpnFdbKey) bool {
+	return len(t.macContribs[mk]) >= 3 && t.mixedSegments(mk, evpnFdbKey{}) && !t.mixedSegments(mk, gone)
+}
+
 // withdrawEVPNMacAs is withdrawEVPNMac; with gone false, fk is withdrawn
 // only to be installed again over another path, and the MAC keeps its
 // mobility state (see dropEVPNMac).
@@ -1587,7 +1623,7 @@ func (a *Applier) withdrawEVPNMacAs(fk evpnFdbKey, st evpnFdbState, gone bool) b
 	from, written := a.evpn.fdbFrom[mk]
 	_, unknown := a.evpn.fdbUnknown[mk]
 	switch {
-	case written && (from == fk || !a.backed(from)) || unknown:
+	case written && (from == fk || !a.backed(from) || a.evpn.endsSegmentTie(mk, fk)) || unknown:
 		if !a.handOffMac(fk, mk, st.mac) {
 			// The FDB entry is still there. Keep the ledgers so the tracked
 			// pass can find it; dropping them here would orphan the map entry

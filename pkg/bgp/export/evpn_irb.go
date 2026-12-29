@@ -83,6 +83,7 @@ func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
 	}
 	if cloned == nil {
 		clear(st.localHosts)
+		maps.DeleteFunc(st.learnedOn, func(k bgp.EVPNMACKey, _ bpf.HeadendL2Key) bool { return k.IPAddr != "" })
 		clear(st.hostsByMAC)
 		maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
 		e.withdrawAllHostsLocked(bdID, st)
@@ -95,6 +96,7 @@ func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
 		return
 	}
 	e.reconcileHostsLocked(bdID, st, changed)
+	e.refillIfRoomLocked(bdID, st)
 }
 
 // ClearBDIRB disables Symmetric IRB export for bdID, forgets cached local
@@ -110,6 +112,7 @@ func (e *EVPNExporter) ClearBDIRB(bdID uint16) {
 		return
 	}
 	clear(st.localHosts)
+	maps.DeleteFunc(st.learnedOn, func(k bgp.EVPNMACKey, _ bpf.HeadendL2Key) bool { return k.IPAddr != "" })
 	clear(st.hostsByMAC)
 	maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
 	e.withdrawAllHostsLocked(bdID, st)
@@ -138,10 +141,15 @@ func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.
 	if added {
 		st.localHosts[key] = struct{}{}
 		addHostOfMAC(st.hostsByMAC, key)
+		before := st.rt2Count()
 		_ = e.advertiseHostLocked(bdID, st, key, false)
+		if st.rt2Count() < before {
+			e.refillAllRT2Locked(bdID, st)
+		}
 		return
 	}
 	delete(st.localHosts, key)
+	delete(st.learnedOn, key)
 	removeHostOfMAC(st.hostsByMAC, key)
 	st.waitingHosts.remove(key)
 	delete(st.refused, key)
@@ -185,8 +193,8 @@ type fdbEntryReader interface {
 // the MAC wrote it). The MAC+IP RT2 of such a host draws the MAC's traffic
 // to this PE as the MAC-only RT2 would, and the neighbour can stay
 // reachable through the remote entry, so the RT2 is not advertised while
-// the entry is remote. A MAC with no entry (aged, or flushed) keeps it: the
-// neighbour going away withdraws it, as before. The caller holds e.mu.
+// the entry is remote. A missing entry alone does not withdraw a neighbour.
+// learnedESLocked checks its last circuit. The caller holds e.mu.
 func (e *EVPNExporter) hostMACRemoteLocked(bdID uint16, key bgp.EVPNMACKey) bool {
 	r, ok := e.sidOps.(fdbEntryReader)
 	if !ok {
@@ -213,18 +221,26 @@ func (e *EVPNExporter) advertiseHostsOfMACLocked(bdID uint16, st *bdState, key b
 	}
 }
 
-// withdrawGoneHostsLocked withdraws the MAC+IP RT2 of every advertised host
-// whose MAC fdb_map holds as remote, and reports whether it withdrew one.
-// The hosts stay in localHosts, so they are advertised again once their MAC
-// is local (advertiseHostsOfMACLocked). The caller holds e.mu.
-func (e *EVPNExporter) withdrawGoneHostsLocked(bdID uint16, st *bdState) bool {
-	withdrew := false
+// withdrawGoneHostsLocked checks remote MACs and lost circuits. Either
+// check can free a slot for a queued RT2. The caller holds e.mu.
+func (e *EVPNExporter) withdrawGoneHostsLocked(bdID uint16, st *bdState) {
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
-		if e.hostMACRemoteLocked(bdID, key) && e.withdrawHostLocked(bdID, st, key) == nil {
-			withdrew = true
+		if _, local := st.localHosts[key]; !local || e.hostMACRemoteLocked(bdID, key) {
+			_ = e.withdrawHostLocked(bdID, st, key)
+		} else if _, tracked := st.learnedOn[key]; tracked || st.advertisedHosts[key].esi != (esiID{}) {
+			// Retry a lost circuit's withdrawal even if ageing already
+			// cleared the ESI before the link notification.
+			_ = e.advertiseHostLocked(bdID, st, key, false)
 		}
 	}
-	return withdrew
+}
+
+// A full reconciliation can add and withdraw routes in the same pass.
+// A host checked before a later withdrawal can now use the freed slot.
+func (e *EVPNExporter) refillIfRoomLocked(bdID uint16, st *bdState) {
+	if e.bdRT2RoomLocked(st) && (st.waitingHosts.Len() != 0 || st.waiting.Len() != 0) {
+		e.refillAllRT2Locked(bdID, st)
+	}
 }
 
 func (e *EVPNExporter) refillAllRT2Locked(bdID uint16, st *bdState) {
@@ -351,12 +367,21 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 }
 
 func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
+	// The SVI can still report neighbours and moves while the L3 VRF
+	// lacks a SID. Record their circuits before deferring publication.
+	origin, ready := e.originLocked(bdID, st, key)
 	cfg := e.irbCfg[bdID]
 	if !irbExportReady(cfg) {
 		return nil
 	}
-	_, alreadyAdv := st.advertisedHosts[key]
-	if alreadyAdv && !force {
+	was, alreadyAdv := st.advertisedHosts[key]
+	if !ready {
+		if alreadyAdv {
+			return e.withdrawHostLocked(bdID, st, key)
+		}
+		return nil
+	}
+	if alreadyAdv && !force && was == origin {
 		return nil
 	}
 	if !alreadyAdv && e.hostMACRemoteLocked(bdID, key) {
@@ -376,12 +401,18 @@ func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVP
 		e.warnMACLimitLocked(bdID, st)
 		return nil
 	}
-	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
+	r.ESI, r.MobilitySeq = origin.esi, origin.seq
+	r.AutoESIRoutes = origin.esi != (esiID{})
+	if e.reservedMACLocked(st, key) {
+		return nil
+	}
+	origin, err = e.pushMACLocked(bdID, st, key, r, was, origin)
+	if err != nil {
 		e.logPushErrorLocked(st, key, "advertise RT2 MAC+IP for local IRB host", err,
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr))
 		return err
 	}
-	st.advertisedHosts[key] = struct{}{}
+	st.advertisedHosts[key] = origin
 	st.waitingHosts.remove(key)
 	delete(st.refused, key)
 	e.logger.Info("auto-advertised local IRB host as EVPN RT2 MAC+IP",

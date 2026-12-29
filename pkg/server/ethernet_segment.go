@@ -22,10 +22,12 @@ import (
 // local Ethernet Segment is created or deleted. *pkg/bgp/export.EVPNExporter
 // satisfies it; it is nil unless EVPN auto-advertise is on.
 type EvpnEsHook interface {
-	EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc bool) error
+	CheckAutoESI([bpf.ESILen]byte, string) error
+	AutoESIError([bpf.ESILen]byte) string
+	ConfigureES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc, auto bool) error
 	DisableES(esi [bpf.ESILen]byte)
-	// RDForESI returns the RD the ES's RT4 is advertised with so EsList can echo
-	// it; the BPF esi_map does not store the RD. ok=false when not advertised.
+	// RDForESI returns the configured RD even while an automatic segment
+	// waits for a running circuit. The BPF esi_map does not store the RD.
 	RDForESI(esi [bpf.ESILen]byte) (string, bool)
 }
 
@@ -319,6 +321,12 @@ func (s *EthernetSegmentServer) entryToProto(esi [bpf.ESILen]byte, entry *bpf.Es
 		LocalAttached:  entry.IsLocalAttached(),
 		RedundancyMode: v1.EsiRedundancyMode(entry.RedundancyMode),
 	}
+	if entry.AutoESIRoutes() {
+		out.AutoEsiRoutes = proto.Bool(true)
+		if s.evpn != nil {
+			out.AutoEsiRoutesError = s.evpn.AutoESIError(esi)
+		}
+	}
 	var zero [bpf.IPv6AddrLen]byte
 	if entry.LocalPeSrcAddr != zero {
 		out.LocalPeSrcAddr = bpf.FormatIPv6(entry.LocalPeSrcAddr)
@@ -376,6 +384,7 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	entry := bpf.NewEsiEntry(cfg)
+	e = proto.CloneOf(e)
 	if err := s.configureDF(esi, e, entry); err != nil {
 		return nil, err
 	}
@@ -393,11 +402,15 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 // asCreated is e with the DF esi_map holds for esi: DF election may have
 // written another one than e asked for (a segment with RT4s of other PEs).
 func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSegment) *v1.EthernetSegment {
-	out := proto.CloneOf(e)
+	out := e
 	out.DfElection = v1.DfElection_DF_ELECTION_LEGACY
 	out.Origins, out.DomainDfs = nil, nil
 	out.DfReady, out.DfHeld, out.DfCount, out.DfRank = false, false, 0, 0
 	out.DfNotReadyReason = ""
+	out.AutoEsiRoutesError = ""
+	if e.GetAutoEsiRoutes() && s.evpn != nil {
+		out.AutoEsiRoutesError = s.evpn.AutoESIError(esi)
+	}
 	cur, err := s.getEsi(esi)
 	if err != nil {
 		return out
@@ -434,18 +447,23 @@ func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiCon
 		s.evpn.DisableES(esi)
 		return nil
 	}
-	if err := s.evpn.EnableESWithDF(esi, e.GetRd(), cfg.LocalPeSrcAddr, rfc); err != nil {
+	if err := s.evpn.ConfigureES(esi, e.GetRd(), cfg.LocalPeSrcAddr, rfc, e.GetAutoEsiRoutes()); err != nil {
 		s.logger.Warn("enable EVPN RT4 auto-advertise for ethernet segment",
 			zap.String("esi", e.Esi), zap.Error(err))
 		if rfc {
-			// A replacement may still have the old RD advertised.
-			s.evpn.DisableES(esi)
+			// Legacy export can still have the old RD advertised.
+			if !e.GetAutoEsiRoutes() {
+				s.evpn.DisableES(esi)
+			}
 			if clearErr := s.df.RT4Failed(esi); clearErr != nil {
 				return fmt.Errorf("segment saved but RT4 advertisement failed (%w) and DF reset failed (%v). Correct both errors and repeat es create", err, clearErr)
 			}
+			if e.GetAutoEsiRoutes() {
+				return fmt.Errorf("segment saved as non-DF. RT4 advertisement failed (%w); vinberod will retry at the next reconciliation", err)
+			}
 			return fmt.Errorf("segment saved as non-DF. RT4 advertisement failed (%w). Correct the error and repeat es create", err)
 		}
-	} else if rfc {
+	} else if rfc && !e.GetAutoEsiRoutes() {
 		s.df.RT4Sent(esi)
 	}
 	return nil
@@ -507,7 +525,7 @@ func (s *EthernetSegmentServer) EsList(
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	var domains map[[bpf.ESILen]byte][]bpf.DomainDF
-	resp := &v1.EsListResponse{SupportsDfElection: true, Entries: make([]*v1.EthernetSegment, 0, len(entries))}
+	resp := &v1.EsListResponse{SupportsDfElection: true, SupportsAutoEsiRoutes: true, Entries: make([]*v1.EthernetSegment, 0, len(entries))}
 	for esi, entry := range entries {
 		out := s.entryToProto(esi, entry)
 		if entry.DfMode == bpf.DFRFC7432 {

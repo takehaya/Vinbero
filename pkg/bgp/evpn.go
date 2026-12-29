@@ -1,6 +1,12 @@
 package bgp
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrSegmentPolicy means local import policy rejected or changed the segment advertisement.
+var ErrSegmentPolicy = errors.New("local policy rejected or changed EVPN segment reachability")
 
 // EVPNRouteType enumerates the RFC 7432 / RFC 9252 EVPN NLRI types
 // Vinbero consumes.
@@ -94,6 +100,8 @@ type EVPNRoute struct {
 	EndpointBehavior uint16
 	NextHop          string
 	ESImportRT       string
+	// AutoESIRoutes selects RFC 9252 label encoding and local bias for automatic RT1/RT2.
+	AutoESIRoutes bool
 	// DFEC marks a single RFC 8584 DF Election community on an RT4.
 	DFEC               bool
 	DFNonDefault       bool // peer requests another algorithm or capabilities

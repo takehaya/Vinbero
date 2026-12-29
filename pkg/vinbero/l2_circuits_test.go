@@ -606,3 +606,35 @@ func TestDFCircuitPersistence(t *testing.T) {
 		t.Fatalf("auto: %v", err)
 	}
 }
+
+type recordedACs struct{ bds []uint16 }
+
+func (s *recordedACs) CircuitChanged(_ uint32, _, bd uint16, _ [10]byte, _ bool) {
+	s.bds = append(s.bds, bd)
+}
+func (*recordedACs) CircuitPortChanged(uint32, bool) {}
+
+func TestAutoESICircuitCommit(t *testing.T) {
+	l := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}
+	c, _, store := newTestCircuits(map[uint32]LinkID{7: l})
+	if err := c.Create(circuitOn(l, 10, 100, esi1)); err != nil {
+		t.Fatal(err)
+	}
+	s := new(recordedACs)
+	if err := c.SetCircuitSink(s); err != nil {
+		t.Fatal(err)
+	}
+	store.failSave = 1
+	if err := c.Create(circuitOn(l, 10, 200, esi1)); err == nil {
+		t.Fatal("save succeeded")
+	}
+	if err := c.Create(circuitOn(l, 10, 300, esi1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(7, 10); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.bds, []uint16{100, 300, 0}) {
+		t.Fatalf("wrong circuit notifications %v", s.bds)
+	}
+}

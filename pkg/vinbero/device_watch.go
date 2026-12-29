@@ -448,6 +448,9 @@ func portRunning(a *netlink.LinkAttrs) bool {
 // attached to has MACs the learners wrote, and the check is a lookup by
 // ifindex. A port that runs again learns its MACs from its next frames.
 func (v *Vinbero) portStateChanged(a *netlink.LinkAttrs) {
+	if v.l2 != nil {
+		v.l2.portChanged(a)
+	}
 	ifindex := uint32(a.Index)
 	if portRunning(a) {
 		delete(v.lostPorts, ifindex)
@@ -467,6 +470,9 @@ func (v *Vinbero) forgetStoppedPorts(links []netlink.Link) {
 	stopped := map[uint32]struct{}{}
 	for _, l := range links {
 		a := l.Attrs()
+		if v.l2 != nil {
+			v.l2.portChanged(a)
+		}
 		ifindex := uint32(a.Index)
 		if portRunning(a) || ifindex == 0 {
 			continue

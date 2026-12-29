@@ -107,8 +107,8 @@ static __always_inline void fdb_learn_source(
         return;
     }
     // A host that moves to another port, or to another circuit of the
-    // same port, takes the entry with it. Only a move to another port is
-    // reported: the advertised MAC stays the same.
+    // same port, takes the entry with it. On an automatic segment the
+    // advertised ESI can change even for a move within the port.
     if (!old.is_remote && (old.oif != ctx->ingress_ifindex || old.vlan_id != vlan_id)) {
         union fdb_forward next = { .oif = ctx->ingress_ifindex, .vlan_id = vlan_id };
         if (fdb_replace_forward(existing, old, next)) {

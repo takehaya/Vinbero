@@ -406,3 +406,24 @@ func TestXDPLearnerReportsOnlyAMoveToAnotherPort(t *testing.T) {
 		}
 	}
 }
+
+func TestLearnedOnSegment(t *testing.T) {
+	h := newXDPTestHelper(t)
+	m := h.mapOps
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 5}
+	esi := [ESILen]byte{0, 1}
+	must(t, "untagged", m.CreateHeadendL2(7, 0, headendL2TestEntry(100), esi))
+	ok, err := m.LearnFdb(100, mac, 7, true)
+	if !ok || err != nil || !m.LearnedOnSegment(100, mac, esi) || m.LearnedOnSegment(100, mac, [ESILen]byte{0, 2}) {
+		t.Fatalf("unexpected circuit match: %t %v", ok, err)
+	}
+	must(t, "mixed port", m.CreateHeadendL2(7, 100, headendL2TestEntry(100), [ESILen]byte{}))
+	if m.LearnedOnSegment(100, mac, esi) {
+		t.Fatal("ambiguous port treated as shared")
+	}
+	must(t, "delete tagged", m.DeleteHeadendL2(7, 100))
+	must(t, "remote", h.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{IsRemote: 1, Oif: 7}))
+	if m.LearnedOnSegment(100, mac, esi) {
+		t.Fatal("remote entry treated as local")
+	}
+}

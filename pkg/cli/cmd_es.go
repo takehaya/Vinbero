@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -29,6 +30,7 @@ func esCommand() *cli.Command {
 				Usage: "Register an Ethernet Segment",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "esi", Required: true, Usage: esiUsage},
+					&cli.BoolFlag{Name: "auto-esi-routes", Usage: "Advertise RT1 and the learned circuit ESI on RT2 for an attached ALL_ACTIVE segment with RD and EVPN auto-advertise. Omit to keep the setting"},
 					&cli.BoolFlag{Name: "local-attached", Usage: "This PE attaches to the ES"},
 					&cli.StringFlag{Name: "local-pe", Usage: "Local PE IPv6 (required when --local-attached, used for DF judgement)"},
 					&cli.StringFlag{Name: "df-election", Usage: "legacy (default for new segments) or rfc7432 (automatic DF per BD). Omit to keep the mode"},
@@ -55,10 +57,26 @@ func esCommand() *cli.Command {
 						RedundancyMode: mode,
 						Rd:             c.String("rd"),
 					}
+					if c.IsSet("auto-esi-routes") {
+						caps, err := clients.Es.EsList(context.Background(), connect.NewRequest(&v1.EsListRequest{}))
+						if err != nil {
+							return err
+						}
+						if !caps.Msg.SupportsAutoEsiRoutes {
+							return fmt.Errorf("upgrade vinberod before setting --auto-esi-routes")
+						}
+						enabled := c.Bool("auto-esi-routes")
+						entry.AutoEsiRoutes = &enabled
+					}
 					resp, err := clients.Es.EsCreate(context.Background(),
 						connect.NewRequest(&v1.EsCreateRequest{Entries: []*v1.EthernetSegment{entry}}))
 					if err != nil {
 						return err
+					}
+					for _, es := range resp.Msg.Created {
+						if why := es.GetAutoEsiRoutesError(); why != "" {
+							fmt.Fprintf(os.Stderr, "Warning [%s]: %s\n", es.GetEsi(), why)
+						}
 					}
 					return printOperationResult(resp.Msg.Created, resp.Msg.Errors, "Ethernet Segment")
 				},

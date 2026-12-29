@@ -213,7 +213,7 @@ When an interface goes down, the kernel deletes the routes through it. If the BG
 
 ### Carrying the service SID (transposition)
 
-A service SID may arrive with the transposition of RFC 9252 §4, in which part of the SID is transposed into the MPLS label field. Vinbero itself does not transpose and advertises label 0 with the 128-bit SID as it is. On receipt, Vinbero undoes the transposition and assembles the full SID before installing it. This way the ingress side encapsulates toward the correct full SID whatever allocation the egress PE uses for its service SIDs.
+A service SID may arrive with the transposition of RFC 9252 §4, in which part of the SID is transposed into the MPLS label field. Vinbero advertises the full 128-bit SID without transposition. The label is zero except on automatic segment routes that use Implicit NULL (see [Ethernet A-D](ecmp.md)). On receipt, Vinbero undoes the transposition and assembles the full SID before installing it. This way the ingress side encapsulates toward the correct full SID whatever allocation the egress PE uses for its service SIDs.
 
 The transposed bits go into the high-order bits of the label field. By RFC 9252 §3.2.1, §5 and §6, the width of the label field depends on the route type:
 
@@ -265,7 +265,7 @@ On a REPLACE-CSID locator, the exporter installs the service prefix before adver
 
 Operator advertisements do not install the service. Create the matching End.DT entry with an explicit function prefix before advertising. On advertisement and replay, Vinbero checks the exact function prefix and the four or eight possible container indices. If any index reaches another service, it advertises zero argument length. On restart, the exporter also checks pinned prefixes before taking them back, and if another entry shadows argument zero, it allocates a different SID. See [service SID upgrades and downgrades](persistence.md#auto-advertise-service-sids).
 
-An operator route is saved in the state file and advertised again at startup. When the exporter already advertises the same NLRI at that moment (a VPN route, a unicast route, RT2 and RT3 of a bridge domain, RT4 of an Ethernet Segment, or RT5 of a VRF), the saved route is left unrestored with a warning and stays unadvertised. Withdraw it with `bgp withdraw` (`bgp withdraw-evpn-*` for an EVPN route), or advertise it again once the exporter no longer holds the key.
+An operator route is saved in the state file and advertised again at startup. The exporter installs service SIDs before vinberod restores operator routes. Saved operator routes take priority over automatic RT1s and RT2s learned on circuits with `auto_esi_routes`. For other routes, when the exporter already advertises the same NLRI at that moment (a VPN route, a unicast route, RT2 and RT3 of a bridge domain, RT4 of an Ethernet Segment, or RT5 of a VRF), the saved route is left unrestored with a warning and stays unadvertised. Withdraw it with `bgp withdraw` (`bgp withdraw-evpn-*` for an EVPN route), or advertise it again once the exporter no longer holds the key.
 
 A binding's `redistribute` advertises routes of the kernel protocols it names, and nothing else:
 
@@ -567,7 +567,7 @@ When one of those bridge domains is disabled or moved to another RD, withdrawing
 
 EVPN splits roles by route type. Vinbero handles these five:
 
-- RT1 (Ethernet A-D): distributes collective claims about a multi-homed segment. The per-ES form (`Ethernet Tag = MAX-ET`) carries the mass withdraw signal and the Single-Active bit, and the per-EVI form carries the End.DT2U SID where aliasing traffic lands. For details see the EVPN RT1 section of [ecmp.md](./ecmp.md). `vinbero bgp advertise-evpn-ad` advertises them, sending per-ES and per-EVI as a pair.
+- RT1 (Ethernet A-D): distributes collective claims about a multi-homed segment. The per-ES form (`Ethernet Tag = MAX-ET`) carries the mass withdraw signal and the Single-Active bit, and the per-EVI form carries the End.DT2U SID where aliasing traffic lands. For details see the EVPN RT1 section of [ecmp.md](./ecmp.md). Use `--auto-esi-routes` on an all-active segment or advertise both forms with `vinbero bgp advertise-evpn-ad`.
 - RT2 (MAC/IP advertisement): distributes the location of one customer MAC. It is bound to an End.DT2U service SID, and unicast frames for that MAC are encapsulated toward the SID.
 - RT3 (Inclusive Multicast): distributes the flood destinations for broadcast, unknown unicast, and multicast (BUM) traffic. It is bound to an End.DT2M SID and signals Ingress Replication with the PMSI attribute. FRR before 10.7 accepts only a four-byte tunnel identifier for Ingress Replication, so Vinbero sends its IPv4 BGP router ID and keeps the IPv6 originating router address in the NLRI. RFC 7432 §11.2 requires a routable PE address for the identifier. On an IPv6-only network, an unrouted router ID does not affect flooding in either implementation: Vinbero uses the End.DT2M SID for SRv6, and FRR master takes the remote VTEP address from the RT3 NLRI.
 - RT4 (Ethernet Segment): for multi-homing, distributes the fact that one customer is attached to several PEs. It carries no service SID; the ES-Import RT ties together the PEs attached to the same segment.
@@ -713,26 +713,39 @@ Selection, failover and resource cleanup follow these rules:
 - Failover and bd_peer replacement: when the chosen route is withdrawn, the NLRI switches to one of the remaining routes. The switch prepares a new bd_peer, rewrites the FDB entry for RT2, and only then removes the old bd_peer. If the chosen route's bd_peer cannot be prepared (for example because the bd_peer index range is full), the next route in order is tried; if none can be prepared, the old bd_peer is removed to free its index and the switch is retried. However, if an RT2 points at the same SID as the old bd_peer and rewriting that bd_peer fails, the old state is kept and retried by the tracked-state rewrite step so the MAC is not lost if the source locator is missing. The FDB entry, flood bd_peer and aliasing member are removed only when the last route is withdrawn; because gobgp does not resend remaining routes, the applier keeps them.
 - Cleaning up remote MACs on bd_peer removal: when removing a unicast (RT2) bd_peer that holds a `bd_peer_reverse_map` entry, remote MACs learned behind it are removed before its index is reused for another bd_peer. Removing a flood (RT3) bd_peer or an ES peer does not read the FDB. Multiple unicast bd_peers removed in one route event or tracked-state rewrite share a single FDB scan at the end, unless an index allocation in between forces an earlier scan. The shared allocator holds each removed unicast peer's index until the scan clears its learned MACs; if cleanup fails, the index stays unavailable to both the applier and plugins until a retry succeeds. When all remaining indexes are held, allocation reports a full range, and releasing an index triggers EVPN replay while plugins retry pending declarations on their own.
 - Unusable routes: routes with unusable content (an RT matching no binding, an unusable SID, and similar) are not remembered, and any earlier route from that neighbor is discarded. When the import side expands, every route is reapplied from a loc-rib snapshot.
-- Precedence across multiple NLRIs for the same MAC: order is determined by advertisement arrival order, not by write completion or retry order, and carries over if an import change moves the bridge domain. A route whose last advertisement targeted another bridge domain is ordered after all routes advertised for a bridge domain where it remained via another path. A route with a higher MAC Mobility sequence number (RFC 7432 §15.1, with no extended community treated as 0) always ranks after one with a lower number regardless of arrival order; arrival order breaks ties only at the same sequence number. Re-selecting a neighbor or receiving identical content from another neighbor does not overwrite an `fdb_map[bd, MAC]` entry written by another NLRI. An unselected neighbor's route does not alter order or bridge domain even if its RT changes, though its MAC Mobility sequence number and sticky flag still count because an RT2 takes the maximum sequence number across all neighbors; see MAC Mobility below. After a host moves to another PE, its MAC keeps pointing at the new PE even if the old PE's route switches between neighbors.
+- When multiple NLRIs contribute to the same MAC, the receiver prefers a fresh route over an LLGR-stale route, then the higher MAC Mobility sequence number (RFC 7432 §15.1, zero without the extended community).
+  If the MAC has routes with different ESIs, the lower PE next hop breaks a tie.
+  Reselecting a path can therefore change `fdb_map[bd, MAC]` if the next hop changes.
+  Remaining ties follow advertisement arrival order, which survives an import change that moves the bridge domain.
+  Write completion, retries and receiving identical content from a different neighbor do not change this order.
+  A route whose last advertisement targeted another bridge domain ranks behind all routes advertised for the domain where it remained via another path.
+  A change to an unselected neighbor's RT leaves the order and bridge domain unchanged.
+  Its sequence number and sticky flag still count across all neighbors (see MAC Mobility below).
 - Per-ES A-D mass withdraw: takes effect when no per-ES route pointing at that PE and segment remains across any RD and neighbor. Until the PE returns, RT2 routes pointing at that PE and segment are unused, including unselected ones. See the mass withdraw section of [ecmp.md](./ecmp.md).
 
 ### MAC Mobility
 
 Under RFC 7432 §15, a host that moves from another PE to a port of this PE takes the place of the RT2 advertised by the remote PE.
 
-- Takeover and sequence number in tc mode: when the kernel bridge of a tc-mode BD reports a MAC learned on a port while a received RT2 holds its FDB entry, the applier removes the RT2 entry and writes the local entry in its place, rolling back to the RT2 entry if the local write fails. EVPN auto-advertise then advertises the MAC with a MAC Mobility sequence number one above the larger of the highest number carried by received RT2s (across all neighbors, with the RT2 treated as sticky if any neighbor marks it sticky) and the highest number this PE previously advertised. Counting previously advertised numbers is necessary because GoBGP may retain an older local RT2 until the next reconciliation withdraws it, or may have withdrawn it upon receiving a higher-numbered RT2, and the exporter re-sends an RT2 only when its sequence number changes.
-  - A MAC this PE did not take over is advertised without a MAC Mobility extended community. When GoBGP holds an RT2 for the MAC from another PE, it adds one with the highest sequence number among those RT2s plus 1, or 0 when none carries the extended community.
+- When a live tc bridge learn takes over a remote FDB entry, the applier restores the old entry if the local write fails.
+  On a move, the takeover sequence is one above the maximum received or previously used here.
+  GoBGP also checks the current routes for this MAC, tag and VPN on publication.
+  With automatic segment export enabled, members of the same nonzero ESI reuse the highest sequence, leaving the community absent if all paths lack it.
+  A peer advertising zero can represent another attachment even when this PE also advertises zero.
   - A replay of the bridge FDB after a resubscribe or bind never triggers a takeover because the bridge may still hold stale entries for hosts that moved away.
 - Returning host on the same port in tc mode: Linux silently refreshes an existing bridge entry, and known unicast to another PE may bypass the bridge altogether. In tc mode (including fallback to tc), XDP reports a source MAC with a static remote entry only on an AC outside any local Ethernet Segment.
   - For the watcher to act on the report, the AC port itself must be a member of the BD's bridge. For AC `{eth0, 100}`, put `eth0` in the bridge; using `eth0.100` as the bridge port is unsupported.
   - The watcher checks that the AC still belongs to the BD and that its port is up, learning, forwarding, unlocked and admits the VLAN. Bridge and port addresses and permanent, static, sticky or externally learned bridge entries are excluded.
   - The applier accepts the report only while a received RT2 still holds the static remote entry for the reported peer under this AS's EVPN owner. A dynamic entry learned from the core still requires a live bridge notification or ageing in tc mode.
-- Returning host on a local Ethernet Segment in tc mode: only a live bridge learning notification triggers takeover of a received RT2. A silent refresh leaves the remote entry in place because an automatically advertised RT2 carries ESI 0, so a PE cannot distinguish traffic arriving via the peer PE on the same segment from a host move; counting each such frame as a move could make the PEs alternate advertisements until duplicate detection triggers.
+- Returning host on a local Ethernet Segment in tc mode: only a live bridge learning notification triggers takeover of a received RT2. A silent refresh leaves the remote entry in place because an automatically advertised RT2 carries ESI 0 by default, so a PE cannot distinguish traffic arriving via the peer PE on the same segment from a host move; counting each such frame as a move could make the PEs alternate advertisements until duplicate detection triggers.
 - Takeover in an xdp-mode BD: when a frame from a local port has a source MAC with a remote entry that the XDP learner may not overwrite (a received RT2's or one learned from the core), the data plane reports it at most once per second per MAC and 64 times per second per CPU, and takeover runs through the same steps as a bridge learn: a local entry overwrites a core-learned entry, and an RT2 entry yields through the applier. When takeover is refused (for example for a sticky RT2 or an operator entry), the entry stays and a later frame can trigger another report. A core-learned remote entry is not reported for a port on a segment because frames from the segment's other PE would turn the entry remote again each time.
 - Target convergence and rate limits: under normal load the first eligible frame triggers takeover within one second. Both modes share a limit of one held report per BD and MAC per second and 64 per CPU per second. If rate limiting or a full ring suppresses a report, a subsequent eligible frame or live bridge learn retries it; reconciliation alone cannot recover a missed observation.
 - Access network requirements: the access network must be loop-free. On an all-active segment, the CE must bundle links to the PEs into one LAG, and both PEs must configure the same ESI on those circuits; otherwise each PE counts the host's frames as moves until the MAC is marked duplicate. A frame looping back through a forwarding AC can look like a returning host and cause a false move.
-- Overwriting a local MAC with a received RT2: a received RT2 replaces a local MAC only if its sequence number exceeds the one this PE advertises (0 for a MAC this PE did not take over) or if it is sticky. Otherwise it stays in the ledger until the local entry disappears through bridge removal, ageing, or core re-learning detected at the next reconciliation every 30 seconds or every `fdb_aging_seconds`. This preserves MACs learned locally on a shared segment even though auto-advertised RT2s carry ESI 0. Once a received RT2 takes the MAC, the local RT2 is withdrawn at the next reconciliation; see [bridge_domain.md](./bridge_domain.md).
-- Sticky RT2s and shared segments: under RFC 7432 §15.2, a local port never takes over a MAC whose RT2 is sticky from any neighbor. Under RFC 7432 §14.1, an RT2 whose ESI matches a segment attached to this PE is not a move because the host is local to both PEs: it never overwrites a local MAC, and taking over its FDB entry is not counted as a move, though the takeover still increments the sequence number by 1 because GoBGP requires a local RT2 to exceed every remote RT2's number for that MAC.
+- A remote RT2 wins over a local FDB learn if it is sticky or has a higher sequence, subject to the shared segment rule below.
+  The applier keeps other routes in the ledger until it detects the loss of the local entry through bridge removal, ageing or a core learn.
+  FDB reconciliation runs every `fdb_aging_seconds` seconds (300 by default, 30 when set to zero). See [bridge_domain.md](bridge_domain.md).
+- A sticky RT2 from any neighbor prevents local takeover.
+  A received RT2 on a locally attached segment leaves the local MAC in place, and a takeover on the same segment does not count as a move.
 - Duplicate MAC detection: under RFC 7432 §15.1, a MAC that moves between a local port and another PE 5 times within 180 seconds is marked duplicate with a warning. A move counts only when its FDB write succeeds. A local observation that would be the fifth move is refused, counted, and marks the MAC duplicate so the received RT2 keeps the FDB entry until the local entry disappears or no RT2 remains; a re-advertised RT2 with another SID does not clear duplicate status. Moves within the last 180 seconds stay in history afterward, so moving again within that window re-triggers duplicate status immediately.
 - Core-learned entries and restarts: a remote entry learned by the data plane from the core is replaced by a live bridge port learn, but not by a bridge FDB replay. When the applier sweeps learned MACs behind a removed bd_peer, any entry replaced by a local MAC after the listing stays intact. Sequence numbers are not saved across a `vinberod` restart, so after restart a local MAC is advertised with no sequence number and can be taken over by a received RT2 with a sequence number above 0 or marked sticky.
 
@@ -740,13 +753,116 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
 
 When one customer hangs off two PEs (multi-homing), BUM can reach the customer twice, once from each PE, or BUM that one PE received can be sent back to the customer through the other PE and loop. The Designated Forwarder (DF) and split-horizon prevent this.
 
+**Automatic routes for an all-active segment**
+
+Enable `bgp.global.evpn_auto_advertise` and create a locally attached segment with a non-reserved ESI and a Type 1 RD (IPv4 address and number).
+Give this segment a different RD on each PE.
+For example, with `bgp.global.next_hop = 2001:db8:ffff::1`, run `vinbero es create --esi 03:02:00:00:00:00:01:00:00:01 --local-attached --local-pe 2001:db8:ffff::1 --rd 10.0.0.1:7 --mode ALL_ACTIVE --auto-esi-routes`.
+Use the same ESI on the attachment circuits (`hl2 create --esi`) and give each exporting bridge domain its own RD.
+The option defaults to off. Omit it on update to keep the current value or pass `--auto-esi-routes=false` to clear it.
+
+The CLI checks that vinberod supports the option before sending either explicit value.
+If the initial circuit dump fails with a saved opt-in, vinberod stops startup.
+Otherwise it logs a warning, starts ordinary export and retries the dump at the first opt-in.
+For recovery when export is disabled, see [Ethernet Segment persistence](persistence.md#ethernet-segment).
+The initial check rejects duplicate EVI RDs on a segment, more than 256 distinct export targets or a required key held by another producer.
+A later duplicate or overflow causes a segment-wide fallback to zero until the conflict clears.
+
+The first running bridge circuit brings up RT4. A point-to-point circuit (BD zero) keeps RT4 even when down and contributes no RT1.
+For the exporting domains with running circuits, vinberod sends one per-ES RT1, then one per-EVI RT1 per domain, even before learning a MAC.
+A non-DF also advertises these routes for unicast.
+The PE uses the learned segment on MAC and MAC+IP RT2s once its local RT4 and per-ES RT1 cover the domain after local import policy.
+A missing per-EVI RT1 prevents aliasing through this PE, but the direct RT2 can still carry the segment ESI.
+A domain without per-ES coverage uses ESI zero.
+When publication fails, vinberod warns once, shows the reason in the last column (`AUTO_ESI_ROUTES`) of `vinbero es list` and retries on a circuit change or at the next FDB pass.
+The same retry schedule applies to RT1, RT4 and failed RT2 rewrites, normally every 300 seconds or 30 seconds with zero ageing.
+The five-second UUID check only repairs missing MAC routes.
+The column also reports `no running circuit` until a circuit runs.
+`es create` prints the warning on stderr and succeeds if the segment was created. Failure to advertise RT4 in `rfc7432` mode remains an error.
+On opt-out or fallback, the PE replaces live RT2s with zero in place before retiring per-ES and then per-EVI RT1.
+Failed replacements keep valid coverage for retry. Re-enabling cancels an unfinished opt-out.
+If a per-EVI withdrawal fails, the PE reserves its service SID until the last route using it is withdrawn or replaced.
+An ES RD change with the same source publishes each replacement before removing its predecessor.
+Changing the source or rebinding a domain can leave a gap.
+A VLAN move or lost notification can leave the old ESI until the next FDB pass, every `fdb_aging_seconds` (300 seconds by default, 30 seconds when set to zero).
+When the last known circuit goes down or leaves the domain, the exporter withdraws its MAC and MAC+IP routes.
+This applies even if the FDB entry has already disappeared and the SVI still has an ARP or NDP entry.
+Otherwise, if the lookup is inconclusive, the exporter sends ESI zero and warns once per affected bridge domain.
+On equal sequences across different ESIs, GoBGP keeps the local route.
+A Vinbero receiver choosing between remote segments prefers the lower next hop.
+In tc mode a silent bridge refresh still cannot trigger takeover on a segment port.
+
+Losing or detaching the last running circuit in one domain removes its per-EVI route.
+When the final exporting domain goes away the per-ES route goes first, so peers can remove this PE from all alias groups at once.
+With no point-to-point circuit, RT4 goes away with the last running circuit.
+Split horizon uses local bias. There is no Arg.FE2 filtering, circuit-specific DF election or single-active backup.
+
+**Rolling upgrade**
+
+Upgrade every PE on the segment before enabling the option on any of them.
+Use a loop-free CE bundle and consistent DF election and split horizon settings.
+On each PE set `--local-pe` (RT4) and `bgp.global.next_hop` (RT2) to the same reachable IPv6 address outside the locator block.
+Preserve next hops through route reflectors so peers can recognize shared hosts.
+`es create --auto-esi-routes` and `es list` warn if `--local-pe` and `bgp.global.next_hop` differ.
+Creation succeeds, but peers may treat an ESI-zero route as a move.
+
+Check the outer source separately.
+BGP-installed headends use the base of `bgp.global.source_locator`, which must match the base of the binding's `default_locator` for receivers to identify the sender from its SID.
+When the outer source differs from the RT4 next hop, the RT4 split-horizon lookup misses.
+Split horizon then relies on `bd_peer_reverse_map`, which can identify only one shared segment per sender in a domain.
+Qualify both traffic directions with other vendors first. This implementation relies on local bias.
+During maintenance, drain overlapping manual advertisements, enable all members including backups and verify RT4, per-ES coverage, aliases and MAC routes at the receivers before restoring traffic.
+Roll back all members together.
+The option stays off by default. Each PE follows its local configuration and attachment.
+RT4 and manual or stale A-D routes do not prove that a peer puts its ESI on RT2.
+A partition can leave two DFs. Fence externally if duplicates are unacceptable.
+
+Check duplicate MAC warnings before rollout.
+Enabling the option preserves duplicate protection, so a host marked earlier can still have only one advertiser after all members opt in.
+Rule out a loop or a real duplicate first.
+During maintenance, stop traffic from that host and let its learns age out or drain its advertising circuits until the last received RT2 for the MAC is gone on each affected PE.
+Allow 180 seconds from the last move for the history to expire, resume traffic and verify fresh learns and advertisements on each member.
+
+When one member opts out or falls back to zero after an RD conflict or target overflow, it can become the only advertiser for every shared host.
+The other members can still advertise A-D routes while their MAC and MAC+IP routes are suppressed.
+If the member that opted out relearns the host, its higher-sequence ESI-zero RT2 can replace the other members' local entries in `fdb_map` with static remote entries.
+Even if the Linux bridge still has the host, the repair pass cannot restore those advertisements.
+If that PE loses its sessions, the host must send a frame that a surviving member learns before it can advertise the host again.
+After opt-out, RT4 stays advertised when the last circuit goes down.
+If a receiver uses an alias to reach a PE with no local entry, End.DT2U can flood the unicast in that domain.
+A live conflicting route can block recovery indefinitely, including during graceful restart or long-lived graceful restart.
+After each pass vinberod waits five seconds before checking local export UUIDs again, including on segments with the option off.
+Recovery requires a current claim, an unowned dynamic local FDB entry on an unambiguous running circuit and a locally attached all-active segment.
+IP routes also require a current neighbour and ready IRB export.
+GoBGP checks the MAC and tag against configured and effective targets during installation.
+A different wire ESI, sticky path or maximum sequence blocks repair.
+Two routes with ESI zero can coexist with the local evidence above. Stale evidence can therefore displace an unrelated zero route.
+After the last blocker leaves, allow the remainder of a pass, five seconds, one pass and propagation.
+Policy, lost learns, overload or repeated errors can extend this window indefinitely.
+Traffic can hit a failed PE until failure detection, and unknown unicast can flood or drop until a route returns.
+A lost local FDB entry needs relearning.
+Vinbero v0.2.1 and earlier cannot detect this withdrawal.
+If the other PE loses its link, the older PE can leave a connected host without a MAC route.
+Upgrading the other PE alone cannot restore that missing advertisement.
+A Vinbero receiver, including v0.2.1, can forward directly to the RT2 advertiser before either RT1 arrives.
+After a recorded mass withdrawal for that PE and segment, direct forwarding resumes when the per-ES RT1 returns.
+Aliasing also requires the per-EVI RT1.
+Keep the DF election settings consistent across PEs.
+
+**DF election**
+
 PEs attached to the same Ethernet Segment (ES) exchange RT4s carrying its 10-byte ESI and ES-Import route target. Choose the election rule per segment with `vinbero es create --df-election legacy|rfc7432`. Omitting the option preserves the setting on an update, and both new segments and old state files default to `legacy`, which picks the lowest IPv6 RT4 next hop including the local source for the entire segment.
 
 In `rfc7432` mode, each bridge domain (BD) on the segment elects its own DF. An attached segment requires BGP, EVPN auto-advertise, a local IPv6 source and an RD.
 
 - Candidate list construction: the PE advertises DF Election algorithm 0 without capabilities and uses it even if the community is absent or duplicated; a peer requesting a different algorithm or capabilities logs a warning and falls back to algorithm 0. Each PE collects the distinct RT4 originating router addresses including its own and sorts them in ascending numerical order. For mixed families it logs a warning and places IPv4 before IPv6, matching zebra-rs. Split-horizon still matches the outer IPv6 source against next hops (which an IPv4 next hop cannot satisfy), so preserve the next hop across route reflectors.
 - Modulo election and V selection: for N candidates, the PE at 0-based rank `V % N` forwards remote BUM after split-horizon under RFC 7432 §8.5 and RFC 8584. With two PEs, V=100 selects the first and V=101 selects the second, even if the segment has only one BD. V defaults to the lowest access VLAN from 1 to 4094 in that BD on that segment. For an untagged circuit, VLAN 4095, or a peer using VNI or EVI 70101, set `vinbero hl2 create --df-id` explicitly to the same value (1 through 4294967294) on every circuit in that pair on every Vinbero PE, or use automatic selection on all of them; `--df-id auto` clears an override, and omission preserves it. A conflicting or missing ID prevents creation or a switch to RFC mode. Because RT4 carries no V, compare the configured values across PEs.
-- Migrating from `legacy` to `rfc7432` and status reporting: upgrade all PEs first, stage any explicit `--df-id` values in legacy mode, and rebuild plugins that call `vinbero_l2_is_df`. Then repeat the existing `es create` arguments with `--df-election rfc7432` on each PE in quick succession; during this transition remote BUM may temporarily duplicate or drop. For example, with V=101 and two PEs, both forward if the lower PE is on legacy, and neither forwards if the higher PE is on legacy. A cold attachment stays non-DF for three seconds after successful RT4 advertisement. If the RT4 push fails, `es create` returns an error and leaves the saved segment non-DF; fix the cause and repeat the command.
+- Migrating from `legacy` to `rfc7432` and status reporting: upgrade all PEs first, stage any explicit `--df-id` values in legacy mode, and rebuild plugins that call `vinbero_l2_is_df`. Then repeat the existing `es create` arguments with `--df-election rfc7432` on each PE in quick succession; during this transition remote BUM may temporarily duplicate or drop. For example, with V=101 and two PEs, both forward if the lower PE is on legacy, and neither forwards if the higher PE is on legacy.
+  A cold attachment stays non-DF during a three-second wait after successful RT4 advertisement.
+  At startup, segments with `auto_esi_routes` begin that wait only after vinberod adds its BGP neighbors.
+  If the RT4 push fails, `es create` returns an error and keeps the saved segment non-DF.
+  With `auto_esi_routes` enabled, vinberod retries on a circuit change or at the next FDB pass (normally 300 seconds, 30 with zero ageing) and starts the wait once RT4 succeeds.
+  Otherwise, correct the error and repeat the command.
   - In `es list`, `DF_STATUS` shows `RT4 not advertised` until a successful push, `waiting` during the three-second hold, `map write failed` if the first map update fails (retrying every second until it succeeds), `ready` once the PE has installed its rank, and `held` while using the previous rank during graceful restart.
   - Verify with `vinbero es list` that all PEs agree on origins, N and V and elect exactly one DF per BD. Before downgrading, switch all PEs back to `--df-election legacy` and clear overrides with `--df-id auto`.
 
@@ -759,7 +875,7 @@ Only `legacy` mode accepts manual DF settings.
   - A segment with an `rd` while EVPN auto-advertise is enabled is always left to the election at `es create`, at startup, and on every RT4, regardless of whether its RT4 actually went out, because peers elect from this PE's RT4. A restored segment with a non-routable `local_pe_src_addr` is not advertised: remote PEs elect without this PE, while this PE includes its own address and picks the lowest it knows, or writes no DF if its address is IPv4-mapped. Leave out `rd` where BGP sessions carry no EVPN so peers do not all elect themselves.
   - Manually advertised RT4s (`bgp advertise-evpn-es`) are not tracked for manual DF precedence, so do not set a manual DF on a segment advertised that way. `es create`, `es df-set`, `es df-clear` and `es list` report the DF currently in `esi_map` after election, while the state file preserves the operator-configured DF.
 - `local_pe_src_addr` and RT4 advertisement validation follow these rules:
-  - The RT4 that EVPN auto-advertise sends for a segment created with `es create` and an `rd` uses `local_pe_src_addr` as both the NLRI originating router IP and the next hop; `bgp.global.next_hop` is not used. Set `local_pe_src_addr` to the PE's outer encapsulated source address so receivers can match it against the next hop. Rewriting the next hop on a route reflector affects legacy DF election and split-horizon in both modes.
+  - The RT4 that EVPN auto-advertise sends for a segment created with `es create` and an `rd` uses `local_pe_src_addr` as both the NLRI originating router IP and the next hop; `bgp.global.next_hop` is not used. The RT4 split-horizon check matches this next hop against the outer source as described above. Rewriting the next hop on a route reflector affects legacy DF election and split-horizon in both modes.
   - When `es create` changes `local_pe_src_addr`, with or without changing `rd`, the old RT4 is withdrawn before advertising the new one because the address is part of the NLRI and would otherwise remain a candidate on peers.
   - While the BGP speaker is enabled, `es create` for an attached segment rejects any `local_pe_src_addr` that is not a routable IPv6 address (IPv4, IPv4-mapped, `::`, loopback, link-local or multicast), because peers could not receive an RT4 for it and multiple PEs could become DF. In legacy mode, `--df-pe` and `es df-set` require a routable IPv6 address as well, and `es df-set` also rejects empty and `::`; use `es df-clear` to clear the DF.
   - Without BGP enabled, these checks do not apply and `es df-set` with empty or `::` clears the DF like `es df-clear`. A segment saved with a non-routable address while BGP was off or on an earlier version is still restored at startup, logging a warning if BGP is enabled so you can recreate it with a routable address. No RT4 is advertised for a non-routable `local_pe_src_addr` (and any previously advertised one is withdrawn), and a restored invalid manual DF remains until replaced by `es df-set`, `es df-clear`, or election.
@@ -778,7 +894,7 @@ Only `legacy` mode accepts manual DF settings.
   - type 5 (AS): 4-octet AS number, 4-octet local discriminator, and final octet `0x00`.
   - type 6 and above are undefined and rejected. For types 1, 2, 4 and 5 whose final octet is not `0x00`, a receiving GoBGP treats the UPDATE as malformed and drops the session, so rejecting them avoids taking down peer sessions; types 6 and above are rejected because RFC 7432 defines none.
 - BUM suppression and circuit deletion order: when BUM arrives, only the DF forwards it to the customer and non-DFs block it toward that segment's ports via `es_rx_verdict` in [es_filter.h](../../../src/l2vpn/es_filter.h). A circuit (`hl2 create --esi`) gets DF filtering and receive split-horizon only while `esi_map` marks its segment attached. Running `es delete` or detaching the segment with `es create` while circuits still carry its ESI stops End.DT2M from excluding those circuits, causing duplicate BUM and loops, even though the transmit side still excludes same-ESI peers from the circuit's own ESI. Both calls succeed with a warning naming those circuits; always delete the circuits before deleting the segment.
-- `es create --mode`: records the redundancy mode only and is not read by forwarding. `SINGLE_ACTIVE` forwards identically to `ALL_ACTIVE`: non-DF PEs suppress only BUM toward the segment while still forwarding known unicast in both directions, and `vinberod` logs a warning at `es create` and at startup. Because Vinbero does not auto-advertise RT1, stop remote PE aliasing by manually advertising a per-ES RT1 with `--single-active` via `bgp advertise-evpn-ad`; see [ecmp.md](ecmp.md).
+- `es create --mode`: records the redundancy mode only and is not read by forwarding. `SINGLE_ACTIVE` forwards identically to `ALL_ACTIVE`: non-DF PEs suppress only BUM toward the segment while still forwarding known unicast in both directions, and `vinberod` logs a warning at `es create` and at startup. Automatic RT1 requires `ALL_ACTIVE`. Stop remote PE aliasing by manually advertising a per-ES RT1 with `--single-active` via `bgp advertise-evpn-ad`; see [ecmp.md](ecmp.md).
 - Split-horizon (RFC 9252 Local Bias): keeps BUM received by one PE from being flooded back to the shared customer through another PE on the same ES, keyed by the remote PE's outer encap source address.
   - On the receiving side, End.DT2M blocks frames toward the ports of an attached ES in the BD whenever RT4 identifies the frame's outer source as a member of that ES. When RT4 membership does not decide it, the ESI in that PE's `bd_peer_reverse_map` entry does: if it matches any attached ES, End.DT2M blocks the frame from all segment ports in the BD because the entry stores only one ESI per PE. In a BD with per-port verdicts, however, if RT4 shows that PE as a member of that ESI's segment, RT4 alone decides every segment.
   - That `bd_peer_reverse_map` ESI is computed across all RT2s received from that PE and imported into the BD (including ones whose MAC's FDB entry another RT2 currently holds): it takes the lowest nonzero ESI if any exists, and 0 if all are single-homed, rather than using the last RT2 received. A PE that withdraws its multi-homed MACs while keeping single-homed MACs is therefore no longer blocked unless RT4 says otherwise, and a later single-homed RT2 does not clear an active ESI. A PE using multiple End.DT2U SIDs with the same outer source in one BD shares one entry computed over all of those SIDs' RT2s.
@@ -1072,7 +1188,7 @@ Route management, withdrawal, and producer ownership follow these rules:
   - A T1ST's TEID is not part of its key, so advertising a new TEID for a prefix replaces the earlier route, and delete or withdraw ignores the TEID. A T1ST's RQI is stored with the route and shown by `mup list`, but is not advertised because the T1ST NLRI has no RQI field, so receiving PEs see 0.
   - A T2ST's TEID has its bits past the TEID prefix length cleared because the NLRI does not carry them, so two TEIDs differing only beyond the prefix length represent one route. If no T2ST matches a delete or withdraw key, Vinbero compares the unmasked TEID against stored TEIDs for the same RD and endpoint; a match at another TEID prefix length returns an error naming that length, and otherwise the call succeeds. Passing a full TEID with `--teid-len` omitted for a route created with a shorter length does not match, returning success while leaving the route intact, so pass the TEID and `--teid-len` as shown by `mup list`. This also applies to retries: if two T2STs share RD, endpoint and TEID with different lengths, repeating a successful delete returns an error while the other route remains.
 - Automatic MUP route target tracking: a MUP route created without route targets (`mup create` and `bgp advertise-mup`) is advertised with the export RTs of the VRF binding matching its RD for that family (`mup_ipv4` / `mup_ipv6`), or with no route targets if zero or multiple bindings share that RD. When binding creation, RT changes, RD changes, or unbinds alter those export RTs, matching routes of that RD are re-advertised with the new RTs; routes that fail to re-advertise log a warning and keep their old RTs until the next binding change, route update, or restart. Explicit route targets on a route do not track the binding. `mup list` returns the route targets carried and sets `route_targets_derived` when taken from the binding; passing a route with `route_targets_derived` to `mup update` re-derives RTs from the binding so round-tripping the list preserves tracking.
-- EVPN producer separation: EVPN routes originated by this node have two writers, EVPN auto-advertise (`vinbero:export`) and the `bgp advertise-evpn-*` RPCs (`vinbero:operator`), separated by producer name just like VPN routes. Auto-advertise sends RT2, RT3, RT4 and RT5, and RPCs also send RT1. While one producer owns an EVPN key, the session refuses the other's advertisement and logs a warning if the other attempts to withdraw it.
+- EVPN producer separation: EVPN routes originated by this node have two writers, EVPN auto-advertise (`vinbero:export`) and the `bgp advertise-evpn-*` RPCs (`vinbero:operator`), separated by producer name just like VPN routes. Both can send RT1 through RT5. Automatic RT1 requires `--auto-esi-routes`. While one producer owns an EVPN key, the session refuses the other's advertisement and logs a warning if the other attempts to withdraw it.
   - An operator cannot withdraw a VPN, unicast or EVPN key owned by auto-advertise or a plugin; the RPC reports the owner in a per-key error even if GoBGP has already withdrawn the path. A withdraw succeeds when it removes the operator's own record or when nobody owns the key.
   - `bgp withdraw` accepts `evpn` and `mup_ipv4` / `mup_ipv6` keys, but leaves saved records behind: an EVPN route from `bgp advertise-evpn-*` comes back at the next startup, and MUP routes are never removed, with missing keys returning success and existing keys failing as owned by another producer. Use the matching `bgp withdraw-evpn-*` or `mup delete` instead.
   - Auto-advertise retries a refused RT2 on each pass and logs the refusal once per MAC, so it advertises automatically once the operator withdraws theirs. Re-advertising an RT3 or RT4 under the same key (`{RD, Ethernet Tag}` or `{RD, ESI}`) with a different next hop (the originating router IP in the NLRI) withdraws the old route before installing the replacement.

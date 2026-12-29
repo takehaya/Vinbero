@@ -99,6 +99,24 @@ func (s *Session) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
 }
 
 func (s *Session) pushEVPNMacAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
+	if producer == ProducerExport && r.AutoESIRoutes {
+		return s.pushMAC(r, producer, &r.MobilitySeq)
+	}
+	return s.pushMAC(r, producer, nil)
+}
+
+// PushSegmentMAC reports the sequence actually installed on a new learn
+// or rewrite, including a rewrite to zero while retiring a segment.
+func (e *evpnProducerSession) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
+	if e.producer != ProducerExport {
+		return 0, fmt.Errorf("segment MAC requires the EVPN exporter")
+	}
+	var seq uint32
+	err := e.session.pushMAC(r, e.producer, &seq)
+	return seq, err
+}
+
+func (s *Session) pushMAC(r bgp.EVPNRoute, producer string, segmentSeq *uint32) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
@@ -107,7 +125,7 @@ func (s *Session) pushEVPNMacAs(_ context.Context, r bgp.EVPNRoute, producer str
 	if err != nil {
 		return err
 	}
-	if err := s.addAndTrackAs(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr), producer); err != nil {
+	if err := s.addTrackedPath(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr), producer, segmentSeq); err != nil {
 		return err
 	}
 	s.warnUnroutable("EVPN RT2", advAddr{"next_hop", r.NextHop})
@@ -296,9 +314,10 @@ func encodeEVPNMacPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 		return nil, fmt.Errorf("EVPN RT2 l3_sid requires a non-empty ip_addr (RFC 9252 §6.2)")
 	}
 
-	labels := []uint32{0}
+	label := serviceLabelValue(r)
+	labels := []uint32{label}
 	if r.L3SRv6SID != "" {
-		labels = []uint32{0, 0}
+		labels = []uint32{label, label}
 	}
 	macRoute := &gobgppkt.EVPNMacIPAdvertisementRoute{
 		RD:               rd,
@@ -580,9 +599,18 @@ func evpnAdKey(rd string, esi [10]byte, etag uint32) bgp.RouteKey {
 	}
 }
 
+// RFC 9252 sections 6.1 and 6.2 use Implicit NULL in the high 20 bits
+// without transposition. Preserve the existing operator encoding.
+func serviceLabelValue(r bgp.EVPNRoute) uint32 {
+	if r.AutoESIRoutes {
+		return 3 << 4
+	}
+	return 0
+}
+
 // encodeEVPNEthernetADPath builds the gobgp Path for an RT1 advertisement,
 // the inverse of decodeEVPNEthernetAD. Both forms share the
-// {RD, ESI, EthernetTag} NLRI (label 0) and the route targets; what differs
+// {RD, ESI, EthernetTag} NLRI and the route targets; what differs
 // is the payload. The per-ES form (ETag = MAX-ET) carries the ESI Label
 // extended community, mandatory per RFC 7432 §8.2.1, whose Single-Active bit
 // tells peers whether the segment may be aliased; it needs no SRv6 SID
@@ -606,7 +634,11 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 		return nil, err
 	}
 
-	nlri := gobgppkt.NewEVPNEthernetAutoDiscoveryRoute(rd, arrayToESI(r.ESI), r.EthernetTag, 0)
+	label := serviceLabelValue(r)
+	if r.IsPerES() {
+		label = 0
+	}
+	nlri := gobgppkt.NewEVPNEthernetAutoDiscoveryRoute(rd, arrayToESI(r.ESI), r.EthernetTag, label)
 
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0)}
 	ecs, err := parseRouteTargets(r.RTs)
@@ -614,10 +646,16 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 		return nil, err
 	}
 	if r.IsPerES() {
-		ecs = append(ecs, gobgppkt.NewESILabelExtended(0, r.SingleActive))
+		ecs = append(ecs, gobgppkt.NewESILabelExtended(serviceLabelValue(r), r.SingleActive))
 	}
 	if len(ecs) > 0 {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
+	}
+	if r.IsPerES() && r.AutoESIRoutes {
+		// Local bias permits the all-zero SID only here (RFC 9252 §6.1.1).
+		info := gobgppkt.NewSRv6InformationSubTLV(netip.IPv6Unspecified(), gobgppkt.END_DT2M)
+		tlv := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, info)
+		attrs = append(attrs, gobgppkt.NewPathAttributePrefixSID(tlv))
 	}
 	if !r.IsPerES() {
 		sid, err := netip.ParseAddr(r.SRv6SID)
@@ -734,6 +772,26 @@ var (
 // only what it advertised.
 func (s *Session) AsEVPNProducer(producer string) bgp.EVPNController {
 	return &evpnProducerSession{session: s, producer: producer, rt5: s.AsProducer(producer)}
+}
+
+// CheckSegmentKeys checks the same producer claims as addAndTrackAs.
+// Push still checks ownership under the lock if it changes after validation.
+func (e *evpnProducerSession) CheckSegmentKeys(id [10]byte, rd string, evis []string, macs []bgp.EVPNMACKey) error {
+	keys := []bgp.RouteKey{evpnEsKey(rd, id), evpnAdKey(rd, id, bgp.EVPNMaxEthernetTag)}
+	for _, evi := range evis {
+		keys = append(keys, evpnAdKey(evi, id, 0))
+	}
+	for _, m := range macs {
+		keys = append(keys, evpnAdvKey(vpnid.Canonical(m.RD), m.EthernetTag, m.MAC, m.IPAddr))
+	}
+	e.session.advMu.Lock()
+	defer e.session.advMu.Unlock()
+	for _, k := range keys {
+		if holder, taken := e.session.producers[k]; taken && holder != e.producer {
+			return fmt.Errorf("RD %s %s held by %s: %w", k.RD, k.Prefix, producerName(holder), bgp.ErrAdvertisedByAnotherProducer)
+		}
+	}
+	return nil
 }
 
 func (e *evpnProducerSession) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {

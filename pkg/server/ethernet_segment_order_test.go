@@ -20,13 +20,14 @@ import (
 // holdingES holds its first EnableES until release is closed and records the
 // local PE address of the last EnableES.
 type holdingES struct {
+	recordingES
 	entered, release chan struct{}
 	mu               sync.Mutex
 	calls            int
 	last             [bpf.IPv6AddrLen]byte
 }
 
-func (h *holdingES) EnableESWithDF(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _ bool) error {
+func (h *holdingES) ConfigureES(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _, _ bool) error {
 	h.mu.Lock()
 	h.calls++
 	first := h.calls == 1

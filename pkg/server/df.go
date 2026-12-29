@@ -10,6 +10,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/vinbero"
 )
 
 type dfController interface {
@@ -25,6 +26,22 @@ func (s *EthernetSegmentServer) configureDF(esi [bpf.ESILen]byte, req *v1.Ethern
 	prev, err := s.getEsi(esi)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
+	}
+	if req.AutoEsiRoutes == nil && prev != nil && prev.AutoESIRoutes() {
+		on := true
+		req.AutoEsiRoutes = &on
+	}
+	if req.GetAutoEsiRoutes() {
+		if s.evpn == nil {
+			return errors.New("auto_esi_routes requires EVPN auto-advertise")
+		}
+		if err := vinbero.ValidateAutoESI(esi, req.LocalAttached, req.RedundancyMode, req.Rd); err != nil {
+			return err
+		}
+		if err := s.evpn.CheckAutoESI(esi, req.Rd); err != nil {
+			return err
+		}
+		entry.SetAutoESIRoutes(true)
 	}
 	wasRFC := prev != nil && prev.DfMode == bpf.DFRFC7432
 	switch req.DfElection {

@@ -1,6 +1,9 @@
 package bpf
 
-import "slices"
+import (
+	"net"
+	"slices"
+)
 
 // A local fdb_map entry keeps, where a remote one keeps its bd_peer index
 // (PeerIndex), the VLAN of the circuit its MAC is behind, 0 for none. End.DT2U
@@ -75,4 +78,22 @@ func (m *MapOperations) noteCircuitLocked(bd uint16, ifindex uint32, vlan uint16
 		return
 	}
 	m.circuitVlans[p] = vlans
+}
+
+// LearnedOnSegment checks a port-only takeover after LearnFdb. A VLAN
+// of zero can mean an ambiguous port, so check the same circuit index
+// used for the learn. A missing index cannot establish shared ownership.
+func (m *MapOperations) LearnedOnSegment(bd uint16, mac net.HardwareAddr, esi [ESILen]byte) bool {
+	m.headendL2Lifecycle.Lock()
+	defer m.headendL2Lifecycle.Unlock()
+	entry, err := m.GetFdb(bd, mac)
+	if err != nil || entry == nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == 0 {
+		return false
+	}
+	vlans := m.circuitVlans[l2PortKey{bd, entry.Oif}]
+	if len(vlans) != 1 || vlans[0] != entry.PeerIndex {
+		return false
+	}
+	got, err := m.GetHeadendL2Esi(entry.Oif, entry.PeerIndex)
+	return err == nil && got == esi && esi != [ESILen]byte{}
 }
