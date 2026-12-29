@@ -929,7 +929,7 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
     残りの stale な path は、通知された Long-lived Stale Time を上限に保持できます。
   - 同じ経路に利用できる fresh な path があれば、Vinbero は `LLGR_STALE` が付いた path よりもそちらを優先します。
     `LLGR_STALE` と `NO_LLGR` の両方が付いた path は撤回されたものとして扱います。
-- **停止 (この node が restarting speaker)**: auto-advertise は経路を withdraw せず、session は NOTIFICATION を送らずに閉じます。相手 (helper) は TCP が閉じたのを見て、この node の経路を stale として Restart Time の間保ち、転送にも使い続けます。crash でも TCP が閉じるので同じです。graceful restart を交換していない session には、今までどおり NOTIFICATION (Cease) を送ります。
+- **停止 (この node が restarting speaker)**: auto-advertise は経路を withdraw せず、session は NOTIFICATION を送らずに閉じます。TCP が閉じると、相手 (helper) はこの node の経路を stale として保ち、session の復旧を待つ間も転送に使えます。crash でも TCP が閉じるので同じです。graceful restart を交換していない session には、今までどおり NOTIFICATION (Cease) を送ります。
 - **起動**: 前回の map が残っていれば、OPEN の Restart State bit と各 family の Forwarding State bit を立てます。GoBGP は、全 neighbor から End-of-RIB を受けるまで (または `restart_time_sec` まで) この node の経路の広告を待ち (selection deferral)、その後で経路と End-of-RIB を送ります。相手は、受け直さなかった stale の経路をそこで消します。
   - `bgp.dynamic_neighbors` の range から受け入れた neighbor も、設定した neighbor と同じに扱います。次の項目の時間のうちに接続してくれば、OPEN で両方の bit を立てます。再起動の処理が終わる前なら、GoBGP は、まだどの session にも送っていない family の広告の前に、その End-of-RIB も待ちます。その時間のうちに接続し直した range の neighbor は、もう一度は待ちません。接続し直し続ける neighbor が広告を止め続けないようにするためです。前回の entry を消す処理は、range の neighbor を待ちません ([persistence.md](persistence.md#graceful-restart))。
   - neighbor が再起動の処理に加わるのは、起動から、その neighbor の `hold_time_sec` と `restart_time_sec` を足した時間 (long-lived graceful restart では、さらに `long_lived.restart_time_sec` を足した時間) の間だけです。相手が前の session が切れたことに気付くのは最大で Hold Time の後で、そこから Restart Time の間この node の経路を stale で保つので、その時間が過ぎると保つものが残っていません。その時間のうちは、再起動の処理が終わっていても、その neighbor を待たないときでも、OPEN で両方の bit を立てます。相手がまだこの node の経路を保っているかもしれないからです。それより後に足したり接続してきたりした neighbor (link が遅れて上がった unnumbered の neighbor、遅れて接続してきた dynamic neighbor) には、どちらの bit も立てず、その End-of-RIB も待ちません。vinberod の動作中に `vinbero bgp peer add` で足した neighbor は、処理に加わりません。時間は今の設定の値で数えるので、前回の値のほうが長かった場合は、その分を見込みません。また、経路をすでにどこかの session に送った family では、どの neighbor も待ちません。そこで広告を待つと、その session への withdraw が遅れ、待ちの終わりの広告はその時点の経路しか送らないので、遅れた withdraw は送られないままになるからです。
@@ -938,11 +938,22 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
   - TCP の listen (`bgp.global.listen_port`) は、neighbor をすべて足した後に始めます。それより前に届いた接続は kernel が拒否し (ECONNREFUSED)、相手は connect retry の間隔で接続し直します。先に listen すると、GoBGP はまだ足していない neighbor の接続を受けてすぐに閉じます。FRR はその後 30 秒ほど接続し直さないため、`restart_time_sec` が先に過ぎることがあります。そうなると、前回の applier がその neighbor の経路から書いた entry を、経路を受け直す直前に消してしまい、その経路あての転送が止まります。graceful restart を使わない起動でも、listen は neighbor を足した後に始めます。
   - `passive: true` の neighbor には、再起動の後もこの node から接続しないので、session が戻るには相手が接続してくる必要があります。graceful restart の family (上の Capability を参照) をその neighbor に設定していると、相手は helper としてこの node の再起動を待ちます。helper の中には、待つ間 (この node が伝えた Restart Time の間) は自分から接続しないものがあります。FRR 10.2.1 がこの状態で接続しないことを確かめています。FRR は待つ間 (`PEER_STATUS_NSF_WAIT`) は、passive の neighbor と同じく connect timer を止めます ([bgpd/bgp_fsm.c の `bgp_timer_set`、`case Active`](https://github.com/FRRouting/frr/blob/frr-10.2.1/bgpd/bgp_fsm.c#L358-L379))。そうした相手との session は Restart Time が過ぎるまで戻りません。`restart_time_sec` を変えずに再起動したなら、それはこの node の `restart_time_sec` が過ぎるのとほぼ同じ頃です。経路がそれより後に届くと、前回の applier がその neighbor の経路から書いた entry が先に消え、経路を受け直すまで転送が止まります。graceful restart を使うときは、そうした相手との間では `passive` をこの node ではなく相手の側に付けてください。vinberod は、graceful restart が有効なとき、そうした `passive` の neighbor ごとに、起動のたびに warning を 1 行出します。`passive` や family を `peer_group` から受け継ぐ neighbor も対象です。`bgp.dynamic_neighbors` の range も、その `peer_group` が自分の family のどれかで graceful restart を交換するなら、range ごとに warning を出します。range の neighbor には、この node から接続しないからです。
 - **受信した経路**: 前回の applier が書いた entry は、起動時に消さずに残します。新しい session で経路が届くと同じ entry を書き直し、全 neighbor の End-of-RIB が届くか、起動が終わってから `restart_time_sec` が過ぎると、届かなかった分を消します。EVPN では、受け直した経路が FDB entry を同じ場所に、bridge domain の peer を同じ index に書き直します ([persistence.md](persistence.md#graceful-restart-での-evpn-の-entry))。End-of-RIB は経路と同じ購読で届き、その前の経路を applier が書いた後に数えます。このため neighbor は、demux が購読した後に足します (GoBGP は購読の時点で受けていた End-of-RIB を、その前の経路の再送より先に渡すためです)。
-- graceful restart の helper として動作するときは、通常の Restart Time の間、相手の path で転送を続けます。
+- 通常の graceful restart で helper として動作する Vinbero は、相手が通知した Restart Time を上限に session の復旧を待ち、その間も相手の path で転送を続けられます。
   再起動だけで path の優先順位が下がることはありません。
-  相手が復帰して End-of-RIB を送ると、GoBGP は再受信しなかった path を撤去します。
+  session が復旧すると、GoBGP は restart timer を止め、Forwarding State bit が立っている family の stale な path だけを残します。
+  family ごとに End-of-RIB が届いた時点で、受け直さなかった path を撤去します。
+  その family の End-of-RIB が届く前に session が再び切れると、Restart Time が残っていても、GoBGP は前回の再起動から stale のままの path を先に撤去します (RFC 4724 Section 4.2)。
+  片側からだけ接続した場合も同じです。
+  復旧後に受け直した path は、今度の切断で新たに stale になることがあります。
   FRR は既定で helper として動作します。
   - 相手が戻るときに両側が同時に接続すると、この node から張った接続で session が確立した後に、相手からの接続も届くことがあります。GoBGP はこの接続を最大 5 秒保留し、その間に相手が閉じれば、接続の衝突 (RFC 4271 Section 6.8) とみなして session と stale の経路を保ちます。相手が閉じなければ、前の TCP が切れたことに気付かないまま相手が再起動したとみなし (RFC 4724 Section 4.2)、session を新しい接続に切り替えます。前の再起動から stale のまま残っている経路は、このとき消えます。
+
+計画的にもう一度再起動する前に、各 peer で必要な経路を受け直したか確認してください。
+session が Established に戻っても、広告がまだ届いていないことがあります。
+対向の Vinbero の `/metrics` で、再起動する node に対応する neighbor の `vinbero_bgp_gr_active` を family ごとに確認します。
+復旧中は受信した path の数に stale な path も含まれるので、この値が 0 に戻るまで待ちます。
+次に、再起動する node のアドレスを指定して `vinbero --json bgp peer get --neighbor <address>` を実行し、`family_counts` の各 family の `received` を再起動前の値と比べます。
+転送に必要な経路は個別に確認してください。たとえば SR Policy なら、`vinbero sr-policy list` で BGP から受けた candidate を確認します。
 
 上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。`admin_down: true` の neighbor は、この node の広告でも、受け直さなかった entry を消す前でも待ちません。session を開かないからです。上の時間のうちに有効にすると、その時点で足した neighbor と同じく、そこから再起動の処理に加わります。entry を消す前には、そのときも待ちません。
 
