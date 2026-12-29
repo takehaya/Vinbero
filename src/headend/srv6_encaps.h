@@ -136,11 +136,20 @@ __noinline int fold_service_sid(struct headend_entry *entry, __u64 idx,
 
     // The bounds above keep both offsets inside the address. Mask the
     // indexes too so 6.1 can see the bound after variable arithmetic.
+    // Compare the slot count, not a byte count: the verifier knows that
+    // slots * 4 is a multiple of 4, but still follows 4 < size < 7, where
+    // no value is left. Linux 6.17 logs that as a "verifier bug" warning.
+    // NEXT starts at byte 3 or later, which leaves room for six slots.
     #pragma unroll
-    for (int i = 0; i < IPV6_ADDR_LEN; i += 2) {
-        if (i < size) {
-            last[(dst + i) & 15] = service[(block + i) & 15];
-            last[(dst + i + 1) & 15] = service[(block + i + 1) & 15];
+    for (int s = 0; s < 6; s++) {
+        if (s < slots) {
+            __u64 at = s * width;
+            last[(dst + at) & 15] = service[(block + at) & 15];
+            last[(dst + at + 1) & 15] = service[(block + at + 1) & 15];
+            if (width == 4) {
+                last[(dst + at + 2) & 15] = service[(block + at + 2) & 15];
+                last[(dst + at + 3) & 15] = service[(block + at + 3) & 15];
+            }
         }
     }
     return 1;
