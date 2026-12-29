@@ -24,7 +24,7 @@ func TestResumeSegments(t *testing.T) {
 	enabled := map[string]string{}
 	resumeSegments(recs,
 		func(esi [bpf.ESILen]byte) { elected = append(elected, bpf.FormatESI(esi)) },
-		func(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte) error {
+		func(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, _ bool) error {
 			enabled[bpf.FormatESI(esi)] = rd + " " + netip.AddrFrom16(localPE).String()
 			return nil
 		},
@@ -38,4 +38,30 @@ func TestResumeSegments(t *testing.T) {
 	}
 	// Without BGP hooks nothing is called.
 	resumeSegments(recs, nil, nil, zap.NewNop())
+}
+
+func TestResumeRFCDF(t *testing.T) {
+	recs := []netresource.ManagedEthernetSegment{{
+		ESI: "01:00:00:00:00:00:00:00:01:00", LocalAttached: true,
+		RedundancyMode: "ESI_REDUNDANCY_MODE_ALL_ACTIVE", LocalPeSrcAddr: "fc00:1::1",
+		DFElection: "rfc7432",
+	}}
+	if checkRestoredDF(recs, true) == nil {
+		t.Fatal("restored an attached RFC segment without an RD")
+	}
+	recs[0].RD = "65000:1"
+	if checkRestoredDF(recs, false) == nil {
+		t.Fatal("restored an attached RFC segment without auto-advertise")
+	}
+	if err := checkRestoredDF(recs, true); err != nil {
+		t.Fatal(err)
+	}
+	var rfc bool
+	resumeSegments(recs, nil, func(_ [bpf.ESILen]byte, _ string, _ [bpf.IPv6AddrLen]byte, enabled bool) error {
+		rfc = enabled
+		return nil
+	}, zap.NewNop())
+	if !rfc {
+		t.Fatal("restored RT4 lost DF election community")
+	}
 }

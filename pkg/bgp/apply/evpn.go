@@ -1997,6 +1997,7 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 		return
 	}
 
+	a.warnDFModeLocked(esi, entry.DfMode == bpf.DFRFC7432)
 	if entry.DfMode == bpf.DFRFC7432 {
 		a.electRFCLocked(esi, entry, local)
 		return

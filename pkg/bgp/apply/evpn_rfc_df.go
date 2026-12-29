@@ -5,8 +5,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/takehaya/vinbero/pkg/bpf"
 	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // Guarded by esMu. A nil timer in the map means the wait elapsed, even
@@ -26,7 +27,7 @@ func (a *Applier) RT4Sent(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
 	entry, err := a.fdbBd.GetEsi(esi)
-	if err != nil || !entry.IsLocalAttached() || entry.DfMode != bpf.DFRFC7432 || entry.DfReady != 0 {
+	if err != nil || entry == nil || !entry.IsLocalAttached() || entry.DfMode != bpf.DFRFC7432 || entry.DfReady != 0 {
 		return
 	}
 	if a.evpn.dfTimers == nil {
@@ -90,4 +91,18 @@ func (a *Applier) electRFCLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, loca
 		return
 	}
 	delete(a.evpn.dfTimers, esi)
+}
+
+// A peer without the community may use either rule. One warning on
+// transition is enough, including when a reflected path is replayed.
+func (a *Applier) warnDFModeLocked(esi [bpf.ESILen]byte, rfc bool) {
+	s := a.evpn.esOrigins.segments[esi]
+	if s == nil {
+		return
+	}
+	uncertain := (rfc && s.advertised < len(s.paths)) || (!rfc && s.advertised > 0)
+	if uncertain && !s.unverified {
+		a.logger.Warn("RT4 DF Election community differs from local advertisement, verify DF mode and service IDs across PEs", zap.String("esi", bpf.FormatESI(esi)))
+	}
+	s.unverified = uncertain
 }

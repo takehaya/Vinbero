@@ -4020,16 +4020,21 @@ func (m *MapOperations) DeleteHeadendL2Where(match func(ifindex uint32) bool) (i
 // A missing entry means single-homing and returns a zero ESI with no error;
 // any other lookup failure is returned.
 func (m *MapOperations) GetHeadendL2Esi(ifindex uint32, vlanID uint16) ([ESILen]byte, error) {
-	var out [ESILen]byte
+	ext, err := m.GetHeadendL2Ext(ifindex, vlanID)
+	return ext.Esi, err
+}
+
+// GetHeadendL2Ext reads both the ESI and the configured service ID.
+func (m *MapOperations) GetHeadendL2Ext(ifindex uint32, vlanID uint16) (BpfHeadendL2ExtVal, error) {
 	key := buildHeadendL2Key(ifindex, vlanID)
 	var ext BpfHeadendL2ExtVal
 	if err := m.objs.HeadendL2ExtMap.Lookup(key, &ext); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return out, nil // missing entry == single-homing
+			return ext, nil // missing entry == single-homing
 		}
-		return out, fmt.Errorf("failed to lookup headend L2 ESI ext: %w", err)
+		return ext, fmt.Errorf("failed to lookup headend L2 ESI ext: %w", err)
 	}
-	return ext.Esi, nil
+	return ext, nil
 }
 
 // GetHeadendL2 retrieves a headend L2 entry from the map

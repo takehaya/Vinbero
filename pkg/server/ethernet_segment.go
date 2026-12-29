@@ -22,7 +22,7 @@ import (
 // local Ethernet Segment is created or deleted. *pkg/bgp/export.EVPNExporter
 // satisfies it; it is nil unless EVPN auto-advertise is on.
 type EvpnEsHook interface {
-	EnableES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte) error
+	EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc bool) error
 	DisableES(esi [bpf.ESILen]byte)
 	// RDForESI returns the RD the ES's RT4 is advertised with so EsList can echo
 	// it; the BPF esi_map does not store the RD. ok=false when not advertised.
@@ -36,6 +36,7 @@ type esCircuitLister interface {
 }
 
 type EthernetSegmentServer struct {
+	df     dfController
 	mapOps *bpf.MapOperations
 	// circuits finds the circuits a segment change leaves without their
 	// segment (warnCircuitsLeft); nil checks nothing.
@@ -198,6 +199,13 @@ func (s *EthernetSegmentServer) deleteEsi(esi [bpf.ESILen]byte) (bool, error) {
 // returns the entry esi_map holds once the applier is done: an RT4 that
 // came during the write can have elected another DF.
 func (s *EthernetSegmentServer) setDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if e, err := s.getEsi(esi); err != nil {
+		return nil, err
+	} else if e.DfMode == bpf.DFRFC7432 {
+		return nil, errManualDF
+	}
 	if s.operatorDF == nil {
 		return s.writeDF(esi, df)
 	}
@@ -226,6 +234,9 @@ func (s *EthernetSegmentServer) writeDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLe
 // setDFError maps a failed SetDF: a missing segment is not_found, a failed
 // write internal.
 func setDFError(esiStr string, err error) error {
+	if errors.Is(err, errManualDF) {
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	}
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("ESI %s not found", esiStr))
 	}
@@ -303,6 +314,7 @@ func electingAddr(field, addr string) ([bpf.IPv6AddrLen]byte, error) {
 
 func (s *EthernetSegmentServer) entryToProto(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) *v1.EthernetSegment {
 	out := &v1.EthernetSegment{
+		DfElection:     v1.DfElection_DF_ELECTION_LEGACY,
 		Esi:            bpf.FormatESI(esi),
 		LocalAttached:  entry.IsLocalAttached(),
 		RedundancyMode: v1.EsiRedundancyMode(entry.RedundancyMode),
@@ -363,12 +375,16 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	entry := bpf.NewEsiEntry(cfg)
+	if err := s.configureDF(esi, e, entry); err != nil {
+		return nil, err
+	}
 	if _, err := s.writeSegment(esi, func() (bool, error) {
-		return true, s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd())
+		return true, s.createEsi(esi, entry, e.GetRd())
 	}); err != nil {
 		return nil, err
 	}
-	s.afterCreate(esi, cfg, e)
+	s.afterCreate(esi, cfg, e, entry.DfMode == bpf.DFRFC7432)
 	return s.asCreated(esi, e), nil
 }
 
@@ -376,9 +392,15 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 // written another one than e asked for (a segment with RT4s of other PEs).
 func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSegment) *v1.EthernetSegment {
 	out := proto.CloneOf(e)
+	out.DfElection = v1.DfElection_DF_ELECTION_LEGACY
+	out.Origins, out.DomainDfs = nil, nil
+	out.DfReady, out.DfHeld, out.DfCount, out.DfRank = false, false, 0, 0
 	cur, err := s.getEsi(esi)
 	if err != nil {
 		return out
+	}
+	if cur.DfMode == bpf.DFRFC7432 {
+		s.describeDF(esi, cur, out, nil)
 	}
 	out.DfPeSrcAddr = ""
 	if cur.DfPeSrcAddr != ([bpf.IPv6AddrLen]byte{}) {
@@ -389,7 +411,7 @@ func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSe
 
 // afterCreate runs the hooks that follow a create that succeeded. Caller
 // holds opMu.
-func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiConfig, e *v1.EthernetSegment) {
+func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiConfig, e *v1.EthernetSegment, rfc bool) {
 	if !cfg.LocalAttached {
 		s.warnCircuitsLeft(esi, "created as not attached")
 	}
@@ -409,9 +431,11 @@ func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiCon
 		s.evpn.DisableES(esi)
 		return
 	}
-	if err := s.evpn.EnableES(esi, e.GetRd(), cfg.LocalPeSrcAddr); err != nil {
+	if err := s.evpn.EnableESWithDF(esi, e.GetRd(), cfg.LocalPeSrcAddr, rfc); err != nil {
 		s.logger.Warn("enable EVPN RT4 auto-advertise for ethernet segment",
 			zap.String("esi", e.Esi), zap.Error(err))
+	} else if rfc {
+		s.df.RT4Sent(esi)
 	}
 }
 
@@ -470,9 +494,20 @@ func (s *EthernetSegmentServer) EsList(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	resp := &v1.EsListResponse{Entries: make([]*v1.EthernetSegment, 0, len(entries))}
+	var domains map[[bpf.ESILen]byte][]bpf.DomainDF
+	resp := &v1.EsListResponse{SupportsDfElection: true, Entries: make([]*v1.EthernetSegment, 0, len(entries))}
 	for esi, entry := range entries {
-		resp.Entries = append(resp.Entries, s.entryToProto(esi, entry))
+		out := s.entryToProto(esi, entry)
+		if entry.DfMode == bpf.DFRFC7432 {
+			if domains == nil && entry.IsLocalAttached() {
+				domains, err = s.mapOps.DFDomains()
+				if err != nil {
+					return nil, connect.NewError(connect.CodeInternal, err)
+				}
+			}
+			s.describeDF(esi, entry, out, domains[esi])
+		}
+		resp.Entries = append(resp.Entries, out)
 	}
 	return connect.NewResponse(resp), nil
 }

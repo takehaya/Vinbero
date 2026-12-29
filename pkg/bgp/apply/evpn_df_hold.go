@@ -24,7 +24,8 @@ var _ esPeerInventory = (*bpf.MapOperations)(nil)
 // none comes, and for one segment at an es create, es delete, es df-set or
 // es df-clear of it (endHoldLocked).
 //
-// Until then the earlier run's members and its DF count as candidates of
+// In RFC mode the installed count and rank stay fixed during replay.
+// In legacy mode the earlier run's members and its DF count as candidates of
 // the election beside this PE and the RT4s received (heldDFLocked), and its
 // members stay in esi_peer_map; a candidate whose RT4 this run receives and
 // then sees withdrawn drops out of both (forgetEarlierLocked). So an RT4

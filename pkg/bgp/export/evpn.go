@@ -286,10 +286,8 @@ type esAdvert struct {
 // EnableES advertises an EVPN RT4 (Ethernet Segment route) for a locally-attached
 // Ethernet Segment so peers run DF election with this PE as a candidate.
 // The RT4 names this PE by localPE, the segment's local_pe_src_addr: it is the
-// originating router's IP and the next hop, because every PE of the segment
-// elects the DF over the RT4 next hops of the others and its own
-// local_pe_src_addr. Advertising another address (bgp.global.next_hop) would
-// make two PEs order the same candidates differently. The ES-Import route
+// originating router's IP for RFC election and the next hop used for
+// split horizon and legacy election. The ES-Import route
 // target is auto-derived from the high-order 6 octets of the ESI value (RFC 7432
 // Sec. 7.6); RT4 carries no SRv6 SID. rd must be set. It is idempotent: an ES
 // already advertised is replaced. A push failure is returned (the caller logs
@@ -338,8 +336,9 @@ func (e *EVPNExporter) EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [
 		RD:         rd,
 		ESI:        esi,
 		ESImportRT: esImportRT,
-		IPAddr:     src.String(), DFEC: rfc,
-		NextHop: src.String(),
+		IPAddr:     src.String(),
+		DFEC:       rfc,
+		NextHop:    src.String(),
 	}
 	// Push the new RT4 FIRST. gobgp AddPath supersedes a same-NLRI path, so for an
 	// unchanged RD and address this replaces the prior advertisement in place; for a

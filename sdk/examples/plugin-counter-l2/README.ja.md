@@ -64,6 +64,7 @@ sudo bpftool map dump id "$MAP_ID"
 - `vinbero_l2_lookup_esi(ifindex, vlan_id, out_esi)` は、自分の AC の source ESI を引きます。
 - `vinbero_l2_dst_peer_esi(ctx, bd_id, out_esi)` は、宛先 peer の ESI を、FDB、bd_peer_l2_ext_map の順にたどって引きます。
 - `vinbero_l2_is_df(bd_id)` は、自分の PE が BD の local ES の DF かどうかを返します (RFC 7432 §8.5)。
+  `rfc7432` に切り替える前に plugin を再ビルドしてください。helper が先頭の segment の順位と BD の選出用 ID で判定するようになります。
 
 ## 仕様メモ
 

@@ -678,8 +678,46 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 
 1 つの顧客を 2 つの PE にぶら下げると (multi-homing)、BUM が両 PE から顧客へ二重に届いたり、片方が受けた BUM をもう片方経由で顧客へ送り返してループになったりします。これを防ぐのが Designated Forwarder (DF) と split-horizon です。
 
-- Ethernet Segment (ES) は ESI (10 byte の識別子) で表し、同じ ES に接続する PE は RT4 を ES-Import RT 付きで広報し合います。各 PE は、受信した RT4 の送信元 PE と自分を候補集合にし、候補を RT4 の next hop (encap source。次の項目を参照) の順に並べ、最小の PE をその segment 全体の DF にします。全 PE が同じ membership から同じ結果を出すので、合意のための調停はいりません。回線の VLAN は使わず、data plane も ESI ごとに DF を 1 つだけ持ちます。next hop が IPv6 アドレスでない RT4 は候補にしません。
-- この選び方は、RFC 7432 §8.5 の DF election (RFC 8584 の default DF election) と 2 点で異なります。RFC は候補を、next hop でなく RT4 の Originating Router's IP Address (IPv4 でも IPv6 でもよい) の順に並べます。また、0 から数えた序数 i の PE が、候補数を N として V mod N = i となる VLAN V の DF になります。V は service の VLAN (VLAN bundle ではその bundle で最小の VLAN) で、経路の Ethernet Tag (VLAN-based service では 0) ではありません。両者が一致するのは、Vinbero の RT4 と同じく、どの PE の RT4 も originating router の IP と next hop に同じ IPv6 アドレスを載せ、かつほかの PE が service に使う VLAN で V mod N が 0 のときだけです。その VLAN はほかの PE の service VLAN で、CE への port が untagged でも 0 とは限りません。PE が 2 台で VLAN 101 なら、他社の PE は序数 1 を、Vinbero は序数 0 を DF にします。Vinbero の PE が序数 0 なら両方の PE が BUM を転送して CE に 2 回届き、序数 1 ならどちらも転送せず、remote の PE からの BUM が CE に届きません (Local Bias により、PE 自身の回線からの BUM は届きます)。他社の PE の RT4 が originating router の IP に別のアドレス (IPv4 の router id など) を載せる場合や、next hop が IPv4 の場合も同じことが起きます。VLAN ごとの DF election を実装するまでは、segment の PE をすべて Vinbero にしてください。他社の PE と segment を共有するのは、その PE が V として使う値で V mod N が 0 になり、その PE の RT4 が originating router の IP と next hop に同じ IPv6 アドレスを載せる場合に限ってください。V として使う値は、その PE の文書で確かめてください。RFC 7432 では service の VLAN ですが、port-based service でも EVI や設定した ID を使う実装があります。
+同じ Ethernet Segment (ES) に接続する PE は、10 byte の ESI と ES-Import RT を載せた RT4 を交換します。
+segment ごとに `vinbero es create --df-election legacy|rfc7432` で DF の選び方を指定します。
+更新時に指定を省くと、前の設定が残ります。
+新規の segment と旧版の state file では、既定の `legacy` を使います。
+この方式では、自 PE の送信元を含む RT4 の IPv6 next hop のうち、最小のアドレスを持つ PE が segment 全体の DF になります。
+
+`rfc7432` では、同じ segment でも bridge domain (BD) ごとに DF を選びます。
+自 PE が接続する segment には BGP、EVPN auto-advertise、自 PE の IPv6 送信元と RD が必要です。
+RT4 では DF Election の algorithm 0 を追加機能なしで広報します。
+この community がない場合も、複数ある場合も algorithm 0 を使います。
+peer が別の方式や追加機能を求めると、警告を出して algorithm 0 を使います。
+各 PE は、RT4 の originating router のアドレスに自分のアドレスを加え、重複を除いて数値の昇順に並べます。
+IPv4 と IPv6 が混在すると、警告を出し、zebra-rs と同じく IPv4 を先に並べます。
+split horizon は引き続き outer IPv6 の送信元を next hop と照合するので、route reflector で next hop を書き換えないでください。
+IPv4 の next hop では照合できません。
+
+候補が N 台なら、0 から数えて `V % N` 番目の PE が、split horizon を通ったリモートの BUM を転送します (RFC 7432 §8.5、RFC 8584)。
+2 台なら V=100 では 1 台目、V=101 では 2 台目です。
+segment に BD が 1 つしかなくても同じです。
+V の既定値は、その segment と BD に属する回線の access VLAN の最小値です。
+自動で選べる範囲は 1 から 4094 までです。
+タグなしの回線や VLAN 4095 では `vinbero hl2 create --df-id` で V を指定してください。
+たとえば peer が VNI や EVI の 70101 を使うなら、各 Vinbero PE でその組の全回線に `--df-id 70101` を指定します。
+全回線に同じ値を 1 から 4294967294 の範囲で指定するか、全回線で自動選択を使います。
+指定を省くと前の値が残り、`--df-id auto` で自動選択に戻ります。
+必要な ID がない場合や指定が食い違う場合は、回線の作成や方式の切り替えがエラーになります。
+RT4 に V は載らないため、各 PE の設定を照合してください。
+
+最初に全 PE を更新し、`legacy` のまま必要な ID を設定します。
+`vinbero_l2_is_df` を呼ぶ plugin は再ビルドしてください。
+次に、現在の `es create` の引数に `--df-election rfc7432` を加え、同じ segment の PE を短時間で順に切り替えます。
+切り替え中はリモートの BUM が二重に届くか、届かなくなることがあります。
+たとえば 2 台で V=101 の場合、アドレスが小さい方が `legacy` なら両方が転送し、大きい方が `legacy` ならどちらも転送しません。
+初めて接続するときは、RT4 の広報に成功してから 3 秒間は非 DF として扱います。
+広報に失敗したら原因を直し、もう一度作成してください。
+`vinbero es list` で候補、N、V が各 PE で一致し、各 BD の DF が 1 台だけか確かめます。
+旧版に戻す前に全 PE を `--df-election legacy` に戻し、`--df-id auto` で ID の指定を解除してください。
+
+DF を手動で指定できるのは `legacy` のときだけです。
+
 - operator が `es create --df-pe` か `es df-set` で与えた DF は、election がその segment について他の PE の RT4 を持たない間は残ります。EVPN を運ばない BGP の PE がこれに当たり、ここで自分を選ぶと segment の全 PE が DF になります。
   - 他の PE の RT4 が最初に届くと、DF は election が決めます。その RT4 がすべて withdraw されると、election は自 PE を DF にします。operator の DF は、いなくなった PE かもしれないからです。
   - operator の DF は、その segment の次の `es create` か `es df-set`、または再起動で、止まっている PE であっても再び効きます。前回の run の DF を残す graceful restart (後述) では、その保持が終わり、起動時に復元した segment を選んでから他の PE の RT4 を一度も受けていないときに効きます。前回の run がその DF を効かせていたときは、そのまま効きます。他の PE の RT4 が届くと、再び election が決めます。そうして残した DF が他の PE のとき、vinberod は Warn の log を出します。自 PE はその segment へ BUM を転送しないので、その PE が止まっていれば、どの PE も転送しません。
@@ -687,7 +725,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   - EVPN auto-advertise が有効なときの `rd` を持つ segment は、これまでどおり election に任せます。`es create` のとき、起動時、RT4 を受けるたびに、自 PE がまだ RT4 を受けていなくても選出します。自 PE がその RT4 を広報し、受け取った PE はそれを使って選出するので、ここで別の DF を保つと segment に DF が無くなることがあります。この規則は `rd` と設定で決まり、RT4 が実際に出たかどうかは見ません。routable でない `local_pe_src_addr` を持つ segment (BGP が無効なとき、または `es create` がそれを拒否する前に保存され、起動時に復元されたもの。下記) の RT4 は広報されません。ほかの PE はこの PE を除いて選出します。この PE は自分のアドレスも数え、知っている中でいちばん小さいアドレスを選びます (`::1` なら自分です)。自分のアドレスが IPv4-mapped なら、この PE は DF を書きません。そのような segment への `es df-set` は、これまでどおり次の RT4 までしか保ちません。BGP の session が EVPN を運ばないところでは、その RT4 はどの PE にも届かず、各 PE が自分を選びます。そこでは `rd` を付けないでください。
   - 手で広報した RT4 (`bgp advertise-evpn-es`) は考慮しません。RT4 をそのように広報する segment には DF を与えないでください。
   - `es create`、`es df-set`、`es df-clear` の応答は election の後に `esi_map` にある DF を返し、`es list` もそれを示します。state file には operator が与えた DF を残します。
-- `rd` を付けて `es create` した segment について EVPN auto-advertise が送る RT4 は、PE を segment の `local_pe_src_addr` で表します。NLRI の originating router's IP と next hop の両方がこのアドレスです。PE が自分の候補として並べるアドレスも、受信側が RT4 から取るアドレスもこれなので、どの PE も同じアドレスを並べます。ただし next hop が書き換えられずに受信側へ届く場合に限ります (EVPN 経路の next hop を書き換える route reflector や policy があると成り立ちません)。`local_pe_src_addr` は、API の説明どおり PE が encap したフレームの outer source を指すものです。受信側は RT4 のアドレスを split-horizon でもその PE の outer source として使うので、そのとおりに設定してください。RT4 に `bgp.global.next_hop` は使いません。`es create` で segment の `local_pe_src_addr` を変えると、`rd` を変えたかどうかに関わらず、古いアドレスの RT4 を撤去してから新しい RT4 を広告します。アドレスは NLRI の一部なので新しい RT4 は古い RT4 を置き換えず、古い RT4 が残ると peer の候補に残り続けるからです。BGP speaker が有効なとき、attached な segment の `es create` は、routable な IPv6 address でない `local_pe_src_addr` (IPv4、IPv4-mapped、`::`、loopback、link-local、multicast) を拒否します。どの PE も RT4 でそのアドレスを名指せないので、ほかの PE はこの PE を候補から外し、2 台の PE が DF になりえるからです。`es create --df-pe` や `es df-set` で与える DF も同じ条件を満たす必要があります。どの PE のアドレスでもない DF では、segment へ BUM を送る PE が無くなることがあるからです。`es df-set` は空のアドレスと `::` も拒否します。`esi_map` ではこれらは DF なし (すべての PE が転送する) を意味するからで、DF を消すには `es df-clear` を使います。BGP が無効なときは選出も RT4 の送信も無く、静的な DF の判定はバイト列を比べるだけなので、これらの検査はしません。空のアドレスや `::` を与えた `es df-set` は、`es df-clear` と同じく DF を消します。BGP が無効なとき、またはこれらの検査より前に、そのようなアドレスで保存された segment も起動時には復元されます。BGP speaker が有効なら、vinberod は起動時に segment と field を示す Warn の log を出すので、routable なアドレスで作り直してください。そのような `local_pe_src_addr` の segment の RT4 は広告せず、広告済みの RT4 も撤去します。どの PE のアドレスでもない DF は、復元されたあと `es df-set`、`es df-clear` または election が置き換えるまで残ります。
+- `rd` を付けて `es create` した segment について EVPN auto-advertise が送る RT4 は、PE を segment の `local_pe_src_addr` で表します。NLRI の originating router's IP と next hop の両方がこのアドレスです。`rfc7432` では、受信側は originating router の IP で DF を選びます。route reflector が next hop を書き換えると、`legacy` の DF 選出と、両方式の split horizon に影響します。受信側が next hop と照合できるように、`local_pe_src_addr` には PE が encap したフレームの outer source を指定してください。RT4 に `bgp.global.next_hop` は使いません。`es create` で segment の `local_pe_src_addr` を変えると、`rd` を変えたかどうかに関わらず、古いアドレスの RT4 を撤去してから新しい RT4 を広告します。アドレスは NLRI の一部なので新しい RT4 は古い RT4 を置き換えず、古い RT4 が残ると peer の候補に残り続けるからです。BGP speaker が有効なとき、attached な segment の `es create` は、routable な IPv6 address でない `local_pe_src_addr` (IPv4、IPv4-mapped、`::`、loopback、link-local、multicast) を拒否します。どの PE も RT4 でそのアドレスを名指せないので、ほかの PE はこの PE を候補から外し、2 台の PE が DF になりえるからです。`legacy` では、`es create --df-pe` や `es df-set` で与える DF も同じ条件を満たす必要があります。どの PE のアドレスでもない DF では、segment へ BUM を送る PE が無くなることがあるからです。`es df-set` は空のアドレスと `::` も拒否します。`esi_map` ではこれらは DF なし (すべての PE が転送する) を意味するからで、DF を消すには `es df-clear` を使います。BGP が無効なときは選出も RT4 の送信も無く、静的な DF の判定はバイト列を比べるだけなので、これらの検査はしません。空のアドレスや `::` を与えた `es df-set` は、`es df-clear` と同じく DF を消します。BGP が無効なとき、またはこれらの検査より前に、そのようなアドレスで保存された segment も起動時には復元されます。BGP speaker が有効なら、vinberod は起動時に segment と field を示す Warn の log を出すので、routable なアドレスで作り直してください。そのような `local_pe_src_addr` の segment の RT4 は広告せず、広告済みの RT4 も撤去します。どの PE のアドレスでもない DF は、復元されたあと `es df-set`、`es df-clear` または election が置き換えるまで残ります。
 - ESI は 10 octet で、先頭の 1 octet が type です (RFC 7432 §5)。vinberod が受け付けるのは次の形だけで、`vinbero es create`、`bgp advertise-evpn-mac` / `advertise-evpn-es` / `advertise-evpn-ad`、`hl2 create`、`bd-peer create` の `--esi` が同じ検査を通ります。それ以外はエラーを返し、値を直して通すことはしません。エラーには、誤っている octet と、その type の並びを示します。
   - type 0 (任意): 続く 9 octet は何でもかまいません。全 0 は single-homed を表します。
   - type 1 (LACP): system MAC 6 octet、port key 2 octet、最後の 1 octet は 0x00 です。
@@ -722,9 +760,15 @@ flowchart TB
 
 ### DF election の収束 (RT4 と es create の到着順)
 
-DF election が書き込むのは、operator が local 接続を宣言した (es create) ESI だけです。spoof された RT4 で phantom な ES を作らせないためです。ただし RT4 と es create の到着順は決まりません。そこで membership (RT4 で学習した PE の集合) は local 接続の有無に関わらず常に記録し、es create を契機に election を再実行します。RT4 が es create より先に来ても membership に残るので (下に述べる上限で受け付けなかった場合を除きます)、後から local 接続を宣言した時点で正しい DF を選べます。逆順なら RT4 受信時の election で収束します。下に述べる上限でその segment の RT4 を受け付けなかった場合を除き、どちらの順序でも同じ DF に落ち着きます。member が 32 個を超えると、どれを残すかは届いた順で決まります。
+RT4 は自 PE が接続する前から記録しますが、DF を選ぶのは接続した ESI だけです。
+待ち時間が終わると、接続前に受け取った RT4 も候補に含めます。
+次の上限は、origin と next hop のそれぞれに適用します。
 
 crafted RT4 の氾濫で membership が際限なく増えないよう、件数には上限があります。segment ごとに member PE 32 個、全体で segment 256 個と path 8192 本です。自 PE が接続する segment には後の 2 つを当てず、member 32 個と member ごとの path 8 本 (RD と neighbor の違い。接続より前に記録した path は消しません) だけを当てます。ほかの segment の RT4 が表を埋めても、その segment の PE が election から漏れないようにするためです。自 PE が接続する segment の数は `esi_map` (256 entry) で抑えられます。上限で受け付けなかった RT4 は保存しません。その segment が後から接続されたときは、接続を最初に読み取った処理 (es create か、その segment の次の RT4) が EVPN 経路の replay を求め、replay がその RT4 を取り込みます。replay が済むまでの election には、その RT4 は入りません。すでに接続している segment では、その segment の path が withdraw されて、受け付けなかった RT4 が入る空き (member の枠、または path の上限に達した member の path) ができたときに replay を求めます。PE の新しい address を受け付けられないまま、古い address が withdraw された場合がこれに当たります。`esi_peer_map` (split-horizon が読む map) に書くのは接続している segment の member だけで、es delete か、接続しない設定の es create で消します。RT4 を受けて書くのはその segment の member と、それより前に書き込みや削除に失敗して待っている peer (どの segment のものでも) だけで、書き込みや削除に失敗したものは、segment の次の RT4 を待たずに追跡している状態の再試行 ([書き込みに失敗したときの再試行](#書き込みに失敗したときの再試行)) でやり直します。ほかの segment に当てる上限を表が超えているときにこうして接続を外した segment は、membership から消します。segment の作成と削除を繰り返して表が際限なく増えないようにするためです。その segment を再び作成すると、RT4 を replay します。
+
+graceful restart で前回の entry を再利用できるときは、`rfc7432` では前回の N と順位を保ったまま origin を集めます。
+最初の EVPN End-of-RIB、再起動時の掃除、segment の差し替えのうち、最初に起きた時点で 3 秒待たずに選び直します。
+以下は `legacy` の場合です。
 
 `pin_maps` を有効にした graceful restart では、`esi_map` と `esi_peer_map` が前回の run の DF と member を保ち、election は、peer から EVPN の End-of-RIB が最初に届くまで (届かないときは restart の掃除まで) その segment を保持します。それより前には、RT4 がすべて戻るとは限らないためです。保持している間は、自 PE と受信した RT4 に加えて、前回の run が残した member と、operator が記録した DF でなければ前回の run が残した DF を候補に数え (記録した DF なら operator の規則がほかの起動と同じくそれを保ちます)、その member を `esi_peer_map` に残します。RT4 を受けたあと取り下げられた候補は外れます。保持が終わると、どの RT4 も戻さなかった member を消し、受信した RT4 から DF を選びます ([persistence.md](persistence.md#ethernet-segment))。cold start にこの待ちは要りません。DF は operator が決めたものか無しで、無しは自 PE が DF のときと同じく転送するためです。
 
@@ -1035,7 +1079,7 @@ Vinbero が使う GoBGP fork で MRT dump をローテーションするとき�
 - RFC 8986 — SRv6 Network Programming (End / End.DT4 / End.DT6 / End.DT2U / End.DT2M / H.Encaps)
 - RFC 9831 — SR Policy の segment type 拡張 (Type C〜K。含む list は使いません)
 - RFC 7432 — BGP MPLS-Based Ethernet VPN (EVPN の route type RT2/RT3/RT4)
-- RFC 8584 — EVPN の default DF election (ordinal modulo。Vinbero の election はこれと異なります。上の multi-homing を参照)
+- RFC 8584 — EVPN の default DF election (rfc7432 で使う algorithm 0)
 - RFC 9433 — SRv6 Mobile User Plane (End.M.GTP4.E / End.DT4 / Args.Mob.Session ほかの GTP behavior、§6.6 の IPv4 source address embed)
 - draft-mpmz-bess-mup-safi — BGP MUP SAFI (85) による MUP route (ISD/DSD/T1ST/T2ST) のシグナリング
 - draft-ietf-dmm-srv6-mobile-uplane 系 — SRv6 MUP のアーキテクチャ

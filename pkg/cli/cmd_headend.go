@@ -249,6 +249,7 @@ func headendL2Command() *cli.Command {
 					&cli.UintFlag{Name: "bd-id", Usage: "Bridge Domain ID (0 = direct encap)"},
 					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS_L2", Usage: "Headend mode (H_ENCAPS_L2, H_ENCAPS_L2_RED)"},
 					&cli.StringFlag{Name: "esi", Usage: esiUsage},
+					&cli.StringFlag{Name: "df-id", Usage: "Service ID for DF election (1..4294967294), auto to clear, omit to keep"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
@@ -264,7 +265,12 @@ func headendL2Command() *cli.Command {
 					if err != nil {
 						return err
 					}
+					id, err := parseDFID(c)
+					if err != nil {
+						return err
+					}
 					entry := &v1.HeadendL2{
+						DfId:          id,
 						InterfaceName: c.String("interface"),
 						VlanId:        vlanID,
 						SrcAddr:       c.String("src-addr"),
@@ -336,7 +342,7 @@ func headendL2Command() *cli.Command {
 					if useJSON(c) {
 						return printJSON(resp.Msg.HeadendL2S)
 					}
-					headers := []string{"INTERFACE", "VLAN", "SRC ADDR", "SEGMENTS", "BD_ID", "MODE", "ESI"}
+					headers := []string{"INTERFACE", "VLAN", "SRC ADDR", "SEGMENTS", "BD_ID", "MODE", "ESI", "DF_ID"}
 					var rows [][]string
 					for _, h := range resp.Msg.HeadendL2S {
 						rows = append(rows, []string{
@@ -346,7 +352,7 @@ func headendL2Command() *cli.Command {
 							strings.Join(h.Segments, ","),
 							fmt.Sprintf("%d", h.BdId),
 							formatMode(h.Mode),
-							h.Esi,
+							h.Esi, dfIDString(h.GetDfId()),
 						})
 					}
 					printTable(headers, rows)

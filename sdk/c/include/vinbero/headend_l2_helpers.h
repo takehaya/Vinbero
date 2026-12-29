@@ -195,7 +195,7 @@ static __always_inline int vinbero_l2_dst_peer_esi(const struct xdp_md *ctx, __u
  *      all-zero is treated as "not yet configured" and returns false to
  *      fail closed for plugins; the built-in NON_DF filter fails open
  *      in this state, the SDK contract is stricter on purpose).
- *   4. df_pe_src_addr == local_pe_src_addr (this PE is the active DF).
+ *   4. In legacy mode, df_pe_src_addr == local_pe_src_addr.
  *
  * bd_id==0 (no BD) returns false. Callers don't need to pre-lookup the
  * ESI; this helper handles the entire chain. */

@@ -192,6 +192,9 @@ func segmentRecord(esi [bpf.ESILen]byte, e *bpf.EsiEntry, rd string) netresource
 		RedundancyMode: v1.EsiRedundancyMode(e.RedundancyMode).String(),
 		RD:             rd,
 	}
+	if e.DfMode == bpf.DFRFC7432 {
+		r.DFElection = "rfc7432"
+	}
 	if e.LocalPeSrcAddr != zero {
 		r.LocalPeSrcAddr = bpf.FormatIPv6(e.LocalPeSrcAddr)
 	}
@@ -226,12 +229,23 @@ func SegmentEntry(r netresource.ManagedEthernetSegment) ([bpf.ESILen]byte, *bpf.
 	if err != nil {
 		return esi, nil, fmt.Errorf("df_pe_src_addr: %w", err)
 	}
-	return esi, bpf.NewEsiEntry(bpf.EsiConfig{
+	entry := bpf.NewEsiEntry(bpf.EsiConfig{
 		LocalAttached:  r.LocalAttached,
 		RedundancyMode: uint8(mode),
 		LocalPeSrcAddr: local,
 		DfPeSrcAddr:    df,
-	}), nil
+	})
+	switch r.DFElection {
+	case "", "legacy":
+	case "rfc7432":
+		if r.DfPeSrcAddr != "" {
+			return esi, nil, errors.New("rfc7432 cannot have a static DF")
+		}
+		entry.DfMode = bpf.DFRFC7432
+	default:
+		return esi, nil, fmt.Errorf("unknown df_election %q", r.DFElection)
+	}
+	return esi, entry, nil
 }
 
 func indexOfSegment(recs []netresource.ManagedEthernetSegment, esi [bpf.ESILen]byte) int {

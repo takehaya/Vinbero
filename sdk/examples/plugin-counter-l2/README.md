@@ -64,6 +64,7 @@ The `plugin-custom-sh` example shows them in use.
 - `vinbero_l2_lookup_esi(ifindex, vlan_id, out_esi)` looks up the source ESI of the local AC.
 - `vinbero_l2_dst_peer_esi(ctx, bd_id, out_esi)` looks up the ESI of the destination peer, going from the FDB to bd_peer_l2_ext_map.
 - `vinbero_l2_is_df(bd_id)` tells whether the local PE is the DF of the BD's local ES (RFC 7432 §8.5).
+  Rebuild the plugin before switching to `rfc7432` so the helper checks the first segment’s rank and the BD’s election ID.
 
 ## Notes
 

@@ -7,11 +7,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
-	"go.uber.org/zap"
 )
 
 func TestRFCDFVectors(t *testing.T) {
@@ -145,5 +147,53 @@ func TestRFCDFHold(t *testing.T) {
 		if e.DfCount != 2 || e.DfRank != 1 {
 			t.Fatalf("%s kept stale election: %+v", end, e)
 		}
+	}
+}
+
+func TestRFCDFDiagnostics(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "fd00:3::")
+	e := f.esis[testESI]
+	e.DfMode, e.DfReady = bpf.DFRFC7432, 1
+	core, logs := observer.New(zap.WarnLevel)
+	a.logger = zap.New(core)
+	ev := esPath("1:1", "192.0.2.1", 1)
+	ev.EVPN.IPAddr = "192.0.2.9"
+	ev.EVPN.DFEC, ev.EVPN.DFNonDefault = true, true
+	a.Apply(ev)
+	a.Apply(ev)
+	if !e.IsDF(101) || e.DfRank != 1 || e.DfCount != 2 {
+		t.Fatalf("mixed origins or unsupported algorithm stopped election: %+v", e)
+	}
+	ev.EVPN.DFEC, ev.EVPN.DFNonDefault = false, false
+	a.Apply(ev)
+	a.Apply(ev)
+	for _, msg := range []string{"mixed RT4 origins", "another DF algorithm", "verify DF mode"} {
+		if logs.FilterMessageSnippet(msg).Len() != 1 {
+			t.Fatalf("expected one warning for %q: %v", msg, logs.All())
+		}
+	}
+}
+
+func TestRFCDFOriginLimits(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "fd00:3::")
+	e := f.esis[testESI]
+	e.DfMode, e.DfReady = bpf.DFRFC7432, 1
+	for i := 0; i <= maxMembersPerESI; i++ {
+		ev := esPath("1:1", "192.0.2.1", 1)
+		ev.EVPN.IPAddr = fmt.Sprintf("2001:db8::%x", i+1)
+		a.Apply(ev) // shared next hop reaches its own path limit first
+	}
+	if e.DfCount != maxMembersPerESI+1 || len(f.esPeers) != 1 {
+		t.Fatalf("unexpected origin or source limits: %+v peers=%v", e, f.esPeers)
+	}
+	for i := 2; i <= maxPathsPerESMember+1; i++ {
+		ev := esPath("1:1", "192.0.2.1", uint32(i))
+		ev.EVPN.IPAddr = "2001:db8::1"
+		a.Apply(ev)
+	}
+	if got := a.evpn.esOrigins.paths; got != maxMembersPerESI+maxPathsPerESMember-1 {
+		t.Fatalf("retained %d paths", got)
 	}
 }

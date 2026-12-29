@@ -19,16 +19,19 @@ type originTable struct {
 }
 
 type segmentOrigins struct {
-	paths    map[esPathKey]originPath
-	refs     map[netip.Addr]int
-	mismatch int
-	warned   bool
-	mixed    bool
+	paths      map[esPathKey]originPath
+	refs       map[netip.Addr]int
+	mismatch   int
+	advertised int
+	unverified bool
+	warned     bool
+	mixed      bool
 }
 
 type originPath struct {
-	addr     netip.Addr
-	mismatch bool
+	addr       netip.Addr
+	mismatch   bool
+	advertised bool
 }
 
 func (t *originTable) trim(esi [bpf.ESILen]byte) bool {
@@ -41,15 +44,22 @@ func (t *originTable) trim(esi [bpf.ESILen]byte) bool {
 	return true
 }
 
+func (s *segmentOrigins) count(p originPath, delta int) {
+	if p.mismatch {
+		s.mismatch += delta
+	}
+	if p.advertised {
+		s.advertised += delta
+	}
+}
+
 func (s *segmentOrigins) remove(k esPathKey) (removed, freed bool) {
 	old, ok := s.paths[k]
 	if !ok {
 		return false, false
 	}
 	delete(s.paths, k)
-	if old.mismatch {
-		s.mismatch--
-	}
+	s.count(old, -1)
 	n := s.refs[old.addr]
 	freed = n == maxPathsPerESMember || (n == 1 && len(s.refs) >= maxMembersPerESI)
 	s.refs[old.addr]--
@@ -77,9 +87,7 @@ func (t *originTable) admit(k esPathKey, p originPath, local bool) bool {
 	}
 	s.refs[p.addr]++
 	s.paths[k] = p
-	if p.mismatch {
-		s.mismatch++
-	}
+	s.count(p, 1)
 	t.paths++
 	return true
 }
@@ -87,16 +95,13 @@ func (t *originTable) admit(k esPathKey, p originPath, local bool) bool {
 func (a *Applier) trackOriginLocked(k esPathKey, ev bgp.RouteEvent, local bool) {
 	t := &a.evpn.esOrigins
 	addr, _ := netip.ParseAddr(ev.EVPN.IPAddr)
-	p := originPath{addr, ev.EVPN.DFNonDefault}
+	p := originPath{addr, ev.EVPN.DFNonDefault, ev.EVPN.DFEC}
 	s := t.segments[k.esi]
 	if s != nil {
 		if old, ok := s.paths[k]; ok && !ev.IsWithdraw && old.addr == addr {
-			if old.mismatch != p.mismatch {
-				if p.mismatch {
-					s.mismatch++
-				} else {
-					s.mismatch--
-				}
+			if old != p {
+				s.count(old, -1)
+				s.count(p, 1)
 				s.paths[k] = p
 			}
 			return

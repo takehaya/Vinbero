@@ -523,3 +523,28 @@ func TestDT2MRFC7432(t *testing.T) {
 		}
 	}
 }
+
+// The V comes from the attachment, independent of BD and packet tag.
+// Use a value whose remainder modulo 3 changes if it is truncated to 16 bits.
+func TestDT2MRFC7432Override(t *testing.T) {
+	h := newXDPTestHelperWithConstants(t, xdpStatsConstants)
+	c := newEsPortCase(t, h, [ESILen]byte{0, 0xe1, 1}, [ESILen]byte{})
+	edge, err := h.mapOps.GetHeadendL2(11, 100)
+	must(t, "get circuit", err)
+	e := &EsiEntry{LocalAttached: 1, LocalPeSrcAddr: c.local, DfMode: DFRFC7432, DfReady: 1, DfCount: 3, DfRank: 2}
+	must(t, "set rank", h.mapOps.CreateEsi(c.es1, e))
+	for _, tc := range []struct {
+		id     uint32
+		handed bool
+	}{{0, true}, {70001, false}, {0, true}} {
+		must(t, "set override", h.mapOps.CreateHeadendL2WithDF(11, 100, edge, c.es1, tc.id))
+		for _, noSRH := range []bool{false, true} {
+			ret, meta := c.run(t, c.frame(t, noSRH))
+			// Without a flood list, an unfiltered frame has nowhere to go.
+			// A non-DF hands the plain port to TC for per-port replication.
+			if tc.handed && (ret != XDP_PASS || len(meta) == 0) || !tc.handed && ret != XDP_DROP {
+				t.Fatalf("V override %d noSRH=%v action=%d metadata=%x", tc.id, noSRH, ret, meta)
+			}
+		}
+	}
+}

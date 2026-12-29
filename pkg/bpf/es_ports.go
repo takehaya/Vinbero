@@ -226,6 +226,13 @@ func (m *MapOperations) CheckBdLocalEsi() error {
 	}
 	bds := slices.Sorted(maps.Keys(byBd))
 	for _, bd := range bds {
+		for esi, acs := range groupACs(byBd[bd]) {
+			if d := domainDF(acs, esi); d.ID == 0 {
+				if e, err := m.GetEsi(esi); err == nil && e.DfMode == DFRFC7432 {
+					m.sidLog().Warn("invalid saved DF ID, treating the domain as non-DF", zap.Error(checkDomainDF(bd, esi, acs)))
+				}
+			}
+		}
 		if plan := planBdLocalEsi(byBd[bd]); plan.overflow != "" {
 			m.noteBdLocalEsiOverflow(bd, plan)
 		}

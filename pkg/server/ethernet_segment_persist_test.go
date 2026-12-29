@@ -50,7 +50,7 @@ type recordingES struct {
 	localPE           [bpf.IPv6AddrLen]byte // of the last EnableES
 }
 
-func (r *recordingES) EnableES(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte) error {
+func (r *recordingES) EnableESWithDF(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _ bool) error {
 	r.enabled++
 	r.localPE = localPE
 	return nil
