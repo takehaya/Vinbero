@@ -1471,10 +1471,15 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 		a.logger.Error("list fdb; learned MACs of removed peers may be left behind", zap.Error(err))
 		return nil, 0, false
 	}
-	owners, err := a.fdbBd.ListFdbOwners()
-	if err != nil {
-		a.logger.Error("list fdb owners; learned MACs of removed peers may be left behind", zap.Error(err))
-		return nil, 0, false
+	// MapOperations checks ownership under its lock for each candidate.
+	// Only a writer without that check needs a snapshot of all owners.
+	var owners map[bpf.FdbKey]bpf.OwnerTag
+	if _, conditional := a.fdbBd.(learnedRemoteDeleter); !conditional {
+		owners, err = a.fdbBd.ListFdbOwners()
+		if err != nil {
+			a.logger.Error("list fdb owners; learned MACs of removed peers may be left behind", zap.Error(err))
+			return nil, 0, false
+		}
 	}
 	var left map[bpf.BdPeerKey]struct{}
 	removed := 0

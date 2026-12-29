@@ -2,6 +2,7 @@ package apply
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
 
@@ -146,5 +147,80 @@ func TestEVPNNoFreeIndexWhileLearnedMACsAreOwed(t *testing.T) {
 	if dp.fdb[fdbKey{100, learned}] != nil || dp.reusedUnderLearned != 0 {
 		t.Errorf("learned MAC %+v, reused under a learned MAC %d times; want it gone before the index was taken",
 			dp.fdb[fdbKey{100, learned}], dp.reusedUnderLearned)
+	}
+}
+
+type learnedWalkCounter struct {
+	*evpnRestartDP
+	ownerLists, candidates int
+	fail                   bool
+}
+
+func (d *learnedWalkCounter) ListFdbOwners() (map[bpf.FdbKey]bpf.OwnerTag, error) {
+	d.ownerLists++
+	return d.evpnRestartDP.ListFdbOwners()
+}
+
+func (d *learnedWalkCounter) DeleteLearnedRemoteFdb(bd uint16, mac net.HardwareAddr, peer uint16) (bool, error) {
+	d.candidates++
+	if d.fail {
+		return false, errors.New("owner lookup failed")
+	}
+	return d.evpnRestartDP.DeleteLearnedRemoteFdb(bd, mac, peer)
+}
+
+func TestEVPNLastMACChecksOnlyLearnedCandidates(t *testing.T) {
+	dp := &learnedWalkCounter{evpnRestartDP: newEVPNRestartDP()}
+	a := runOn(t, dp.evpnRestartDP)
+	a.fdbBd = dp
+	r := evpnEvent(rt2From("65000:100:2", macA, sidPE2, "fd00::2", [10]byte{}))
+	a.Apply(r)
+	idx := peerOf(t, dp.evpnRestartDP, macA)
+	for bd := uint16(101); bd < 201; bd++ {
+		dp.fdb[fdbKey{bd, macA}] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: bd}
+		dp.fdbOwners[fdbKeyOf(bd, macA)] = bpf.OwnerRPC
+	}
+	a.Apply(withdrawn(r))
+	if dp.ownerLists != 0 || dp.candidates != 0 {
+		t.Fatalf("no candidates, got %d owner walks and %d checks", dp.ownerLists, dp.candidates)
+	}
+
+	a.Apply(r)
+	idx = peerOf(t, dp.evpnRestartDP, macA)
+	k := fdbKey{100, macB}
+	dp.fdb[k] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: 100}
+	dp.fail = true
+	a.Apply(withdrawn(r))
+	if _, held := a.evpn.learnedBehind[bpf.BdPeerKey{BdId: 100, Index: idx}]; !held {
+		t.Fatal("failed ownership check released the peer index")
+	}
+	// An owner takes the entry after the retry lists it.
+	dp.fail = false
+	dp.afterListFdb = func() { dp.fdbOwners[fdbKeyOf(100, macB)] = bpf.OwnerRPC }
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if dp.fdb[k] == nil || len(a.evpn.learnedBehind) != 0 || dp.candidates != 2 || dp.ownerLists != 0 {
+		t.Fatalf("entry %v, holds %v, checks %d, owner walks %d", dp.fdb[k], a.evpn.learnedBehind, dp.candidates, dp.ownerLists)
+	}
+}
+
+// A writer without a conditional delete still needs the ownership snapshot.
+func TestEVPNLearnedCleanupWithBasicWriter(t *testing.T) {
+	dp := newESSweepDP()
+	a, _ := evpnApplier(t)
+	a.fdbBd = dp
+	for _, mac := range []string{macA, macB} {
+		dp.fdb[fdbKeyOf(100, mac)] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: 1, BdId: 100}
+	}
+	dp.fdbOwners[fdbKeyOf(100, macA)] = bpf.OwnerRPC
+	a.noteLearnedBehind(100, 1)
+	dp.listFdbOwnersErr = errors.New("owner listing failed")
+	if a.removeLearnedBehind() || len(a.evpn.learnedBehind) != 1 || len(dp.fdb) != 2 {
+		t.Fatal("failed listing must retain the hold and both entries")
+	}
+	dp.listFdbOwnersErr = nil
+	if !a.removeLearnedBehind() || len(dp.fdb) != 1 || dp.fdb[fdbKeyOf(100, macA)] == nil {
+		t.Fatal("cleanup must keep only the owned entry")
 	}
 }
