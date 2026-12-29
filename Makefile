@@ -197,13 +197,15 @@ sdk-archive-verify: sdk-archive build ## Verify tarball end-to-end
 # docs/OUTLINE.en.md. SITE_VERSIONS=1 adds the books of the newest releases.
 # Both modes inspect HEAD. In Docker this mounts the git directory read-only,
 # at its own path so that a linked worktree also finds it.
-.PHONY: site site-image site-local site-serve
+.PHONY: site site-image site-local site-serve site-check site-verify site-deploy
 DOCKER ?= docker
 SITE_IMAGE ?= vinbero-site:bookworm
 SITE_VERSIONS ?=
 SITE_BUILD_FLAGS = --strict $(if $(SITE_VERSIONS),--all-versions)
 SITE_GIT_DIR = $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 SITE_PORT ?= 8000
+SITE_URL ?= https://profile.takemio.net/Vinbero/
+SITE_ATTEMPTS ?= 1
 
 site-image: ## Build the Docker image for generating the mdBook documentation site
 	"$(DOCKER)" build --platform linux/amd64 -f docs/website/Dockerfile -t "$(SITE_IMAGE)" docs/website
@@ -219,6 +221,18 @@ site: site-image ## Build the documentation site into build/site/ in Docker (SIT
 
 site-local: ## Build the documentation site into build/site/ with a local mdbook 0.4.43 (SITE_VERSIONS=1 adds release books)
 	python3 docs/website/build.py $(SITE_BUILD_FLAGS)
+
+site-check: export MDBOOK_SITE_URL ?= /Vinbero/
+site-check: ## Test, build and check both books under the Pages prefix
+	python3 -m unittest scripts.tests.test_website_build scripts.tests.test_website_deploy
+	$(MAKE) site-local
+	python3 docs/website/check_site.py --commit "$$(git rev-parse HEAD)"
+
+site-verify: ## Check the deployed site against the current commit
+	python3 docs/website/check_site.py --url "$(SITE_URL)" --commit "$$(git rev-parse HEAD)" --attempts "$(SITE_ATTEMPTS)"
+
+site-deploy: ## Ask GitHub Actions to republish the latest remote main
+	gh workflow run pages.yml --ref main -f publish=true
 
 site-serve: ## Serve build/site/ like GitHub Pages (404.html for missing paths) on localhost:$(SITE_PORT), under MDBOOK_SITE_URL
 	python3 docs/website/serve.py --port $(SITE_PORT) --prefix "$${MDBOOK_SITE_URL:-/}" build/site

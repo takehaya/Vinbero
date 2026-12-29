@@ -261,6 +261,51 @@ class TestFiltersCoverWhatRuns(unittest.TestCase):
                     self.assertEqual(missing(paths, {go_source(pkg)}), [])
 
 
+class TestPagesPublication(unittest.TestCase):
+    def test_preview_and_publish_events(self):
+        workflow = load("pages.yml")
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertIs(triggers["workflow_dispatch"]["inputs"]["publish"]["default"], False)
+        jobs = workflow["jobs"]
+        steps = jobs["build"]["steps"]
+        select = next(step for step in steps if step.get("id") == "target")
+        self.assertEqual(select["env"]["REQUEST_PUBLISH"], "${{ inputs.publish }}")
+        self.assertEqual(jobs["deploy"]["if"],
+                         "github.ref == 'refs/heads/main' && needs.build.outputs.publish == 'true'")
+        self.assertEqual(jobs["verify"]["needs"], "deploy")
+        for event, ref, requested, expected in (
+            ("pull_request", "refs/pull/42/merge", "", "false"),
+            ("workflow_dispatch", "refs/heads/main", "false", "false"),
+            ("workflow_dispatch", "refs/heads/topic", "false", "false"),
+            ("workflow_dispatch", "refs/heads/topic", "true", None),
+            ("workflow_dispatch", "refs/tags/main", "true", None),
+            ("workflow_dispatch", "refs/heads/main", "true", "true"),
+            ("push", "refs/heads/main", "", "true"),
+            ("push", "refs/heads/topic", "", None),
+        ):
+            with self.subTest(event=event, ref=ref, requested=requested):
+                env = dict(GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
+                           REQUEST_PUBLISH=requested, GITHUB_OUTPUT="/dev/stdout")
+                result = subprocess.run(["bash", "-ec", select["run"]], env=env, text=True, capture_output=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("publish=true", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), f"publish={expected}")
+
+    def test_recheck_main_immediately_before_deploy(self):
+        steps = load("pages.yml")["jobs"]["deploy"]["steps"]
+        deploy = next(i for i, step in enumerate(steps) if step.get("id") == "deployment")
+        guard = steps[deploy - 1]["run"]
+        fake_gh = 'gh() { echo "current"; }\n'
+        for sha, passed in (("current", True), ("superseded", False)):
+            with self.subTest(sha=sha):
+                env = dict(GITHUB_SHA=sha, GITHUB_REPOSITORY="owner/repo")
+                result = subprocess.run(["bash", "-ec", fake_gh + guard], env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, passed, result.stderr)
+
+
 class TestUnitJobBuildsTheObjectsItsTestsRead(unittest.TestCase):
     # A test that reads an example object skips when it is missing, so a
     # fixture the job does not build turns the test off without a failure.

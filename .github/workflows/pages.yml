@@ -15,27 +15,46 @@ on:
       - "sdk/**"
       - ".github/workflows/test.yaml"
       - ".github/workflows/pages.yml"
+      - "Makefile"
       - "scripts/tests/test_website_build.py"
+      - "scripts/tests/test_website_deploy.py"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the latest main to GitHub Pages (otherwise build a preview)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  # A newer push to a pull request cancels its older run. The runs of main
-  # (pushes and manual runs; the environment deploys main only) share one
-  # group and are never cancelled while they run: they start in the order they were queued, and
-  # a newer one replaces the one still waiting, so the last deploy is of the
-  # newest main. A group per run would let the deploys go in the order
-  # their builds finish, and an older main could replace the newest.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Serialize publishes, keeping manual previews out of the deployment queue.
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && !inputs.publish && 'preview-' || '' }}${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     name: Build mdBook site
     runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.target.outputs.publish }}
     steps:
+      - name: Choose preview or publication
+        id: target
+        env:
+          REQUEST_PUBLISH: ${{ inputs.publish }}
+        run: |
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == push || ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUEST_PUBLISH" == true ) ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Only main can be published. Run without publish for a preview."
+              exit 1
+            fi
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
       # A deploy also builds the books of the newest release tags, from
       # their own trees, so it needs the tags. PRs check HEAD alone.
       - uses: actions/checkout@v5
@@ -57,39 +76,86 @@ jobs:
           rm -rf "$tmp"
           mdbook --version
 
-      - name: Test the documentation builder
-        run: python3 -m unittest scripts.tests.test_website_build
-
-      # Broken links, broken anchors, builder errors and any difference in
-      # the language parity report fail the build.
-      - name: Build and verify static site
+      - name: Test the builder and check both books
         env:
-          MDBOOK_SITE_URL: /Vinbero/
-          SITE_BUILD_FLAGS: ${{ github.event_name != 'pull_request' && '--all-versions' || '' }}
-        run: python3 docs/website/build.py --strict $SITE_BUILD_FLAGS
+          SITE_VERSIONS: ${{ github.event_name != 'pull_request' && '1' || '' }}
+        run: make site-check
+
+      - name: Upload a downloadable preview
+        if: steps.target.outputs.publish == 'false'
+        id: preview
+        uses: actions/upload-artifact@v7
+        with:
+          name: docs-preview-${{ github.run_attempt }}
+          path: build/site
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Link to the preview
+        if: steps.target.outputs.publish == 'false'
+        env:
+          PREVIEW_URL: ${{ steps.preview.outputs.artifact-url }}
+        run: |
+          {
+            echo "Download the [documentation preview]($PREVIEW_URL) within 7 days."
+            echo 'Extract the ZIP, then run this command from the repository root.'
+            echo '```sh'
+            echo 'python3 docs/website/serve.py --prefix /Vinbero/ PATH_TO_EXTRACTED_DIRECTORY'
+            echo '```'
+            echo '[日本語](http://127.0.0.1:8000/Vinbero/ja/) · [English](http://127.0.0.1:8000/Vinbero/en/)'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Pages
-        if: github.event_name != 'pull_request'
+        if: steps.target.outputs.publish == 'true'
         uses: actions/configure-pages@v6
 
       - name: Upload Pages artifact
-        if: github.event_name != 'pull_request'
+        if: steps.target.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: build/site
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.publish == 'true'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Reject a superseded build before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$GITHUB_SHA" != "$head" ]]; then
+            echo "::error::main has moved to $head. Use the latest main run."
+            exit 1
+          fi
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  verify:
+    name: Check the live Japanese and English books
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/website
+      - name: Verify the published commit
+        env:
+          SITE_URL: ${{ needs.deploy.outputs.page_url }}
+          SITE_ATTEMPTS: 12
+        run: make site-verify

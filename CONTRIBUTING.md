@@ -85,6 +85,39 @@ go test -exec "sudo env PATH=$PATH" -race ./pkg/vinbero/... ./pkg/bgp/gobgp/...
 go test -exec "sudo env PATH=$PATH" ./pkg/bpf -run '^TestBpfLoad$'
 ```
 
+## Preview and publish the documentation
+
+With Python 3, Node.js and mdBook 0.4.43 on your path, run these commands from the repository root.
+
+```bash
+make site-check
+MDBOOK_SITE_URL=/Vinbero/ make site-serve
+```
+
+Open [Japanese](http://127.0.0.1:8000/Vinbero/ja/) or [English](http://127.0.0.1:8000/Vinbero/en/).
+Use `make site-check SITE_VERSIONS=1` in a checkout with tags to include the release books.
+
+The [Documentation Pages workflow](.github/workflows/pages.yml) builds both languages together.
+
+| Trigger | Books | Result |
+| --- | --- | --- |
+| Pull request that matches the workflow paths | PR merged with its base | Downloadable preview |
+| **Run workflow** with **publish** unchecked | Selected ref and recent releases | Downloadable preview |
+| Push to `main` or **Run workflow** on `main` with **publish** checked | Latest `main` and recent releases | [GitHub Pages](https://profile.takemio.net/Vinbero/) |
+
+For a preview, download `docs-preview-<attempt>` from the Actions run summary within seven days.
+Extract the ZIP into a fresh directory and pass that directory to `python3 docs/website/serve.py --prefix /Vinbero/`.
+The local links above work for the extracted preview too.
+
+To republish the current remote `main`, run `make site-deploy` with an authenticated GitHub CLI
+and permission to run workflows. Local edits stay on your machine. If `main` advances during the
+build, check the newest run before retrying.
+
+After deployment, the workflow checks the live version list, site root, 404 page and both books
+against the deployed commit. Run `make site-verify` from that commit to repeat the check.
+A failed check leaves the deployment live. If the content is wrong, revert the change through a
+pull request to `main`. The merge triggers a new deployment.
+
 ## Commit Messages & Pull Requests
 
 - **Conventional Commits**: enforced by the `lefthook` `commit-msg` hook:
