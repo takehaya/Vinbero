@@ -3,7 +3,6 @@ package vrf
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"sync"
 
@@ -201,21 +200,30 @@ func (m *Manager) keepAttachedPorts(res *resolvedACs, previous formerPorts, targ
 		clear(res.former)
 		return
 	}
-	maps.Copy(res.former, previous)
+	// Only record which prior ports to keep. mergeFormerLocked will add
+	// their current AC names to the ones that moved on this reconcile.
+	for port := range previous {
+		if _, moved := res.former[port]; !moved {
+			res.former[port] = nil
+		}
+	}
 	for port, keys := range res.former {
 		// A failed RPC may have overwritten the map before rollback.
-		_, claimed := res.mapping[port]
+		if len(keys) == 0 {
+			keys = previous[port]
+		}
 		i := slices.IndexFunc(keys, func(key runtimeACKey) bool {
 			_, exists := res.programmed[key]
 			return exists
 		})
-		if claimed || i < 0 {
+		if res.newClaims[port] || i < 0 {
 			delete(res.former, port)
 			continue
 		}
 		key := keys[i]
 		id, mapped := m.IDForName(key.vrf)
-		if !mapped {
+		owner, claimed := res.mapping[port]
+		if !mapped || claimed && owner != id {
 			delete(res.former, port)
 			continue
 		}

@@ -1774,7 +1774,7 @@ func (m *Manager) reconcileIngress(resolve func(string) (uint32, error), prog Pr
 			err = prog.SetIrbPolicy(len(gws) > 0)
 		}
 	}
-	m.setIngressMapping(res, previous, snaps, target, err == nil)
+	m.setIngressMapping(res, snaps, target, err == nil)
 	return res.gone, err
 }
 
@@ -1892,6 +1892,9 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy, formerPorts) {
 type resolvedACs struct {
 	// former holds candidates for keepAttachedPorts when a name moves.
 	former formerPorts
+	// A new claim replaces former ACs. An unchanged alias on the same
+	// VLAN can move later and must not erase the others.
+	newClaims map[bpf.IngressACKey]bool
 	// mapping is the content of ingress_vrf_map.
 	mapping map[bpf.IngressACKey]uint32
 	// gone are the runtime ACs to remove with their interface.
@@ -1952,7 +1955,7 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 
 func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs, error) {
 	res := resolvedACs{
-		mapping: map[bpf.IngressACKey]uint32{}, former: formerPorts{},
+		mapping: map[bpf.IngressACKey]uint32{}, former: formerPorts{}, newClaims: map[bpf.IngressACKey]bool{},
 		programmed: map[runtimeACKey]uint32{}, renamed: map[runtimeACKey]bool{}, claimed: map[runtimeACKey]uint32{},
 	}
 	var kept []keptAC
@@ -2009,7 +2012,11 @@ func (res *resolvedACs) claim(s acSnapshot, ac AC, idx uint32) error {
 			s.name, idx, ac.VLAN, owner)
 	}
 	key := runtimeACKey{s.name, ac}
-	if last := s.programmed[ac]; last != 0 && last != idx {
+	last := s.programmed[ac]
+	if last != idx {
+		res.newClaims[mk] = true
+	}
+	if last != 0 && last != idx {
 		port := bpf.IngressACKey{Ifindex: last, VlanId: ac.VLAN}
 		res.former[port] = append(res.former[port], key)
 	}
@@ -2223,22 +2230,19 @@ func (m *Manager) ingressMapping() map[bpf.IngressACKey]uint32 {
 
 // The watcher may have renamed an AC or retired a port during the write.
 // Keep the current names of the ACs that still cover each former port.
-func (m *Manager) mergeFormerLocked(res resolvedACs, previous formerPorts) {
-	for port, keys := range res.former {
-		_, old := previous[port]
-		if old {
-			keys = m.former[port]
-		}
+func (m *Manager) mergeFormerLocked(res resolvedACs) {
+	for port, moved := range res.former {
+		// The watcher can retire the original assignment before the
+		// first write that would keep this port.
+		moved = slices.DeleteFunc(moved, func(key runtimeACKey) bool {
+			return m.programmed[key] == 0
+		})
 		_, left := m.releasedInWrite[port.Ifindex]
-		var keep []runtimeACKey
-		for _, key := range keys {
-			if left && key.vrf == GlobalVRFName || !old && m.programmed[key] == 0 {
-				continue
-			}
-			if _, exists := res.programmed[key]; exists {
-				keep = append(keep, key)
-			}
-		}
+		keys := append(moved, m.former[port]...)
+		keep := slices.DeleteFunc(keys, func(key runtimeACKey) bool {
+			_, exists := res.programmed[key]
+			return !exists || left && key.vrf == GlobalVRFName
+		})
 		if len(keep) == 0 {
 			delete(res.former, port)
 		} else {
@@ -2247,14 +2251,14 @@ func (m *Manager) mergeFormerLocked(res resolvedACs, previous formerPorts) {
 	}
 }
 
-func (m *Manager) setIngressMapping(res resolvedACs, previous formerPorts, snaps []acSnapshot, target *deviceTarget, success bool) {
+func (m *Manager) setIngressMapping(res resolvedACs, snaps []acSnapshot, target *deviceTarget, success bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.mapping = res.mapping
 	m.bindings = nil
 	programmed := res.programmed
 	m.mergeLinkChangesLocked(res, snaps, target)
-	m.mergeFormerLocked(res, previous)
+	m.mergeFormerLocked(res)
 	m.ingressIncomplete = !success
 	if !success && target == nil {
 		// A failed AC change rolls back. Record moves that reached the

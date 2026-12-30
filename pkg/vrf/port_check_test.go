@@ -156,55 +156,85 @@ func TestReconcileDeviceAfterNameReuse(t *testing.T) {
 }
 
 func TestReconcileFormerPortWithTwoNames(t *testing.T) {
-	for _, first := range []string{"p4", "alt4"} {
-		t.Run(first, func(t *testing.T) {
-			k := &kernelNames{links: map[string]uint32{"p4": 10, "alt4": 10}}
-			m, fp := NewManagerWithIfindexCheck(k.exists), &fakeProg{}
-			m.SetPortCheck(func(idx uint32) (bool, error) { return idx == 10, nil })
-			for _, name := range []string{"p4", "alt4"} {
-				if _, err := m.AddAC("tenant", AC{name, 42}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			m.MarkRuntimeAC("tenant", AC{"alt4", 42}, false)
-			id, _ := m.IDForName("tenant")
-			check := func(want uint32) {
-				t.Helper()
-				if err := m.Reconcile(k.resolve, fp); err != nil {
-					t.Fatal(err)
-				}
-				if got := fp.mapping[bpf.IngressACKey{Ifindex: 10, VlanId: 42}]; got != want {
-					t.Fatalf("former port in VRF %d, want %d, map %v", got, want, fp.mapping)
-				}
-			}
-			check(id)
-			// Both names move off the live port in one reconcile.
-			k.links = map[string]uint32{"p5": 10, "p4": 11, "alt4": 12}
-			check(id)
-			m.RemoveAC("tenant", AC{first, 42})
-			check(id)
-			last := "p4"
-			if first == "p4" {
-				// The surviving runtime AC follows a rename, even if
-				// the watcher sees it during the former port check.
-				last = "alt5"
-				m.SetPortCheck(func(idx uint32) (bool, error) {
-					if idx == 10 && k.links["alt4"] != 0 {
-						delete(k.links, "alt4")
-						k.links[last] = 12
-						m.RenameRuntimeACsLater(map[string]InterfaceRename{"alt4": {Name: last, Ifindex: 12}})
-					}
-					return idx == 10, nil
-				})
-				check(id)
-				check(id)
-			}
-			if !m.RemoveAC("tenant", AC{last, 42}) {
-				t.Fatalf("missing surviving AC on %s", last)
-			}
-			check(0)
-		})
+	for _, phase := range []string{"together", "separate", "repair", "new-claim"} {
+		for _, first := range []string{"p4", "alt4"} {
+			t.Run(phase+"/"+first, func(t *testing.T) { testFormerPortWithTwoNames(t, phase, first) })
+		}
 	}
+}
+
+func testFormerPortWithTwoNames(t *testing.T, phase, first string) {
+	k := &kernelNames{links: map[string]uint32{"p4": 10, "alt4": 10}}
+	m, fp := NewManagerWithIfindexCheck(k.exists), &fakeProg{}
+	m.SetPortCheck(func(idx uint32) (bool, error) { return idx == 10, nil })
+	for _, name := range []string{"p4", "alt4"} {
+		if _, err := m.AddAC("tenant", AC{name, 42}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.MarkRuntimeAC("tenant", AC{"alt4", 42}, false)
+	id, _ := m.IDForName("tenant")
+	check := func(want uint32) {
+		t.Helper()
+		if err := m.Reconcile(k.resolve, fp); err != nil {
+			t.Fatal(err)
+		}
+		if got := fp.mapping[bpf.IngressACKey{Ifindex: 10, VlanId: 42}]; got != want {
+			t.Fatalf("former port in VRF %d, want %d, map %v", got, want, fp.mapping)
+		}
+	}
+	check(id)
+	// The names can move together or on separate reconciles.
+	k.links = map[string]uint32{"p5": 10, "p4": 11, "alt4": 12}
+	switch phase {
+	case "together":
+		check(id)
+	case "new-claim":
+		check(id)
+		// An explicit claim supersedes both former names, even in
+		// the same VRF. Removing it must not revive either of them.
+		if _, err := m.AddAC("tenant", AC{"p5", 42}); err != nil {
+			t.Fatal(err)
+		}
+		check(id)
+		m.RemoveAC("tenant", AC{first, 42})
+		m.RemoveAC("tenant", AC{"p5", 42})
+		check(0)
+		return
+	case "separate":
+		k.links["alt4"] = 10
+		check(id)
+		k.links["alt4"] = 12
+		check(id)
+	case "repair":
+		for _, name := range []string{"p4", "alt4"} {
+			if err := m.ReconcileDevice(k.links[name], LinkInfo{Name: name}, k.resolve, fp); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	m.RemoveAC("tenant", AC{first, 42})
+	check(id)
+	last := "p4"
+	if first == "p4" {
+		// The surviving runtime AC follows a rename, even if
+		// the watcher sees it during the former port check.
+		last = "alt5"
+		m.SetPortCheck(func(idx uint32) (bool, error) {
+			if idx == 10 && k.links["alt4"] != 0 {
+				delete(k.links, "alt4")
+				k.links[last] = 12
+				m.RenameRuntimeACsLater(map[string]InterfaceRename{"alt4": {Name: last, Ifindex: 12}})
+			}
+			return idx == 10, nil
+		})
+		check(id)
+		check(id)
+	}
+	if !m.RemoveAC("tenant", AC{last, 42}) {
+		t.Fatalf("missing surviving AC on %s", last)
+	}
+	check(0)
 }
 
 func TestReconcileDeviceKeepsExplicitGlobalVLAN(t *testing.T) {
