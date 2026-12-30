@@ -257,7 +257,8 @@ link 監視は XDP を attach したインターフェースを対象に行い�
 
 ## 設定例
 
-`curl` のコマンドは、それぞれの router の vinberod の Connect RPC API を呼びます。先に base URL を設定します。`Content-Type` header の無い要求には、本文が空の HTTP 415 が返ります。
+各 router のシェルで、`curl` を実行する前に、その router で動く vinberod の API の base URL を `API` に設定します。
+JSON のリクエストで `Content-Type` header を省くと、Connect RPC API は本文が空の HTTP 415 を返します。
 
 ```bash
 API=http://127.0.0.1:8080
@@ -295,7 +296,7 @@ curl -X POST $API/vinbero.v1.BdPeerService/BdPeerCreate -H 'Content-Type: applic
     "segments":["fc00:2::1","fc00:3::3"]}]
 }'
 
-# router3 からの return path を decap する。bridge と End.DT2 は後述の router3 と同じ
+# router3 からの復路を decap するため、router1 にも bridge と End.DT2 を設定する
 curl -X POST $API/vinbero.v1.VrfService/VrfBridgeAttach -H 'Content-Type: application/json' -d '{
   "vrf_name": "evi-100",
   "bridge": {"name":"br100", "bd_id":100, "members":["eth0"]}

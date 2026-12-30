@@ -17,7 +17,7 @@ See the [interoperability lab README](interop-clab/README.md) for containerlab s
 ## Build prerequisites
 
 The network namespace examples use `out/bin/vinberod` and `out/bin/vinbero`.
-After cloning the repository, install the [prerequisites](../docs/design/en/getting_started.md#prerequisites) and build them from the repository root:
+After cloning the repository, install the [prerequisites](../docs/design/en/getting_started.md#prerequisites) and run this command from the repository root.
 
 ```bash
 make build
@@ -34,7 +34,7 @@ sudo ./test.sh     # Run the tests
 sudo ./teardown.sh # Clean up
 ```
 
-Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`, and its own state files (`settings.state_path`), so different examples can run in parallel.
+Different examples can run in parallel because they use distinct namespace prefixes (as in `end-host1` and `dx4-router1`) and separate state files (`settings.state_path`).
 
 ## Add an example
 
@@ -44,7 +44,11 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
    - `setup.sh`: environment setup using the helpers in `common/`.
    - `test.sh`: test execution.
    - `teardown.sh`: cleanup.
-   - `vinbero_*.yaml`: Vinbero configuration. Set `settings.state_path` to a file no other example uses: a second vinberod with the same state file refuses to start. If the example registers an XDP plugin, give the state file a directory of its own as well: vinberod records plugins in `xdp-plugins/` beside it and loads them at every start.
+   - `vinbero_*.yaml`: Vinbero configuration.
+     Give each vinberod its own `settings.state_path`.
+     A second vinberod using the same state file refuses to start.
+     If the example registers XDP plugins, give the state file its own directory too.
+     On startup, vinberod loads plugin records from `xdp-plugins/` beside the state file.
 3. Set `TOPO_NS_PREFIX` to a prefix that does not overlap with other examples.
    Derive it from the directory name or choose a short prefix explicitly:
 

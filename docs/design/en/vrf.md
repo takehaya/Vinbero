@@ -617,7 +617,11 @@ vrfs:
         members: [eth3]
 ```
 
-Name each interface in the `members` of one device only. An interface has one master, so if the config names it for two devices (VRF devices or bridges), vinberod still starts, the last list in the config takes the interface, and a warning names every list it is in. Within one entry, `bridge.members` comes after `members`.
+List each interface in the `members` of only one VRF device or bridge.
+An interface can have only one master.
+If several devices list the same interface, vinberod logs a warning naming all the lists and continues startup.
+The last device listed for that interface takes it.
+Within an entry, vinberod applies `members` before `bridge.members`.
 
 Writing either `default_deny` or `deny_action` gives config ownership of the ingress policy even when the value matches the default: changes made with `vinbero vrf policy` are not saved and revert to the config value on restart. Writing neither preserves policy changes made via `vinbero vrf policy` across restarts.
 

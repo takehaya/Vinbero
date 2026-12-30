@@ -260,7 +260,8 @@ The link watcher checks this for interfaces with XDP attached. After each burst 
 
 ## Configuration examples
 
-The `curl` commands call the Connect RPC API of the vinberod on each router. Set its base URL first. A request without the `Content-Type` header gets HTTP 415 with an empty body.
+In each router's shell, set `API` to the base URL of that router's vinberod before running the `curl` commands.
+The Connect RPC API returns HTTP 415 with an empty body if the JSON request omits the `Content-Type` header.
 
 ```bash
 API=http://127.0.0.1:8080

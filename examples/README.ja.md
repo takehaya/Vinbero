@@ -13,7 +13,8 @@ Vinbero の SRv6 機能を実際に試せる Playground 環境です。
 
 ## 前提のビルド
 
-netns example は `out/bin/vinberod` と `out/bin/vinbero` を使います。clone 直後は [前提条件](../docs/design/ja/getting_started.md#前提条件) を入れてから、repo ルートで一度ビルドしてください。
+netns example は `out/bin/vinberod` と `out/bin/vinbero` を使います。
+リポジトリを clone し、[前提条件](../docs/design/ja/getting_started.md#前提条件) を満たしてから、リポジトリのルートで次のコマンドを実行します。
 
 ```bash
 make build
@@ -30,7 +31,7 @@ sudo ./test.sh     # テスト実行
 sudo ./teardown.sh # クリーンアップ
 ```
 
-各 example は固有のプレフィックスで独自の namespace 空間を持ち（例: `end-host1`、`dx4-router1`）、state file（`settings.state_path`）も別なので、並列実行できます。
+各 example は namespace 名の prefix（例として `end-host1` の `end-` や `dx4-router1` の `dx4-`）と state file（`settings.state_path`）を分けているため、異なる example を並列に実行できます。
 
 ## 新しい example を追加する
 
@@ -40,7 +41,11 @@ sudo ./teardown.sh # クリーンアップ
    - `setup.sh`: `common/` の関数を使った環境構築スクリプト
    - `test.sh`: テスト実行スクリプト
    - `teardown.sh`: クリーンアップスクリプト
-   - `vinbero_*.yaml`: Vinbero の設定ファイル。`settings.state_path` にはほかの example が使わないファイルを指定します。同じ state file を使う 2 つ目の vinberod は起動しません。XDP plugin を登録する example では、state file を置くディレクトリも分けます。vinberod は plugin の記録を隣の `xdp-plugins/` に置き、起動のたびにそこから load するためです
+   - `vinbero_*.yaml`: Vinbero の設定ファイル。
+     `settings.state_path` には vinberod ごとに異なるファイルを指定します。
+     同じ state file を使う 2 つ目の vinberod は起動しません。
+     XDP plugin を登録する場合は、state file を置くディレクトリも分けます。
+     vinberod は起動時に、state file の隣の `xdp-plugins/` から plugin の記録を読み込むためです。
 3. 他の example と衝突しない固有のプレフィックスを `TOPO_NS_PREFIX` に設定します。ディレクトリ名から導くか、短い固有文字列を直接指定します。
    ```bash
    EXAMPLE_NAME="$(basename "$SCRIPT_DIR")"
