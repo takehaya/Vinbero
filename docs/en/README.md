@@ -1,6 +1,8 @@
 <div class="docs-home">
 <div class="docs-hero">
 
+<img src="../../design/prime.png" width="240" height="240" alt="">
+
 # Vinbero <span>documentation</span>
 
 Vinbero is an SRv6 router for Linux. The `vinberod` daemon builds forwarding tables from BGP routes and CLI settings. In the kernel, eBPF programs forward packets at the XDP and TC hooks.
@@ -45,8 +47,8 @@ Vinbero is an SRv6 router for Linux. The `vinberod` daemon builds forwarding tab
 - [ECMP path selection](../design/en/lab_ecmp.md)
 - [SRH and path MTU](../design/en/lab_mtu.md)
 - [Shifting uSIDs](../design/en/lab_usid.md)
-- [Check your understanding](../design/en/lab_review.md)
 - [Register and replace an XDP plugin](../design/en/plugin_start.md)
+- [Combine XDP and control-plane plugins](../design/en/plugin_pair.md)
 - [Read control-plane plugin stats](../design/en/plugin_status.md)
 
 </div>
@@ -74,7 +76,6 @@ Vinbero is an SRv6 router for Linux. The `vinberod` daemon builds forwarding tab
 
 - [Write an XDP plugin in C](../design/en/plugin_xdp_lab.md)
 - [Write a WASM plugin in Go](../design/en/plugin_wasm_lab.md)
-- [Combine XDP and control-plane plugins](../design/en/plugin_pair.md)
 - [Troubleshoot registration](../design/en/plugin_debug.md)
 - [Examples by task](../design/en/plugin_examples.md)
 - [Plugin SDK](../../sdk/README.md)
