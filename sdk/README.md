@@ -3,11 +3,11 @@
 Vinbero's plugin SDK lets you extend vinbero without modifying it. There
 are two halves, and a plugin may be either or both.
 
-A **data-plane plugin** is an eBPF object that runs in a reserved
+A data-plane plugin is an eBPF object that runs in a reserved
 PROG_ARRAY slot, extending the XDP data plane with custom tail call
 targets. That is what most of this document is about.
 
-A **control-plane plugin** extends routing logic by observing BGP routes and declaring forwarding state, local SIDs, and advertisements.
+A control-plane plugin extends routing logic by observing BGP routes and declaring forwarding state, local SIDs, and advertisements.
 Upload a WebAssembly module to add or upgrade that logic while `vinberod` is running, without rebuilding the daemon.
 Shared Go controllers can also be statically linked into the daemon and registered through the native backend.
 Start with [Control-plane plugins](#control-plane-plugins) below for the WASM walkthrough and backend selection.
@@ -23,7 +23,10 @@ The FDB map layout remains 32 bytes, so existing pinned maps do not need migrati
 
 `headend_v4_map` and `headend_v6_map` are keyed by `struct headend_v4_key` and `struct headend_v6_key`: `{prefixlen, instance, addr}`, where `instance` is the vrf_id in big-endian and `prefixlen` counts its 32 bits ahead of the address prefix.
 The data plane looks a packet up in its ingress VRF (`tailcall_ctx.vrf_id`, 0 for a port with no access circuit) and never again in another VRF, so a lookup on a packet's destination uses `prefixlen` 64 (IPv4) or 160 (IPv6) with `instance` set to that vrf_id.
-`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 8): registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map` and `tailcall_ctx_map`. Of those three, the load-time validator refuses a store into `fdb_map` and `tailcall_ctx_map` whatever `ro_enforce` says, and into `headend_l2_ext_map` under `plugin validate` or `enforce` (a `warn` server logs it and attempts to load the plugin, which the kernel can still refuse; see the plugin SDK design notes).
+`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 8).
+Registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map`, and `tailcall_ctx_map`.
+Of those three, the load-time validator refuses a store into `fdb_map` and `tailcall_ctx_map` whatever `ro_enforce` says, and into `headend_l2_ext_map` under `plugin validate` or `enforce`.
+Under `warn`, the server logs the store and attempts to load the plugin, which the kernel can still refuse; see the plugin SDK design notes for details.
 See [plugin-sdk.md](../docs/design/en/plugin-sdk.md#headend-map-keys) for a lookup example and the raw key layout.
 
 ## Slot ranges
@@ -33,10 +36,10 @@ their enum value) and room for more; plugins cannot be registered there.
 
 | Map                  | `--type`     | Built-in and reserved | Plugin    |
 |----------------------|--------------|-----------------------|-----------|
-| `sid_endpoint_progs` | `endpoint`   | 0-31                  | **32-63** |
-| `headend_v4_progs`   | `headend_v4` | 0-15                  | **16-31** |
-| `headend_v6_progs`   | `headend_v6` | 0-15                  | **16-31** |
-| `headend_l2_progs`   | `headend_l2` | 0-15                  | **16-31** |
+| `sid_endpoint_progs` | `endpoint`   | 0-31                  | 32-63     |
+| `headend_v4_progs`   | `headend_v4` | 0-15                  | 16-31     |
+| `headend_v6_progs`   | `headend_v6` | 0-15                  | 16-31     |
+| `headend_l2_progs`   | `headend_l2` | 0-15                  | 16-31     |
 
 The L2 headend dispatcher handles only frames of a circuit whose mode is
 H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in
@@ -59,30 +62,19 @@ call or the `bpf_tail_call` within 64 instructions before it, and looks only at
 calls in the entry function itself: an entry that hands the packet on through a
 `__noinline` function, and returns without calling the epilogue, is rejected
 unless another path's epilogue call or tail call happens to lie within those 64
-instructions (the check goes by distance in the object file, not by path). Make
+instructions, because the check goes by distance in the object file rather than by path. Make
 such a function `__always_inline`, or keep the `bpf_tail_call` in the
-entry (`docs/design/en/plugin-sdk.md`).
+entry; see `docs/design/en/plugin-sdk.md` for details.
 
 When an `endpoint` plugin hands a packet to a built-in slot of
 `sid_endpoint_progs`, the built-in ignores the plugin SID's own
-`sid_aux_entry`, so behaviors that require their own aux (`End.X`, `End.DX2`,
-`End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, service
-proxies, uSID and `REPLACE-CSID`) drop the packet. `End.B6` and `End.B6.Encaps`
-drop only when an SRH is present, and otherwise pass the packet to the kernel.
-Built-in L3 decapsulation
-(`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4`, `End.DX6`) reads the
-decapsulation VRF only from `plugin_endt_vrf_map`, which only a control-plane
-plugin allocating a local SID with `decap_vrf` populates; without that grant
-(including a plugin SID created with `vinbero sid create`), the packet is
-dropped. Built-in `End`, `End.AN` and `End.T` advance the segment list when
-the SRH is valid, `Segments Left > 0` and the Hop Limit is above 1. At the end
-of the segment list with the `USD` flavor, an IPv4 or IPv6 payload requires
-the same VRF grant without an SRH (reduced encap) and is dropped without it,
-an Ethernet payload passes unchanged, and with an SRH (`Segments Left == 0`)
-they decapsulate an IPv4 or IPv6 payload into the table of the ingress
-interface without a VRF grant. No API sets the `USD` flavor and a grant
-together: `vinbero sid create` sets the flavor alone, and a control-plane
-plugin's local SID sets the grant alone.
+`sid_aux_entry`. Each built-in behavior acts as follows:
+
+- Behaviors that require their own aux (`End.X`, `End.DX2`, `End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, service proxies, uSID, and `REPLACE-CSID`) see a `NULL` aux and drop the packet.
+- `End.B6` and `End.B6.Encaps` drop only when an SRH is present, and otherwise pass the packet to the kernel.
+- Built-in L3 decapsulation (`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4`, `End.DX6`) reads the decapsulation VRF only from `plugin_endt_vrf_map`, which only a control-plane plugin allocating a local SID with `decap_vrf` populates; without that grant (including a plugin SID created with `vinbero sid create`), the packet is dropped.
+- Built-in `End`, `End.AN`, and `End.T` advance the segment list when the SRH is valid, `Segments Left > 0`, and the Hop Limit is above 1.
+- At the end of the segment list with the `USD` flavor, behavior depends on whether an SRH is present. Without an SRH (reduced encap), an IPv4 or IPv6 payload requires the same VRF grant and is dropped without it, while an Ethernet payload passes unchanged. With an SRH (`Segments Left == 0`), they decapsulate an IPv4 or IPv6 payload into the table of the ingress interface without a VRF grant. No API sets the `USD` flavor and a grant together: `vinbero sid create` sets the flavor alone, and a control-plane plugin's local SID sets the grant alone.
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns
@@ -115,14 +107,14 @@ curl -L https://github.com/takehaya/Vinbero/releases/download/vX.Y.Z/vinbero-sdk
 
 This installs:
 
-- `/usr/local/include/vinbero/*.h` — public ABI headers
-- `/usr/local/include/core/*.h` — internal headers referenced by the public ones
-- `/usr/local/include/vinbero/Makefile.plugin` — build template for plugin projects
-- `/usr/local/share/vinbero-sdk/{README.md,LICENSE}` — SDK overview and license
-- `/usr/local/share/vinbero-sdk/proto/vinbero/v1/cplane_plugin.proto` — control-plane wire contract
+- `/usr/local/include/vinbero/*.h`: public ABI headers
+- `/usr/local/include/core/*.h`: internal headers referenced by the public ones
+- `/usr/local/include/vinbero/Makefile.plugin`: build template for plugin projects
+- `/usr/local/share/vinbero-sdk/{README.md,LICENSE}`: SDK overview and license
+- `/usr/local/share/vinbero-sdk/proto/vinbero/v1/cplane_plugin.proto`: control-plane wire contract
 
 Examples and Go packages remain in the repository; the tarball does not install them.
-The packaged README links to repository documentation at the source commit used to build the SDK (or `main` when built without Git metadata).
+The packaged README links to repository documentation at the source commit used to build the SDK, or to `main` when built without Git metadata.
 
 ### From an in-tree checkout (for vinbero developers)
 
@@ -161,7 +153,7 @@ The build needs `clang` and the libbpf headers (`clang` and `libbpf-dev` on Ubun
    unregistered. Maps the plugin owns itself start with the ELF's initial
    contents after a restart.
 
-## Plugin aux: passing config per SID
+## Passing per-SID config with plugin aux
 
 Plugins can read per-SID configuration from `sid_aux_entry.plugin_raw`
 (256 bytes). Declare a matching struct in the plugin source and anchor
@@ -195,13 +187,13 @@ On the CLI side there are three ways to attach aux data to a SID, and
 they are mutually exclusive per SID:
 
 ```
-# A) inline JSON — server encodes via plugin BTF, aux lives with the SID
+# A) inline JSON: server encodes via plugin BTF, aux lives with the SID
 vinbero sid create --trigger-prefix fc00::100/128 --action 32 \
   --plugin-aux-json '{"limit": 100,
                       "match_mac": "aa:bb:cc:dd:ee:ff",
                       "source": "fc00:1::/64"}'
 
-# B) hex bytes — bypass BTF, caller pre-encodes
+# B) hex bytes: bypass BTF, caller pre-encodes
 vinbero sid create --trigger-prefix fc00::101/128 --action 32 --plugin-aux-hex <hex>
 
 # C) reference a standalone aux allocated separately
@@ -237,9 +229,9 @@ indices individually beforehand. Any index a SID still refers to is kept and
 reported; until freed or purged, the next plugin registered in that slot
 inherits the slot's aux.
 
-Standalone aux entries are **not persisted across daemon restarts**
-unless `settings.pin_maps.enabled` is true —
-see [`docs/design/en/persistence.md`](../docs/design/en/persistence.md)
+Standalone aux entries are not persisted across daemon restarts
+unless `settings.pin_maps.enabled` is true.
+See [`docs/design/en/persistence.md`](../docs/design/en/persistence.md)
 for details.
 
 ### Go client wrapper
@@ -318,7 +310,7 @@ error for a type with padding before a field.
   Requires `enable_stats: true` in `vinbero.yml`. Plugin slots are
   labeled `plugin:<program_name>` based on the registration.
 
-For packet capture / deep inspection, use the external `xdp-ninja` tool.
+For packet capture and deep inspection, use the external `bpf-ninja` tool.
 The SDK does not require any BPF-side instrumentation for this.
 
 
@@ -379,7 +371,7 @@ Treat native implementations as trusted daemon code; they have no per-instance h
 
 The case it exists for is an SRv6 endpoint behavior of your own. The
 behavior is a 16-bit codepoint inside the SID TLV, so a plugin can claim
-one, advertise routes naming it, and act on routes carrying it -- with no
+one, advertise routes naming it, and act on routes carrying it, with no
 new BGP family and nothing to standardize first. Vinbero's own appliers
 never see a claimed route, because they read a service SID without
 consulting its behavior and would install it with the wrong meaning.
@@ -391,9 +383,9 @@ Everything crossing the boundary is protobuf, defined in
 `share/vinbero-sdk/proto/`). Generate bindings from it in whatever
 language you write the plugin in.
 
-The module exports a small ABI -- `alloc`, `free`, `handle_events`,
-`vinbero_abi_version`, and optionally `vinbero_guest_features`, `configure`, `on_tick` and the
-reactor initializer `_initialize` -- and imports host functions from the
+The module exports a small ABI (`alloc`, `free`, `handle_events`,
+`vinbero_abi_version`, and optionally `vinbero_guest_features`, `configure`, `on_tick`, and the
+reactor initializer `_initialize`) and imports host functions from the
 `vinbero` module. A module missing `vinbero_abi_version` is refused at
 registration: it is what lets the daemon turn away a plugin built against
 an ABI it no longer implements, rather than letting it trap on the first
@@ -423,8 +415,8 @@ Only the publisher needs `--capability publish`.
 See [Publish a set of values](go/cplane/README.md#publish-a-set-of-values) for both sides of the exchange.
 
 `configure` receives the operator's configuration bytes unchanged. The
-plugin can also read what its registration granted -- capabilities,
-families, claimed behaviors and scope -- through the read-only `grants`
+plugin can also read what its registration granted (capabilities,
+families, claimed behaviors, and scope) through the read-only `grants`
 host function, so the configuration need only carry the plugin's own
 choices. The grants are information for the plugin: the host checks every
 declaration against the registration regardless. Each plugin defines its own configuration format.
@@ -436,7 +428,7 @@ For a versioned format, see the
 
 Which host functions are linked depends on the capabilities the plugin was
 granted. That is the coarse half of the gate: a plugin granted nothing that
-writes cannot reach the apply functions at all -- they are not calls that
+writes cannot reach the apply functions at all: they are not calls that
 fail but functions it cannot import. The apply functions are shared across
 the kinds of declaration, so which kind a plugin may declare is checked
 where it opens the transaction instead: one granted `advertise` alone is
@@ -472,9 +464,9 @@ The guest SDK is a Go package in this repository's module. The header/proto
 tarball does not install Go packages; use a checkout or a Go module dependency
 pinned to a Vinbero revision containing the SDK.
 
-Rust is a natural fit for this ABI -- `wasm32-unknown-unknown` with
-`prost` in a `no_std + alloc` profile covers everything the boundary needs
--- but no Rust shim ships here yet, because none has been built and tested
+Rust is a natural fit for this ABI (`wasm32-unknown-unknown` with
+`prost` in a `no_std + alloc` profile covers everything the boundary needs),
+but no Rust shim ships here yet, because none has been built and tested
 against the daemon. The ABI is small and fully documented, so writing one
 does not require anything this SDK withholds.
 

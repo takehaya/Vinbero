@@ -2,14 +2,17 @@
 
 ## Prerequisites
 
-- Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program). A kernel without the fix "bpf: Handle in-place update for full LPM trie correctly" (6.6 before 6.6.66, 6.7 to 6.11, 6.12 before 6.12.5) refuses to change an entry of a full LPM trie. When `sid_function_map`, a headend map or a MUP uplink map is full there, Vinbero changes an entry by deleting it and writing it again, so for that moment packets to its prefix match a covering entry or none. The flag that marks a headend entry as covering a local prefix is not written that way: the local prefix waits instead ([vrf.md](vrf.md#connected-prefixes-and-own-addresses))
-- `git` and `make`
-- Go 1.25.5 or later. `make install-dev-pkg` installs the pinned toolchain with [`mise`](https://mise.jdx.dev/). Install `mise` first and activate it in your shell (`eval "$(mise activate bash)"`); without the activation, the next steps stop with `go: command not found`
-- Docker (only when regenerating the committed BPF objects with `make bpf-gen` after editing `src/`)
-- Root privileges (needed for eBPF operations)
-- The `vrf` kernel module, for VRFs with a kernel device (`vinbero vrf create`, used in the L3VPN examples). Ubuntu cloud images do not include it: install `linux-modules-extra-$(uname -r)`. Without it, creating a VRF fails with `operation not supported`
+- Linux kernel 6.6 or later; Vinbero uses XDP, and TCX to attach its TC program. On older kernels without the full LPM trie in-place update fix (6.6 before 6.6.66, 6.7 through 6.11, and 6.12 before 6.12.5), map updates fall back to a delete-and-reinsert path; see [vrf.md](vrf.md#connected-prefixes-and-own-addresses) for details.
+- `git`, `make`, and Go 1.25.5 or later when building from source. Installing [`mise`](https://mise.jdx.dev/) first lets `make install-dev-pkg` install the pinned toolchain. Activate `mise` in your shell too (`eval "$(mise activate bash)"`); otherwise the next steps stop with `go: command not found`.
+- Docker, required only when regenerating the committed BPF objects with `make bpf-gen` after editing `src/`.
+- Root privileges for running `vinberod` and performing eBPF operations.
+- The `vrf` kernel module for VRFs with a kernel device (`vinbero vrf create`, used in the L3VPN examples). Ubuntu cloud images do not include it; install `linux-modules-extra-$(uname -r)`. Without it, creating a VRF fails with `operation not supported`.
 
 ## Installation
+
+On Linux (`amd64`), you can install prebuilt binaries from GitHub Releases directly into `/usr/local/bin` with the install script: `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash`. The script requires `curl`, `jq`, and `install`; append `-- --with-sdk` to install the SDK headers alongside the binaries. Download the `vinbero-cni` binary from v0.2.0 or later release assets and install it as `/opt/cni/bin/vinbero`.
+
+To build from source, clone the repository and run the build commands:
 
 ```bash
 git clone https://github.com/takehaya/Vinbero.git
@@ -20,11 +23,11 @@ make install-build-tools
 make build
 ```
 
-The build produces four binaries under `out/bin/`: `vinberod` (the daemon), `vinbero` (the CLI), `vinbero-cni` (the CNI plugin; install it as `/opt/cni/bin/vinbero`, see [cni.md](cni.md)), and `vinbero-ecmpdemo` (the ECMP demo helper).
+The build produces four binaries under `out/bin/`: the `vinberod` daemon, the `vinbero` CLI, the `vinbero-cni` CNI plugin, and the `vinbero-ecmpdemo` ECMP demo helper. See [cni.md](cni.md) for installing and configuring `vinbero-cni`.
 
 ## Minimal configuration file
 
-`vinbero.yml` holds only the devices and the server bind address. Resources such as VRFs and bridges are configured through the API or the CLI once the daemon is running. [configuration.md](configuration.md) lists every field, and [persistence.md](persistence.md) explains what survives a restart and what is lost.
+`vinbero.yml` holds startup-fixed settings such as the interfaces to attach XDP to, the API server bind address, and BPF map capacities. Resources such as VRFs, bridges, and SIDs can be configured through the API or CLI after startup or declared in `vinbero.yml`. [configuration.md](configuration.md) lists every field, and [persistence.md](persistence.md) explains what survives a restart and what is lost.
 
 ```yaml
 internal:
@@ -51,15 +54,15 @@ settings:
 
 ## Starting the daemon
 
+Start `vinberod` with your configuration file:
+
 ```bash
 sudo ./out/bin/vinberod -c vinbero.yml
 ```
 
 ## Using the CLI
 
-The `vinbero` CLI takes the server URL from `--server` (short form `-s`) or from the `VINBERO_SERVER` environment variable. The examples below assume `http://localhost:8080`.
-
-Use one spelling of each flag. For example, if you supply both `-s` and `--server`, the CLI offers no completions on Tab and reports a usage error when you run the command.
+The `vinbero` CLI reads the server URL from `--server` (short form `-s`) or the `VINBERO_SERVER` environment variable. The examples below assume `http://localhost:8080`.
 
 Open a second terminal in the repository root and put the CLI you built on its search path.
 
@@ -69,33 +72,39 @@ export VINBERO_SERVER=http://localhost:8080
 # or pass vinbero -s http://localhost:8080 ... on every command
 ```
 
-Main commands:
+Main subcommands:
 
 | Command | Purpose |
 |---|---|
-| `sid` (`sid-function`) | Manage SRv6 endpoint functions (End / End.DT4 / End.DT2 / [END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE](usid.md) / ...) |
-| `hv4` / `hv6` (`headend-v4/-v6`) | Manage headends (encap) triggered by IPv4/IPv6 |
-| `hl2` (`headend-l2`) | Manage the headend for L2 frames (H.Encaps.L2) |
-| `peer` (`bd-peer`) | Manage the remote PEs of a Bridge Domain (BUM flood targets) |
-| `vrf` | Manage VRFs (kernel VRF device / L2 bridge facet / ingress AC) |
-| `device` | Attach and detach interfaces on the data plane at run time |
-| `locator` (`loc`) | Manage SRv6 locators |
+| `sid` (`sid-function`) | Manage SRv6 endpoint functions (`End`, `End.DT4`, `End.DT2`, [uSID / REPLACE-C-SID](usid.md), etc.) and SID holds |
+| `hv4` / `hv6` (`headend-v4/-v6`) | Manage headends that encapsulate IPv4 / IPv6 traffic |
+| `hl2` (`headend-l2`) | Manage headends that encapsulate L2 frames (`H.Encaps.L2`) |
+| `peer` (`bd-peer`) | Manage remote PEs of a Bridge Domain (BUM flood targets) |
+| `vrf` | Manage VRF objects (Linux VRF device, L2 bridge, IRB, ingress access circuits) |
+| `device` | Attach and detach data-plane interfaces at runtime |
+| `locator` (`loc`) | Manage SRv6 locator pools and SID allocation |
 | `vrf-bgp` (`vbgp`) | Bind VRFs and bridge domains to BGP route targets |
-| `bgp` | Manage BGP peers, policies, authentication, BFD, and local routes |
-| `fdb` | Manage FDB entries (the L2VPN MAC table) |
-| `vt` (`vlan-table`) | VLAN cross-connect (End.DX2V) table |
-| `stats` | Show XDP statistics (global + per-slot) |
-| `plugin` | Validate / register / unregister BPF plugins; `plugin cplane` for control-plane plugins |
+| `bgp` | Manage BGP peers, peer groups, route policies, authentication, BFD, and local route advertisements |
+| `es` (`ethernet-segment`) | Manage Ethernet Segments (ESI) and DF election for EVPN multi-homing |
+| `sr-policy` (`srp`) | Manage color-based SR Policies |
+| `mup` | Manage Mobile User Plane (BGP MUP, SAFI 85) routes |
+| `fdb` | Manage L2VPN MAC address table (FDB) entries |
+| `vt` (`vlan-table`) | Manage per-VLAN L2 cross-connect (`End.DX2V`) tables |
+| `headend-group` (`hgroup`) | Inspect ECMP path groups referenced by headends |
+| `prober` | Check ECMP path liveness (SRv6 liveness prober) status |
+| `stats` | Show global and per-tail-call-slot XDP statistics |
+| `plugin` | Validate, register, and unregister XDP plugins, and manage control-plane plugins via `plugin cplane` |
+| `completion` | Output shell completion scripts for bash and zsh |
 
-Run `vinbero --help` for the remaining commands (`es`, `sr-policy`, `mup`, `headend-group`, `prober`, `completion`). Commands such as `sid list` support the global `--json` flag. With `--json`, `plugin list` and `plugin cplane list` return arrays. `plugin cplane stats` returns an object with separate arrays for registrations and restore failures. The [status exercise](plugin_status.md) shows how to find stopped plugins.
+Run `vinbero <command> --help` for detailed options on each subcommand. List commands support the global `--json` flag for JSON output. See the [status exercise](plugin_status.md) for reading control-plane plugin runtime status.
 
-## Example: L2VPN (P2MP) setup
+## L2VPN (P2MP) setup example
 
-This example builds an L2VPN between two sites (a Bridge Domain with BUM flooding) with the CLI. The hosts send VLAN 100 to `eth0` of router1 and `eth1` of router3. router2 is the SRv6 transit node between them, and each router needs underlay routes to the SIDs of the others. To try this with network namespaces, join the routers through bridges, not direct veths, or flooded frames such as ARP do not arrive ([configuration.md](configuration.md#internalbpf)).
+This example assumes two edge routers (`router1` and `router3`) connected over an IPv6 underlay through a transit router (`router2`) using transit SIDs `fc00:2::1` and `fc00:2::2`. It builds a multipoint L2VPN on Bridge Domain 100 via the CLI, with `router1` accepting VLAN 100 frames on customer port `eth0` and `router3` on `eth1`. Each router needs underlay routes to the SIDs of the others. If you build this in network namespaces yourself, join the routers through bridges, not direct veths, or flooded frames such as ARP do not arrive ([configuration.md](configuration.md#internalbpf)). To test end-to-end connectivity in network namespaces, see [examples/end-dt2-p2mp](../../../examples/end-dt2-p2mp/README.md).
 
 ### 1. Create the bridge (both ends)
 
-Attach the bridge as the L2 facet of a VRF object (see [vrf.md](vrf.md)).
+On `router1` and `router3`, attach bridge `br100` as the L2 facet of VRF object `evi-100` and add the customer port. See [vrf.md](vrf.md) for the relationship between VRF objects and bridges.
 
 ```bash
 # router1
@@ -108,6 +117,8 @@ vinbero vrf bridge-attach \
 ```
 
 ### 2. Register the SIDs (End.DT2 on both ends, End on router2)
+
+On `router1` and `router3`, register an `End.DT2` SID that decapsulates SRv6 packets and forwards them into BD 100 and `br100`. On `router2`, register the two transit SIDs.
 
 ```bash
 # router1: decap of the return path
@@ -131,6 +142,8 @@ vinbero sid create \
 
 ### 3. Configure the L2 headend (both ends)
 
+On both edge routers, map VLAN 100 on the customer port into BD 100.
+
 ```bash
 # router1: forward path
 vinbero hl2 create \
@@ -151,6 +164,8 @@ vinbero hl2 create \
 
 ### 4. Register the remote PEs (both ends, BUM flood targets)
 
+Register each remote PE on both ends so broadcast and unknown unicast (BUM) frames replicate across the bridge domain. Setting `--remote-src-addr` to the far PE's outer source address lets `End.DT2` learn remote MAC addresses from incoming encapsulated frames.
+
 ```bash
 # flood from router1 to router3
 vinbero peer create \
@@ -167,7 +182,9 @@ vinbero peer create \
   --segments fc00:2::2,fc00:1::2
 ```
 
-## Example: L3VPN setup
+## L3VPN setup example
+
+This example creates a tenant VRF `vrf100` on egress router `router3` and binds an `End.DT4` SID to it. By default, `vrf create` installs an `unreachable default` route in the VRF table so destinations absent from that table cannot leak into the `main` table. To test end-to-end connectivity in network namespaces, see [examples/end-dt4](../../../examples/end-dt4/README.md).
 
 ```bash
 # Create the VRF (it becomes a first-class VRF object with a kernel device and a vrf_id).
@@ -196,11 +213,18 @@ vinbero vrf delete --name vrf100   # → OK (the device and the identity are rem
 
 For the design of the VRF object (facets, lifecycle, default-deny), see [vrf.md](vrf.md).
 
-## Example: BGP L3VPN and EVPN setup
+## Example BGP L3VPN and EVPN setup
 
-`vinberod` runs GoBGP in process when started with `--bgp-enabled` (without that flag, `bgp.*` is checked at startup and the BGP speaker stays off). By default `bgp.global.listen_port` is `-1` (outbound TCP connections only), so set `listen_port: 179` when peers connect to this node. Before starting `vinberod`, enable IPv4 and IPv6 forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) and add underlay routes to each peer's loopback (`next_hop`, with `src` set to this PE's loopback) and locator prefix. To try this with network namespaces, join the PEs through a bridge, not a direct veth: over a direct veth, L3VPN works but EVPN flooding does not ([configuration.md](configuration.md#internalbpf)).
+`vinberod` runs GoBGP in process when started with `--bgp-enabled`. Without that flag, `vinberod` validates the `bgp` section at startup and keeps the BGP speaker off. By default `bgp.global.listen_port` is `-1` (no inbound listener), so set `listen_port: 179` when peers connect to this node.
 
-Configuration for PE 1 (on PE 2, use its own `router_id`, `next_hop`, locator `prefix`, and `peers[].neighbor`):
+Prepare the host before starting `vinberod`:
+
+- Run `sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1` to enable IPv4 and IPv6 forwarding.
+- Add underlay routes to each peer's loopback (`next_hop`) with `src` set to this PE's loopback.
+- Add underlay routes to each peer's locator prefix.
+- In network namespaces, join the PEs through a bridge, not a direct veth. Over a direct veth, L3VPN works but EVPN flooding does not ([configuration.md](configuration.md#internalbpf)).
+
+Configuration for PE 1 follows. On PE 2, replace `router_id`, `next_hop`, locator `prefix`, and `peers[].neighbor` with PE 2's values:
 
 ```yaml
 internal:
@@ -265,12 +289,13 @@ vinbero peer list --bd-id 100
 vinbero fdb list
 ```
 
-With `auto_advertise` and `evpn_auto_advertise` enabled, `vinberod` allocates End.DT4 / End.DT6 and End.DT2 / End.DT2M service SIDs from `LOC1`, exports `proto static` routes from `vrf100` (`redistribute static` ignores routes without `proto static`) and MACs learned on `br100`, and installs matching VPNv4 and EVPN RT2/RT3 routes received from peers. VRFs and `bgp.vrf_bindings` can also be declared directly in `vinbero.yml`; see [srv6_bgp.md](srv6_bgp.md) and [cni.md](cni.md#configuration-needed-on-vinberod).
+With `auto_advertise` and `evpn_auto_advertise` enabled, `vinberod` allocates `End.DT4`, `End.DT6`, `End.DT2`, and `End.DT2M` service SIDs from `LOC1`. It then exports `proto static` routes from `vrf100` and MAC addresses learned on `br100` to remote PEs. Note that `redistribute static` only exports routes marked with `proto static`. Incoming VPNv4 and EVPN RT2 / RT3 routes whose Route Targets match are installed into the corresponding VRF and Bridge Domain automatically. VRFs and `bgp.vrf_bindings` can also be declared directly in `vinbero.yml`; see [srv6_bgp.md](srv6_bgp.md) and [cni.md](cni.md#configuration-needed-on-vinberod).
 
-## Plugins: adding custom XDP features
+## Adding custom XDP plugins
 
+Vinbero lets you register custom eBPF programs as plugins on the running XDP data plane.
 [Try registration and replacement in your browser](plugin_start.md) to see why three packets give a slot count of 3 and a plugin count of 30.
-Here you build the same [counter](../../../sdk/examples/plugin-counter/README.md), register it with a test instance of `vinberod` and remove it.
+Here you build the same [counter](../../../sdk/examples/plugin-counter/README.md), register it with a test instance of `vinberod`, and remove it.
 
 ### Build and validate locally
 
@@ -333,6 +358,8 @@ Next, [try the C lab](plugin_xdp_lab.md) to send packets through three routers, 
 
 ## Checking that it works
 
+Inspect the state of a running `vinberod` instance with the commands below:
+
 ```bash
 # Managed resources (VRF devices / bridge facets / ACs in one table)
 vinbero vrf show
@@ -355,7 +382,7 @@ vinbero stats slot show --type endpoint       # per slot, builtin + plugin
 vinbero stats slot show --plugin-only --top 10 # busiest plugin slots
 ```
 
-Without `--vrf`, every `hv4` / `hv6` subcommand works on the global VRF. With `--all-vrfs`, `list` and `flush` cover every VRF. The second column of the list is the VRF (`global` for the global VRF). To create a headend entry in a VRF other than the global VRF, name an existing VRF with `--vrf`; a VRF that does not exist is rejected. The data plane looks a packet up in the entries of the VRF of the AC it came in on. A packet that comes in on a port with no AC uses the entries of the global VRF ([vrf.md](vrf.md#vrfs-of-headend-entries)).
+Without `--vrf`, every `hv4` and `hv6` subcommand operates on the `global` VRF. With `--all-vrfs`, `list` and `flush` cover every VRF. To create a headend entry in another VRF, name an existing VRF with `--vrf`. The data plane looks up packets in the VRF of the ingress access circuit (AC) and uses the `global` VRF when a port has no AC; see [vrf.md](vrf.md#vrfs-of-headend-entries) for details.
 
 ```bash
 vinbero hv4 create --trigger-prefix 10.0.0.0/24 --src-addr fc00::1 --segments fc00::100 --vrf tenant-a
@@ -364,17 +391,17 @@ vinbero hv4 list --all-vrfs
 vinbero hv4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a
 ```
 
-For JSON output, which suits scripts, add `--json`:
+For scriptable JSON output, pass the global `--json` flag:
 
 ```bash
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
-Fields whose value is `false`, `0` or the empty string are still printed, and an empty list prints as `[]`. For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects the paths that are down. Field names are the field names in the `.proto` files, and enums and 64-bit integers are printed as numbers. Fields missing from the output are messages or `optional` fields that the daemon left unset, such as `age_ns` of an FDB entry that does not age.
+JSON field names match the `.proto` definitions, and empty lists print as `[]`. For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects paths that are currently down.
 
 ## Bulk deletion (flush)
 
-The `flush` subcommand deletes entries in bulk. Only the seven commands below have it; `vrf` and the other commands do not. Every flush except those of `hl2` and `vt` keeps the entries that BGP or a plugin wrote (`hl2` and `vt` entries have no recorded owner). To guard against mistakes, **`--yes` is required**. With `--yes=false`, flush deletes nothing and exits with an error.
+The `flush` subcommand deletes entries in bulk across the seven commands below; `vrf` and other resource commands do not provide it. Every flush except `hl2` and `vt` removes only operator-created entries and preserves entries written by BGP or plugins. To guard against accidental deletion, `--yes` is required. When specifying a boolean flag value explicitly, join it with `=`, as in `--yes=false`.
 
 ```bash
 vinbero sid flush --yes              # SID function
@@ -386,11 +413,10 @@ vinbero fdb flush --yes [--bd-id N] [--keep-static]
 vinbero vt flush --yes [--table-id N]
 ```
 
-`--bd-id 0` and `--table-id 0` are rejected. In the request, 0 means "all", so ID 0 alone cannot be selected. To delete everything, leave the flag out; to delete an entry with ID 0, use `delete`.
-
-If the command line holds an extra word that is not a flag, flush deletes nothing and exits with an error. Flags after an extra word are not parsed, so if flush went ahead, `peer flush --yes false --bd-id 100` would delete the peers of every BD. Join a boolean flag to its value with `=`, as in `--yes=false`. The other commands reject extra words in the same way, except `headend-group get <group-id>` and `sid hold release PREFIX...`, which take positional arguments. `help`, `--help` and `--version` only print their output and do not run the command.
+Omitting `--bd-id` or `--table-id` targets all IDs. To delete an entry with ID 0 specifically, use `delete` instead of `flush`. If extra positional arguments appear after flags, the CLI aborts with an error without deleting anything.
 
 Safe ways to use flush together with `settings.pin_maps.enabled: true`:
-- Resetting a demo or test environment: clear the entries in the pinned maps with `sid flush --yes && hv4 flush --yes --all-vrfs && ...`, then load them again
-- Relearning the FDB: `fdb flush --yes --keep-static` deletes only the dynamically learned entries
-- Withdrawing one tenant of a multi-tenant node, BD by BD: `peer flush --yes --bd-id 100 && fdb flush --yes --bd-id 100`
+
+- Resetting a demo or test environment: clear the entries in the pinned maps with `sid flush --yes && hv4 flush --yes --all-vrfs && ...`, then load them again.
+- Relearning the FDB: `fdb flush --yes --keep-static` deletes only dynamically learned entries.
+- Withdrawing a single Bridge Domain: `peer flush --yes --bd-id 100 && fdb flush --yes --bd-id 100` clears only that BD.

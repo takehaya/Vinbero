@@ -25,15 +25,17 @@ vinbero plugin cplane register \
 ```
 
 host は context input API v1 と、固定した版の GoBGP binary codec を実装している必要があります。
-この example は `input_features` を import し、configure の envelope が無いときや互換性が無いときは拒否します。
+この例は `input_features` を import しており、configure の envelope が欠けている場合や互換性のない場合は拒否します。
 selector factory が両方の family を調べるので、MUP の family は両方とも必要です。
 host はこの policy で、RT `65000:7` を持つ経路だけを `mobile` context に許可します。
 登録の前に、policy を自分の環境に合わせてください。
 
 `config.json` は、外側の IPv6 送信元と、byte 単位の SID argument offset を明示的に与えます。
-既定の offset の 7 は、ISD の service SID の locator と function が 56 bit を占め、argument に 72 bit が残ることを前提にしています。
+既定のオフセット値 7 は、ISD の service SID において locator と function が 56 bit を占める前提に基づいています。
+残りの 72 bit が argument として使われます。
 GTP4 の downlink builder は、これを `mup.ArgsOffset` で ISD の SID Structure と照らし合わせます。
-block、node、function は設定した byte で終わり、function の長さは 0 でなく、transposition は無い必要があります。
+block、node、function の合計が設定したバイト位置で終わる必要があります。
+また、function 長は 0 より大きく、transposition が存在しないことも条件です。
 argument の長さは 72 bit 以上か、gateway が通知しないときは 0 でなければなりません。
 そのうえで gNB の IPv4 address、QFI、TEID を埋め込み、RQI には 0 を使います。
 daemon の built-in の MUP applier は、offset の設定なしで同じ規則を使います。
@@ -70,8 +72,10 @@ ST2 の出力は `192.0.2.0/24` の endpoint に限り、`0/0` ですべての T
 委譲は選んだ built-in の処理を plugin に渡し、builder が出力にできない経路もそこに含まれます。
 
 downlink は、operator の設定の `"downlink_vrf"` がほかの VRF を指定しない限り global VRF に入ります。
-data plane は packet をそれが届いた AC の VRF で引くので、downlink が encap するのは、その VRF の AC に届く packet だけです。
-built-in の MUP applier は ST1 の downlink を経路を import する VRF に置き、host は plugin の uplink を `mup_vrf` の MUP instance に置きますが、downlink は動かしません。
+data plane はパケットを受信した AC の VRF で経路を引きます。
+そのため、downlink がカプセル化するのは、その VRF の AC に届いたパケットに限られます。
+組み込みの MUP applier は、ST1 の downlink を経路の import 先 VRF に配置します。
+一方、host は plugin の uplink を `mup_vrf` の MUP instance に配置しますが、downlink の配置先までは移動しません。
 `mup_vrf` に VRF を指定した policy では、その VRF は登録の `--vrf` ですでに付与されている必要があり、`"downlink_vrf"` にも同じ名前を指定してください。
 指定しないと、downlink は global VRF に書かれてその VRF の AC の packet に一致しません。また、異なる VRF を委譲する context を持つ 2 つの登録が同じ UE prefix を受けると衝突し、host は 2 つ目の composition を拒否します。
 `"global"` も global VRF を指し、空の文字列は拒否します。
@@ -107,7 +111,8 @@ queue があふれたときは、これまでどおり入力を不完全とし�
 
 controller は、BGP の replay が完了するのを待ってから出力を組み立てます。
 apply が成功するたびに View の revision を記録し、変化のない tick では何も書きません。
-apply が失敗するとその revision は保留のまま残るので、次の event か tick で、最新の ready な View から desired set の全体を組み立て直します。
+apply が失敗すると、その revision は保留状態のまま残ります。
+次のイベントまたは tick で、最新の ready な View から desired set 全体を再構築します。
 replay の間と入力が不完全な間は再試行を止め、空のまま完了した replay は空集合を送って plugin の出力を取り下げます。
 登録コマンドで tick の間隔を指定すると、新しい経路が届かないときにも再試行します。
 
@@ -115,25 +120,34 @@ replay の間と入力が不完全な間は再試行を止め、空のまま完�
 組み立てた出力は、実際の転送の key ごとにもまとめます。
 同等の値は 1 つになり、衝突する key の値はすべて除いて診断します。
 これには、1 つの経路の reflect されたコピーと、同じ headend trigger に対応する別々の RD も含まれます。
-uplink は自分の endpoint の `/32` を共有の MUP gate としても claim するので、ちょうどその trigger を持つ downlink とは、出力の種類をまたいで衝突します。
+uplink は自身の endpoint の `/32` を共有の MUP gate としても claim します。
+そのため、同じプレフィックスを trigger に持つ downlink とは、出力の種類をまたいで衝突します。
 どちらの list も絞り込む前に、成功した builder の生の出力はすべてこの衝突の検査に加わります。
 controller はどちらかの出力の種類を優先せず、claim したものをすべて除きます。
 builder の profile の検査に通らない組も除くので、その組の前の出力は次の完全な集合で取り下げられます。
 
 host は、登録の grants の外の entry を 1 つでも含む composition を全体で拒否するので、書き込み用のビルドはそうした entry を除きます。
 grants は `guest.Grants()` で読み、context の MUP の出力の scope (委譲された route type、`endpoint_prefixes`、`teid_prefixes`) は configure の envelope から読みます。
-downlink は、`headend` の capability がないとき、trigger prefix が headend の scope の外にあるとき、global 以外の付与されていない VRF にあるときに除きます。uplink は、`mup` の capability がないとき、endpoint の `/32` の gate が headend の scope の外にあるとき、ST2 が委譲されていないとき、endpoint か TEID が context の scope の外にあるときに除きます。
-集合の残りは適用されるので、`--headend-prefix` の外の UE の session を 1 つの peer が広告しても、ほかの session の withdraw や新しい session は止まりません。
-この検査は上の衝突の検査の後に行うので、scope が広ければ曖昧として除かれる entry を取り込むことはありません。
+downlink は、`headend` capability がない場合や trigger prefix が headend の scope 外にある場合に除外されます。
+global 以外の未付与の VRF に属する場合も同様です。
+uplink は、`mup` capability がない場合、または endpoint の `/32` gate が headend の scope 外にある場合に除外されます。
+ST2 が未委譲の場合や、endpoint・TEID が context の scope 外にある場合も除外されます。
+残りの集合はそのまま適用されます。
+そのため、ある peer が `--headend-prefix` の範囲外にある UE セッションを広告しても、他セッションの withdraw や新規追加は停止しません。
+この検査は前述の衝突検査の後に実行します。
+そのため、scope が広ければ曖昧とみなされて除外される entry を誤って取り込むことはありません。
 除いた entry は、最初に除いたときに log に出し、除いたままの revision ごとには出しません。revision の log は、除いたものすべての数を `out_of_scope` として数えます。
-host が plugin から受け取る log は 1 秒に 64 行までなので、1 つの revision が新たに除く entry が 8 個を超えるときは、controller は 8 個を log に出し、残りは 1 行で数を出します。
+host が plugin から受け取るログは 1 秒あたり 64 行までに制限されています。
+1 つの revision で新たに除外される entry が 8 件を超えた場合、controller は最初の 8 件をログに出力し、残りは件数だけを 1 行で出力します。
 grants は instance の間は変わりません。scope を広げて登録し直すと新しい instance が始まり、その replay でそれらの session が入ります。
-MUP の出力の scope を送らない host や、それを入れると envelope が `max_buffer_bytes` を超える場合は、ST2 の委譲、endpoint、TEID の検査はこれまでどおり host に任せます。
+host が MUP の出力 scope を送らない場合や、それを含めると envelope が `max_buffer_bytes` を超える場合があります。
+その際は、ST2 の委譲や endpoint、TEID の検査を引き続き host 側に任せます。
 観測用のビルドは client を持たないので grants を読まず、組み立てられる entry をすべて数えます。
 最初の profile は GTP4 の ST1+ISD と ST2+DSD に対応し、ST2+ISD と GTP6 の書き込みには対応していません。
 Direct Segment community が無い場合、重複している場合、対応していない場合は、値が 0 の有効な community とは区別します。
 
-native のテストは、両方の規則、client transport、withdraw、空の replay、不完全な入力、新しい更新の後の再試行を確かめます。
+native のテストでは、両方の規則、client transport、withdraw の動作を確かめます。
+さらに、空の replay、不完全な入力、新しい更新の後の再試行も検証します。
 ここでは標準の Go の WASI ビルドに対応しています。
 TinyGo との互換性はテストしていません。
 

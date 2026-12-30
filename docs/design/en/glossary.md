@@ -7,7 +7,7 @@ Filter terms and definitions, then open a term to see its lab or design notes.
 ## Packet processing
 
 - **[eBPF](overview.md)** Linux verifies and runs these programs in the kernel. Vinbero uses them to classify packets and rewrite headers.
-- **[XDP](forwarding_model.md)** A hook early in the receive path where eBPF can forward, drop or pass a packet to Linux.
+- **[XDP](forwarding_model.md)** A hook early in the receive path where eBPF can forward, drop, or pass a packet to Linux.
 - **[TC](bum_mode.md)** Traffic Control. Vinbero can use this hook to replicate a frame to multiple remote PEs.
 - **[map](forwarding_model.md)** A data structure shared by eBPF programs and user space. One example maps destinations to SIDs.
 - **[tail call](plugin-sdk.md)** Transfers execution from one eBPF program to another. A successful tail call never returns to its caller.
@@ -30,17 +30,17 @@ Filter terms and definitions, then open a term to see its lab or design notes.
 
 ## Routes and VPNs
 
-- **[PE](route_walk.md)** Provider edge router, connecting a customer site to the provider network.
+- **[PE](route_walk.md)** Provider edge router. Connects a customer site to the provider network.
 - **[VRF](lab_vrf.md)** Virtual routing and forwarding. Separate routing contexts can choose different paths to the same IP address.
 - **[FIB](forwarding_model.md)** Forwarding information base. Maps a destination to a next hop. Linux can keep a separate table per VRF.
 - **[LPM](lab_vrf.md)** Longest prefix match. Selects the matching prefix with the most leading bits in common.
 - **[ECMP](lab_ecmp.md)** Equal-cost multipath. Vinbero uses a flow hash and path weights to select one member of a group.
 - **[BGP](route_walk.md)** Border Gateway Protocol. Embedded GoBGP can exchange SID information along with VPN routes.
 - **[RT](srv6_bgp.md)** Route target. An attribute used to determine which VRFs import a VPN route.
-- **[EVPN](srv6_bgp.md)** Ethernet VPN distributes MAC reachability and Ethernet segment information over BGP.
+- **[EVPN](srv6_bgp.md)** Ethernet VPN. Distributes MAC reachability and Ethernet segment information over BGP.
 - **[BD](bridge_domain.md)** Bridge domain. A LAN forwarding scope. The same MAC address may exist in another BD.
 - **[FDB](lab_mac.md)** Forwarding database. Looks up a port or remote PE by bridge domain and destination MAC.
-- **[BUM](lab_mac.md)** Broadcast, unknown unicast and multicast traffic. A PE may replicate these frames to multiple destinations.
+- **[BUM](lab_mac.md)** Broadcast, unknown unicast, and multicast traffic. A PE may replicate these frames to multiple destinations.
 
 ## Plugin development
 

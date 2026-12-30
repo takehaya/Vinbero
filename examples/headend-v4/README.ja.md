@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 H.Encaps (Headend Encapsulation) for IPv4のデモ環境です。
+Vinbero XDP による IPv4 向け SRv6 H.Encaps (Headend Encapsulation) のデモ環境です。
 
 ## トポロジー
 
@@ -14,15 +14,13 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-**パケットの流れ（host1→host2の例）:**
-1. host1が172.0.2.1にpingを送信 (IPv4)
-2. **router1 (Vinbero XDP)** がH.Encapsを実行:
-   - IPv4パケットをIPv6+SRHでカプセル化
-   - Outer DA: fc00:2::1 (最初のセグメント)
-   - Segment List: [fc00:2::1, fc00:3::3]
-3. router2がfc00:2::1でEnd操作を実行（SL減少、次のセグメントへ）
-4. router3がfc00:3::3でEnd.DX4を実行（IPv4に戻す）
-5. host2がpingを受信
+`host1` から `host2` へのパケットの流れは次のとおりです。
+
+1. `host1` が `172.0.2.1` へ IPv4 で ping を送信します。
+2. `router1` (Vinbero XDP) が `H.Encaps` を実行し、IPv4 パケットを IPv6 と SRH でカプセル化します。外側宛先アドレスは最初のセグメントである `fc00:2::1`、Segment List は `[fc00:2::1, fc00:3::3]` です。
+3. `router2` が `fc00:2::1` で `End` 操作を実行し、SL を減算して次のセグメントへ転送します。
+4. `router3` が `fc00:3::3` で `End.DX4` を実行し、元の IPv4 パケットを取り出します。
+5. `host2` が ping を受信します。
 
 ## クイックスタート
 
@@ -65,11 +63,11 @@ sudo ip netns exec hv4-host1 ping -c 3 172.0.2.1
 sudo ip netns exec hv4-router2 tcpdump -i hv4-rt2rt1 -n ip6
 ```
 
-SRv6 Routing Header (RT6) でsegment list: [fc00:2::1, fc00:3::3] が確認できます。
+SRv6 Routing Header (RT6) で segment list `[fc00:2::1, fc00:3::3]` を確認できます。
 
-### VRF を指定した headend entry
+### VRF を指定して headend エントリを登録する
 
-headend の entry は VRF に属します。`--vrf` を省略すると `hv4` の各 command は global VRF を扱い、`list` と `flush` は `--all-vrfs` で全 VRF を扱います。同じ prefix を、既にある VRF に指定して入れることもできます (存在しない名前は拒否します)。data plane はパケットを、入ってきた access circuit の VRF で引きます。上の ping は access circuit の無い口から入るので、global VRF の entry を使い続けます。
+headend エントリは VRF に属します。`--vrf` を省略すると `hv4` の各コマンドは global VRF を扱い、`list` と `flush` は `--all-vrfs` で全 VRF を対象にします。同じ prefix を既存の VRF に指定して登録することもできます。存在しない VRF 名は拒否されます。データプレーンはパケットが到着した access circuit の VRF でエントリを引きます。上記の ping は access circuit が設定されていないインターフェースから到着するため、引き続き global VRF のエントリが使われます。
 
 ```bash
 VB="sudo ip netns exec hv4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082"

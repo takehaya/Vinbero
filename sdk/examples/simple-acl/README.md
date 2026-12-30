@@ -1,7 +1,7 @@
-# simple-acl — IPv6 source ACL plugin
+# simple-acl (IPv6 source ACL plugin)
 
 Drops packets whose outer IPv6 source address appears in a userspace
-populated deny-list (`acl_deny_map`, a BPF hash map). Any other packet
+populated deny-list stored in the BPF hash map `acl_deny_map`. Any other packet
 goes on to vinbero's built-in End through `bpf_tail_call`, so the SID
 acts as an End with an ACL in front. Returning `XDP_PASS` instead would
 hand the packet to the kernel with the SID still its destination, and
@@ -40,6 +40,6 @@ make
     sid create --trigger-prefix fc00:2::32/128 --action 32
 ```
 
-Populating `acl_deny_map` currently requires an external loader (or a
-privileged `bpftool map update`) — the goal of this example is the
+Populating `acl_deny_map` currently requires an external loader or a
+privileged `bpftool map update`. The goal of this example is the
 plugin itself, not the management tooling.

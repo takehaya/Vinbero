@@ -2,15 +2,15 @@
 
 *(English: [README.md](./README.md))*
 
-vinberod の稼働中に interface を data plane に載せます。CNI plugin が自分で作った veth を載せるときと同じ操作です。トポロジーは [`end-dt4/`](../end-dt4/) と同じで、router3 が End.DT4 で `vrf100` に decap しますが、`internal.devices` には host 側の interface だけを書き、uplink は `vinbero device attach` で載せます。
+`vinberod` の稼働中にインターフェースをデータプレーンへ追加するデモ環境です。CNI プラグインが作成した veth を追加するときと同じ操作を検証します。トポロジーは [`end-dt4/`](../end-dt4/) と同じで、`router3` が `End.DT4` で `vrf100` にデカプセル化します。ただし `internal.devices` にはホスト側のインターフェースだけを記載し、uplink は `vinbero device attach` で動的に追加します。
 
-test は次を確認します。
+テストでは次の動作を確認します。
 
-- uplink を attach している間だけ End.DT4 の通信が host2 に届き、ingress AC と default-deny もその uplink に効く
-- 同じ mode の attach は冪等で、mode の変更と config の device の detach は拒否され、detach で program が外れる
-- 再起動後に state file から uplink が attach し直される
-- interface を削除した device は detach でき、稼働中は link の削除イベントで忘れられ、次の起動では起動を止めずに捨てられる
-- `vinbero vrf bridge-member-add` で足した bridge member は再起動後に enslave し直され、daemon の停止中に消えた member は捨てられる
+- uplink を attach している間だけ `End.DT4` の通信が `host2` に届き、ingress AC と default-deny もその uplink に適用されます。
+- 同じ mode での attach は冪等であり、mode の変更や設定ファイル記載デバイスの detach は拒否され、detach を実行するとプログラムが外れます。
+- 再起動後には state file から uplink が自動的に attach し直されます。
+- インターフェース削除済みのデバイスは detach でき、稼働中は link 削除イベントで自動的に除外されます。停止中に消えたデバイスも、次回起動時に起動を止めず破棄されます。
+- `vinbero vrf bridge-member-add` で追加した bridge member は再起動後に enslave し直され、daemon 停止中に消えた member は破棄されます。
 
 ```bash
 make build

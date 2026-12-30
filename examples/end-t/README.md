@@ -23,14 +23,15 @@ Both of router2's interfaces (`rt2rt1` and `rt2rt3`) are enslaved to VRF
 `vrf100` (table 100), so the inter-router routes live in table 100 and End.T
 resolves the updated DA there.
 
-**Packet walk (host1 to host2):**
-1. host1 pings 172.0.2.1 over IPv4
-2. router1 runs Linux native H.Encaps with the segment list `[fc00:2::1, fc00:3::3]`
-3. **router2 (Vinbero XDP)** runs End.T on fc00:2::1:
-   - SRH processing updates the DA to fc00:3::3 and decrements SL
-   - the updated DA is resolved in VRF table 100 and forwarded
-4. router3 runs End.DX4 on fc00:3::3 and forwards the inner IPv4 packet to host2
-5. The return direction is symmetric: End.T on fc00:2::2 handles host2 to host1
+Packet walk from host1 to host2:
+
+1. host1 pings `172.0.2.1` over IPv4.
+2. router1 runs Linux native H.Encaps with the segment list `[fc00:2::1, fc00:3::3]`.
+3. router2 (Vinbero XDP) runs End.T on `fc00:2::1`:
+   - SRH processing updates the DA to `fc00:3::3` and decrements SL.
+   - The updated DA is resolved in VRF table 100 and forwarded.
+4. router3 runs End.DX4 on `fc00:3::3` and forwards the inner IPv4 packet to host2.
+5. The return direction is symmetric: End.T on `fc00:2::2` handles host2 to host1.
 
 ## Quick start
 

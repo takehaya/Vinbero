@@ -16,17 +16,18 @@ graph LR
     router3 -->|VLAN 100| host2[host2<br/>VLAN100: 172.16.100.2]
 ```
 
-**Packet walk (host1 to host2, first ARP):**
-1. host1 broadcasts an ARP request on VLAN 100
-2. router1 (Vinbero XDP) recognises the BUM frame and hands it to TC with XDP_PASS
-3. router1 (TC) clones the frame once per remote PE into its copy device, which sends one SRv6-encapsulated copy per remote PE
-   - VLAN materialization restores the VLAN tag on the inner frame
-4. router2 transits the SRH with End
+Packet walk from host1 to host2 on the first ARP:
+
+1. host1 broadcasts an ARP request on VLAN 100.
+2. router1 (Vinbero XDP) recognises the BUM frame and hands it to TC with `XDP_PASS`.
+3. router1 (TC) clones the frame once per remote PE into its copy device, which sends one SRv6-encapsulated copy per remote PE:
+   - VLAN materialization restores the VLAN tag on the inner frame.
+4. router2 transits the SRH with End.
 5. router3 (Vinbero XDP) runs End.DT2:
-   - decapsulates SRv6 and extracts the inner L2 frame (still tagged VLAN 100)
-   - learns the inner source MAC as a remote FDB entry
-   - FDB miss, so it redirects to bridge br100 and floods
-6. host2 receives the ARP request and replies
+   - Decapsulates SRv6 and extracts the inner L2 frame with its VLAN 100 tag preserved.
+   - Learns the inner source MAC as a remote FDB entry.
+   - On FDB miss, redirects to bridge `br100` and floods.
+6. host2 receives the ARP request and replies.
 
 Subsequent unicast frames are encapsulated straight to the peer PE, because
 the FDB has been learned. End.DT2 learns a MAC for the peer whose
@@ -59,9 +60,9 @@ sudo ip netns exec dt2-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 ### 2. Configure router1 (forward path)
 
 When `--bd-id` is set, encapsulation uses the BD peers' segment lists, so
-`--segments` on `hl2 create` is unused (and optional). On the return path
-(`fc00:1::2`), router1 decapsulates with Linux native End.DX2 configured by
-`setup.sh`.
+`--segments` on `hl2 create` is unused and optional. On the return path
+(`fc00:1::2`), router1 decapsulates with the Linux native End.DX2 configured
+by `setup.sh`.
 
 ```bash
 # H.Encaps.L2: VLAN 100 → BD 100 → SRv6 encap

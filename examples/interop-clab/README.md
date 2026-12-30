@@ -1,13 +1,14 @@
 # Vinbero interop labs (containerlab)
 
-An **interop test library**: each lab peers **Vinbero** against an
-**independent, third-party routing implementation** and asserts that
-they interoperate on the wire — both the control plane (BGP / RFC 9252
-SRv6 Service TLVs) and the data plane (real traffic over SRv6).
+An interop test library where each lab peers Vinbero against an
+independent, third-party routing implementation and asserts that
+they interoperate on the wire. Tests cover both the control plane
+(BGP and RFC 9252 SRv6 Service TLVs) and the data plane, sending real
+traffic over SRv6.
 
-Vinbero is always the implementation **under test**. The peer is
+Vinbero is always the implementation under test. The peer is
 whatever independent implementation best exercises the feature a given
-scenario targets — **FRRouting** today, **SR Linux** or others as
+scenario targets, such as FRRouting today, or SR Linux and others as
 future scenarios need a peer that supports a feature FRR lacks. The peer
 is therefore scoped to a *scenario*, never to the lab as a whole.
 
@@ -29,14 +30,14 @@ Each row links to the scenario's own README.
 
 | Scenario | Peer | What it proves |
 |----------|------|----------------|
-| [`l3vpn-2site`](scenarios/l3vpn-2site/README.md) | FRR 10.2.1 | 2-site SRv6 L3VPN — VPNv4/VPNv6 Service TLV encode+decode (RFC 9252 §4 transposition) and a bidirectional SRv6 data-plane ping. |
-| [`l3vpn-2site-auto`](scenarios/l3vpn-2site-auto/README.md) | FRR 10.2.1 | The same L3VPN, but Vinbero originates its VRF route automatically from config (`auto_advertise` + a `vbctl vrf-bgp bind` binding) via the `pkg/bgp/export` exporter — no `vbctl` advertise call. |
+| [`l3vpn-2site`](scenarios/l3vpn-2site/README.md) | FRR 10.2.1 | 2-site SRv6 L3VPN: VPNv4/VPNv6 Service TLV encode and decode (RFC 9252 §4 transposition) and a bidirectional SRv6 data-plane ping. |
+| [`l3vpn-2site-auto`](scenarios/l3vpn-2site-auto/README.md) | FRR 10.2.1 | The same L3VPN, with Vinbero originating its VRF route automatically from config (`auto_advertise` and a `vbctl vrf-bgp bind` binding) via the `pkg/bgp/export` exporter, with no `vbctl` advertise call. |
 | [`l3vpn-2site-gr`](scenarios/l3vpn-2site-gr/README.md) | FRR 10.2.1 | The auto-advertise L3VPN with `settings.graceful_restart`: vinberod is restarted with SIGTERM and SIGKILL while the CEs ping every 2 ms, FRR acts as the graceful restart helper, and no ping may be lost. |
-| [`usid-l3vpn-2site`](scenarios/usid-l3vpn-2site/README.md) | FRR 10.2.1 | The 2-site L3VPN over uSID (NEXT-C-SID F3216, RFC 9800): both PEs use uSID locators, routes carry the RFC 9252 SID Structure, and Vinbero installs H.Encaps.Red — no SRH on the wire. |
+| [`usid-l3vpn-2site`](scenarios/usid-l3vpn-2site/README.md) | FRR 10.2.1 | The 2-site L3VPN over uSID (NEXT-C-SID F3216, RFC 9800): both PEs use uSID locators, routes carry the RFC 9252 SID Structure, and Vinbero installs H.Encaps.Red with no SRH on the wire. |
 | [`usid-te-3node`](scenarios/usid-te-3node/README.md) | FRR 10.2.1 ×2 | Color steers VPNv4 traffic through a Linux uN. Captures on both links check the destination and packet length with a folded service SID and with an SRH. |
 | [`ecmp-2site`](scenarios/ecmp-2site/README.md) | FRR 10.2.1 ×2 | A dual-homed far site: two FRR PEs advertise one prefix, Vinbero aggregates them into an ECMP group, spreads flows over both, and the SRv6 prober masks a cut path in hundreds of milliseconds. |
 | [`sr-policy-2site`](scenarios/sr-policy-2site/README.md) | FRR 10.2.1 | Color-based SR Policy steering (RFC 9256 / RFC 9252 §8): FRR tags a route with a Color Extended Community and Vinbero steers it onto an operator-defined SR Policy carrying a two-segment service chain. |
-| [`sr-policy-bgp-2site`](scenarios/sr-policy-bgp-2site/README.md) | Vinbero | Edge-to-edge SR Policy exchange over BGP (SAFI 73): both PEs advertise and receive SR Policies and steer their L3VPN traffic through a shared TE waypoint — exercises the SR Policy receive/decode path. |
+| [`sr-policy-bgp-2site`](scenarios/sr-policy-bgp-2site/README.md) | Vinbero | Edge-to-edge SR Policy exchange over BGP (SAFI 73): both PEs advertise and receive SR Policies and steer their L3VPN traffic through a shared TE waypoint, exercising the SR Policy receive and decode path. |
 | [`evpn-2site`](scenarios/evpn-2site/README.md) | Vinbero | SRv6 EVPN L2VPN (ELAN): RT2 (MAC/IP) unicast + RT3 (Inclusive Multicast) BUM flood, a stretched broadcast domain signalled entirely by BGP EVPN. |
 | [`evpn-rt5-irb-2site`](scenarios/evpn-rt5-irb-2site/README.md) | Vinbero | The RT5 and IRB example of the guide as written: two subnets routed over SRv6 by RT5 (subnets) and RT2 (hosts) with a symmetric IRB gateway on each PE, before and after the hosts are learned, across a vinberod restart, and with asymmetric IRB on one PE. |
 | [`evpn-irb-usid-ha`](scenarios/evpn-irb-usid-ha/README.md) | FRR | FRR reflects EVPN between two Vinbero PEs and VPNv4 to a third PE. Both paths must carry every ping while one vinberod restarts after SIGKILL. |
@@ -91,7 +92,7 @@ scenario.
 * `sudo` (containerlab needs it)
 * `python3` (scenarios may parse router JSON output)
 
-The Vinbero runtime image is built straight from the repo — the BPF
+The Vinbero runtime image is built straight from the repo. The BPF
 objects are committed under `pkg/bpf/` and embedded via `go:embed`, so
 no `make bpf-gen` is required.
 
@@ -121,7 +122,7 @@ Containers are named `clab-<scenario>-<node>` (e.g.
 
 ## FRR peers and VPNv4
 
-Vinbero sends its VPNv4 routes with an IPv6 next hop, and RFC 8950 allows that only to a peer that lists VPNv4 in its Extended Next Hop Encoding capability. FRR lists it for a neighbor given by a global IPv6 address only with `neighbor <peer> capability extended-nexthop`, which every FRR config here carries. Without it the session comes up and VPNv6 works, but no VPNv4 route reaches FRR and vinberod logs a warning that names the peer and `vpnv4` ([srv6_bgp.md](../../docs/design/en/srv6_bgp.md#vpnv4-routes-and-extended-next-hop-encoding)).
+Vinbero sends its VPNv4 routes with an IPv6 next hop, and RFC 8950 allows that only to a peer that lists VPNv4 in its Extended Next Hop Encoding capability. FRR lists it for a neighbor given by a global IPv6 address only with `neighbor <peer> capability extended-nexthop`, which every FRR config here carries. Without it the session comes up and VPNv6 works, but no VPNv4 route reaches FRR and vinberod logs a warning that names the peer and `vpnv4`. See [srv6_bgp.md](../../docs/design/en/srv6_bgp.md#vpnv4-routes-and-extended-next-hop-encoding) for details.
 
 ## How to add a scenario
 
@@ -134,7 +135,7 @@ Vinbero sends its VPNv4 routes with an IPv6 next hop, and RFC 8950 allows that o
    scenario needs a peer implementation that does not yet have an image,
    add `images/<impl>/` and a matching `build-<impl>` target to the
    `Makefile`.
-4. Keep `clab.yml` `binds:` relative to the `clab.yml` file — bind
+4. Keep `clab.yml` `binds:` relative to the `clab.yml` file; bind
    sources like `vinbero/start.sh` resolve against `scenarios/<name>/`.
 5. Make `test.sh` self-contained: it should gate on readiness rather
    than sleep, and exit non-zero on the first failed assertion.

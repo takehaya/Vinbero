@@ -1,11 +1,11 @@
 # Link が up の間だけサービスのアドレスを広告する
 
-anycast controller は、サービス用の interface が `up` の間だけ IPv6 の /128 を 1 本広告します。
+anycast controller は、サービス用の interface が `up` の間だけ IPv6 の `/128` を 1 本広告します。
 interface が down になったとき、消えたとき、名前が変わったときには、広告する経路を空集合にして撤回します。
 サービスの稼働に合わせて状態が変わる interface を選んでください。
 プロセスが止まっても link が up のままなら、広告も続きます。
 
-vinberod で BGP を有効にし、リポジトリのルートで次のコマンドを実行します。
+`vinberod` で BGP を有効にし、リポジトリのルートで次のコマンドを実行します。
 `svc0`、next hop、サービスのアドレスはこの node に合わせて置き換えてください。
 next hop にはほかの router から到達できるアドレスを、サービスには登録済みのどの locator にも含まれないアドレスを使います。
 
@@ -19,7 +19,7 @@ vinbero plugin cplane register --name edge-service \
 vinbero plugin cplane stats --name edge-service
 ```
 
-scope の表で grant を、統計で広告中の経路数を確認します。
+scope の表で grant を確認し、統計情報で広告中の経路数を確認します。
 `svc0` が up なら 1 本で、down になって撤回が済むと 0 本になります。
 up かどうかは `ip -br link show svc0` に出る operational state で決まります。dummy や tun の interface は up にしても `UNKNOWN` のままなので、controller は経路を広告せず、その状態を log に出します。
 同じ controller を native で動かすには、`--wasm out/cplane-anycast.wasm` を `--native anycast` に置き換えます。

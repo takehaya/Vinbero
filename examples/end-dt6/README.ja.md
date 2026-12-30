@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 End.DT6 (Decapsulation with IPv6 Table lookup via VRF) のデモ環境です。
+Vinbero XDP による SRv6 End.DT6（Decapsulation with IPv6 Table lookup via VRF）のデモ環境です。
 
 ## トポロジー
 
@@ -14,16 +14,17 @@ graph LR
     router3 -->|IPv6| host2[host2<br/>172.0.2.1<br/>2001:2::1]
 ```
 
-**パケットの流れ（host1 → host2の例）:**
-1. host1が2001:2::1にpingを送信（IPv6）
-2. router1がLinux native H.Encapsを実行し、IPv6パケットを外側IPv6+SRHでカプセル化する
-3. router2がfc00:2::1でEnd操作を実行する（SL減少、次のセグメントへ）
-4. router3（Vinbero XDP）がfc00:3::3でEnd.DT6を実行する
-   - 外側IPv6+SRHヘッダを除去する
-   - VRF vrf100のルーティングテーブルでFIBルックアップし、host2へ転送する
-5. host2がpingを受信する
+host1 から host2 へのパケットの流れは次のとおりです。
 
-End.DT4との違いは、内側パケットがIPv6である点です。End.DT46を使えばIPv4/IPv6の両方を1つのSIDで処理できます。
+1. host1 が `2001:2::1` に IPv6 の ping を送信します。
+2. router1 が Linux native の H.Encaps を実行し、IPv6 パケットを外側の IPv6 + SRH でカプセル化します。
+3. router2 が `fc00:2::1` で End 操作を実行し、SL を減算して次のセグメントへ転送します。
+4. router3（Vinbero XDP）が `fc00:3::3` で End.DT6 を実行します。
+   - 外側の IPv6 + SRH ヘッダを除去します。
+   - VRF `vrf100` のルーティングテーブルで FIB ルックアップし、host2 へ転送します。
+5. host2 が ping を受信します。
+
+End.DT4 との違いは、内側パケットが IPv6 である点です。End.DT46 を使えば IPv4 と IPv6 の両方を 1 つの SID で処理できます。
 
 ## クイックスタート
 

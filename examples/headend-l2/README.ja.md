@@ -2,14 +2,14 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 H.Encaps.L2 (Headend L2 Encapsulation) for L2VPNのデモ環境です。
+Vinbero XDP による L2VPN 向け SRv6 H.Encaps.L2 (Headend L2 Encapsulation) のデモ環境です。
 
 ## 概要
 
-H.Encaps.L2は、L2フレーム全体（Ethernetヘッダーを含む）をSRv6パケットにカプセル化します。
-これにより、L2ドメインをSRv6ネットワーク経由で拡張するL2VPNを実現できます。
+`H.Encaps.L2` は、Ethernet ヘッダーを含む L2 フレーム全体を SRv6 パケットにカプセル化します。
+これにより、SRv6 ネットワーク経由で L2 ドメインを拡張する L2VPN を実現できます。
 
-**トリガー**: VLAN ID（VLANタグ付きパケット、またはVLAN ID 0でタグなしパケット）
+トリガーには VLAN ID を指定します。VLAN タグ付きフレームのほか、VLAN ID に `0` を指定するとタグなしフレームも対象にできます。
 
 ## トポロジー
 
@@ -21,16 +21,13 @@ graph LR
     router3 -->|VLAN 100| host2[host2<br/>VLAN 100<br/>172.16.100.2]
 ```
 
-**パケットの流れ（host1→host2の例）:**
-1. host1がVLAN 100タグ付きフレームを送信 (172.16.100.1 → 172.16.100.2)
-2. **router1 (Vinbero XDP)** がH.Encaps.L2を実行:
-   - L2フレーム全体をIPv6+SRHでカプセル化
-   - Next Header: IPPROTO_ETHERNET (143)
-   - Outer DA: fc00:2::1 (最初のセグメント)
-   - Segment List: [fc00:2::1, fc00:3::3]
-3. router2がfc00:2::1でEnd操作を実行（SL減少、次のセグメントへ）
-4. router3がfc00:3::3でEnd.DX2を実行（L2フレームに戻す）
-5. host2がL2フレームを受信
+`host1` から `host2` へのパケットの流れは次のとおりです。
+
+1. `host1` が VLAN 100 タグ付きフレームを `172.16.100.1` から `172.16.100.2` へ送信します。
+2. `router1` (Vinbero XDP) が `H.Encaps.L2` を実行し、L2 フレーム全体を IPv6 と SRH でカプセル化します。Next Header は `IPPROTO_ETHERNET` (143)、外側宛先アドレスは最初のセグメントである `fc00:2::1`、Segment List は `[fc00:2::1, fc00:3::3]` です。
+3. `router2` が `fc00:2::1` で `End` 操作を実行し、SL を減算して次のセグメントへ転送します。
+4. `router3` が `fc00:3::3` で `End.DX2` を実行し、元の L2 フレームを取り出します。
+5. `host2` が L2 フレームを受信します。
 
 ## クイックスタート
 
@@ -44,7 +41,7 @@ sudo ./teardown.sh # クリーンアップ（環境削除）
 
 ### 1. 環境構築とVinbero起動
 
-L2VPN は両端に headend が要るので、Vinbero は router1 と router3 の両方で動かします。
+L2VPN は両端に headend が必要なため、Vinbero は `router1` と `router3` の両方で起動します。
 
 ```bash
 sudo ./setup.sh
@@ -77,18 +74,18 @@ sudo ip netns exec hl2-router3 ../../out/bin/vinbero -s http://127.0.0.1:8083 \
 sudo ip netns exec hl2-host1 ping -c 3 -I hl2-h1rt1.100 172.16.100.2
 ```
 
-### 4. パケットキャプチャで確認
+### 4. パケットキャプチャ
 
 ```bash
 # router1-router2間でSRv6パケットを確認
 sudo ip netns exec hl2-router2 tcpdump -i hl2-rt2rt1 -n -v ip6
 ```
 
-SRv6 Routing Header (RT6) と Next Header 143 (Ethernet) が確認できます。
+SRv6 Routing Header (RT6) と Next Header 143 (Ethernet) を確認できます。
 
 ### 再起動
 
-各 router は作った HeadendL2 エントリを自分の state ファイル (`settings.state_path`、`/tmp/vinbero_headend_l2_router{1,3}_state.json`) に保存します。vinberod を止めるか kill して同じ config で起動し直すと、登録し直さなくてもエントリが戻り、ping が通ります。`test.sh` は両方 (router1 は SIGTERM、router3 は SIGKILL) を行い、再起動の前に消したエントリが戻らないことも確かめます。
+各 router は作成した HeadendL2 エントリを state ファイル (`settings.state_path`、`/tmp/vinbero_headend_l2_router{1,3}_state.json`) に保存します。`vinberod` を停止または強制終了して同じ設定で起動し直しても、再登録せずにエントリが復元され、ping が通ります。`test.sh` は `router1` への SIGTERM と `router3` への SIGKILL の両方を試し、再起動前に削除したエントリが復活しないことも確認します。
 
 ### 5. 環境のクリーンアップ
 ```bash
@@ -97,11 +94,11 @@ sudo ./teardown.sh
 
 ## L2VPNユースケース
 
-H.Encaps.L2は以下のようなL2VPNシナリオに適しています：
+`H.Encaps.L2` は次のような L2VPN シナリオに適しています。
 
-- **VLAN拡張**: 異なるサイト間でVLANを透過的に接続
-- **L2ブリッジング**: リモートサイト間でEthernetセグメントを拡張
-- **レガシー対応**: L3サービスに対応していないアプリケーションの接続
+- VLAN 拡張として、異なるサイト間で VLAN を透過的に接続できます。
+- L2 ブリッジングとして、リモートサイト間で Ethernet セグメントを拡張できます。
+- L3 サービスに対応していないレガシーアプリケーションを接続できます。
 
 ## 技術詳細
 
@@ -129,7 +126,7 @@ H.Encaps.L2は以下のようなL2VPNシナリオに適しています：
 
 ### End.DX2動作
 
-End.DX2はSRv6パケットからL2フレームを取り出し、指定されたインターフェースに転送します：
+`End.DX2` は SRv6 パケットから L2 フレームを取り出し、指定されたインターフェースに転送します。
 
 ```bash
 # LinuxでのEnd.DX2設定例

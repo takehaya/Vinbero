@@ -5,7 +5,7 @@
 
 # Vinbero <span>documentation</span>
 
-Vinbero is an SRv6 router for Linux. The `vinberod` daemon builds forwarding tables from BGP routes and CLI settings. In the kernel, eBPF programs forward packets at the XDP and TC hooks.
+Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (XDP and TC) data plane with an in-process GoBGP v4 engine and a Connect RPC API. Beyond L3VPN and EVPN L2VPN, it supports uSID, SR Policy, GTP-U / MUP, XDP and WASM plugins, and a CNI plugin for Kubernetes.
 
 [Quick start](../design/en/getting_started.md)
 [Examples](../../examples/README.md)
@@ -30,7 +30,7 @@ Vinbero is an SRv6 router for Linux. The `vinberod` daemon builds forwarding tab
 
 <div class="guide-index">
 
-- [How Vinbero works](../design/en/overview.md) <span>How routes reach the data plane</span>
+- [How Vinbero works](../design/en/overview.md) <span>Control plane and data plane roles</span>
 - [Follow a packet](../design/en/packet_walk.md) <span>Inspect the headers at each of the three routers</span>
 - [BGP and L3VPN](../design/en/route_walk.md) <span>Connect Tokyo and Osaka using Vinbero and FRR</span>
 - [Writing plugins](../design/en/plugin_walk.md) <span>Count packets in C and log routes in Go</span>

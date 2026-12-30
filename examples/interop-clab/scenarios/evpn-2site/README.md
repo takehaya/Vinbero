@@ -1,4 +1,4 @@
-# evpn-2site — SRv6 EVPN L2VPN over BGP (Vinbero ⇄ Vinbero)
+# evpn-2site (SRv6 EVPN L2VPN over BGP, Vinbero ⇄ Vinbero)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
@@ -8,9 +8,9 @@ EVPN RT2 (MAC/IP, AFI 25 / SAFI 70) carrying its own End.DT2U service SID, and
 its BUM flood endpoint as an EVPN RT3 (Inclusive Multicast) carrying an
 End.DT2M SID. It installs the peer's RT2 to forward unicast L2 frames and the
 peer's RT3 to flood broadcast / unknown-unicast toward it. The two customer
-hosts sit in one subnet and are bridged at L2 across the SRv6 core — a stretched
-broadcast domain signalled entirely by BGP EVPN, with no separate controller
-and no FRR.
+hosts sit in one subnet and are bridged at L2 across the SRv6 core, forming a
+stretched broadcast domain signalled entirely by BGP EVPN, with no separate
+controller and no FRR.
 
 ## Topology
 
@@ -35,33 +35,34 @@ header.
 
 ## What it proves
 
-1. **MAC + flood-endpoint exchange over BGP EVPN.** Each PE learns the peer's
+1. MAC and flood-endpoint exchange over BGP EVPN: Each PE learns the peer's
    customer MAC over RT2 (a `fdb_map` remote entry pointing at a `bd_peer` whose
    segment is the peer's End.DT2U SID) and the peer's BUM flood endpoint over
-   RT3 (a second `bd_peer` toward the peer's End.DT2M SID). The SAFI 70 session
-   and the RT2 / RT3 SRv6 L2 Service TLV + PMSI decode all work.
-2. **Data plane, both directions.** `ce-tokyo` ⇄ `ce-osaka` ping over the
-   stretched L2 domain, with the frame H.Encaps.L2'd toward the peer's
-   End.DT2U SID (the outer DA captured on the core link) and decapped into the
-   far bridge — BGP-learned RT2 actually drives the L2 forwarding path.
-3. **BUM flood.** The customer hosts carry no static ARP: the ARP broadcast is
+   RT3, which creates a second `bd_peer` toward the peer's End.DT2M SID. The
+   SAFI 70 session and the RT2 / RT3 SRv6 L2 Service TLV + PMSI decode all work.
+2. Data plane, both directions: `ce-tokyo` ⇄ `ce-osaka` ping over the
+   stretched L2 domain, with the frame encapsulated via H.Encaps.L2 toward the
+   peer's End.DT2U SID (the outer DA captured on the core link) and decapped
+   into the far bridge, confirming BGP-learned RT2 actually drives the L2
+   forwarding path.
+3. BUM flood: The customer hosts carry no static ARP: the ARP broadcast is
    flooded over the EVPN toward each peer's End.DT2M SID and resolved
    dynamically, after which unicast follows over RT2. To see the flood
-   itself, ce-tokyo drops its entry for ce-osaka with busybox `ip neigh flush`
+   itself, `ce-tokyo` drops its entry for `ce-osaka` with busybox `ip neigh flush`
    right before each of three pings, so each ping starts with a broadcast ARP
-   request, and core must capture one encapsulated toward pe-osaka's End.DT2M
+   request, and `core` must capture one encapsulated toward `pe-osaka`'s End.DT2M
    SID. The capture must have opened before the pings and still be running
    after them.
-4. **Binding and locator across a restart.** pe-osaka's `vbctl vrf-bgp bind`
-   and `vbctl locator create` are not repeated after its vinberod restarts:
-   the binding and LOC1 (the source locator) come back from the state file,
-   and pe-tokyo's RT2 installs ce-tokyo's MAC into bd 100 again. `state.json`
-   also restores `br100`, the `hl2` circuit and the `bgp advertise-evpn-*`
+4. Binding and locator across a restart: `pe-osaka`'s `vbctl vrf-bgp bind`
+   and `vbctl locator create` are not repeated after its `vinberod` restarts:
+   the binding and `LOC1` (the source locator) come back from the state file,
+   and `pe-tokyo`'s RT2 installs `ce-tokyo`'s MAC into bd 100 again. `state.json`
+   also restores `br100`, the `hl2` circuit, and the `bgp advertise-evpn-*`
    routes, whereas the `END_DT2` and `END_DT2M` SIDs from `vbctl sid create`
-   are map-only and require `settings.pin_maps.enabled` (`test.sh` checks the
-   restored control plane and RT2 FDB entry, not data-plane decap after the
-   restart; see
-   [persistence.md](../../../../docs/design/en/persistence.md)).
+   are map-only and require `settings.pin_maps.enabled`. `test.sh` checks the
+   restored control plane and RT2 FDB entry rather than data-plane decap after
+   the restart; see
+   [persistence.md](../../../../docs/design/en/persistence.md).
 
 `test.sh` first checks that core has tcpdump, which the captures on the core
 links run with. core fetches it with `apk add` at boot, retried up to five
@@ -95,8 +96,8 @@ make test   SCENARIO=evpn-2site
 make destroy SCENARIO=evpn-2site
 ```
 
-Needs Docker, containerlab, and sudo. The `vrf` kernel module is not required
-(this is an L2VPN; no customer VRF).
+Needs Docker, containerlab, and sudo. Because this is an L2VPN with no
+customer VRF, the `vrf` kernel module is not required.
 
 ## How it is wired
 
@@ -111,8 +112,9 @@ Each PE (see `pe-*/start.sh` and `pe-*/vinbero.yml`):
   `br100` and before the SID/headend setup. An RT2 or RT3 that arrives before
   the bind is dropped on arrival and replayed from the BGP RIB when the bind
   adds the import RT; binding early avoids that initial gap;
-- advertises its customer MAC with `vbctl bgp advertise-evpn-mac` (End.DT2U SID)
-  and its flood endpoint with `vbctl bgp advertise-evpn-imet` (End.DT2M SID).
+- advertises its customer MAC with `vbctl bgp advertise-evpn-mac` using its
+  End.DT2U SID and its flood endpoint with `vbctl bgp advertise-evpn-imet`
+  using its End.DT2M SID.
 
 A received RT2 installs `fdb_map[bd, peer-MAC] → bd_peer(End.DT2U SID)` so the
 XDP headend H.Encaps.L2's unicast frames toward it; a received RT3 installs a

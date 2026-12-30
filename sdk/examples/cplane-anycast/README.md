@@ -1,11 +1,11 @@
 # Announce a service address while its link is up
 
-The anycast controller advertises one IPv6 /128 while the service interface reports `up`.
+The anycast controller advertises one IPv6 `/128` while the service interface reports `up`.
 When the interface goes down, disappears or changes name, the controller submits an empty advertisement set.
 Use an interface whose operational state follows the service.
 A process failure that leaves the link up will leave the route advertised.
 
-Run these commands from the repository root with BGP enabled on vinberod.
+Run these commands from the repository root with BGP enabled on `vinberod`.
 Replace `svc0`, the next hop and the service address with values for the local node.
 The next hop must be reachable from the other routers, and the service address must lie outside every registered locator.
 
