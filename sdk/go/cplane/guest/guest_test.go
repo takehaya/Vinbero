@@ -185,7 +185,9 @@ func TestStandardGoRuntime(t *testing.T) {
 		t.Helper()
 		inst, err := wasm.Instantiate(t.Context(), wasm.Config{
 			Name: "go-runtime", Module: module, Ops: &logHost{},
-			ConfigBlob: []byte(config), Limits: wasm.Limits{CallTimeout: 200 * time.Millisecond},
+			// The budget also covers the start of the Go runtime, which takes
+			// about 0.1 s for a Go 1.26 guest under the race detector.
+			ConfigBlob: []byte(config), Limits: wasm.Limits{CallTimeout: time.Second},
 		})
 		if inst != nil {
 			t.Cleanup(func() { _ = inst.Close(context.Background()) })
