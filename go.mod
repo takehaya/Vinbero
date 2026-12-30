@@ -71,13 +71,15 @@ require (
 //     OPEN kept together through a collision, Cease on removal before
 //     Established;
 //   - withdrawals: those in an UPDATE that hits the prefix limit reach the
-//     RIB, skipped ones do not become an End-of-RIB, and queued path IDs
-//     survive an inbound soft reset;
+//     RIB, skipped ones do not become an End-of-RIB, queued path IDs
+//     survive an inbound soft reset, and best path changes are matched by
+//     the installed ID;
 //   - BGP-LS NLRI kept as received, one TLV per SRv6 End.X SID, SR Policy
 //     segment lists with unsupported types kept opaque, and tunnel sub-TLV
 //     lengths encoded without shared writes;
 //   - EVPN MAC paths listed by route target and MAC, and MAC mobility that
-//     compares the ESI as RFC 7432 defines it;
+//     compares the ESI as RFC 7432 defines it and rechecks the owner before
+//     it restores or withdraws a local MAC;
 //   - policies match and remove only transitive extended communities;
 //   - literal MRT directories, and RPKI clients that stop when deleted.
 // Go does not apply these replacements to the guest modules, which carry their

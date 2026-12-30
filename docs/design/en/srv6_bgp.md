@@ -60,7 +60,7 @@ The exception is a value that puts an AS of 65535 or lower in the 4-octet AS typ
 In a route policy, an `ext_community` defined set entry and the value of an `ext_community` action are written as `rt:` or `soo:` followed by one of the forms above, for example `rt:70000:100`. GoBGP treats a set entry and a `remove` value as a regular expression and compares it with the text form it prints, which formats 4-octet AS numbers as dotted (`1.4464:100`). Vinbero applies these matching and validation rules:
 
 - Valid single-value entry: Vinbero passes GoBGP the formatted text anchored and with dots escaped so it matches only that value. `rt:70000:100` and `rt:1.4464:100` match the same route target, and the dot in `rt:1.1:200` does not match `101:200`.
-- Vinbero preserves the matching rules of existing regular expressions. In a regular expression, write a 4-octet AS dotted and escape the dot, as in `rt:^1\.4464:.*$`.
+- Regular expression entry: it is compared with the text of each community, so `rt:^2001:.*$` matches AS 2001 and also an IPv6 route target such as `2001:db8::1:100`. In a regular expression, write a 4-octet AS dotted and escape the dot, as in `rt:^1\.4464:.*$`.
 - Bare number entry (`rt:70000`): GoBGP reads this as its 32-bit community form, split into a 2-octet AS and a number (`1:4464`).
 - Invalid single-value shape containing a dot: Vinbero leaves it as a regular expression for GoBGP, where a dot matches any character, so `rt:1.2.3:100` matches `10203:100`.
 - Entry or `remove` value with no dot that cannot match any value: the API rejects it as an error. This covers digits with one colon that are not a valid value, such as an out-of-range number (`rt:70000:70000`) or an extra leading zero (`rt:065000:1`), and a bare number outside 32 bits (`rt:4294967296`). If the config file or `state.json` holds such an entry, `vinberod` loads it as written and logs one warning per set or policy at startup.
@@ -69,6 +69,10 @@ In a route policy, an `ext_community` defined set entry and the value of an `ext
 An earlier version of `vinberod` rejects an `add` or `replace` value with a decimal AS above 65535 such as `rt:70000:100` and fails to start from a `state.json` that holds one, and a set entry `rt:70000:100` matches nothing there. Before downgrading to such a version, rewrite these values in dotted form (`rt:1.4464:100`).
 
 An `ext_community` set condition and a `remove` action both consider only transitive extended communities. Non-transitive communities such as the route origin validation state stay on the route.
+
+GoBGP does not send non-transitive extended communities to eBGP neighbors. It removes them after the export policy, including those the policy added, such as `valid`. iBGP neighbors receive them.
+
+An `lb:` value of an `add` or `replace` action becomes a transitive link bandwidth community (type `0x00`), which eBGP neighbors receive as well. A neighbor that reads only the non-transitive form (type `0x40`) ignores it.
 
 ### Implementation in Vinbero
 

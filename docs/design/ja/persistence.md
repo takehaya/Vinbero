@@ -882,8 +882,9 @@ cplane store は登録内容に応じて必要な manifest version のうち最�
 2. headend の `paths` 未対応の版で pin を再利用する場合は [`paths` を宣言する plugin の登録を解除](#pin-の互換条件) し、旧版が読めない XDP map grant を持つ controller も登録解除します。1 件ずつ `vinbero plugin cplane unregister --name "$name"` を実行して成功を確認してください。
 3. version 1 しか読めない版へ戻す場合だけ、cplane store の `local-sids/state.json` を確認します。drain 中の SID がある場合や、引継ぎ後に `generation` または `high_generation` が 0 以外の記録が残っている場合は台帳が version 2 であり旧版が起動できません。現行版で後継 SID を含め該当名を削除し、必要なら所有 plugin を登録解除してください。drain 完了後も `cat /var/lib/vinbero/cplane-plugins/local-sids/state.json` で `version` が 1 であることを確認します。
 4. 運用者が設定した SR Policy に `lists` があると未対応の旧版は `state.json` を読めず起動できないため、戻す前に 1 本だけの設定へ直してください。
-5. `vinberod` を停止します。更新前のファイルを戻す場合は更新後の変更が失われるため、現在の device や plugin の状態と矛盾しないことを先に確認してください。デフォルトパスでは `cp -a /var/lib/vinbero/before-upgrade/state.json /var/lib/vinbero/state.json` で戻します。
-6. [`BPF_F_RDONLY_PROG`](#bpf_f_rdonly_prog-への移行) などの違いで旧版が pin を拒否する場合は、[pin した map の作り直し](#pin-した-map-の作り直し) の手順に従い最後の起動で旧版を使います。それ以外は元のオプションで旧版を起動し、更新手順 4 と同じ確認を行ってください。
+5. 旧版で BGP path の codec が変わる場合は、daemon を止める前に [旧版向けの control plane plugin をビルド](cplane-plugin.md#codec-が異なる版への更新) しておき、手順 7 の起動後すぐに登録し直します。
+6. `vinberod` を停止します。更新前のファイルを戻す場合は更新後の変更が失われるため、現在の device や plugin の状態と矛盾しないことを先に確認してください。デフォルトパスでは `cp -a /var/lib/vinbero/before-upgrade/state.json /var/lib/vinbero/state.json` で戻します。
+7. [`BPF_F_RDONLY_PROG`](#bpf_f_rdonly_prog-への移行) などの違いで旧版が pin を拒否する場合は、[pin した map の作り直し](#pin-した-map-の作り直し) の手順に従い最後の起動で旧版を使います。それ以外は元のオプションで旧版を起動し、更新手順 4 と同じ確認を行ってください。
 
 ## 再起動のチェックリスト
 

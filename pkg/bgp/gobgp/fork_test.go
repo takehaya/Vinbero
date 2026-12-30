@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
@@ -98,5 +99,19 @@ func TestGoBGPMRTLiteralDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(name); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// docs/design/en/srv6_bgp.md states the wire type of an lb: value.
+func TestGoBGPLinkBandwidthActionIsTransitive(t *testing.T) {
+	act := extCommunityModToAPI(&bgp.CommunityModAction{Op: bgp.CommunityModAdd, Values: []string{"lb:65001:1000"}})
+	_, value, _ := strings.Cut(act.Communities[0], ":")
+	ec, err := gobgppkt.ParseExtendedCommunity(gobgppkt.EC_SUBTYPE_LINK_BANDWIDTH, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ec.Serialize()
+	if want := []byte{0x00, 0x04, 0xfd, 0xe9, 0x44, 0x7a, 0, 0}; err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("lb:65001:1000 = %x, %v, want %x", got, err, want)
 	}
 }

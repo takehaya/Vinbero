@@ -1194,20 +1194,21 @@ JSON で設定する専用例は `custom-cdplane-behavior` (version `1`) で、�
 
 codec は `gobgp-v4.11.0-mup-draft01/binary-v1` から `gobgp-463bc5ff-mup-draft01/binary-v1` に変わります。新旧の daemon と plugin は互いの path を読めないため、次の順序でまとめて更新してください。
 
-1. 旧 daemon を動かしたまま、新しい版の SDK で WASM plugin をビルドします。Go 1.26.0 以上が必要です。Go は依存先の `replace` を無視するため、`gobgppath` を import する plugin の `go.mod` には、新しい版の `go.mod` にある GoBGP の `replace` を書き写します。upstream の GoBGP や以前の fork のまま `gobgppath` を使う plugin は `_initialize` で停止し、登録は `incompatible GoBGP` で拒否されます。
+1. 旧 daemon を動かしたまま、新しい版の SDK で WASM plugin をビルドします。Go 1.26.0 以上が必要です。Go は依存先の `replace` を無視するため、`gobgppath` を直接、または `routes` や `evpn` などの SDK の package を通して使う plugin の `go.mod` には、新しい版の `go.mod` にある GoBGP の `replace` を書き写します。upstream の GoBGP や以前の fork のままビルドした plugin は `_initialize` で停止し、登録は `incompatible GoBGP` で拒否されます。
 2. [新しい版に更新する](persistence.md#新しい版に更新する) の手順に従い、新しいバイナリで `vinberod` を再起動します。
 3. すぐに、ビルドし直した plugin を同じ名前、input policy、権限、設定で登録し直します。native plugin のビルドは不要ですが、登録に記録した識別子は `go.mod` と SDK の内容で変わるため、すべて元のフラグで登録し直してください。
 4. `vinbero plugin cplane stats` で、未復元の plugin がなく、各 plugin の `DELIVERY_IDLE` が `true` であることを確認します。
 
-手順 3 を終えるまで、native plugin と、`Configure` で新しい codec を拒否する WASM plugin は未復元のままです。input policy を持つ plugin は `DecodeInputConfig` を使っていれば拒否します。未復元の plugin は次の状態になります。
+手順 3 を終えるまで、native plugin と、`Configure` で新しい codec を拒否する WASM plugin は未復元のままです。input policy を持つ plugin は、設定を `DecodeInputConfig` で読んでいれば拒否します。未復元の plugin は次の状態になります。
 
 - pin した map の entry は旧 daemon が残した内容のままで、BGP の更新を反映しません。
+- plugin の SR Policy candidate は復元されないため、graceful restart などの再起動処理が終わると、経路の転送に使われなくなります。
 - behavior の予約と MUP や EVPN の委譲も残るため、組み込みの applier も該当する経路を設定しません。
 - `decap_vrf` を指定した local SID では、新しいプログラムに切り替わると、組み込みの decap に渡したパケットが破棄されます。VRF の grant は pin されず、plugin が SID を宣言し直すまで戻らないためです。
 - plugin の経路は広告されないため、再起動が完了すると neighbor から消えます。
 - graceful restart が有効な場合、plugin の EVPN entry を残したまま登録し直せるのは、graceful restart の完了が決まるまでです。その後に登録すると、entry をいったん削除してから書き直します。
 
-input policy のない WASM plugin は、以前の module のまま起動します。`BGPPath` を読む plugin では、ビルドし直した module を登録するまで、`gobgppath.Decode` がすべての path に `ErrCodec` を返します。input policy も `BGPPath` も使わない plugin は、ビルドし直す必要がありません。
+それ以外の WASM plugin は、以前の module のまま起動します。`BGPPath` を読む plugin では、ビルドし直した module を登録するまで、すべての path で `gobgppath.Decode` が `ErrCodec` を返し、`Route.BGPKey` も key を返しません。plugin は動作しているため、これらの path を除いて宣言すると、宣言に含まれない entry は削除されます。input policy も `BGPPath` も使わない plugin は、ビルドし直す必要がありません。
 
 以前の codec を使う版へ戻すときも、その版向けにビルドした plugin を用意し、同じ順序で進めます。
 

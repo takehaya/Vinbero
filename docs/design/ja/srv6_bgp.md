@@ -60,7 +60,7 @@ RD と RT は、どちらも `管理者:番号` の形で書きます。config�
 route policy の `ext_community` defined set の entry と `ext_community` action の値は、`rt:` または `soo:` に続けて上記の形式で指定します。たとえば `rt:70000:100` のように記述します。GoBGP は set の entry と `remove` の値を正規表現として扱い、値を文字列化した結果と照合します。この文字列では、4-octet AS が点区切り (`1.4464:100`) で表現されます。Vinbero における照合と検証の仕様は次のとおりです。
 
 - 単一の値を表す有効な entry: Vinbero が前後を固定し、点をエスケープしてから GoBGP に渡すため、その値だけに一致します。`rt:70000:100` と `rt:1.4464:100` は同じ route target に一致し、`rt:1.1:200` は `101:200` に一致しません。
-- 正規表現の entry は従来と同じ条件で照合します。正規表現内で 4-octet AS を書く場合は、`rt:^1\.4464:.*$` のように点区切りにして点をエスケープします。
+- 正規表現の entry: コミュニティを文字列にした結果と照合します。`rt:^2001:.*$` は AS 2001 のほか、`2001:db8::1:100` のような IPv6 の route target にも一致します。正規表現内で 4-octet AS を書く場合は、`rt:^1\.4464:.*$` のように点区切りにして点をエスケープします。
 - 数値のみの entry (`rt:70000`): GoBGP の 32 bit community 形式として扱い、2-octet AS と番号の `1:4464` に分けて読み込みます。
 - 点を含むが無効な単一値形式の entry: 正規表現のまま GoBGP に渡され、点が任意の 1 文字に一致します。たとえば `rt:1.2.3:100` は `10203:100` に一致します。
 - 点を含まず一致しえない entry と `remove` の値: API はエラーとして拒否します。数字とコロン 1 つで構成される無効値 (範囲外の `rt:70000:70000` や余分な 0 を含む `rt:065000:1`) や、32 bit に収まらない数値のみの値 (`rt:4294967296`) が該当します。config や `state.json` にこれらが含まれる場合、vinberod は記述どおり読み込み、起動時に set または policy ごとに 1 件の警告を出します。
@@ -69,6 +69,10 @@ route policy の `ext_community` defined set の entry と `ext_community` actio
 以前の版の vinberod は、65535 を超える AS を 10 進で書いた `add` / `replace` の値 (`rt:70000:100`) を受け付けず、その値を含む `state.json` からは起動できません。また、set の entry である `rt:70000:100` もどの値にも一致しません。旧版へ戻す前に、これらの値を点区切り (`rt:1.4464:100`) に書き換えてください。
 
 `ext_community` の set による照合と `remove` による削除は、どちらも transitive な拡張コミュニティだけを対象にします。経路の origin validation の結果など、non-transitive な拡張コミュニティは残ります。
+
+GoBGP は non-transitive な拡張コミュニティを eBGP neighbor に送りません。export policy で付けた `valid` なども、policy の適用後に取り除きます。iBGP neighbor には送ります。
+
+`add` と `replace` の `lb:` の値は、transitive な link bandwidth コミュニティ (type `0x00`) になり、eBGP neighbor にも届きます。non-transitive の形式 (type `0x40`) だけを読む neighbor は、この値を無視します。
 
 ### Vinbero での実装
 
