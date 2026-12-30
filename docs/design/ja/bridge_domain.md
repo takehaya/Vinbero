@@ -237,6 +237,11 @@ tc モードの BD では、カーネルの bridge がポートでの学習を�
 tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写し、EVPN 自動広告では RT2 として広告します。
 
 - bridge のポート自身の MAC と bridge 自身の MAC は `fdb_map` に写しますが、RT2 にはしません。decap したフレームは bridge の送信経路へ redirect されるため、ホストには届かないからです。一方、`bridge fdb add MAC dev tap0 master` のように運用者がポートへ設定した MAC は RT2 にします。
+- bridge が port の MAC を自身のアドレスに使うと、Linux はその permanent エントリの削除を bridge 側でしか通知しないことがあります。
+  次の ageing でその MAC を広告しないよう、vinberod は `fdb_map` に記録した port を確認します。
+  port がすでに存在しなければ、該当する動的なローカルエントリを削除します。
+  port がこの bridge から外れ、今もその MAC を自身のアドレスに使っている場合も同様です。
+  bridge に属さない port で XDP が学習した MAC は、port が存在し、port 自身の MAC と異なれば残します。
 - どちらの ageing 処理でも、bridge が `fdb_map` と同じポートに持つローカル MAC は残します。ホストが別の bridge ポートへ移ると、XDP が移動先ポートを監視していなくても古いエントリは通常どおり ageing で消え、RT2 も取り下げます。その後 bridge が再学習するか、vinberod が FDB を replay すると再び RT2 を広告できます。
 - bridge が MAC の期限切れを通知しても、直近 30 秒以内に `fdb_map` のエントリが更新されていれば、エントリと RT2 を残します。XDP 経由でリモートとだけ通信するホストは bridge から見えないためです。bridge の FDB を replay したときも更新時刻を更新します。以降に更新がなければ ageing で消えます。
 - 同じポートにあり最後の更新から 30 秒を超えたエントリは、bridge が期限切れを通知すると RT2 を取り下げます。XDP が再び学習すれば、次の ageing 周期で RT2 を戻します。

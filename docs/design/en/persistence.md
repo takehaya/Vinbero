@@ -100,6 +100,18 @@ State without `vrf_objects` can still be read; ids are then assigned at startup 
 
 If pinned maps still hold state for a vrf_id that state.json does not record, for example because state.json was lost or could not be saved, startup assigns ids from above that id and deletes that id's headend entries. For the startup order and the handling of ACs whose interface disappeared, see [vrf.md](vrf.md#persistence-and-boot).
 
+Each time `vinberod` loads `state.json`, it logs one warning per repeated top-level section it recognizes.
+The warning names the section, and the next save writes only the resulting state.
+Go's JSON decoder processes the sections in file order.
+
+- A later array sets the length and updates entries by position.
+  In `vrfs`, `bridges`, `irbs`, `devices`, and `unreachable_default_pending`, omitted fields keep their earlier values at that position.
+  For example, a `vrfs` entry that supplies only a new `name` keeps the previous VRF's `table_id` and `members`.
+  In `runtime_*` arrays and `service_sids`, each new entry replaces the entire record at that position.
+- In `sr_policy_ids`, the last value for each key wins.
+  In `vrf_objects`, `runtime_bgp_routes`, and `runtime_vrf_policy`, the later object replaces the entire earlier object.
+- A later `null` clears the whole section.
+
 The `state.json` format is an internal implementation detail, and hand-editing is discouraged. Operate through the `vinbero` CLI except for the repair steps above or reassigning the owning VRF of a bridge record.
 
 ### VRF BGP bindings
@@ -731,6 +743,10 @@ With `settings.graceful_restart.enabled` (which requires `pin_maps.enabled: true
 
 - Data plane: when `vinberod` pins the XDP and TC links, the previous programs stay attached and keep forwarding with the previous maps across a stop or crash. The next daemon takes over the links and replaces their programs with its own once startup finishes; see [Attaching the XDP program](#attaching-the-xdp-program).
 - Shutdown: auto-advertised routes and EVPN RT2, RT3, and Ethernet Segment routes are not withdrawn, and End.DT4 / DT6 / DT2 / DT2M SIDs and BGP kernel routes (`ipv6_unicast`) are not deleted. Sessions close without sending NOTIFICATION so peers retain routes as stale, just as on a crash such as SIGKILL. Peers that did not negotiate GR may still drop routes on disconnect.
+  If the session comes back and drops again during ordinary graceful restart, a helper removes routes still stale from the first disconnect, even without a connection collision.
+  Forwarding can stop before the Restart Time expires, even with pinned links.
+  Before restarting again, check that each peer has received the expected routes again.
+  On each Vinbero peer, run `vinbero --json bgp peer get --neighbor <address>` with the restarting node's address and [check each family after stale paths have cleared](srv6_bgp.md#graceful-restart).
 - Startup: with `--bgp-enabled`, VPN triggers, ECMP groups, BGP kernel routes, and EVPN FDB entries, bridge domain peers, and segment ECMP groups written by the previous BGP applier are retained as the previous state rather than deleted. If `bgp.global.local_asn` changed from the previous run, entries of the previous ASN are deleted instead; see [vrf.md](vrf.md#removing-bgp-entries-at-startup). Auto-advertise takes over earlier End.DT4 / DT6 SIDs matching recorded VRF name, device, and behavior, and EVPN auto-advertise takes over earlier End.DT2 / DT2M SIDs matching bridge domain and bridge device; see [Auto-advertise service SIDs](#auto-advertise-service-sids). Functions of earlier SIDs are reserved right after locators register so they are never handed to plugins or new VRFs. A SID whose locator is gone is not reserved or taken over and is removed by the sweep. An early deletion caused by a device mismatch is not undone if startup later fails, and the next start handles remaining SIDs.
 - Sweep of previous state: once End-of-RIB arrives for every configured GR family from every configured or restored static neighbor (excluding `admin_down: true` and dynamic neighbors), or once `restart_time_sec` elapses after startup finishes (counted after neighbors are added and auto-advertise takes over SIDs), startup removes previous state whose routes were not received again. An unresolved peer can delay the sweep until the timeout.
   - Deletion proceeds in order: triggers first, then ECMP groups, then unclaimed SIDs, including after disabling `auto_advertise`. For `ipv6_unicast` routes received again whose kernel write failed, the previous routes are kept instead of deleted.

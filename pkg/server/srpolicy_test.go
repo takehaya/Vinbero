@@ -184,8 +184,10 @@ func TestSrPolicyServer_AdvertiseRequiresIPv6NextHop(t *testing.T) {
 	ctrl := &fakeSRPolicyCtrl{}
 	adv := &fakeSRPolicyAdv{}
 	s := NewSrPolicyServer(ctrl, adv, "", 0) // no next hop configured
+	store := &countingRouteStore{}
+	s.SetStore(store)
 	resp, err := s.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{
-		Policies: []*v1.SrPolicyDef{{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}, Advertise: true}},
+		Policies: []*v1.SrPolicyDef{{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}, Advertise: true, RouteTargets: []string{"192.0.2.11"}}},
 	}))
 	if err != nil {
 		t.Fatalf("SrPolicyCreate: %v", err)
@@ -198,6 +200,9 @@ func TestSrPolicyServer_AdvertiseRequiresIPv6NextHop(t *testing.T) {
 	}
 	if len(ctrl.applied) != 1 {
 		t.Errorf("the local install still happens; applied=%d", len(ctrl.applied))
+	}
+	if len(store.lastSr) != 1 || store.lastSr[0].Advertise || len(store.lastSr[0].RouteTargets) != 0 || !slices.Equal(store.lastSr[0].Segments, []string{"fd00:2::1"}) {
+		t.Errorf("want the local policy without advertisement or targets, got %+v", store.lastSr)
 	}
 }
 

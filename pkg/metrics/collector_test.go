@@ -88,6 +88,8 @@ func (f fakeEVPNExport) ExportStats() ([]export.BDExportSnapshot, int) {
 	return f.bds, f.es
 }
 
+func (fakeEVPNExport) PendingRT4Withdrawals() int { return 3 }
+
 type fakeProber []prober.PathStatus
 
 func (f fakeProber) Status() []prober.PathStatus { return f }
@@ -192,6 +194,9 @@ vinbero_bgp_evpn_irb_host_paths 9
 # HELP vinbero_bgp_evpn_irb_svi_neighbors SVI neighbours recorded as installed by the EVPN applier.
 # TYPE vinbero_bgp_evpn_irb_svi_neighbors gauge
 vinbero_bgp_evpn_irb_svi_neighbors 10
+# HELP vinbero_bgp_evpn_export_rt4_pending_withdrawals Number of EVPN RT4 withdrawals waiting for a retry.
+# TYPE vinbero_bgp_evpn_export_rt4_pending_withdrawals gauge
+vinbero_bgp_evpn_export_rt4_pending_withdrawals 3
 # HELP vinbero_bgp_enabled Whether the in-process BGP speaker is enabled (1 or 0).
 # TYPE vinbero_bgp_enabled gauge
 vinbero_bgp_enabled 1
@@ -233,6 +238,7 @@ vinbero_cplane_plugin_memory_bytes{backend="wasm",name="obs"} 262144
 		"vinbero_bgp_evpn_rt5_pending_gateway_paths",
 		"vinbero_bgp_evpn_irb_host_paths",
 		"vinbero_bgp_evpn_irb_svi_neighbors",
+		"vinbero_bgp_evpn_export_rt4_pending_withdrawals",
 		"vinbero_bgp_enabled",
 		"vinbero_bgp_peer_established",
 		"vinbero_bpf_map_entries",

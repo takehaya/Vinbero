@@ -154,7 +154,11 @@ To advertise separately, pass `color`, `endpoint`, `segments`, `distinguisher` a
 
 If the SR Policy has not arrived yet or has been withdrawn, the `sr_policy_map` lookup misses and the route falls back to the bare service SID. A `policy_id` keeps a reference count of the steering routes and is reclaimed for reuse once neither references nor candidates remain.
 
-`SrPolicyCreate` also accepts `advertise: true` to advertise the local policy as distinguisher 0 over BGP directly. For distinguisher 0 of the same `{color, endpoint}`, `SrPolicyCreate{advertise: true}` and `BgpAdvertiseSrPolicy` (including `BgpWithdrawSrPolicy`) reject each other so only one service manages the advertisement. Advertising requires `--bgp-enabled` and a valid IPv6 `bgp.global.next_hop`. Because the local policy is applied before the advertisement is validated, an advertisement error can be returned while the local policy stays installed.
+`SrPolicyCreate` also accepts `advertise: true` to advertise the local policy as distinguisher 0 over BGP directly. For distinguisher 0 of the same `{color, endpoint}`, `SrPolicyCreate{advertise: true}` and `BgpAdvertiseSrPolicy` (including `BgpWithdrawSrPolicy`) reject each other so only one service manages the advertisement. Advertising requires `--bgp-enabled` and a valid IPv6 `bgp.global.next_hop`.
+
+If the first advertisement fails after vinberod installs the local policy, the policy stays local and vinberod saves it without route targets.
+If `SrPolicyCreate` or `SrPolicyUpdate` fails to replace or withdraw an existing advertisement, vinberod restores the previous local candidate and keeps its saved segments, preference and route targets.
+A restart then advertises the previous policy to the same headends.
 
 The first segment is the outer destination at a headend that installs the policy. If it is an unreachable address such as loopback, link-local, or multicast, the advertisement still goes out and vinberod logs a warning at most once per address. Later segments may be packed C-SID containers and are not checked this way.
 
