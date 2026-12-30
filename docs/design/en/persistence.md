@@ -100,7 +100,17 @@ State without `vrf_objects` can still be read; ids are then assigned at startup 
 
 If pinned maps still hold state for a vrf_id that state.json does not record, for example because state.json was lost or could not be saved, startup assigns ids from above that id and deletes that id's headend entries. For the startup order and the handling of ACs whose interface disappeared, see [vrf.md](vrf.md#persistence-and-boot).
 
-If a known top-level section repeats in `state.json`, vinberod logs one warning naming that section per load and follows Go's JSON decoding rules (later arrays set the length and update entries by position, while repeated `sr_policy_ids` objects keep the last value for each key).
+Each time `vinberod` loads `state.json`, it logs one warning per repeated top-level section it recognizes.
+The warning names the section, and the next save writes only the resulting state.
+Go's JSON decoder processes the sections in file order.
+
+- A later array sets the length and updates entries by position.
+  In `vrfs`, `bridges`, `irbs`, `devices`, and `unreachable_default_pending`, omitted fields keep their earlier values at that position.
+  For example, a `vrfs` entry that supplies only a new `name` keeps the previous VRF's `table_id` and `members`.
+  In `runtime_*` arrays and `service_sids`, each new entry replaces the entire record at that position.
+- In `sr_policy_ids`, the last value for each key wins.
+  In `vrf_objects`, `runtime_bgp_routes`, and `runtime_vrf_policy`, the later object replaces the entire earlier object.
+- A later `null` clears the whole section.
 
 The `state.json` format is an internal implementation detail, and hand-editing is discouraged. Operate through the `vinbero` CLI except for the repair steps above or reassigning the owning VRF of a bridge record.
 

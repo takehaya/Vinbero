@@ -100,7 +100,17 @@ VRF オブジェクトは `vrf_objects` に保存します。`next_vrf_id` は�
 
 `state.json` の消失や保存失敗などにより、pin した map に `state.json` が記録していない `vrf_id` の状態が残っている場合があります。その場合、起動時は残っている最大 id より上から採番し、記録にない id の headend entry を削除します。処理順や interface 消失時の AC の扱いについては、[vrf.md](vrf.md#永続化と-boot) を参照してください。
 
-`state.json` の最上位で既知の項目が重複すると、vinberod は読み込み時にその項目名を 1 回だけ警告に出し、Go の JSON decoder の規則に従います (配列は後の配列の長さに合わせて同じ位置の要素を更新し、`sr_policy_ids` では key ごとに最後の値を残します)。
+`state.json` の最上位で既知の項目が重複すると、`vinberod` は読み込みのたびに、重複した項目ごとに 1 回だけ警告を出します。
+警告には項目名が出ますが、次の保存でファイルに残るのは読み込み後の状態だけです。
+Go の JSON decoder はファイルに現れる順に項目を処理します。
+
+- 配列は後の配列の長さに合わせ、同じ位置の要素を更新します。
+  `vrfs`、`bridges`、`irbs`、`devices`、`unreachable_default_pending` では、後の要素で省いた field に、前の配列の同じ位置にあった値が残ります。
+  たとえば `vrfs` で新しい `name` だけを指定すると、前の VRF の `table_id` と `members` を引き継ぎます。
+  `runtime_*` の配列と `service_sids` では、同じ位置の記録を丸ごと置き換えます。
+- `sr_policy_ids` では key ごとに最後の値が残ります。
+  `vrf_objects`、`runtime_bgp_routes`、`runtime_vrf_policy` では、後の object が前の object を丸ごと置き換えます。
+- 後から同じ項目に `null` を指定すると、その項目全体が空になります。
 
 `state.json` のフォーマットは内部実装扱いのため、手編集は推奨しません。上記の修復手順や bridge record の owning VRF 付け替えといった例外を除き、`vinbero` CLI 経由で操作してください。
 
