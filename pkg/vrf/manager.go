@@ -248,13 +248,19 @@ type runtimeACKey struct {
 
 // NewManager returns an empty manager. The global VRF (id 0) is implicit.
 func NewManager() *Manager {
+	return NewManagerWithIfindexCheck(IfindexExists)
+}
+
+// NewManagerWithIfindexCheck uses exists for the same interfaces the
+// caller resolves by name during reconciliation.
+func NewManagerWithIfindexCheck(exists func(uint32) (bool, error)) *Manager {
 	return &Manager{
 		byName: make(map[string]*VRF),
 		byID:   make(map[uint32]string),
 		nextID: 1,
 
 		runtimeACs:    make(map[runtimeACKey]struct{}),
-		ifindexExists: IfindexExists,
+		ifindexExists: exists,
 		logger:        zap.NewNop(),
 
 		unsavedDeletes: make(map[string]uint64),

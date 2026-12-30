@@ -35,7 +35,11 @@ func (s *staleIngress) Unwrap() error { return vrf.ErrIngressChanged }
 func (i *deviceIngress) inspect(s *staleIngress) (vrf.LinkInfo, vrf.DeviceRepair, error) {
 	links, err := i.lookup(s.index)
 	if err != nil {
-		return vrf.LinkInfo{}, vrf.DeviceRepair{}, err
+		// Retry a failed netlink read once. A successful read that shows
+		// the name moved must still stop the attach.
+		if links, err = i.lookup(s.index); err != nil {
+			return vrf.LinkInfo{}, vrf.DeviceRepair{}, fmt.Errorf("could not read %s twice by ifindex %d. Retry the attach: %w", s.name, s.index, err)
+		}
 	}
 	port, ok := links[s.index]
 	if !ok || port.Name != s.name && !slices.Contains(port.AltNames, s.name) {
@@ -45,6 +49,15 @@ func (i *deviceIngress) inspect(s *staleIngress) (vrf.LinkInfo, vrf.DeviceRepair
 	return port, repair, err
 }
 
+// A closed VRF table would discard the outer packets of an L2 circuit.
+// Leave that port masterless, but still check its ACs before opening XDP.
+func (v *Vinbero) keepMasterless(index uint32, repair vrf.DeviceRepair) (bool, error) {
+	if repair.Table == 0 || !v.ingress.mgr.TableClosed(repair.Table) {
+		return false, nil
+	}
+	return v.hasHeadendL2(index)
+}
+
 func (v *Vinbero) checkIngressLocked(a *deviceAttachment, restoreMember bool) error {
 	if v.ingress == nil {
 		return nil
@@ -52,11 +65,24 @@ func (v *Vinbero) checkIngressLocked(a *deviceAttachment, restoreMember bool) er
 	s := &staleIngress{a.Name, uint32(a.Ifindex)}
 	a.ingressRevision = v.ingress.mgr.IngressRevision()
 	_, repair, err := v.ingress.inspect(s)
-	// A failed bridge join is best effort. A VRF member still needs its table.
-	if err == nil && (repair.Reconcile || repair.Table != 0 || restoreMember && repair.Master != "") {
+	if err != nil {
+		return err
+	}
+	if repair.Reconcile || restoreMember && repair.Master != "" {
 		return s
 	}
-	return err
+	// A failed bridge join is best effort. Recheck the L2 exception
+	// against the current port before allowing a missing VRF master.
+	if repair.Table != 0 {
+		skip, err := v.keepMasterless(s.index, repair)
+		if err != nil {
+			return err
+		}
+		if !skip {
+			return s
+		}
+	}
+	return nil
 }
 
 // attachLocked retries once, including the name lookup. Reconcile calls
@@ -87,11 +113,14 @@ func (v *Vinbero) repairIngress(s *staleIngress) error {
 		return err
 	}
 	if repair.Master != "" {
-		if repair.Table != 0 && v.hasHeadendL2(s.index) && i.mgr.TableClosed(repair.Table) {
-			return fmt.Errorf("%w: cannot restore %s to VRF %s with closed table %d while it carries an L2 headend circuit",
-				vrf.ErrIngressChanged, port.Name, repair.Master, repair.Table)
+		skip, err := v.keepMasterless(s.index, repair)
+		if err != nil {
+			return err
 		}
-		if err := v.resMgr.RestoreMember(repair.Member, s.index, repair.Master, repair.MasterIndex, repair.Table); err != nil {
+		if skip {
+			v.logger.Warn("Leaving L2 headend circuit off a VRF with a closed table",
+				zap.String("device", port.Name), zap.String("vrf", repair.Master), zap.Uint32("table", repair.Table))
+		} else if err := v.resMgr.RestoreMember(repair.Member, s.index, repair.Master, repair.MasterIndex, repair.Table); err != nil {
 			if repair.Table != 0 {
 				return fmt.Errorf("%w: restore %s to VRF %s: %w", vrf.ErrIngressChanged, port.Name, repair.Master, err)
 			}

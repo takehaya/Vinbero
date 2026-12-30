@@ -57,7 +57,8 @@ ACs declared in `vrfs.entries[].acs` in the config are handled as follows at sta
 - If the interface is deleted after startup, vinberod logs a warning once and skips only that AC, allowing operations on other ACs and policy to continue. If an interface with the same name returns, the AC takes effect again on the next reconcile. Naming that AC in `VrfAcAdd` before the interface returns yields an error so you can tell it is inactive. Restarting while the interface is still absent causes startup to fail, so remove unused ACs from the config as well.
 - When vinberod confirms that its XDP link is still on a renamed port, it keeps the entry for that ifindex and logs a warning.
   If another interface takes the old name, reconcile also programs the new port.
-  The former port keeps its entry until detach, removal of the AC or a new AC claiming that VLAN on the port. This association lasts only until restart.
+  The former port keeps its entry until the first full reconcile after detach, unless the AC is removed, another AC claims that VLAN on the port or vinberod restarts first.
+  Before that reconcile, [reattaching under the new name](device_attach.md#renames-and-reused-ifindexes) without a replacement AC for that tenant VLAN fails.
   If vinberod cannot check the attachment and no interface has the configured name, reconcile fails and leaves `ingress_vrf_map` unchanged.
 
 Adding `remove_with_interface` to a `VrfAcAdd` AC (`vinbero vrf ac-add --remove-with-interface`) cleans it up automatically when its interface disappears:

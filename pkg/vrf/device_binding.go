@@ -174,7 +174,9 @@ func (m *Manager) CheckDevice(index uint32, port LinkInfo) (DeviceRepair, error)
 			continue
 		}
 		if !seen[ac.VLAN] {
-			return DeviceRepair{}, fmt.Errorf("%w: ifindex %d still has the AC of %s on VLAN %d; add the AC under %s or remove the old AC before attaching", ErrIngressChanged, index, ac.Interface, ac.VLAN, port.Name)
+			return DeviceRepair{}, fmt.Errorf("%w: ifindex %d (%s) still has the AC of %s on VLAN %d. "+
+				"After a rename, check the AC under the current name. If the ifindex was reused, check which port still needs the AC and run a full reconcile",
+				ErrIngressChanged, index, port.Name, ac.Interface, ac.VLAN)
 		}
 	}
 	repair.Reconcile = incomplete || b.count[index] != len(seen)

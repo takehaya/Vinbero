@@ -15,21 +15,50 @@ attach は interface ごとに管理します。1 つの attach は、XDP の en
 
 bpf_link は既定では pin しません。attach は daemon の生存期間に縛られ、daemon が終了すると kernel から外れます。再起動後の復旧は state file からの再 attach で行い、[persistence.md](persistence.md) で扱う他の資源と同じ考え方です。`settings.graceful_restart.enabled` が有効なときは link を pin し、daemon が止まっても attach したまま残します。次の daemon は [persistence.md の XDP program の attach](persistence.md#xdp-program-の-attach) の手順でその link を引き継ぎます。
 
+## attach 前の port の確認
+
 vinberod は XDP を attach する前に、interface 名と altname で指定した [AC](vrf.md) を、現在の ifindex に設定した VLAN と VRF に照らし合わせます。
 port の作り直しで対応が変わった場合は、その port の reconcile を 1 回実行し、もう一度確認してから attach します。
-attach していない port を改名すると、以前の名前で指定した tenant の AC がその ifindex に残っていることがあります。
-同じ VLAN の AC が新しい名前に無ければ、`DeviceAttach` は `FAILED_PRECONDITION` を返します。
-新しい名前で AC を追加するか、以前の AC を削除してから再試行してください。
+ifindex を指定して link を読み取れなかったときは、1 回だけ再試行します。
+その間に port が再び変わった場合や、map や policy の書き込みに失敗した場合は、interface の状態とエラーの内容を確認してから再試行してください。
+
+### port の改名と ifindex の再利用
+
+ifindex に別の名前で指定した tenant の entry が残っていて、現在の port に同じ VLAN の AC がない場合、`DeviceAttach` は `FAILED_PRECONDITION` を返します。
+AC を変更する前に、エラーに表示された名前、ifindex、VLAN を確認してください。
+
+- attach していない port を **改名**しても、AC は以前の名前のままです。
+  config で AC を指定した port を attach 中に改名し、detach してから再び attach するときにも、同じエラーが出ることがあります。
+  vinberod が attach 中の改名を確認すると、実行時に追加した AC は新しい名前に更新しますが、config の AC は名前を変えません。
+  port を同じ tenant に残すには、attach の前に現在の名前で AC を追加してください。
+  config に古い名前が残っていれば、そちらも直してください。
+- 別の port が **ifindex や名前を再利用**していることもあります。
+  別の port が今も使う AC は残してください。
+  attach する port を global VRF に入れる場合は、全体の reconcile が済んでから再試行してください。
+
+attach を拒否するのは、以前の entry が残っている間だけです。
+vinberod は AC や ingress policy を変更する RPC のたびに全体を reconcile します。
+別の port の AC を変更したときも同じです。
+この処理で detach 中の port の entry が消えると、新しい名前に AC がなくても同じ attach が成功します。
+このとき、port は v0.2.1 と同じく global VRF（`vrf_id` 0）に入ります。
+tenant の port を attach する前に、現在の名前で AC があることを確認してください。
+
 削除を確認した port と同じ ifindex を持つだけでは、新しい port は `global` の AC を引き継ぎません。
 default-deny が有効な場合は、新しい port の現在の名前で AC を追加すると通信が通ります。
 
-member として記録した port を作り直したときに master が無ければ、vinberod は元の bridge または kernel の VRF device に port を戻し、warning を出します。
+### bridge と VRF の member の復旧
+
+member として記録した port を作り直したときに master がなければ、vinberod は元の bridge または kernel の VRF device に port を戻そうとします。
 すでに master があれば変更しません。
 kernel が bridge への追加を拒否した場合は warning を出して attach を続けます。
-元の VRF device に戻せない場合や、interface 名と altname で master が異なる場合は、member の記録を確認してから再試行してください。
-L2 headend の回線がある port は、unreachable default で閉じた table の VRF には戻せません。
-回線を別の port に移すか、[table を開いた状態にして](vrf.md#encap-の外側の経路)から再試行してください。
 XDP で bridge の member を tenant の VRF に分類するには、別途 AC が必要です。
+
+L2 headend の回線がある port を、unreachable default で table を閉じた VRF に戻すと、回線の外側の packet が破棄されます。
+この場合、vinberod は warning を出し、master がないまま attach を続けます。
+元の VRF に戻すには、回線を別の port に移すか、[table を開いた状態にして](vrf.md#encap-の外側の経路)から attach し直してください。
+
+元の VRF device への追加を試みて失敗した場合や、interface 名と altname で master が異なる場合は、attach に失敗します。
+member の記録、VRF device の ifindex、table を確認してから再試行してください。
 
 ## API
 
@@ -46,6 +75,7 @@ XDP で bridge の member を tenant の VRF に分類するには、別途 AC �
 | interface 名が不正（空、15 byte 超、`/` を含むなど）または mode が不明 | `INVALID_ARGUMENT` |
 | attach 対象の interface が存在しない、または detach 対象の interface はあるが attach されていない | `NOT_FOUND` |
 | 別の mode で attach 済み、`internal.devices` の device を detach しようとした、または copy device（vinberod の alias が付いた `vinbero-bum`）を attach しようとした | `FAILED_PRECONDITION` |
+| 別の名前の tenant の entry に対応する AC がない、または元の VRF device を特定できないか member に戻せない（[L2 の回線がある場合の例外](#bridge-と-vrf-の-member-の復旧)を参照） | `FAILED_PRECONDITION` |
 | detach 対象の interface がすでに消えている（link の削除イベントで記録が先に消えた場合も含む） | 成功し、state からも消します |
 | attach されていないが state に記録が残っている（前回の detach で state 書き込みに失敗した場合や、再起動時に attach できなかった場合） | 成功し、state を書き直します |
 | attach 済みの interface を別の名前（altname や、daemon がまだ追っていない改名後の名前）で attach / detach した | その device の attach として扱います。attach は 2 つ目を作らず現在の attach をその名前で返します（別 mode なら `FAILED_PRECONDITION`）。detach はその device を外します |

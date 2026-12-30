@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -13,6 +14,8 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 )
 
@@ -73,11 +76,24 @@ func (*ingressLinks) SetIrbPolicy(bool) error                                { r
 
 func newIngressDevice(t *testing.T) (*Vinbero, *vrf.Manager, *ingressLinks) {
 	t.Helper()
+	return newIngressDeviceWithState(t, filepath.Join(t.TempDir(), "state.json"))
+}
+
+func newIngressDeviceWithState(t *testing.T, path string) (*Vinbero, *vrf.Manager, *ingressLinks) {
+	t.Helper()
 	ops := &ingressLinks{fakeLinkOps: newFakeLinkOps("p4")}
-	v := newTestVinbero(t, ops.fakeLinkOps, filepath.Join(t.TempDir(), "state.json"))
+	v := newTestVinbero(t, ops.fakeLinkOps, path)
 	v.devOps = ops
-	m := vrf.NewManager()
-	m.SetStore(vrfStateIn{v.resMgr})
+	m := vrf.NewManagerWithIfindexCheck(func(idx uint32) (bool, error) {
+		_, err := ops.name(int(idx))
+		if errors.Is(err, ErrNoInterface) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if v.resMgr != nil {
+		m.SetStore(vrfStateIn{v.resMgr})
+	}
 	v.SetACRenamer(m.RenameRuntimeACsLater)
 	m.SetPortCheck(v.HoldsPort)
 	v.SetDeviceVRFs(m)
@@ -260,10 +276,18 @@ func testRecreatedVeth(t *testing.T, master string) {
 		if err := v.mapOps.CreateHeadendL2(idx, 42, l2Entry(100), [bpf.ESILen]byte{}); err != nil {
 			t.Fatal(err)
 		}
-		_, err = v.AttachDevice(ac.Interface, "")
+		d := attachIngress(t, v, ac.Interface)
 		links, readErr := vrf.SnapshotLinkByIndex(idx)
-		if !errors.Is(err, vrf.ErrIngressChanged) || readErr != nil || links[idx].Master != 0 {
-			t.Fatalf("circuit on closed table: attach=%v, port=%v, read=%v", err, links[idx], readErr)
+		if uint32(d.Ifindex) != idx || readErr != nil || links[idx].Master != 0 || !links[idx].XDP {
+			t.Fatalf("circuit on closed table: device=%v, port=%v, read=%v", d, links[idx], readErr)
+		}
+		id, _ := m.IDForName("tenant")
+		var got uint32
+		if err := v.obj.IngressVrfMap.Lookup(bpf.IngressACKey{Ifindex: idx}, &got); err != nil || got != id {
+			t.Fatalf("masterless port: vrf_id %d, err %v, want %d", got, err, id)
+		}
+		if err := v.DetachDevice(ac.Interface); err != nil {
+			t.Fatal(err)
 		}
 		if err := v.mapOps.DeleteHeadendL2(idx, 42); err != nil {
 			t.Fatal(err)
@@ -433,6 +457,55 @@ func TestDeviceIngressRenamedWhileDetached(t *testing.T) {
 	ops.ifindexes["q1"] = 31
 	attachIngress(t, v, "q1")
 	check()
+	// A full reconcile forgets the detached port's old name.
+	addIngressAC(t, m, ops, "q1", 42, true)
+	attachIngress(t, v, "p5")
+	if got := ops.got[len(ops.got)-1]; got != 0 {
+		t.Fatalf("after full reconcile: VRF %d, want global", got)
+	}
+}
+
+func TestDeviceIngressConfigRenameAfterDetach(t *testing.T) {
+	v, m, ops := newIngressDevice(t)
+	addIngressAC(t, m, ops, "p4", 0, false)
+	attachIngress(t, v, "p4")
+	renameIface(ops.fakeLinkOps, "p4", "p5")
+	if err := v.DetachDevice("p5"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.AttachDevice("p5", ""); !errors.Is(err, vrf.ErrIngressChanged) {
+		t.Fatalf("config AC still names p4: %v", err)
+	}
+	id := addIngressAC(t, m, ops, "p5", 0, true)
+	attachIngress(t, v, "p5")
+	if got := ops.got[len(ops.got)-1]; got != id {
+		t.Fatalf("after registering p5: VRF %d, want %d", got, id)
+	}
+}
+
+func TestDeviceIngressFormerPortOnRepair(t *testing.T) {
+	v, m, ops := newIngressDevice(t)
+	id := addIngressAC(t, m, ops, "p4", 0, true)
+	// The old ifindex is still present. It might be a renamed port or
+	// a different interface. Repairing p4 must leave both entries intact.
+	ops.ifindexes["p4"], ops.ifindexes["other"] = 99, 10
+	attachIngress(t, v, "p4")
+	if ops.mapping[bpf.IngressACKey{Ifindex: 10}] != id || ops.got[0] != id {
+		t.Fatalf("per-port repair: %v, VRFs at XDP attach %v", ops.mapping, ops.got)
+	}
+	_, err := v.AttachDevice("other", "")
+	if !errors.Is(err, vrf.ErrIngressChanged) || !strings.Contains(err.Error(), "rename") ||
+		!strings.Contains(err.Error(), "reuse") || !strings.Contains(err.Error(), "p4") ||
+		!strings.Contains(err.Error(), "other") || strings.Contains(err.Error(), "remove the old AC") {
+		t.Fatalf("expected guidance for both causes of the mismatch, got %v", err)
+	}
+	if err := m.Reconcile(ops.resolve, ops); err != nil {
+		t.Fatal(err)
+	}
+	attachIngress(t, v, "other")
+	if !slices.Equal(ops.got, []uint32{id, 0}) || ops.mapping[bpf.IngressACKey{Ifindex: 99}] != id {
+		t.Fatalf("after full reconcile: %v, VRFs at XDP attach %v", ops.mapping, ops.got)
+	}
 }
 
 func TestDeviceIngressUnrelatedReconcile(t *testing.T) {
@@ -545,6 +618,68 @@ func TestDeviceIngressUnrelatedWriteBeforeXDP(t *testing.T) {
 		}
 	}
 	addIngressAC(t, m, ops, "q", 0, true)
+}
+
+func TestDeviceIngressReturnDuringMapWrite(t *testing.T) {
+	v, m, ops := newIngressDevice(t)
+	id := addIngressAC(t, m, ops, "p4", 0, true)
+	renameIface(ops.fakeLinkOps, "p4", "p5")
+	// Full reconciliation saw no p4 and is about to remove its entry.
+	// If the name returns now, both the cached entry and AC look right.
+	ops.onWrite = func() {
+		ops.onWrite = nil
+		renameIface(ops.fakeLinkOps, "p5", "p4")
+		a := &deviceAttachment{Device: Device{Name: "p4", Ifindex: 10}}
+		if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
+			t.Fatalf("clearing the entry while XDP starts: %v", err)
+		}
+	}
+	if err := m.Reconcile(ops.resolve, ops); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops.mapping) != 0 {
+		t.Fatalf("expected removal of the missing port, got %v", ops.mapping)
+	}
+	attachIngress(t, v, "p4")
+	if !slices.Equal(ops.got, []uint32{id}) {
+		t.Fatalf("VRFs at XDP attach %v, want [%d]", ops.got, id)
+	}
+}
+
+func TestDeviceIngressRenameBeforeXDP(t *testing.T) {
+	v, m, ops := newIngressDevice(t)
+	addIngressAC(t, m, ops, "p4", 0, true)
+	nic := nicOn()
+	nic.afterSet = func() {
+		nic.afterSet = nil
+		renameIface(ops.fakeLinkOps, "p4", "p5")
+	}
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	_, err := v.AttachDevice("p4", "")
+	if !errors.Is(err, vrf.ErrIngressChanged) || !slices.Equal(ops.calls, []string{"attach tc:10"}) || ops.live() != 0 {
+		t.Fatalf("rename during setup: err=%v links=%v live=%d", err, ops.calls, ops.live())
+	}
+}
+
+func TestDeviceIngressRetryLinkRead(t *testing.T) {
+	for _, failures := range []int{1, 2} {
+		v, _, ops := newIngressDevice(t)
+		reads := 0
+		v.ingress.lookup = func(idx uint32) (vrf.Links, error) {
+			reads++
+			if reads <= failures {
+				return nil, unix.EINTR
+			}
+			return ops.lookup(idx)
+		}
+		_, err := v.AttachDevice("p4", "")
+		if failures == 1 && (err != nil || ops.attaches != 1) {
+			t.Fatalf("transient read failure: %v, calls %v", err, ops.calls)
+		}
+		if failures == 2 && (!errors.Is(err, unix.EINTR) || reads != 2 || ops.live() != 0) {
+			t.Fatalf("persistent read failure: %v, reads %d, calls %v", err, reads, ops.calls)
+		}
+	}
 }
 
 func TestDeviceIngressRenameDuringReconcile(t *testing.T) {
@@ -676,6 +811,27 @@ func TestDeviceIngressRecheckMaster(t *testing.T) {
 	a := &deviceAttachment{Device: Device{Name: "p4", Ifindex: 10}}
 	if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
 		t.Fatalf("masterless VRF member at final XDP check: %v", err)
+	}
+}
+
+func TestDeviceIngressClosedTableNeedsEvidenceOfCircuit(t *testing.T) {
+	v, m, ops := newIngressDevice(t)
+	if _, err := m.SetDevice("tenant", vrf.Device{Ifindex: 40, TableID: 101, Members: []string{"p4"}}); err != nil {
+		t.Fatal(err)
+	}
+	maps := newFakeL2Maps()
+	v.l2 = NewL2Circuits(maps, nil, nil)
+	maps.failWhere = true
+	if _, err := v.AttachDevice("p4", ""); err == nil || !strings.Contains(err.Error(), "injected lookup failure") || ops.live() != 0 {
+		t.Fatalf("unreadable circuit map: err=%v, links=%v", err, ops.calls)
+	}
+	maps.failWhere = false
+	maps.entries[circuitKey{10, 42}] = bpf.HeadendEntry{BdId: 100}
+	core, logs := observer.New(zap.WarnLevel)
+	v.logger = zap.New(core)
+	attachIngress(t, v, "p4")
+	if logs.FilterMessageSnippet("closed table").Len() != 1 {
+		t.Fatalf("expected one warning about skipping the VRF join, got %v", logs.All())
 	}
 }
 
