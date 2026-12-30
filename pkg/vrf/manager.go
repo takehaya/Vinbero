@@ -1695,13 +1695,25 @@ func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Prog
 // renamed while detached could drop its entry before its own attach.
 // Leave IRB and removal of vanished ACs to a full reconcile.
 func (m *Manager) ReconcileDevice(index uint32, port LinkInfo, resolve func(string) (uint32, error), prog Programmer) error {
-	_, err := m.reconcileIngress(resolve, prog, &deviceTarget{index, port})
+	_, err := m.reconcileIngress(resolve, prog, &deviceTarget{index: index, port: port})
 	return err
 }
 
 type deviceTarget struct {
 	index uint32
 	port  LinkInfo
+	names map[string]uint32 // names resolved for this port's ACs
+}
+
+// Checking the former ports can take time. Verify each name used for
+// this repair once more before writing the new port's VLANs.
+func (t *deviceTarget) confirm(resolve func(string) (uint32, error)) error {
+	for name := range t.names {
+		if idx, err := resolve(name); err != nil || idx != t.index {
+			return fmt.Errorf("%w: cannot confirm %s at ifindex %d", ErrIngressChanged, name, t.index)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) reconcileIngress(resolve func(string) (uint32, error), prog Programmer, target *deviceTarget) ([]runtimeACKey, error) {
@@ -1710,6 +1722,11 @@ func (m *Manager) reconcileIngress(resolve func(string) (uint32, error), prog Pr
 	m.mu.Lock()
 	m.releasedInWrite = make(map[uint32]portRelease)
 	m.changing = make(map[uint32]bool)
+	if target != nil {
+		// A replacement on this index must wait even while the AC
+		// names are being resolved, before we know the map diff.
+		m.changing[target.index] = true
+	}
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -1739,6 +1756,11 @@ func (m *Manager) reconcileIngress(resolve func(string) (uint32, error), prog Pr
 	}
 	m.keepAttachedPorts(&res, previous, target)
 	enabled := pol.DefaultDeny || keepsAnAC(snaps, res.gone)
+	if target != nil {
+		if err := target.confirm(resolve); err != nil {
+			return nil, err
+		}
+	}
 	m.markChangingPorts(res.mapping)
 	if err := prog.SetIngressVrf(res.mapping); err != nil {
 		return nil, err
@@ -1914,6 +1936,8 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 				// Only a full reconcile refreshes every name in the cache.
 				m.setResolved(r.next)
 				m.noteSkipped(snaps, res)
+			} else {
+				target.names = r.next
 			}
 			return res, nil
 		}

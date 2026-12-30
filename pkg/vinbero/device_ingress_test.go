@@ -358,6 +358,39 @@ func TestDeviceIngressDisappearsDuringRepair(t *testing.T) {
 	}
 }
 
+func TestDeviceIngressTargetReusedDuringRepair(t *testing.T) {
+	v, m, ops := newIngressDevice(t)
+	addIngressAC(t, m, ops, "p4", 0, true)
+	ops.ifindexes["p4"], ops.ifindexes["other"] = 99, 30
+	v.ingress.resolve = func(name string) (uint32, error) {
+		index, err := ops.resolve(name)
+		if name == "p4" && err == nil {
+			// The lookup saw p4, but q now has its ifindex. A different
+			// port can attach immediately. Only q must wait for repair.
+			renameIface(ops.fakeLinkOps, "p4", "q")
+			attachIngress(t, v, "other")
+			v.devMu.Lock()
+			_, attachErr := v.attachOnceLocked("q", "", true)
+			v.devMu.Unlock()
+			var stale *staleIngress
+			if !errors.As(attachErr, &stale) {
+				t.Errorf("attached q during p4 repair: %v", attachErr)
+			}
+		}
+		return index, err
+	}
+	if _, err := v.AttachDevice("p4", ""); !errors.Is(err, vrf.ErrIngressChanged) {
+		t.Errorf("repair on reused ifindex: %v", err)
+	}
+	if _, ok := ops.mapping[bpf.IngressACKey{Ifindex: 99}]; ok {
+		t.Fatalf("wrote p4's AC to q: %v", ops.mapping)
+	}
+	attachIngress(t, v, "q")
+	if !slices.Equal(ops.got, []uint32{0, 0}) {
+		t.Fatalf("VRFs at attach %v", ops.got)
+	}
+}
+
 func TestDeviceIngressConfigOnForeignBridge(t *testing.T) {
 	withKernelNetns(t)
 	addVeth(t, "p4", "peer4")
