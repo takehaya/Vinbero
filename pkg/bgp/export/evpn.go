@@ -118,6 +118,9 @@ type EVPNExporter struct {
 	// bridge domains with its RD without a walk of bds.
 	bdsByRD map[string]map[uint16]struct{}
 	irbCfg  map[uint16]*BDIRBExportConfig
+	// An ES can have several old RDs awaiting withdrawal, even after deletion.
+	// Index them by ESI so deleting one segment only retries its own routes.
+	rt4Retry map[[bpf.ESILen]byte]map[string]struct{}
 	// es maps a locally-attached Ethernet Segment ID to the RD and address its
 	// RT4 was advertised with, so DisableES can build the withdraw key and
 	// EnableES can tell a changed address. RT4 carries no SRv6 SID, so there is
@@ -197,6 +200,7 @@ func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manag
 		bdsByRD:  make(map[string]map[uint16]struct{}),
 		irbCfg:   make(map[uint16]*BDIRBExportConfig),
 		es:       make(map[[bpf.ESILen]byte]esAdvert),
+		rt4Retry: make(map[[bpf.ESILen]byte]map[string]struct{}),
 	}
 }
 
@@ -325,9 +329,7 @@ func (e *EVPNExporter) EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [
 		// goes first, whether or not the RD changed: kept up after a failed
 		// push it would stay a candidate at the peers. Under another RD the
 		// new push does not touch it, since the session takes it for another
-		// route. The session fails a withdrawal only when it is stopped (the
-		// push below then fails too), so a failure is logged and the push
-		// goes on.
+		// route. A failed withdrawal is retried unless the push replaces it.
 		e.disableESLocked(esi)
 		hadPrev = false
 	}
@@ -349,14 +351,14 @@ func (e *EVPNExporter) EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [
 	if err := e.evpn.PushEVPNEthernetSegment(context.Background(), r); err != nil {
 		return fmt.Errorf("advertise RT4 for esi %s: %w", bpf.FormatESI(esi), err)
 	}
+	// The session withdraws by canonical RD and ESI, even if the originating
+	// address changed. A late retry would withdraw the RT4 we just pushed.
+	e.finishRT4WithdrawalLocked(esi, rd, "RT4 advertised again, canceled pending withdrawal")
 	if hadPrev && prev.rd != rd {
 		// The RD changed, so the new push created a different NLRI (RD+ESI) and did
 		// not supersede the old one; withdraw it explicitly. Non-fatal: the new RT4
 		// is already up.
-		if err := e.evpn.WithdrawEVPNEthernetSegment(context.Background(), bgp.EVPNESKey{RD: prev.rd, ESI: esi}); err != nil {
-			e.logger.Warn("withdraw superseded RT4 after RD change",
-				zap.String("esi", bpf.FormatESI(esi)), zap.String("old_rd", prev.rd), zap.Error(err))
-		}
+		e.withdrawRT4Locked(esi, prev.rd)
 	}
 	e.es[esi] = esAdvert{rd: rd, localPE: src}
 	e.logger.Info("ethernet segment enabled for EVPN RT4 auto advertise",
@@ -365,11 +367,11 @@ func (e *EVPNExporter) EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [
 	return nil
 }
 
-// DisableES withdraws the RT4 advertised for the Ethernet Segment. A no-op for an
-// ES that was not advertised.
+// DisableES withdraws the segment's RT4 and retries any older withdrawals.
 func (e *EVPNExporter) DisableES(esi [bpf.ESILen]byte) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.retryESWithdrawalsLocked(esi)
 	e.disableESLocked(esi)
 }
 
@@ -384,15 +386,13 @@ func (e *EVPNExporter) RDForESI(esi [bpf.ESILen]byte) (string, bool) {
 	return adv.rd, ok
 }
 
-// disableESLocked withdraws the ES's RT4 and drops its state. The caller holds e.mu.
+// disableESLocked retires the active RT4. The caller holds e.mu.
 func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
 	adv, ok := e.es[esi]
 	if !ok {
 		return
 	}
-	if err := e.evpn.WithdrawEVPNEthernetSegment(context.Background(), bgp.EVPNESKey{RD: adv.rd, ESI: esi}); err != nil {
-		e.logger.Warn("withdraw RT4 on disable", zap.String("esi", bpf.FormatESI(esi)), zap.Error(err))
-	}
+	e.withdrawRT4Locked(esi, adv.rd)
 	delete(e.es, esi)
 }
 
@@ -739,7 +739,8 @@ func (e *EVPNExporter) SIDsForBD(bdID uint16) []string {
 
 // Close disables every enabled bridge domain, withdrawing its RT2s/RT3 and
 // releasing its End.DT2U/DT2M SIDs without dropping persisted ServiceSIDRecords
-// so the next daemon start reuses the same SIDs.
+// so the next daemon start reuses the same SIDs. It withdraws the active RT4s
+// and makes a final pass over failed withdrawals before the session stops.
 func (e *EVPNExporter) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -749,6 +750,11 @@ func (e *EVPNExporter) Close() {
 	clear(e.irbCfg)
 	for esi := range e.es {
 		e.disableESLocked(esi)
+	}
+	e.retryRT4WithdrawalsLocked()
+	if len(e.rt4Retry) != 0 {
+		e.logger.Warn("RT4 withdrawals still pending at shutdown", zap.Int("segments", len(e.rt4Retry)))
+		clear(e.rt4Retry)
 	}
 }
 
@@ -762,6 +768,7 @@ func (e *EVPNExporter) Detach() {
 	clear(e.bds)
 	clear(e.bdsByRD)
 	clear(e.irbCfg)
+	clear(e.rt4Retry)
 	clear(e.es)
 }
 
@@ -851,7 +858,8 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 	e.refillAllRT2Locked(bdID, st)
 }
 
-// WithdrawGoneMACs withdraws the RT2 of every advertised MAC that is no
+// WithdrawGoneMACs retries pending RT4 withdrawals, even for deleted
+// segments. It withdraws the RT2 of every advertised MAC that is no
 // longer a local entry of fdb_map, and the MAC+IP RT2 of every host whose
 // MAC is a remote entry, in every enabled bridge domain, and lets
 // the MACs the cap held back take the places that frees. The data plane
@@ -867,6 +875,7 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 func (e *EVPNExporter) WithdrawGoneMACs() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.retryRT4WithdrawalsLocked()
 	for _, bdID := range slices.Sorted(maps.Keys(e.bds)) {
 		st := e.bds[bdID]
 		if !st.rt3Advertised {

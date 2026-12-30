@@ -652,6 +652,12 @@ DF を手動で指定できるのは `legacy` のときだけです。
   - 手で広報した RT4 (`bgp advertise-evpn-es`) は考慮しません。RT4 をそのように広報する segment には DF を与えないでください。
   - `es create`、`es df-set`、`es df-clear` の応答は election の後に `esi_map` にある DF を返し、`es list` もそれを示します。state file には operator が与えた DF を残します。
 - `rd` を付けて `es create` した segment について EVPN auto-advertise が送る RT4 は、PE を segment の `local_pe_src_addr` で表します。NLRI の originating router's IP と next hop の両方がこのアドレスです。`rfc7432` では、受信側は originating router の IP で DF を選びます。route reflector が next hop を書き換えると、`legacy` の DF 選出と、両方式の split horizon に影響します。受信側が next hop と照合できるように、`local_pe_src_addr` には PE が encap したフレームの outer source を指定してください。RT4 に `bgp.global.next_hop` は使いません。`es create` で segment の `local_pe_src_addr` を変えると、`rd` を変えたかどうかに関わらず、古いアドレスの RT4 を撤去してから新しい RT4 を広告します。アドレスは NLRI の一部なので新しい RT4 は古い RT4 を置き換えず、古い RT4 が残ると peer の候補に残り続けるからです。BGP speaker が有効なとき、attached な segment の `es create` は、routable な IPv6 address でない `local_pe_src_addr` (IPv4、IPv4-mapped、`::`、loopback、link-local、multicast) を拒否します。どの PE も RT4 でそのアドレスを名指せないので、ほかの PE はこの PE を候補から外し、2 台の PE が DF になりえるからです。`legacy` では、`es create --df-pe` や `es df-set` で与える DF も同じ条件を満たす必要があります。どの PE のアドレスでもない DF では、segment へ BUM を送る PE が無くなることがあるからです。`es df-set` は空のアドレスと `::` も拒否します。`esi_map` ではこれらは DF なし (すべての PE が転送する) を意味するからで、DF を消すには `es df-clear` を使います。BGP が無効なときは選出も RT4 の送信も無く、静的な DF の判定はバイト列を比べるだけなので、これらの検査はしません。空のアドレスや `::` を与えた `es df-set` は、`es df-clear` と同じく DF を消します。BGP が無効なとき、またはこれらの検査より前に、そのようなアドレスで保存された segment も起動時には復元されます。BGP speaker が有効なら、vinberod は起動時に segment と field を示す Warn の log を出すので、routable なアドレスで作り直してください。そのような `local_pe_src_addr` の segment の RT4 は広告せず、広告済みの RT4 も撤去します。どの PE のアドレスでもない DF は、復元されたあと `es df-set`、`es df-clear` または election が置き換えるまで残ります。
+- EVPN auto-advertise が RT4 の撤去に失敗すると、ほかの PE がこの PE を引き続き DF に選ぶことがあります。
+  `vinberod` は `es delete` の後も、定期的に FDB を照合するたびに撤去を再試行します。
+  同じ ESI と RD で RT4 の広告に成功すると、その組の再試行を取り消します。
+  以前の RD の撤去は引き続き試みます。
+  撤去待ちになったときに一度だけ、警告に ESI と RD を記録します。
+  撤去待ちの件数は `vinbero_bgp_evpn_export_rt4_pending_withdrawals` で確認できます。
 - ESI は 10 octet で、先頭の 1 octet が type です (RFC 7432 §5)。vinberod が受け付けるのは次の形だけで、`vinbero es create`、`bgp advertise-evpn-mac` / `advertise-evpn-es` / `advertise-evpn-ad`、`hl2 create`、`bd-peer create` の `--esi` が同じ検査を通ります。それ以外はエラーを返し、値を直して通すことはしません。エラーには、誤っている octet と、その type の並びを示します。
   - type 0 (任意): 続く 9 octet は何でもかまいません。全 0 は single-homed を表します。
   - type 1 (LACP): system MAC 6 octet、port key 2 octet、最後の 1 octet は 0x00 です。
