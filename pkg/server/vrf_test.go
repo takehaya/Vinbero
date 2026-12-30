@@ -571,6 +571,17 @@ func TestVrfServer_VanishedRuntimeACDoesNotBlockOthers(t *testing.T) {
 	})); err != nil {
 		t.Errorf("remove of the vanished AC: %v", err)
 	}
+	// Removing an AC the VRF does not have changes none, but still resolves
+	// all others again: the refusal of a device attach relies on it.
+	present["veth-c"] = noHostIfindex + 4
+	if _, err := s.VrfAcRemove(context.Background(), connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: "veth-b"},
+	})); err != nil {
+		t.Errorf("remove of an absent AC: %v", err)
+	}
+	if _, ok := prog.mapping[bpf.IngressACKey{Ifindex: noHostIfindex + 4}]; !ok || len(prog.mapping) != 1 {
+		t.Errorf("no reconcile on the remove of an absent AC: %v", prog.mapping)
+	}
 }
 
 // The interface of an AC the config declares vanishing while vinberod runs

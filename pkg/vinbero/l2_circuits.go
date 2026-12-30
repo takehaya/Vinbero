@@ -338,22 +338,24 @@ func (c *L2Circuits) Flush() (uint32, error) {
 	return uint32(n), nil
 }
 
-// hasIfindex checks the headend_l2 map. The watcher also needs saved
-// records so it can finish deleting a circuit already gone from the map.
-func (c *L2Circuits) hasIfindex(ifindex uint32, includeSaved bool) (bool, error) {
+// hasIfindex reports whether ifindex has any saved circuit record or
+// headend_l2 BPF map entry. On a map lookup error it returns true so the
+// caller falls back to confirming deletion rather than skipping cleanup.
+func (c *L2Circuits) hasIfindex(ifindex uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if includeSaved && c.store != nil {
+	if c.store != nil {
 		for _, r := range c.store.L2Circuits() {
 			if r.Ifindex == ifindex {
-				return true, nil
+				return true
 			}
 		}
 	}
 	if c.maps == nil {
-		return false, nil
+		return false
 	}
-	return c.maps.HasHeadendL2(ifindex)
+	has, err := c.maps.HasHeadendL2(ifindex)
+	return err != nil || has
 }
 
 // deleteWhere removes the entries and records of the interfaces match

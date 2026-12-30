@@ -147,7 +147,7 @@ type Manager struct {
 	releasedInWrite   map[uint32]portRelease // detached or deleted during reconcile
 	changing          map[uint32]bool        // ifindexes under review for removal or affected by the write
 	ingressRevision   uint64                 // last full resolution of AC names
-	bindings          *deviceBindings        // invalidated under mu on AC, member or ingress changes
+	bindings          *deviceBindings        // invalidated under mu on AC or ingress changes
 	ingressIncomplete bool                   // map and policy have not both been written
 	mu                sync.RWMutex
 	l3mdevKeeper      L3mdevRuleKeeper
@@ -1073,7 +1073,6 @@ func (m *Manager) syncMembers(rec MemberRecorder) {
 }
 
 func (m *Manager) applyRecordedMembersLocked(vrfs, bridges map[string][]string) {
-	m.bindings = nil
 	for _, v := range m.byName {
 		if v.Device != nil {
 			if members, ok := vrfs[v.Name]; ok {
@@ -1108,7 +1107,6 @@ func (m *Manager) SetDevice(name string, d Device) (VRF, error) {
 		m.noteTableLocked(old.TableID, v.ID, false)
 	}
 	v.Device = &dd
-	m.bindings = nil
 	m.noteTableLocked(dd.TableID, v.ID, true)
 	return v.clone(), nil
 }
@@ -1308,7 +1306,6 @@ func (m *Manager) SetBridge(name string, b Bridge) (VRF, error) {
 	}
 	m.byBd[bb.BdID] = name
 	v.Bridge = &bb
-	m.bindings = nil
 	return v.clone(), nil
 }
 
@@ -1486,7 +1483,6 @@ func (m *Manager) RemoveBridge(name string) (removed bool) {
 	}
 	delete(m.byBd, v.Bridge.BdID)
 	v.Bridge = nil
-	m.bindings = nil
 	return true
 }
 

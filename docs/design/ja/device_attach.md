@@ -20,12 +20,14 @@ bpf_link は既定では pin しません。attach は daemon の生存期間に
 vinberod は XDP を attach する前に、interface 名と altname で指定した [AC](vrf.md) を、現在の ifindex に設定した VLAN と VRF に照らし合わせます。
 port の作り直しで対応が変わった場合は、その port の reconcile を 1 回実行し、もう一度確認してから attach します。
 ifindex を指定して link を読み取れなかったときは、1 回だけ再試行します。
-その間に port が再び変わった場合や、map や policy の書き込みに失敗した場合は、interface の状態とエラーの内容を確認してから再試行してください。
+その間に port が再び変わった場合、link を読み取れないままの場合、map や policy の書き込みに失敗した場合は attach しません。
+packet が global VRF や別の tenant に入るおそれがあるためです。
+interface の状態とエラーの内容を確認してから再試行してください。
 
 ### port の改名と ifindex の再利用
 
 ifindex に別の名前で指定した tenant の entry が残っていて、現在の port に同じ VLAN の AC がない場合、`DeviceAttach` は `FAILED_PRECONDITION` を返します。
-AC を変更する前に、エラーに表示された名前、ifindex、VLAN を確認してください。
+AC を変更する前に、エラーに表示された名前、ifindex、VLAN、VRF を確認してください。
 
 - attach していない port を **改名**しても、AC は以前の名前のままです。
   config で AC を指定した port を attach 中に改名し、detach してから再び attach するときにも、同じエラーが出ることがあります。
@@ -34,7 +36,8 @@ AC を変更する前に、エラーに表示された名前、ifindex、VLAN �
   config に古い名前が残っていれば、そちらも直してください。
 - 別の port が **ifindex や名前を再利用**していることもあります。
   別の port が今も使う AC は残してください。
-  attach する port を global VRF に入れる場合は、全体の reconcile が済んでから再試行してください。
+  attach する port を global VRF に入れる場合は、エラーに表示された VRF と VLAN を指定して `vinbero vrf ac-remove --vrf <VRF> --interface <現在の名前> --vlan <VLAN>` を実行してから再試行してください。
+  この port にはその AC がないため何も削除されませんが、全体の reconcile が走り、以前の entry が消えます。
 
 attach を拒否するのは、以前の entry が残っている間だけです。
 vinberod は AC や ingress policy を変更する RPC のたびに全体を reconcile します。
@@ -46,21 +49,22 @@ tenant の port を attach する前に、現在の名前で AC があること�
 vinberod が attach 中の port の削除を確認した場合、新しい port が同じ ifindex を使っても、`global` の AC は引き継ぎません。
 default-deny が有効な場合は、新しい port の現在の名前で AC を追加すると通信が通ります。
 一方、detach した後に port を削除すると、`global` の entry が残ることがあります。
-同じ ifindex を使う別の port を attach する前に、AC を確認し、全体の reconcile を実行してください。
+同じ ifindex を使う別の port を attach する前に、AC を確認し、同じコマンドを `--vrf global` で実行して entry を消してください。
 
-### bridge と VRF の member の復旧
+### bridge と VRF への所属
 
-member として記録した port を作り直したときに master がなければ、vinberod は元の bridge または kernel の VRF device に port を戻そうとします。
-すでに master があれば変更しません。
-kernel が bridge への追加を拒否した場合は warning を出して attach を続けます。
-XDP で bridge の member を tenant の VRF に分類するには、別途 AC が必要です。
+attach は interface の master を変更しません。
+削除して作り直した port には master がありませんが、vinberod はそのまま attach します。
+このとき warning を 1 回出し、port、member として記録してある bridge または VRF device、元に戻すコマンドを示します。
+コマンドは、bridge なら `vinbero vrf bridge-member-add`、VRF device なら `ip link set dev <port> master <VRF device>` です。
+元に戻すまでの間も、XDP は port を AC で分類します。
+ただし、ARP、ND、ICMP など XDP が kernel に渡す packet は、その bridge や VRF device に入りません。
 
-L2 headend の回線がある port を、unreachable default で table を閉じた VRF に戻すと、回線の外側の packet が破棄されます。
-この場合、vinberod は warning を出し、master がないまま attach を続けます。
-元の VRF に戻すには、回線を別の port に移すか、[table を開いた状態にして](vrf.md#encap-の外側の経路)から attach し直してください。
-
-元の VRF device への追加を試みて失敗した場合や、interface 名と altname で master が異なる場合は、attach に失敗します。
-member の記録、VRF device の ifindex、table を確認してから再試行してください。
+記録だけでは、その port が今どの tenant のものかは分かりません。
+元に戻す前に確認してください。
+vinberod は次の起動時に、記録にあって master のない member をすべて元に戻します。
+port がもう bridge の member でなければ、`vinbero vrf bridge-member-remove` で記録から外してください。
+L2 headend の回線がある port を VRF device に戻す場合は、先に [encap の外側の経路](vrf.md#encap-の外側の経路)を参照してください。
 
 ## API
 
@@ -77,7 +81,8 @@ member の記録、VRF device の ifindex、table を確認してから再試行
 | interface 名が不正（空、15 byte 超、`/` を含むなど）または mode が不明 | `INVALID_ARGUMENT` |
 | attach 対象の interface が存在しない、または detach 対象の interface はあるが attach されていない | `NOT_FOUND` |
 | 別の mode で attach 済み、`internal.devices` の device を detach しようとした、または copy device（vinberod の alias が付いた `vinbero-bum`）を attach しようとした | `FAILED_PRECONDITION` |
-| 別の名前の tenant の entry に対応する AC がない、または元の VRF device を特定できないか member に戻せない（[L2 の回線がある場合の例外](#bridge-と-vrf-の-member-の復旧)を参照） | `FAILED_PRECONDITION` |
+| ifindex に[別の名前](#port-の改名と-ifindex-の再利用)の tenant の entry が残っていて port に同じ VLAN の AC がない、または attach の途中で port か AC が再び変わった | `FAILED_PRECONDITION` |
+| interface を読み取れない、または port の AC を map や policy に書き込めない | `INTERNAL` |
 | detach 対象の interface がすでに消えている（link の削除イベントで記録が先に消えた場合も含む） | 成功し、state からも消します |
 | attach されていないが state に記録が残っている（前回の detach で state 書き込みに失敗した場合や、再起動時に attach できなかった場合） | 成功し、state を書き直します |
 | attach 済みの interface を別の名前（altname や、daemon がまだ追っていない改名後の名前）で attach / detach した | その device の attach として扱います。attach は 2 つ目を作らず現在の attach をその名前で返します（別 mode なら `FAILED_PRECONDITION`）。detach はその device を外します |

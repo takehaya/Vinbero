@@ -36,7 +36,7 @@ data plane は XDP 入口で ingress front door を 1 回だけ通します。`i
 AC の基本規則は次のとおりです。
 
 - AC はちょうど 1 つの VRF に属します。map のキー衝突を防ぐため、別 VRF が持つ AC の追加は拒否されます。
-- `ingress_vrf_map` の writer は `vrf.Manager.Reconcile` だけです。
+- `ingress_vrf_map` に書き込むのは `vrf.Manager` だけです。`Reconcile` はすべての AC を、`ReconcileDevice` はこれから attach する port の AC だけを解決します。
 - default-deny を有効にすると、どの VRF にも分類されない AC のパケットを drop または pass します。underlay や control interface を通すには、`global` VRF に AC を追加します。
 - `VrfAcAdd` で追加した AC は `state.json` に記録し、再起動後に元の VRF へ戻します。不要になった記録は `vinbero vrf ac-remove --vrf <name> --interface <ifname>` で削除します。config が同じ AC を宣言している場合は config の AC として扱い (`remove_with_interface` の印も外れます)、別の VRF に宣言されていれば config の VRF に移します。
 

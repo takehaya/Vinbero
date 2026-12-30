@@ -271,7 +271,7 @@ func (v *Vinbero) AttachDevice(name, mode string) (Device, error) {
 // device is left.
 // An internal.devices entry always uses internal.bpf.device_mode, the mode
 // the next start attaches it in. Caller holds v.devMu.
-func (v *Vinbero) attachOnceLocked(name, mode string, restoreMember bool) (*deviceAttachment, error) {
+func (v *Vinbero) attachOnceLocked(name, mode string) (*deviceAttachment, error) {
 	mode, flags, err := v.resolveMode(mode)
 	if err != nil {
 		return nil, err
@@ -330,7 +330,8 @@ func (v *Vinbero) attachOnceLocked(name, mode string, restoreMember bool) (*devi
 	}
 
 	a := &deviceAttachment{Device: Device{Name: name, Ifindex: ifindex, Mode: mode, Config: fromConfig}}
-	if err := v.checkIngressLocked(a, restoreMember); err != nil {
+	port, err := v.checkIngressLocked(a)
+	if err != nil {
 		return nil, err
 	}
 	// Before XDP sees the first frame. A driver may rebuild its rings for
@@ -349,6 +350,7 @@ func (v *Vinbero) attachOnceLocked(name, mode string, restoreMember bool) (*devi
 	v.logger.Info("Attached device", zap.String("device", name), zap.Int("ifindex", ifindex),
 		zap.String("mode", mode), zap.Bool("config", fromConfig), zap.Bool("taken_over", a.xdpTaken || a.tcTaken),
 		zap.Stringer("rx_vlan_offload", a.RxVlan))
+	v.warnMasterless(port)
 	return a, nil
 }
 
@@ -454,7 +456,7 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 			return nil, err
 		}
 		// RX VLAN and TC setup may have taken time. Check the port again.
-		if err := v.checkIngressLocked(a, false); err != nil {
+		if _, err := v.checkIngressLocked(a); err != nil {
 			return nil, err
 		}
 		return ops.attachXDP(a.Ifindex, flags)

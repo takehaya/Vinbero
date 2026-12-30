@@ -9,14 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/takehaya/vinbero/pkg/bpf"
-	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 )
 
@@ -222,105 +218,6 @@ func TestDeviceIngressAtRestart(t *testing.T) {
 	}
 }
 
-func TestDeviceIngressKernelRecreatedVeth(t *testing.T) {
-	for _, master := range []string{"bridge", "vrf"} {
-		t.Run(master, func(t *testing.T) { testRecreatedVeth(t, master) })
-	}
-}
-
-func testRecreatedVeth(t *testing.T, master string) {
-	withKernelNetns(t)
-	addVeth(t, "redev0", "redev0p")
-	v := newKernelVinbero(t, filepath.Join(t.TempDir(), "state.json"))
-	defer func() { _ = v.Close() }()
-	m := vrf.NewManager()
-	v.SetDeviceVRFs(m)
-	m.SetPortCheck(v.HoldsPort)
-	ac := vrf.AC{Interface: "redev0"}
-	if _, err := m.AddAC("tenant", ac); err != nil {
-		t.Fatal(err)
-	}
-	m.MarkRuntimeAC("tenant", ac, false)
-	var masterIndex uint32
-	if master == "bridge" {
-		br, err := m.AttachBridge("tenant", vrf.Bridge{Name: "br-redev", BdID: 100, Members: []string{ac.Interface}}, v.resMgr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		masterIndex = br.Bridge.Ifindex
-	} else {
-		d, err := m.CreateDevice("tenant", vrf.Device{TableID: 101, Members: []string{ac.Interface}}, v.resMgr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		masterIndex = d.Device.Ifindex
-	}
-	if err := m.Reconcile(vrf.ResolveByName, v.mapOps); err != nil {
-		t.Fatal(err)
-	}
-	old := attachIngress(t, v, ac.Interface)
-	port, err := netlink.LinkByName(ac.Interface)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := netlink.LinkDel(port); err != nil {
-		t.Fatal(err)
-	}
-	addVeth(t, ac.Interface, "redev0p")
-	if master == "vrf" {
-		// A circuit created while the new veth was masterless must not
-		// be moved onto the VRF's unreachable default.
-		idx, err := vrf.ResolveByName(ac.Interface)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := v.mapOps.CreateHeadendL2(idx, 42, l2Entry(100), [bpf.ESILen]byte{}); err != nil {
-			t.Fatal(err)
-		}
-		d := attachIngress(t, v, ac.Interface)
-		links, readErr := vrf.SnapshotLinkByIndex(idx)
-		if uint32(d.Ifindex) != idx || readErr != nil || links[idx].Master != 0 || !links[idx].XDP {
-			t.Fatalf("circuit on closed table: device=%v, port=%v, read=%v", d, links[idx], readErr)
-		}
-		id, _ := m.IDForName("tenant")
-		var got uint32
-		if err := v.obj.IngressVrfMap.Lookup(bpf.IngressACKey{Ifindex: idx}, &got); err != nil || got != id {
-			t.Fatalf("masterless port: vrf_id %d, err %v, want %d", got, err, id)
-		}
-		if err := v.DetachDevice(ac.Interface); err != nil {
-			t.Fatal(err)
-		}
-		if err := v.mapOps.DeleteHeadendL2(idx, 42); err != nil {
-			t.Fatal(err)
-		}
-	}
-	d := attachIngress(t, v, ac.Interface)
-	port, err = netlink.LinkByName(ac.Interface)
-	if err != nil || uint32(port.Attrs().MasterIndex) != masterIndex || masterIndex == 0 {
-		t.Fatalf("recreated veth did not rejoin master %d: %v", masterIndex, err)
-	}
-	id, _ := m.IDForName("tenant")
-	var got uint32
-	if err := v.obj.IngressVrfMap.Lookup(bpf.IngressACKey{Ifindex: uint32(d.Ifindex)}, &got); err != nil || got != id {
-		t.Fatalf("ifindex %d: vrf_id %d, err %v, want %d", d.Ifindex, got, err, id)
-	}
-	if old.Ifindex != d.Ifindex {
-		if err := v.obj.IngressVrfMap.Lookup(bpf.IngressACKey{Ifindex: uint32(old.Ifindex)}, &got); !errors.Is(err, ebpf.ErrKeyNotExist) {
-			t.Fatalf("old entry: vrf_id %d, err %v", got, err)
-		}
-	}
-	// A stale snapshot names the peer by an altname that now belongs
-	// to redev0. The membership lookup must check that name again.
-	v.ingress.lookup = func(index uint32) (vrf.Links, error) {
-		return vrf.Links{index: {Name: "redev0p", AltNames: []string{ac.Interface}}}, nil
-	}
-	_, err = v.AttachDevice("redev0p", "")
-	peer, readErr := netlink.LinkByName("redev0p")
-	if !errors.Is(err, vrf.ErrIngressChanged) || readErr != nil || peer.Attrs().MasterIndex != 0 {
-		t.Fatalf("reassigned altname: attach=%v, peer=%v, read=%v", err, peer, readErr)
-	}
-}
-
 func TestDeviceIngressIncompletePolicy(t *testing.T) {
 	v, m, ops := newIngressDevice(t)
 	ops.ifindexes["p5"], ops.ifindexes["q1"] = 99, 30
@@ -370,7 +267,7 @@ func TestDeviceIngressTargetReusedDuringRepair(t *testing.T) {
 			renameIface(ops.fakeLinkOps, "p4", "q")
 			attachIngress(t, v, "other")
 			v.devMu.Lock()
-			_, attachErr := v.attachOnceLocked("q", "", true)
+			_, attachErr := v.attachOnceLocked("q", "")
 			v.devMu.Unlock()
 			var stale *staleIngress
 			if !errors.As(attachErr, &stale) {
@@ -643,18 +540,18 @@ func TestDeviceIngressUnrelatedWriteBeforeXDP(t *testing.T) {
 	// The last check before XDP can overlap a write for a different port.
 	ops.onWrite = func() {
 		a := &deviceAttachment{Device: Device{Name: "p4", Ifindex: 10}}
-		if err := v.checkIngressLocked(a, false); err != nil {
+		if _, err := v.checkIngressLocked(a); err != nil {
 			t.Errorf("unchanged port during write: %v", err)
 		}
 		a.Name, a.Ifindex = "q", 30
-		if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
+		if _, err := v.checkIngressLocked(a); !errors.Is(err, vrf.ErrIngressChanged) {
 			t.Errorf("new AC still being written: %v", err)
 		}
 		// Once q changes name the old map looks complete for that port,
 		// even though the write is about to put it into a tenant.
 		renameIface(ops.fakeLinkOps, "q", "r")
 		a.Name = "r"
-		if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
+		if _, err := v.checkIngressLocked(a); !errors.Is(err, vrf.ErrIngressChanged) {
 			t.Errorf("port renamed during the first write of its AC: %v", err)
 		}
 	}
@@ -681,7 +578,7 @@ func TestDeviceIngressReturnDuringResolution(t *testing.T) {
 				checked = true
 				renameIface(ops.fakeLinkOps, "p5", "p4")
 				v.devMu.Lock()
-				_, attachErr := v.attachOnceLocked("p4", "", true)
+				_, attachErr := v.attachOnceLocked("p4", "")
 				v.devMu.Unlock()
 				var stale *staleIngress
 				if !errors.As(attachErr, &stale) || ops.live() != 0 {
@@ -713,7 +610,7 @@ func TestDeviceIngressReturnDuringMapWrite(t *testing.T) {
 		ops.onWrite = nil
 		renameIface(ops.fakeLinkOps, "p5", "p4")
 		a := &deviceAttachment{Device: Device{Name: "p4", Ifindex: 10}}
-		if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
+		if _, err := v.checkIngressLocked(a); !errors.Is(err, vrf.ErrIngressChanged) {
 			t.Fatalf("clearing the entry while XDP starts: %v", err)
 		}
 	}
@@ -882,45 +779,6 @@ func TestDeviceIngressReplacesVanishedMarkedAC(t *testing.T) {
 				t.Fatalf("replacement lost its tenant: %v", ops.mapping)
 			}
 		})
-	}
-}
-
-func TestDeviceIngressRecheckMaster(t *testing.T) {
-	v, m, _ := newIngressDevice(t)
-	if _, err := m.SetDevice("tenant", vrf.Device{Ifindex: 40, TableID: 101, Members: []string{"p4"}}); err != nil {
-		t.Fatal(err)
-	}
-	// A VRF member lost its master again after repair.
-	a := &deviceAttachment{Device: Device{Name: "p4", Ifindex: 10}}
-	if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
-		t.Fatalf("masterless VRF member at final XDP check: %v", err)
-	}
-}
-
-func TestDeviceIngressClosedTableNeedsEvidenceOfCircuit(t *testing.T) {
-	v, m, ops := newIngressDevice(t)
-	if _, err := m.SetDevice("tenant", vrf.Device{Ifindex: 40, TableID: 101, Members: []string{"p4"}}); err != nil {
-		t.Fatal(err)
-	}
-	maps := newFakeL2Maps()
-	// Delete can clear the map and then fail to remove the saved record.
-	store := &fakeL2Store{mem: []netresource.ManagedL2Circuit{{Ifindex: 10, VLAN: 42, Deleting: true}}}
-	v.l2 = NewL2Circuits(maps, store, nil)
-	a := &deviceAttachment{Device: Device{Name: "p4", Ifindex: 10}}
-	if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
-		t.Fatalf("deleted circuit let the port stay masterless: %v", err)
-	}
-	maps.failWhere = true
-	if _, err := v.AttachDevice("p4", ""); err == nil || !strings.Contains(err.Error(), "injected lookup failure") || ops.live() != 0 {
-		t.Fatalf("unreadable circuit map: err=%v, links=%v", err, ops.calls)
-	}
-	maps.failWhere = false
-	maps.entries[circuitKey{10, 42}] = bpf.HeadendEntry{BdId: 100}
-	core, logs := observer.New(zap.WarnLevel)
-	v.logger = zap.New(core)
-	attachIngress(t, v, "p4")
-	if logs.FilterMessageSnippet("closed table").Len() != 1 {
-		t.Fatalf("expected one warning about skipping the VRF join, got %v", logs.All())
 	}
 }
 

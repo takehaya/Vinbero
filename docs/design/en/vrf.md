@@ -37,7 +37,7 @@ At XDP ingress, the data plane sends each packet through the ingress front door 
 Basic AC rules are as follows:
 
 - An AC belongs to exactly one VRF. Adding an AC already owned by another VRF is refused so the map never gets conflicting keys.
-- `vrf.Manager.Reconcile` is the sole writer of `ingress_vrf_map`.
+- `vrf.Manager` is the sole writer of `ingress_vrf_map`. `Reconcile` resolves every AC, and `ReconcileDevice` only the ACs of a port about to be attached.
 - With default-deny enabled, packets from ACs not classified into any VRF are dropped or passed according to `deny_action`. To let underlay or control interfaces through, add ACs to the `global` VRF.
 - ACs added with `VrfAcAdd` are saved in `state.json` and restored to their VRF after a restart. Remove unneeded records with `vinbero vrf ac-remove --vrf <name> --interface <ifname>`. If the config declares the same AC, it becomes a config AC and any `remove_with_interface` mark is cleared; if the config declares it in another VRF, it moves to the config's VRF.
 

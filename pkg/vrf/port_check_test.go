@@ -143,19 +143,6 @@ func TestReconcileRollbackWithMovedOwner(t *testing.T) {
 	}
 }
 
-func TestDeviceWithConflictingMemberNames(t *testing.T) {
-	m := NewManager()
-	for i, name := range []string{"p4", "p5"} {
-		if _, err := m.SetDevice(name+"-vrf", Device{Ifindex: uint32(40 + i), TableID: uint32(100 + i), Members: []string{name}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	repair, err := m.CheckDevice(10, LinkInfo{Name: "p4", AltNames: []string{"p5"}})
-	if !errors.Is(err, ErrIngressChanged) || repair.Master != "" {
-		t.Fatalf("conflicting records picked master %s", repair.Master)
-	}
-}
-
 // The old port may still be detached, or attached at startup before the
 // watcher installs the port checker. In either case it still exists.
 func TestReconcileDeviceAfterNameReuse(t *testing.T) {

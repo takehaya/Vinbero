@@ -20,12 +20,13 @@ By default the bpf_link is not pinned. The attach is tied to the daemon's lifeti
 Before attaching XDP, vinberod checks the [ACs](vrf.md) for the interface name and its altnames against the VLANs and VRFs programmed for the current ifindex.
 If a recreated port needs a new mapping, vinberod reconciles that port once and checks again before attaching it.
 If a link lookup by ifindex fails, vinberod retries it once.
-If the port changes again or a map or policy write fails, check the interface and the reported error before retrying.
+If the port changes again, the lookup keeps failing, or a map or policy write fails, the port is not attached, because its packets could enter the global VRF or another tenant.
+Check the interface and the reported error before retrying.
 
 ### Renames and reused ifindexes
 
 `DeviceAttach` returns `FAILED_PRECONDITION` if the ifindex still has a tenant entry under another name and the current port has no AC for that VLAN.
-Check the names, ifindex and VLAN in the error before changing any AC.
+Check the names, ifindex, VLAN and VRF in the error before changing any AC.
 
 - **Rename.** A port renamed while detached keeps its AC under the old name.
   The same error can occur after renaming an attached port with a config AC, detaching it and trying to attach it again.
@@ -33,7 +34,8 @@ Check the names, ifindex and VLAN in the error before changing any AC.
   To keep the port in its tenant, add the AC under the current name before attaching and update the config if it still names the old port.
 - **Reuse.** A different port may have taken the ifindex, or another port may now have the old name.
   Keep any AC the other port still needs.
-  If the port being attached belongs in the global VRF, retry after a full reconcile.
+  If the port being attached belongs in the global VRF, run `vinbero vrf ac-remove --vrf <VRF> --interface <current name> --vlan <VLAN>` with the VRF and VLAN from the error, then retry.
+  The port has no such AC, so the command removes none, but its full reconcile clears the old entry.
 
 The refusal only lasts while the old entry remains.
 Any successful AC or ingress policy RPC runs a full reconcile, even an AC change on another port.
@@ -43,21 +45,19 @@ Always check the AC for the current name before attaching a tenant port.
 When vinberod confirms the deletion of an attached port, the replacement cannot inherit an explicit `global` AC by ifindex alone.
 Under default-deny, add the AC under the replacement's current name to let its traffic through.
 If the old port was already detached when it disappeared, its `global` entry can remain.
-Check the ACs and run a full reconcile before attaching a replacement that reuses the ifindex.
+Before attaching a replacement that reuses the ifindex, check the ACs and clear the entry with the same command, using `--vrf global`.
 
-### Restoring bridge and VRF membership
+### Bridge and VRF membership
 
-If a recorded member comes back without a master, vinberod tries to rejoin its bridge or kernel VRF device.
-It leaves an existing master in place.
-If the kernel refuses a bridge member, vinberod warns and continues.
-XDP needs an AC to classify a bridge member into a tenant VRF.
+An attach never changes the master of an interface.
+A port that was deleted and created again has no master, and vinberod attaches it as it is.
+It logs one warning with the port, the bridge or VRF device recorded for it, and the command that joins it again: `vinbero vrf bridge-member-add` for a bridge, `ip link set dev <port> master <VRF device>` for a VRF device.
+Until the port joins, XDP still classifies it by its ACs, but the packets XDP passes to the kernel, such as ARP, ND and ICMP, stay outside the bridge or VRF device.
 
-If an L2 headend circuit uses the port and the recorded VRF table ends in an unreachable default, joining the VRF would drop the circuit's outer packets.
-In that case, vinberod logs a warning, leaves the port without a master and continues the attach.
-To restore membership, move the circuit or [keep the table open](vrf.md#outer-route-of-an-encap) before reattaching.
-
-If an attempted VRF join fails or the port’s names point to different masters, attachment fails.
-Check the membership records and the VRF device's ifindex and table before retrying.
+The record does not show whose port it is now, so check that before you join it.
+The next start of vinberod joins every recorded member that has no master.
+If the port no longer belongs to the bridge, remove it from the record with `vinbero vrf bridge-member-remove`.
+If the port has an L2 headend circuit, read [the outer route of an encap](vrf.md#outer-route-of-an-encap) before joining a VRF device.
 
 ## API
 
@@ -74,7 +74,8 @@ The `SOURCE` column of `device list` is `config` for devices from `internal.devi
 | Invalid interface name (empty, over 15 bytes, contains `/`, and so on) / unknown mode | `INVALID_ARGUMENT` |
 | The interface to attach does not exist / the interface to detach exists but is not attached | `NOT_FOUND` |
 | Already attached in a different mode / tried to detach a device in `internal.devices` / tried to attach a copy device (`vinbero-bum` with vinberod's alias) | `FAILED_PRECONDITION` |
-| A tenant entry remains under another name without a matching AC, or the recorded VRF membership is ambiguous or cannot be restored (see [the L2 exception](#restoring-bridge-and-vrf-membership)) | `FAILED_PRECONDITION` |
+| A tenant entry remains on the ifindex [under another name](#renames-and-reused-ifindexes) and the port has no AC for that VLAN, or the port or its ACs changed again during the attach | `FAILED_PRECONDITION` |
+| The interface could not be read, or the port's ACs could not be written to the map or the policy | `INTERNAL` |
 | The interface to detach is already gone (including when a link deletion event removed the record first) | Success (also removed from the state) |
 | Not attached, but a record remains in the state (writing the state failed on the previous detach, or the attach at restart failed) | Success (the state is rewritten) |
 | An attached interface is attached or detached under another of its names (an altname, or the name it was renamed to that the daemon has not followed yet) | Taken as that device's attachment. Attach makes no second one and returns the attachment there is under its name (`FAILED_PRECONDITION` for another mode); detach detaches the device |

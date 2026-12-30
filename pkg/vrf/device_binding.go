@@ -15,24 +15,15 @@ func (m *Manager) MutationLock() *sync.Mutex { return &m.mutations }
 
 var ErrIngressChanged = errors.New("ingress ACs do not match the interface")
 
-// DeviceRepair describes the work needed before attaching a new XDP link.
-// A zero table identifies a bridge.
-type DeviceRepair struct {
-	Reconcile          bool
-	Member, Master     string
-	MasterIndex, Table uint32
-}
-
 type portAC struct {
 	id  uint32
 	key runtimeACKey
 }
 
 type deviceBindings struct {
-	acs     map[string][]portAC
-	masters map[string]DeviceRepair
-	last    map[uint32][]runtimeACKey
-	count   map[uint32]int
+	acs   map[string][]portAC
+	last  map[uint32][]runtimeACKey
+	count map[uint32]int
 }
 
 // Index once per change, so a batch of attaches checks just the names and
@@ -42,10 +33,9 @@ func (m *Manager) bindingsLocked() *deviceBindings {
 		return m.bindings
 	}
 	b := &deviceBindings{
-		acs:     make(map[string][]portAC),
-		masters: make(map[string]DeviceRepair),
-		last:    make(map[uint32][]runtimeACKey),
-		count:   make(map[uint32]int),
+		acs:   make(map[string][]portAC),
+		last:  make(map[uint32][]runtimeACKey),
+		count: make(map[uint32]int),
 	}
 	for _, v := range m.byName {
 		for _, ac := range v.ACs {
@@ -53,16 +43,6 @@ func (m *Manager) bindingsLocked() *deviceBindings {
 			b.acs[ac.Interface] = append(b.acs[ac.Interface], portAC{v.ID, key})
 			if idx := m.programmed[key]; idx != 0 {
 				b.last[idx] = append(b.last[idx], key)
-			}
-		}
-		if d := v.Device; d != nil {
-			for _, name := range d.Members {
-				b.masters[name] = DeviceRepair{Master: v.Name, MasterIndex: d.Ifindex, Table: d.TableID}
-			}
-		}
-		if br := v.Bridge; br != nil {
-			for _, name := range br.Members {
-				b.masters[name] = DeviceRepair{Master: br.Name, MasterIndex: br.Ifindex}
 			}
 		}
 	}
@@ -138,27 +118,20 @@ func (m *Manager) releasePort(index uint32, revision uint64, deleted bool) {
 	}
 }
 
-// CheckDevice compares both the ACs and the entries on this ifindex.
-func (m *Manager) CheckDevice(index uint32, port LinkInfo) (DeviceRepair, error) {
+// CheckDevice compares both the ACs and the entries on this ifindex. It
+// reports whether the port needs ReconcileDevice before XDP goes on it.
+func (m *Manager) CheckDevice(index uint32, port LinkInfo) (stale bool, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	b := m.bindingsLocked()
-	var repair DeviceRepair
 	seen := map[uint16]bool{}
-	incomplete := m.ingressIncomplete || m.changing[index]
+	stale = m.ingressIncomplete || m.changing[index]
 	for _, name := range append([]string{port.Name}, port.AltNames...) {
-		if master, ok := b.masters[name]; ok && port.Master == 0 {
-			if repair.Master != "" && master.Master != repair.Master {
-				return DeviceRepair{}, fmt.Errorf("%w: %s has conflicting masters %s and %s", ErrIngressChanged, port.Name, repair.Master, master.Master)
-			}
-			repair = master
-			repair.Member = name
-		}
 		for _, ac := range b.acs[name] {
 			vlan := ac.key.ac.VLAN
 			got, ok := m.mapping[bpf.IngressACKey{Ifindex: index, VlanId: vlan}]
 			if !ok || got != ac.id || m.programmed[ac.key] != index {
-				incomplete = true
+				stale = true
 			}
 			seen[vlan] = true
 		}
@@ -174,13 +147,13 @@ func (m *Manager) CheckDevice(index uint32, port LinkInfo) (DeviceRepair, error)
 			continue
 		}
 		if !seen[ac.VLAN] {
-			return DeviceRepair{}, fmt.Errorf("%w: ifindex %d (%s) still has the AC of %s on VLAN %d. "+
-				"After a rename, check the AC under the current name. If the ifindex was reused, check which port still needs the AC and run a full reconcile",
-				ErrIngressChanged, index, port.Name, ac.Interface, ac.VLAN)
+			return false, fmt.Errorf("%w: ifindex %d (%s) still has the AC of %s on VLAN %d in VRF %s. "+
+				"If the port was renamed, add the AC under its current name (vinbero vrf ac-add). If another port reused the ifindex, "+
+				"vinbero vrf ac-remove --vrf %s --interface %s --vlan %d clears the old entry and changes no AC",
+				ErrIngressChanged, index, port.Name, ac.Interface, ac.VLAN, key.vrf, key.vrf, port.Name, ac.VLAN)
 		}
 	}
-	repair.Reconcile = incomplete || b.count[index] != len(seen)
-	return repair, nil
+	return stale || b.count[index] != len(seen), nil
 }
 
 // A primary name and an altname can both classify one VLAN into the
