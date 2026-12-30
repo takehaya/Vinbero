@@ -96,8 +96,8 @@ func sidFunctionCommand() *cli.Command {
 						fmt.Printf("Released %d held SID addresses\n", resp.Msg.ReleasedHoldCount)
 					}
 					fmt.Println("Note: plugin-owned aux entries are NOT freed by flush.")
-					fmt.Println("      Use `vbctl plugin aux free --map-type ... --slot ... --index ...`")
-					fmt.Println("      per index to release them, or `vbctl plugin list -v` to inspect.")
+					fmt.Println("      Use `vinbero plugin aux free --map-type ... --slot ... --index ...`")
+					fmt.Println("      per index to release them, or `vinbero plugin list -v` to inspect.")
 					return nil
 				},
 			},
