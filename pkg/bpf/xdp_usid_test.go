@@ -1,6 +1,8 @@
 package bpf
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net"
 	"os"
 	"strings"
@@ -213,6 +215,82 @@ func TestXDPProgEndUn(t *testing.T) {
 			t.Errorf("expected XDP_DROP, got %d", ret)
 		}
 	})
+}
+
+// A uSID with a non-zero Argument shifts the DA and forwards the packet
+// without looking at the SRH (RFC 9800 Sec.4.1.1), a malformed one included.
+// The next reader of the SRH examines it: the SID itself when the Argument
+// is zero (End, End.T, End.X), or the local SID the shift leads to, with that
+// SID's own counter.
+func TestXDPProgUsidShiftIgnoresMalformedSRH(t *testing.T) {
+	port := slotEmptyEnv(t) // routes fd00:5e:5e::/48
+	neighAdd(t, int(port), "fd00:5e::2")
+	h := newXDPTestHelperWithStats(t)
+	adj, _ := ParseIPv6("fd00:5e::2")
+	h.createSidFunctionUsid("fd00:5e:a1::/48", actionEndUn, 0, [16]byte{}, usidBlockLenBytes)
+	h.createSidFunctionUsidVrf("fd00:5e:a2::/48", 0, 0, usidBlockLenBytes)
+	h.createSidFunctionUsid("fd00:5e:a3:a4::/64", actionEndUa, 0, adj, usidBlockLenBytes)
+	h.createSidFunction("fd00:5e:b1::/128", actionEnd)
+	h.createSidFunctionWithVRF("fd00:5e:b2::/128", actionEndDT4, 0)
+
+	const off = ethHeaderLen + ipv6HeaderLen
+	const srhLen = srhBaseLen + 2*ipv6AddrLen
+	for _, bad := range []struct {
+		name    string
+		corrupt func(pkt []byte)
+	}{
+		{"SRH past the frame", func(pkt []byte) { pkt[off+1] = 32 }},
+		{"SRH past the Payload Length", func(pkt []byte) { binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], srhLen-1) }},
+		{"segment list past Hdr Ext Len", func(pkt []byte) { pkt[off+4] = 5 }},
+	} {
+		for _, c := range []struct {
+			name, da string
+			sl       uint8
+			want     uint32
+			wantDA   string // "" for an unchanged packet
+			drop     string // the one counter the packet counts in, besides the total
+		}{
+			{"uN", "fd00:5e:a1:5e:1::", 1, XDP_REDIRECT, "fd00:5e:5e:1::", ""},
+			{"uT", "fd00:5e:a2:5e:1::", 1, XDP_REDIRECT, "fd00:5e:5e:1::", ""},
+			{"uA", "fd00:5e:a3:a4:5e:1::", 1, XDP_REDIRECT, "fd00:5e:5e:1::", ""},
+			{"uN with Argument 0", "fd00:5e:a1::", 1, XDP_DROP, "", "SRH_INVALID_DROP"},
+			{"uT with Argument 0", "fd00:5e:a2::", 1, XDP_DROP, "", "SRH_INVALID_DROP"},
+			{"uA with Argument 0", "fd00:5e:a3:a4::", 1, XDP_DROP, "", "SRH_INVALID_DROP"},
+			{"uN onto a local End", "fd00:5e:a1:b1::", 1, XDP_DROP, "fd00:5e:b1::", "SRH_INVALID_DROP"},
+			{"uN onto a local End.DT4", "fd00:5e:a1:b2::", 0, XDP_DROP, "fd00:5e:b2::", "PKT_PARSE_DROP"},
+		} {
+			segs := []net.IP{net.ParseIP("fd00:5e:5e::9"), net.ParseIP(c.da)}
+			pkt, err := buildEncapsulatedPacket(net.ParseIP("2001:db8:1::1"), net.ParseIP(c.da), segs, c.sl,
+				net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), innerTypeIPv4)
+			must(t, "build the packet", err)
+			bad.corrupt(pkt)
+			// Not a subtest: the namespace belongs to this goroutine's thread.
+			delta := statDelta(t, h)
+			ret, out := h.runOnIfindex(pkt, port)
+			if ret != c.want {
+				t.Errorf("%s, %s: action %d, want %d", c.name, bad.name, ret, c.want)
+			}
+			for _, counter := range []string{"SRH_INVALID_DROP", "PKT_PARSE_DROP"} {
+				var want uint64
+				if counter == c.drop {
+					want = 1
+				}
+				if got := delta(counter); got != want {
+					t.Errorf("%s, %s: %s +%d, want +%d", c.name, bad.name, counter, got, want)
+				}
+			}
+			want := append([]byte(nil), pkt...)
+			if c.wantDA != "" {
+				copy(want[ethHeaderLen+24:], net.ParseIP(c.wantDA))
+				want[ethHeaderLen+7]--
+			}
+			// The Ethernet addresses are the next hop's after a redirect.
+			if !bytes.Equal(out[ethHeaderLen-2:], want[ethHeaderLen-2:]) {
+				t.Errorf("%s, %s: DA %s, hop limit %d, want %s, %d and the SRH as received", c.name, bad.name,
+					outPktDA(t, out), outPktHopLimit(t, out), net.IP(want[ethHeaderLen+24:ethHeaderLen+40]), want[ethHeaderLen+7])
+			}
+		}
+	}
 }
 
 func TestXDPProgEndUnPSP(t *testing.T) {
