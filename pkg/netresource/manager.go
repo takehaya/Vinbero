@@ -78,7 +78,7 @@ func (m *ResourceManager) StatePath() string {
 }
 
 func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager, error) {
-	state, err := loadState(statePath)
+	state, err := loadState(statePath, logger)
 	if err != nil {
 		return nil, fmt.Errorf("load state from %s: %w", statePath, err)
 	}

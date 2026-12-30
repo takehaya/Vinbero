@@ -303,10 +303,32 @@ sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 
 `bpf_fib_lookup` fails on an interface where forwarding is disabled, so both sysctls are required. XDP handles SRv6, so `seg6_enabled` is not needed, except on a node that another node's prober probes through an SR Policy of two or more SIDs; see [ecmp.md](ecmp.md#prober).
 
-Packets between pods on the same node go through kernel forwarding, and therefore through the node's netfilter as well. If a rule MASQUERADEs every destination outside the cluster CIDR (kindnet's kind-masq-agent, for example), packets are dropped at the host veth, which has no IPv4 address, and dmesg shows `vbXXXXXXXXXXX ate my IP address`. Exclude the host veths from NAT. This rule is also needed at every node boot.
+If the primary CNI masquerades traffic to destinations outside the cluster CIDR, as kindnet's kind-masq-agent does, insert the following exemptions before its `MASQUERADE` rules at every boot.
+On a dual-stack cluster, apply both the `iptables` and `ip6tables` rules if the CNI masquerades both IPv4 and IPv6.
+
+Packets that the kernel forwards between pods on the same node pass through the node's netfilter rules.
+Exclude traffic to the host veths from NAT.
+The host veth has no IPv4 address, so masquerading drops the packet and `dmesg` shows `vbXXXXXXXXXXX ate my IP address`.
 
 ```bash
 iptables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
+ip6tables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
+```
+
+In L2 mode, when `br_netfilter` passes bridged traffic through netfilter, `POSTROUTING` sees the bridge as the output device.
+The `-o vb+` rules miss these packets, so two pods on the same node can lose connectivity.
+Add rules for each L2 bridge, using the network's `bridge` name (`br-l2` in the example below).
+
+```bash
+iptables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
+ip6tables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
+```
+
+If the CNI also masquerades IPv6 traffic from the node, exempt the source prefix reserved for the nodes' BGP loopbacks (`2001:db8::/64` here).
+Otherwise, even with `src` on the route, the peer sees the node's `eth0` address and cannot match it to the configured BGP neighbor.
+
+```bash
+ip6tables -t nat -I POSTROUTING 1 -s 2001:db8::/64 -j RETURN
 ```
 
 ## Installation

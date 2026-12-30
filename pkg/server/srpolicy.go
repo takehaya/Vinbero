@@ -176,10 +176,10 @@ func (s *SrPolicyServer) upsertOneLocked(ctx context.Context, b *routeBatch, def
 	prev, hadPrev := s.saved[key]
 	s.mu.Unlock()
 
-	rec := managedSrPolicyFromPolicy(p, def.GetPreference(), def.GetAdvertise())
 	advErr := s.syncAdvertise(ctx, def.GetAdvertise(), p)
-	if advErr != nil && len(rec.Lists) > 0 && hadPrev && prev.Advertise {
-		// A failed withdrawal cannot turn the new weighted record into an advertisement.
+	if advErr != nil && hadPrev && prev.Advertise {
+		// A failed replacement or withdrawal leaves the old advertisement
+		// in place. Keep its path and targets together across a restart.
 		old, err := localSRPolicyFromRecord(prev)
 		if err == nil {
 			s.ctrl.ApplyLocalSRPolicy(localCandidate(old), false)
@@ -189,21 +189,17 @@ func (s *SrPolicyServer) upsertOneLocked(ctx context.Context, b *routeBatch, def
 	if !def.GetAdvertise() {
 		s.warnLocalSegments(p)
 	}
-	if advErr != nil {
-		// The advertisement in BGP is still the earlier one, if any: record
-		// its route targets, so a restart advertises what was advertised.
-		rec.Advertise = hadPrev && prev.Advertise
+	advertised := def.GetAdvertise() && advErr == nil
+	rec := managedSrPolicyFromPolicy(p, def.GetPreference(), advertised)
+	if !advertised {
+		// A failed first advertisement still installs the local policy.
 		rec.RouteTargets = nil
-		if rec.Advertise {
-			rec.RouteTargets = slices.Clone(prev.RouteTargets)
-		}
 	}
 	s.mu.Lock()
 	dropUnrestored(b, &s.mu, &s.unrestored, matchSrPolicyKey(key))
 	s.saved[key] = rec
 	s.mu.Unlock()
 
-	advertised := def.GetAdvertise() && advErr == nil
 	b.change(func() {
 		s.mu.Lock()
 		if hadPrev {

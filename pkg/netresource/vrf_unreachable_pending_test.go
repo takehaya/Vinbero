@@ -149,7 +149,7 @@ func TestReconcileFailureSettlesPendingOfLaterVrfs(t *testing.T) {
 	if err := m2.Reconcile(); err == nil {
 		t.Fatal("Reconcile with the first VRF's device replaced: want an error")
 	}
-	s, err := loadState(m.statePath)
+	s, err := loadState(m.statePath, m.logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +525,7 @@ func stateAtFirstRouteAdd(t *testing.T, path string) func() *ManagedState {
 	routeAdd = func(r *netlink.Route) error {
 		err := netlink.RouteAdd(r)
 		if err == nil && onDisk == nil {
-			s, lerr := loadState(path)
+			s, lerr := loadState(path, zap.NewNop())
 			if lerr != nil {
 				t.Fatal(lerr)
 			}
@@ -612,7 +612,7 @@ func TestReconcileFailureSavesOnlyTheRouteOwnership(t *testing.T) {
 		t.Fatal("Reconcile with port-b gone: want an error")
 	}
 	wantFoundAsItWas(t, "file at vrf-a's route add", atAdd(), "vrf-a", ifindex)
-	after, err := loadState(m.statePath)
+	after, err := loadState(m.statePath, m.logger)
 	if err != nil {
 		t.Fatal(err)
 	}

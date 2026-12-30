@@ -100,6 +100,18 @@ VRF オブジェクトは `vrf_objects` に保存します。`next_vrf_id` は�
 
 `state.json` の消失や保存失敗などにより、pin した map に `state.json` が記録していない `vrf_id` の状態が残っている場合があります。その場合、起動時は残っている最大 id より上から採番し、記録にない id の headend entry を削除します。処理順や interface 消失時の AC の扱いについては、[vrf.md](vrf.md#永続化と-boot) を参照してください。
 
+`state.json` の最上位で既知の項目が重複すると、`vinberod` は読み込みのたびに、重複した項目ごとに 1 回だけ警告を出します。
+警告には項目名が出ますが、次の保存でファイルに残るのは読み込み後の状態だけです。
+Go の JSON decoder はファイルに現れる順に項目を処理します。
+
+- 配列は後の配列の長さに合わせ、同じ位置の要素を更新します。
+  `vrfs`、`bridges`、`irbs`、`devices`、`unreachable_default_pending` では、後の要素で省いた field に、前の配列の同じ位置にあった値が残ります。
+  たとえば `vrfs` で新しい `name` だけを指定すると、前の VRF の `table_id` と `members` を引き継ぎます。
+  `runtime_*` の配列と `service_sids` では、同じ位置の記録を丸ごと置き換えます。
+- `sr_policy_ids` では key ごとに最後の値が残ります。
+  `vrf_objects`、`runtime_bgp_routes`、`runtime_vrf_policy` では、後の object が前の object を丸ごと置き換えます。
+- 後から同じ項目に `null` を指定すると、その項目全体が空になります。
+
 `state.json` のフォーマットは内部実装扱いのため、手編集は推奨しません。上記の修復手順や bridge record の owning VRF 付け替えといった例外を除き、`vinbero` CLI 経由で操作してください。
 
 ### VRF の BGP binding
@@ -683,6 +695,10 @@ flag のない旧ビルドへ戻すと、旧ビルドはこの flag 付きの pi
 
 - data plane: XDP / TC の link を pin できれば、停止や crash の後も旧プログラムが旧 map で転送を続けます。次の daemon が link を引き継ぎ、起動完了後に自プログラムへ差し替えます。詳細は [XDP program の attach](#xdp-program-の-attach) を参照してください。
 - 停止時: auto-advertise 経路と EVPN の RT2 / RT3 / Ethernet Segment 経路を withdraw せず、End.DT4 / DT6 / DT2 / DT2M の SID と BGP 由来の kernel 経路 (`ipv6_unicast`) も削除しません。session は NOTIFICATION を送らず閉じるため、対向は経路を stale として保持します。SIGKILL などの crash でも同様です。ただし GR を合意していない対向は切断時に経路を消すことがあります。
+  通常の graceful restart で復旧した session が再び切れると、接続の衝突がなくても、helper は最初の切断から stale のままの経路を消します。
+  link を pin していても、Restart Time が過ぎる前に転送が止まることがあります。
+  もう一度再起動する前に、各 peer が必要な経路を受け直したか確認してください。
+  対向の Vinbero で、再起動する node のアドレスを指定して `vinbero --json bgp peer get --neighbor <address>` を実行し、[stale な path がなくなってから family ごとに確認します](srv6_bgp.md#graceful-restart)。
 - 起動時: `--bgp-enabled` の起動では、前回の BGP applier が書いた VPN trigger・ECMP group、BGP kernel 経路、EVPN の FDB・peer・segment ECMP group を消さずに前回の状態として記憶します。ただし `bgp.global.local_asn` を変更した場合は前回 ASN の entry を削除します。詳細は [vrf.md](vrf.md#起動時の-bgp-の-entry-の削除) を参照してください。auto-advertise は記録の VRF 名・device・behavior が一致する End.DT4 / DT6 SID を、EVPN auto-advertise は bridge domain と bridge device が一致する End.DT2 / DT2M SID を引き継ぎます。詳細は [auto-advertise の service SID](#auto-advertise-の-service-sid) を参照してください。前回 SID の function は locator 登録直後に予約するため、plugin などへ誤って割り当てられません。locator が消えた SID は予約・引き継ぎせず掃除で消します。device 不一致で削除した SID は起動が途中失敗しても戻らず、残った SID は次回起動で処理します。
 - 前回の状態の掃除: 設定および復元した静的 neighbor (`admin_down: true` と動的 neighbor は対象外) から、その neighbor に設定した GR 対象 family の End-of-RIB がすべて届くか、起動完了 (neighbor 追加と auto-advertise SID 引き継ぎ完了) から `restart_time_sec` が経過すると、再受信しなかった前回の状態を削除します。アドレス解決不能な peer があると期限まで待つことがあります。
   - 削除順は trigger、ECMP group、未引き継ぎ SID (`auto_advertise` 無効化時を含む) です。再受信したのに kernel へ書き込めなかった `ipv6_unicast` 経路は前回経路を残します。
