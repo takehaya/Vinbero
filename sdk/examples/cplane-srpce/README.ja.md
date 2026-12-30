@@ -1,9 +1,9 @@
-# BGP-LS から求める最短経路
+# BGP-LS から最短経路を計算する
 
-`srpce` を使うと、BGP-LS の peer が広告した link と、指定した起点から各 router までの cost を確認できます。
-この plugin は有向 link と最短経路木を log に出します。
-起点を 16 進数で渡す場合は書き込み権限が要りません。
-同じ controller に JSON で intent を渡し、SR Policy の書き込みを許可すると、color の付いた VPN 経路に使う transport segment を求めます。
+`srpce` を使うと、BGP-LS の peer が広告したリンクと、指定した起点から各ルータまでのコストを確認できます。
+この plugin は有向リンクと最短経路木をログに出力します。
+起点を 16 進数で渡す場合は書き込み権限が不要です。
+同じ controller に JSON 形式の intent を渡し、SR Policy の書き込みを許可することもできます。この場合、color 付きの VPN 経路に使う transport segment を計算します。
 
 ## 起動する
 
@@ -19,7 +19,7 @@ vinbero plugin cplane register --name srpce --family ls --tick-ms 1000 \
 ```
 
 既存の peer では、ほかの family を残して一覧に `ls` を加えます。
-一覧を変えると session が張り直されることがあります。
+一覧を変更するとセッションが再確立されることがあります。
 native plugin を許可した daemon では、`--wasm out/cplane-srpce.wasm` を省くと同じ controller が native で動きます。
 どちらも `FeatureLS` を持つ host が必要です。
 
@@ -32,8 +32,9 @@ pseudonode ID があれば、それも含めます。
 
 ## 最短経路木の読み方
 
-起点から router 2 と 3 への link の metric がそれぞれ 2 と 9、router 2 から router 3 への link の metric が 3 だとします。
-daemon の log には最短経路木と各 link の metric が次のように出ます。
+起点からルータ 2 とルータ 3 へのリンクの metric が、それぞれ 2 と 9 であるとします。
+さらに、ルータ 2 からルータ 3 へのリンクの metric を 3 とします。
+daemon のログには最短経路木と各リンクの metric が次のように出力されます。
 
 ```text
 srpce nodes=3 links=3 root=0a000001 0a000001=0 via=0a000001 0a000002=2 via=0a000001 0a000003=5 via=0a000002 0a000001->0a000002=2 0a000001->0a000003=9 0a000002->0a000003=3
@@ -55,7 +56,8 @@ log の出力が daemon のレート制限を超えると、一部の行が省�
 ## color 100 の経路で group 3 を避ける
 
 この node のすべての VRF で color 100 をこの plugin 用に確保します。
-[intent の設定例](intents.json) では、administrative group の bit 3 が立った link を除き、`2001:db8::7` までの TE metric の合計が最小になる経路を求めます。
+[intent の設定例](intents.json) では、administrative group の bit 3 が立ったリンクを除外します。
+そのうえで、`2001:db8::7` までの TE metric の合計が最小になる経路を求めます。
 peer と input policy は先ほどと同じです。
 読み取り専用の例が動いていれば、先に `vinbero plugin cplane unregister --name srpce` で登録を解除します。
 
@@ -80,7 +82,8 @@ vinbero sr-policy list
 host は設定を読む前に WASM の import を検査するため、ビルド時に読み取り専用と書き込み用の module を分けています。
 native で動かす場合は `--wasm` とその引数を省きます。
 color と endpoint は許可した範囲から選び、同じ組を複数の intent に指定しないでください。
-color と preference には正の整数、endpoint には global scope の IPv6 unicast address、metric には `igp` か `te` を指定します。
+color と preference には正の整数を指定します。
+endpoint には global scope の IPv6 unicast アドレスを、metric には `igp` または `te` を指定します。
 指定した metric のない link は使いません。
 省略可能な `exclude` には、最下位の `"0"` から `"31"` までの bit 番号を文字列の配列で指定します。
 
@@ -105,8 +108,9 @@ node や必要な SID が欠けた経路と、transport segment が 9 個を超�
 replay の終了時には、候補が 0 件でも全体を宣言します。
 その後の変更は次の tick でまとめて処理し、拒否された宣言や待ち状態の宣言も tick で再試行します。
 
-`BenchmarkSRPCETick` で変更後の tick にかかった時間は、Intel Core i9-12900K で `-race` と `GOMAXPROCS=2` を指定して 5 回測った平均で、native が 22 ms、WASM が 285 ms でした。
-この条件では、どちらも 1 回の呼び出しの上限（デフォルトで 2 秒）に収まりました。
+Intel Core i9-12900K 上で `-race` と `GOMAXPROCS=2` を指定し、`BenchmarkSRPCETick` を 5 回実行しました。
+変更後の tick にかかった平均時間は、native が 22 ms、WASM が 285 ms でした。
+この条件では、どちらも 1 回の呼び出しの上限である既定の 2 秒以内に収まりました。
 node は 1,000、片方向の link は 4,000、intent は 50 件で、各候補の segment は 1 個です。
 除外条件に該当する link がなく、すべての intent で 1 つの IGP 最短経路木を再利用できました。
 metric を変更しても候補が変わらない場合を測りました。

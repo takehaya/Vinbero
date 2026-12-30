@@ -20,7 +20,7 @@ The example sends both chains to the same final service SID via different first 
 }
 ```
 
-Set `prober.enable` to `true`, start vinberod with `--bgp-enabled` and configure a [probe source](../../../docs/design/en/configuration.md#prober) on a local interface.
+Set `prober.enable` to `true`, start `vinberod` with `--bgp-enabled` and configure a [probe source](../../../docs/design/en/configuration.md#prober) on a local interface.
 The echo request visits the first hop and ends at `2001:db8:4::1`.
 An echo reply confirms reachability through that hop.
 The terminal service SID itself does not receive the probe.

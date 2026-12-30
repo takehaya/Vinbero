@@ -38,6 +38,8 @@ func canonicalizeRD(target any, rd string) string {
 }
 
 type bgpRoutePersistence struct {
+	// Under opMu. Only set for a complete save with unique VPN keys.
+	revision   netresource.BgpRouteRevision
 	mu         sync.RWMutex
 	store      BgpRouteStore
 	vpn        map[bgp.RouteKey]netresource.ManagedBgpVpnRoute
@@ -161,6 +163,15 @@ func (d bgpDeletion[K, V]) reinsert(b *routeBatch) {
 	}
 	*d.unrestored = append(*d.unrestored, d.removed...)
 	d.p.mu.Unlock()
+	if m, ok := d.p.store.(*netresource.ResourceManager); ok {
+		d.p.revision = netresource.BgpRouteRevision{}
+		b.saveAgain = func() error {
+			d.p.mu.RLock()
+			snap := d.p.snapshot()
+			d.p.mu.RUnlock()
+			return m.SaveReinsertedBgpRoutes(snap)
+		}
+	}
 	b.reinserted()
 }
 
@@ -218,14 +229,40 @@ func persistBgpDeleteUnrestored[V any](b *routeBatch, p *bgpRoutePersistence, un
 // saveRoutes saves the records of every route as memory holds them. The
 // caller holds s.opMu.
 func (s *BgpRouteServer) saveRoutes() error {
+	s.persist.revision = netresource.BgpRouteRevision{}
 	s.persist.mu.RLock()
 	snap := s.persist.snapshot()
+	uniqueVPN := len(s.persist.unrestored.VPN) == 0
 	store := s.persist.store
 	s.persist.mu.RUnlock()
 	if store == nil {
 		return nil
 	}
+	if m, ok := store.(*netresource.ResourceManager); ok && uniqueVPN {
+		rev, err := m.SaveBgpRouteSnapshot(snap)
+		if err == nil {
+			s.persist.revision = rev
+		}
+		return err
+	}
 	return store.SaveRuntimeBgpRoutes(snap)
+}
+
+// saveVpnChange reuses the last ordered snapshot while the store still
+// holds it. Custom stores always receive complete snapshots. Caller holds opMu.
+func (s *BgpRouteServer) saveVpnChange(route netresource.ManagedBgpVpnRoute, remove bool) error {
+	if m, ok := s.persist.store.(*netresource.ResourceManager); ok {
+		rev, applied, err := m.SaveBgpVpnChange(s.persist.revision, route, remove)
+		if err != nil {
+			s.persist.revision = netresource.BgpRouteRevision{}
+			return err
+		}
+		if applied {
+			s.persist.revision = rev
+			return nil
+		}
+	}
+	return s.saveRoutes()
 }
 
 func canonicalPrefix(s string) string {
@@ -282,6 +319,7 @@ func (s *BgpRouteServer) SetStore(store BgpRouteStore) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.persist.mu.Lock()
+	s.persist.revision = netresource.BgpRouteRevision{}
 	s.persist.store = store
 	s.persist.mu.Unlock()
 }
@@ -328,6 +366,7 @@ func (s *BgpRouteServer) Restore(ctx context.Context, saved *netresource.Managed
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.persist.revision = netresource.BgpRouteRevision{}
 	var errs []error
 	errs = append(errs, s.restoreVPNAndUnicast(ctx, saved)...)
 	policyErrs, rewrite := s.restoreSrPolicyAndMup(ctx, saved)
@@ -344,14 +383,7 @@ func (s *BgpRouteServer) Restore(ctx context.Context, saved *netresource.Managed
 // saveRestoredLocked writes the restored routes back when the restore changed
 // how they are saved. Caller holds s.opMu.
 func (s *BgpRouteServer) saveRestoredLocked() error {
-	s.persist.mu.Lock()
-	snap := s.persist.snapshot()
-	store := s.persist.store
-	s.persist.mu.Unlock()
-	if store == nil {
-		return nil
-	}
-	if err := store.SaveRuntimeBgpRoutes(snap); err != nil {
+	if err := s.saveRoutes(); err != nil {
 		return fmt.Errorf("save restored bgp routes: %w", err)
 	}
 	return nil

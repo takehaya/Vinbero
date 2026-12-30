@@ -1,16 +1,10 @@
-# end-ut — uT (End.T with NEXT-C-SID)
+# end-ut (uT / End.T with NEXT-C-SID)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
-Exercises uT, the NEXT-C-SID flavor of End.T (RFC 9800 Sec.4.1.3, F3216):
-the same 16-bit shift as uN, but the forwarding lookup after the shift
-runs in the VRF table bound to the SID instead of the default FIB.
+Exercises uT, the NEXT-C-SID flavor of End.T defined in RFC 9800 Sec.4.1.3 using the F3216 SID structure. It performs the same 16-bit shift as uN, except that the forwarding lookup after the shift runs in the VRF table bound to the SID instead of the default FIB.
 
-There is no Linux oracle phase: seg6local's next-csid flavor exists for
-End and End.X only, so there is nothing native to compare uT against.
-Instead the test proves the VRF binding directly -- the main table
-blackholes the shifted destination, so a delivered ping is only possible
-through table 100.
+There is no Linux oracle phase because seg6local's next-csid flavor exists only for End and End.X, leaving no native implementation to compare uT against. Instead, the test proves VRF binding directly: the main table blackholes the shifted destination, so a ping can succeed only through table 100.
 
 See [`docs/design/en/usid.md`](../../docs/design/en/usid.md) for the design.
 
@@ -24,20 +18,14 @@ graph LR
     router3 --- host2
 ```
 
-- router1 pushes the forward container fd00:aaaa:b002:b003:d004:: with
-  H.Encaps.Red -- a single container emits no SRH, so router2's uT runs on
-  the no-SRH dispatch path -- and terminates the return direction on
-  fc00:1::1 (End.DX4)
-- router2 is the uT (Vinbero, fd00:aaaa:b002::/48, vrf100). Table 100
-  holds the only route towards fd00:aaaa:b003::/48; the main table
-  blackholes it
-- router3 terminates the forward direction on fd00:aaaa:b003:d004::/128
-  (Linux End.DX4) and pushes the return container
+- router1 pushes the forward container `fd00:aaaa:b002:b003:d004::` with H.Encaps.Red. A single container emits no SRH, so router2's uT runs on the no-SRH dispatch path. The return direction terminates on `fc00:1::1` via End.DX4.
+- router2 runs Vinbero as uT on `fd00:aaaa:b002::/48`, bound to `vrf100`. Table 100 holds the only route towards `fd00:aaaa:b003::/48`; the main table blackholes it.
+- router3 terminates the forward direction on `fd00:aaaa:b003:d004::/128` via Linux End.DX4 and pushes the return container.
 
 ## Requirements
 
 - Linux kernel with VRF support
-- iproute2 6.0 or later (encap.red)
+- iproute2 6.0 or later with `encap.red` support
 
 ## Usage
 
@@ -49,11 +37,7 @@ sudo ./teardown.sh
 
 ## What is verified
 
-1. The no-SRH container is shifted at router2 and forwarded via table
-   100. The main-table blackhole guarantees the VRF table was consulted:
-   plain uN behavior (default FIB) would drop the packet
-2. The return direction works as a native baseline
+1. The no-SRH container is shifted at router2 and forwarded via table 100. The main-table blackhole guarantees the VRF table was consulted; plain uN behavior using the default FIB would drop the packet.
+2. The return direction works as a native baseline.
 
-uT is fail-closed on NO_NEIGH, unlike uN: the kernel cannot repeat a
-VRF-scoped lookup for a packet that arrived on a non-VRF interface, so
-setup.sh and test.sh pre-resolve NDP before sending traffic.
+uT is fail-closed on `NO_NEIGH`, unlike uN, because the kernel cannot repeat a VRF-scoped lookup for a packet that arrived on a non-VRF interface. For that reason, `setup.sh` and `test.sh` pre-resolve NDP before sending traffic.

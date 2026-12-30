@@ -1,6 +1,6 @@
 # cplane-plugin-2site
 
-operator 独自の SRv6 endpoint behavior を 2 つの node の間で BGP で運び、control plane plugin がそれを転送状態にするシナリオです。
+operator 独自の SRv6 endpoint behavior を 2 つの node 間で BGP により運びます。受信側では control plane plugin がそれを転送状態へ反映します。
 
 ```mermaid
 graph LR
@@ -20,7 +20,7 @@ graph LR
 
 ## 何を証明するか
 
-plugin の仕組みは、operator が自分の behavior を定義し、codepoint の標準化も vinbero による実装も待たずに end to end で動かせるようにするためにあります。
+plugin の仕組みは、operator 独自の behavior を end to end で動かすためにあります。codepoint の標準化や vinbero 側の実装を待つ必要がありません。
 このシナリオは、その主張を 2 つの実際の node で実行したものです。
 
 pe-osaka の plugin は、自分の eBPF slot を指す SID を locator `LOC2` から割り当てるよう daemon に求め、address を受け取ります。
@@ -49,9 +49,9 @@ pe-tokyo の plugin が headend の entry を設置できるのは 10.2.0.0/16 �
 pe-tokyo の顧客側のポートには access circuit がないので、そのパケットも plugin の entry も global VRF にあります。
 global VRF では、より長い prefix は、覆い隠す entry に一度も触れずに longest match で勝ってしまいます。
 pe-osaka の plugin は、`vrf-cust` にだけ originate でき、`LOC2` からだけ割り当てができ、SID を slot 32 にだけ向けられます。
-route distinguisher と route target は、plugin ではなく VRF の binding から取ります。
+route distinguisher と route target は VRF の binding から取得します。
 peer が経路をどの VRF に import するかを決めるのが route target だからです。
-slot を制限するのは、別の plugin の slot に向けた SID があると、その plugin がこの aux bytes を、その bytes を記述していない layout で読んでしまうからです。
+slot を制限するのは、別 plugin の slot に向けた SID が混ざるのを防ぐためです。もし混ざると、その plugin が異なる layout の aux bytes を誤読してしまいます。
 
 plugin は起動時に自分の登録内容を読むので、operator はこれらの事実をそれぞれ一度だけ書きます。
 pe-tokyo の plugin は、steer する behavior を claim から、受け付ける prefix を headend の scope から取ります。
@@ -67,7 +67,7 @@ behavior、locator、VRF、slot は登録から決まります。
 このシナリオではそれができません。
 テストする behavior は、どの標準も割り当てておらず、ほかのどの実装も知らないものだからです。
 plugin は、自分が行うやり取りの両端にいなければなりません。
-これはラボの制約ではなく、この仕組みの狙いそのものです。
+この構成自体が、この仕組みの狙いを表しています。
 
 戻り方向 (`ce-osaka -> ce-tokyo`) は、plugin の関わらない通常の L3VPN 経路です。
 このため、片方向の失敗は plugin の問題を、両方向の失敗はラボの問題を示します。
@@ -104,8 +104,8 @@ grant ができる前の plugin の handoff は、そう動いていました。
 テストはこの分離を直接 assert するので、顧客の ping が完了すれば、トラフィックを VRF へ届けたのが grant であることの証明になります。
 
 顧客側の interface は、`vbctl vrf ac-add` で追加した `vrf-cust` の access circuit でもあります。
-Vinbero は VRF の table の最後に unreachable の default を置くので、ce-osaka からの応答はテナントのパケットとして encap されます。
-その外側のヘッダは、enslave された interface ではなく main table で引かれます。
+Vinbero は VRF の table 末尾に unreachable の default を置きます。そのため ce-osaka からの応答はテナントのパケットとして encap されます。
+その外側のヘッダは、enslave された interface 側を外れて main table で引かれます。
 pe-osaka が pe-tokyo から受け取る戻りの経路は、binding がその経路の route target を import するので、`vrf-cust` に import されます。
 `vrf-cust` は ce-osaka のパケットを引く VRF なので、`test.sh` は `headend-v4 list --vrf vrf-cust` でその経路を読みます。
 pe-tokyo には import の binding も AC もありません。
@@ -127,8 +127,8 @@ make test SCENARIO=cplane-plugin-2site CPLANE_BACKEND=wasm
 
 scope の検査は、受信側の plugin が動いている backend をそのまま保ちます。
 `CPLANE_BACKEND` を明示すると、両 PE が指定した backend を使っていることも確かめます。
-CI は現在の共有ソースから WASM の example をビルドし直し、このシナリオを `native` と `wasm` で別々に実行し、両 PE のログ、stats、manifest を保存します。
-CI の step が失敗したときは、`diagnostics.sh` が、vinberod のログ全体、両 PE の plugin と SID と headend の状態、すべての node の経路も表示します。
+CI は現在の共有ソースから WASM の example をビルドし直し、このシナリオを `native` と `wasm` で別々に実行します。実行後には両 PE のログ、stats、manifest を保存します。
+CI の step が失敗したときは、`diagnostics.sh` が各種状態を出力します。出力対象は `vinberod` のログ全体、両 PE の plugin・SID・headend の状態、およびすべての node の経路です。
 その artifact は、`make cplane-example` で標準の Go を使ってビルドします。
 TinyGo は必須ではありません。
 native と WASM の entrypoint は、同じ共有の controller のソースを使います。

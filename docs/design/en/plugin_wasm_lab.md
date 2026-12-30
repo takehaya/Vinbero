@@ -7,7 +7,7 @@
 </nav>
 
 Read a MAC address advertised by the Osaka router from the Tokyo router.
-Register the [BGP observer example](../../../sdk/examples/cplane-bgp-observer/README.md) with Tokyo’s `vinberod`, then change the Go code to add a label to each log message.
+Register the [BGP observer example](../../../sdk/examples/cplane-bgp-observer/README.md) with Tokyo's `vinberod`, then change the Go code to add a label to each log message.
 The observer only reads routes. It needs no write permissions or additional XDP plugin.
 
 ## Test the code without starting BGP
@@ -25,7 +25,7 @@ The [test](../../../pkg/cplane/observer_backend_test.go) feeds a single MUP IPv4
 It checks that each logs one message containing `BGP family=` and leaves the IPv4 headend table empty.
 This step needs neither Docker nor a live BGP peer.
 
-## Find Osaka’s MAC address in Tokyo
+## Find Osaka's MAC address in Tokyo
 
 Start the [two-site EVPN lab](../../../examples/interop-clab/scenarios/evpn-2site/README.md) on a dedicated Linux machine with Docker, containerlab and sudo access.
 Keep using the same shell at the repository root for the rest of the lab.
@@ -38,12 +38,12 @@ docker exec "$pe" vinbero fdb list
 docker exec "$pe" vinbero plugin cplane stats
 ```
 
-[Tokyo’s configuration](../../../examples/interop-clab/scenarios/evpn-2site/pe-tokyo/vinbero.yml) enables `evpn` on the BGP session with `2001:db8:ff::2`.
-[Osaka’s startup script](../../../examples/interop-clab/scenarios/evpn-2site/pe-osaka/start.sh) advertises the MAC address `aa:bb:cc:00:00:20`.
-Repeat `fdb list` until this address appears in Tokyo’s forwarding database (FDB).
+[Tokyo's configuration](../../../examples/interop-clab/scenarios/evpn-2site/pe-tokyo/vinbero.yml) enables `evpn` on the BGP session with `2001:db8:ff::2`.
+[Osaka's startup script](../../../examples/interop-clab/scenarios/evpn-2site/pe-osaka/start.sh) advertises the MAC address `aa:bb:cc:00:00:20`.
+Repeat `fdb list` until this address appears in Tokyo's forwarding database (FDB).
 [Starting both ends together can take about 100 seconds to converge](../../../examples/interop-clab/scenarios/evpn-2site/test.sh).
-If the address is still missing after about 150 seconds, inspect Tokyo’s logs with `docker exec "$pe" tail -n 50 /var/log/vinberod.log`.
-Vinbero’s built-in EVPN handler has already installed the entry.
+If the address is still missing after about 150 seconds, inspect Tokyo's logs with `docker exec "$pe" tail -n 50 /var/log/vinberod.log`.
+Vinbero's built-in EVPN handler has already installed the entry.
 
 ## Register the WASM module and read the received routes
 
@@ -65,7 +65,7 @@ Replay runs asynchronously. If the log is still empty, wait a moment and repeat 
 | Where to look | What to check |
 |---|---|
 | `STATE`, `BACKEND` and `CAPABILITIES` in `stats` | Look for `running`, `wasm` and `-` in those fields. The code you built is running without write permissions. |
-| `family=25/70` and `peer=` in the log | 25 and 70 are the AFI and SAFI for EVPN. Look for Osaka’s address. |
+| `family=25/70` and `peer=` in the log | 25 and 70 are the AFI and SAFI for EVPN. Look for Osaka's address. |
 | `nlri=` on a line with `withdraw=false` | This field describes the destination. Look for the MAC address from the FDB in a type 2 route. |
 | `QUARANTINED` in `stats` | This count rises when the plugin quarantines a route it cannot decode. |
 
@@ -106,7 +106,7 @@ docker exec "$pe" vinbero plugin cplane list
 docker exec "$pe" vinbero fdb list
 ```
 
-Check that `lab-evpn` has disappeared from the list and Osaka’s MAC address remains in the FDB. Then tear down the lab.
+Check that `lab-evpn` has disappeared from the list and Osaka's MAC address remains in the FDB. Then tear down the lab.
 
 ```sh
 make -C examples/interop-clab destroy SCENARIO=evpn-2site

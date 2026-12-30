@@ -7,11 +7,12 @@ Vinbero XDP.
 
 ## Overview
 
-H.Encaps.L2 encapsulates a whole L2 frame, Ethernet header included, into an
+`H.Encaps.L2` encapsulates a whole L2 frame, Ethernet header included, into an
 SRv6 packet. That gives an L2VPN which extends an L2 domain across an SRv6
 network.
 
-**Trigger**: VLAN ID (a VLAN-tagged packet, or VLAN ID 0 for untagged)
+The trigger is a VLAN ID. You can match VLAN-tagged frames, or specify VLAN ID
+`0` to match untagged frames.
 
 ## Topology
 
@@ -23,16 +24,13 @@ graph LR
     router3 -->|VLAN 100| host2[host2<br/>VLAN 100<br/>172.16.100.2]
 ```
 
-**Packet walk (host1 to host2):**
-1. host1 sends a VLAN 100 tagged frame (172.16.100.1 to 172.16.100.2)
-2. **router1 (Vinbero XDP)** runs H.Encaps.L2:
-   - encapsulates the whole L2 frame in IPv6 + SRH
-   - next header: IPPROTO_ETHERNET (143)
-   - outer DA: fc00:2::1 (the first segment)
-   - segment list: [fc00:2::1, fc00:3::3]
-3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
-4. router3 runs End.DX2 on fc00:3::3 and restores the L2 frame
-5. host2 receives the frame
+Packet flow from `host1` to `host2`:
+
+1. `host1` sends a VLAN 100 tagged frame from `172.16.100.1` to `172.16.100.2`.
+2. `router1` (Vinbero XDP) runs `H.Encaps.L2`, encapsulating the whole L2 frame in IPv6 + SRH with next header `IPPROTO_ETHERNET` (143), outer DA `fc00:2::1` (the first segment), and segment list `[fc00:2::1, fc00:3::3]`.
+3. `router2` runs `End` on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. `router3` runs `End.DX2` on `fc00:3::3` and restores the original L2 frame.
+5. `host2` receives the L2 frame.
 
 ## Quick start
 
@@ -87,16 +85,17 @@ sudo ip netns exec hl2-host1 ping -c 3 -I hl2-h1rt1.100 172.16.100.2
 sudo ip netns exec hl2-router2 tcpdump -i hl2-rt2rt1 -n -v ip6
 ```
 
-The capture shows the SRv6 Routing Header (RT6) and next header 143
-(Ethernet).
+The capture shows the SRv6 Routing Header (RT6) and next header 143 for
+Ethernet.
 
 ### Restart
 
 Each router saves the HeadendL2 entries it creates in its own state file
-(`settings.state_path`, `/tmp/vinbero_headend_l2_router{1,3}_state.json`).
-Stop vinberod, or kill it, and start it again on the same config: the entries
-come back without being registered again, and the ping works. `test.sh` does
-both (router1 with SIGTERM, router3 with SIGKILL), and checks that an entry
+configured by `settings.state_path` at
+`/tmp/vinbero_headend_l2_router{1,3}_state.json`. If you stop or kill
+`vinberod` and start it again with the same config, the entries come back
+without being registered again, and ping continues to work. `test.sh` tests
+both SIGTERM on `router1` and SIGKILL on `router3`, and checks that an entry
 deleted before a restart stays deleted.
 
 ### 5. Clean up
@@ -107,11 +106,11 @@ sudo ./teardown.sh
 
 ## L2VPN use cases
 
-H.Encaps.L2 fits L2VPN scenarios such as:
+`H.Encaps.L2` fits L2VPN scenarios such as:
 
-- **VLAN extension**: connect a VLAN transparently across sites
-- **L2 bridging**: extend an Ethernet segment between remote sites
-- **Legacy support**: connect applications that cannot use an L3 service
+- VLAN extension: connect a VLAN transparently across sites
+- L2 bridging: extend an Ethernet segment between remote sites
+- Legacy support: connect applications that cannot use an L3 service
 
 ## Details
 

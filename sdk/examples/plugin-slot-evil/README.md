@@ -1,11 +1,11 @@
 # Negative plugin example for shared map contents
 
-This **negative example** is an ELF that declares contents for a shared map; it exists to confirm that the validator rejects such an ELF.
+This negative example is an ELF that declares contents for a shared map, confirming that the validator rejects it.
 Use `sdk/examples/plugin-counter/` as the template for a real plugin.
 
 ## The violation
 
-`plugin.c` declares the shared PROG_ARRAY `sid_endpoint_progs` with `.values` and tries to put another program, `unchecked`, into slot 1, which holds the built-in End.
+`plugin.c` declares the shared `PROG_ARRAY` `sid_endpoint_progs` with `.values` and tries to put another program, `unchecked`, into slot 1, which holds the built-in End.
 The registered program `plugin_slot_evil` itself passes the instruction check.
 The loader writes `.values`, not the program, so the instruction check cannot catch it.
 

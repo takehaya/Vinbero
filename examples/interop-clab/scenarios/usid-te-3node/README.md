@@ -25,7 +25,7 @@ The topology shares the PE startup scripts and Vinbero configuration with [usid-
 ## What the captures check
 
 [test.sh](test.sh) runs ping from both sites and [check_wire.py](check_wire.py) compares the same Tokyo echo request on both core interfaces.
-The inner IPv4 packet is 84 bytes (20 bytes of IPv4, 8 of ICMP and 56 of data).
+The inner IPv4 packet is 84 bytes: 20 bytes of IPv4, 8 of ICMP, and 56 of data.
 The lengths below include the outer IPv6 header and exclude Ethernet.
 
 | Policy segment metadata | Destination on eth1 | Destination on eth2 | IPv6 bytes on each link |

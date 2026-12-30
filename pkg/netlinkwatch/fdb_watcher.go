@@ -880,7 +880,7 @@ func (w *FDBWatcher) logFdbUsageLocked(entries, capacity int) {
 	w.logger.Info("FDB map has room again", fields...)
 }
 
-// withdrawAged reports each aged MAC to the sinks as removed. A remote entry
+// withdrawAged reports each MAC still gone to the sinks. A remote entry
 // is reported too: it may have been a local MAC this PE advertised until the
 // data plane learned it from a frame that came through the core (the host
 // moved to another PE), which sends no event. The sinks withdraw only what
@@ -894,10 +894,22 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 	sinks := w.snapshotMACSinks()
 	w.mu.RUnlock()
 	for _, a := range aged {
-		w.notifyMAC(sinks, a.BDID, a.MAC, false)
+		if len(sinks) != 0 {
+			w.withdrawIfGone(sinks, a.BDID, a.MAC)
+		}
 		w.releaseLocal(a.BDID, a.MAC)
 	}
 	w.logger.Info("FDB aging: deleted stale entries", zap.Int("count", len(aged)))
+}
+
+// The bridge can relearn and advertise this MAC while ageing deletes
+// other entries. Serialize the check and withdrawal with learnFromBridge.
+func (w *FDBWatcher) withdrawIfGone(sinks []MACSink, bdID uint16, mac net.HardwareAddr) {
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	if !w.mapOps.LocalFdbSeen(bdID, mac, 0) {
+		w.notifyMAC(sinks, bdID, mac, false)
+	}
 }
 
 // ForgetPortMACs removes from fdb_map the MACs learned on the ports lost

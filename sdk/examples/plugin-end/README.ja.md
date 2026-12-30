@@ -2,7 +2,7 @@
 
 SRv6 の End (RFC 8986 Section 4.1) を endpoint の plugin として書いたものです。
 built-in の End がパケットごとに行う手順を、同じ順に実行します。
-Segments Left を検査し、hop limit を減らし、次の segment を destination address にコピーし、新しい destination を FIB で引き、パケットがカーネルへ行くときは hop limit を戻します。
+Segments Left を検査して hop limit を減らし、次の segment を destination address にコピーします。その後、新しい destination を FIB で引き、パケットをカーネルへ渡す場合は hop limit を元に戻します。
 
 この plugin は、同じ処理で plugin の slot と built-in の program を比べるためにあります。
 `pkg/bpf/plugin_slot_bench_test.go` は、FIB が解決しないときの出力が built-in の End と byte 単位で一致することを確かめ、両方の時間を測ります。

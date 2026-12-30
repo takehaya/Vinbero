@@ -22,7 +22,7 @@ make -C examples/interop-clab all SCENARIO=usid-te-3node
 テストが失敗したときは `make -C examples/interop-clab status SCENARIO=usid-te-3node` で状態を確認し、`make -C examples/interop-clab destroy SCENARIO=usid-te-3node` でラボを撤去します。
 両 PE の起動スクリプトと Vinbero の設定は [usid-l3vpn-2site](../usid-l3vpn-2site/README.ja.md) と共通です。
 
-## キャプチャで確かめること
+## キャプチャの検証項目
 
 [test.sh](test.sh) が両拠点から ping を送り、[check_wire.py](check_wire.py) が東京からの同じ Echo Request を core の両側で比較します。
 内側の IPv4 パケットは IPv4 ヘッダー 20 バイト、ICMP ヘッダー 8 バイト、データ 56 バイトの計 84 バイトです。
@@ -33,7 +33,7 @@ make -C examples/interop-clab all SCENARIO=usid-te-3node
 | `0x002b:32/16/0/80` | `fd00:200:3:2:1::` | `fd00:200:2:1::` | 124 |
 | 省略 | `fd00:200:3::` | `fd00:200:2:1::` | 148 |
 
-NEXT-C-SID の behavior と SID Structure を指定すると、Vinbero は大阪の node と function を uN と同じ container に畳み込みます。
+NEXT-C-SID の behavior と SID Structure を指定した場合を考えます。このとき Vinbero は、大阪の node と function を uN と同じ container に畳み込みます。
 core が `3` をシフトで取り除くと、宛先は大阪で decap するための service SID になります。
 両リンクとも IPv6 の Next Header は 4（IPv4）です。
 

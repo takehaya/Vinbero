@@ -24,20 +24,21 @@ graph LR
     router3 -->|L2 + VLAN| host2[host2<br/>VLAN100 172.16.100.2<br/>VLAN200 172.16.200.2]
 ```
 
-**Packet walk (host1 to host2, VLAN 100):**
-1. host1 pings 172.16.100.2 on VLAN 100
-2. **router1 (Vinbero XDP)** runs H.Encaps.L2 and encapsulates the L2 frame
-   with the segment list `[fc00:2::1, fc00:3::3]`
-3. router2 runs End on fc00:2::1 (decrement SL, move to the next segment)
-4. **router3 (Vinbero XDP)** runs End.DX2V on fc00:3::3:
-   - strips the outer IPv6 + SRH
-   - looks the inner frame's VLAN ID 100 up in the VLAN table and forwards it
-     to the matching output port
-5. host2 receives the ping on VLAN 100
-6. VLAN 200 is cross-connected to the same port the same way
+Packet walk from host1 to host2 on VLAN 100:
+
+1. host1 pings `172.16.100.2` on VLAN 100.
+2. router1 (Vinbero XDP) runs H.Encaps.L2 and encapsulates the L2 frame
+   with the segment list `[fc00:2::1, fc00:3::3]`.
+3. router2 runs End on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. router3 (Vinbero XDP) runs End.DX2V on `fc00:3::3`:
+   - Strips the outer IPv6 + SRH.
+   - Looks up the inner frame's VLAN ID 100 in the VLAN table and forwards it
+     to the matching output port.
+5. host2 receives the ping on VLAN 100.
+6. VLAN 200 is cross-connected to the same port the same way.
 
 On veth pairs, tx-vlan-offload moves the VLAN tag into `skb->vlan_tci` where
-XDP cannot see it, so setup.sh turns `txvlan` off on the sending side and
+XDP cannot see it, so `setup.sh` turns `txvlan` off on the sending side and
 `rxvlan` off on the receiving side.
 
 ## Quick start
@@ -66,7 +67,7 @@ sudo ip netns exec dx2v-router1 ../../out/bin/vinberod -c vinbero_router1.yaml &
 sudo ip netns exec dx2v-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 ```
 
-### 2. router1: register H.Encaps.L2 for VLAN 100 and 200
+### 2. Register H.Encaps.L2 on router1 for VLAN 100 and 200
 
 ```bash
 sudo ip netns exec dx2v-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
@@ -75,7 +76,7 @@ sudo ip netns exec dx2v-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
   hl2 create --interface dx2v-rt1h1 --vlan-id 200 --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3
 ```
 
-### 3. router3: register the VLAN table and the End.DX2V SID
+### 3. Register the VLAN table and End.DX2V SID on router3
 
 ```bash
 # Remove the Linux native End.DX2 route on router3

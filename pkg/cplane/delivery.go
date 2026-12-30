@@ -272,33 +272,20 @@ func (w *worker) submitDelivery(next delivery) bool {
 			}
 			return true
 		}
-		// Too far behind to hold any more. Drop, and owe another
-		// snapshot: the view this one is building is already stale.
-		w.dropLocked(next)
-		if next.live {
-			w.holdOverflowed = true
+	} else {
+		select {
+		case w.queue <- next:
+			w.mu.Unlock()
+			return true
+		default:
 		}
-		w.mu.Unlock()
-		return false
 	}
-	select {
-	case w.queue <- next:
-		w.mu.Unlock()
-		return true
-	default:
-		counted := w.dropLocked(next)
-		dropped := w.dropped
-		w.mu.Unlock()
-		// Logged at intervals rather than per drop: a plugin that has
-		// fallen behind drops continuously, and a line each would bury
-		// everything else in the log.
-		if counted && (dropped == 1 || dropped%1000 == 0) {
-			w.logger.Warn("dropping events for a plugin that cannot keep up",
-				zap.String("plugin", w.name),
-				zap.Uint64("dropped_total", dropped))
-		}
-		return false
+	warn := w.dropLocked(next)
+	w.mu.Unlock()
+	if warn != 0 {
+		w.warnDrop(warn)
 	}
+	return false
 }
 
 // holdLocked adds next to the hold. A live route of a path the hold already
@@ -835,16 +822,29 @@ func (w *worker) owe() {
 // rib's replay would not repeat anyway) is neither counted as a dropped
 // event nor owes a snapshot: it is retried before each batch, and counting
 // each refusal would add one drop per batch while the hold stays full. It
-// reports whether the drop was counted. The caller holds w.mu.
-func (w *worker) dropLocked(d delivery) bool {
+// returns the total to log after releasing w.mu, or zero when no warning
+// is due. The live queue, snapshot hold and final drain share one count.
+func (w *worker) dropLocked(d delivery) uint64 {
+	if w.holding && d.live {
+		w.holdOverflowed = true
+	}
 	w.processed++ // it will never be delivered; do not wait for it
 	if d.lost != nil {
-		return false
+		return 0
 	}
 	w.dropped++
 	w.oweLocked()
 	w.uncount(d)
-	return true
+	if w.dropped == 1 || w.dropped%1000 == 0 {
+		return w.dropped
+	}
+	return 0
+}
+
+func (w *worker) warnDrop(total uint64) {
+	w.logger.Warn("dropping events for a plugin that cannot keep up",
+		zap.String("plugin", w.name),
+		zap.Uint64("dropped_total", total))
 }
 
 // Batches can include several live routes while a policy hold is active.
@@ -927,6 +927,7 @@ func (w *worker) endSnapshot() {
 	// same snapshot.
 	w.mu.Lock()
 	var lost, unrun []delivery
+	var warnings []uint64
 	for _, next := range w.takeHoldLocked() {
 		select {
 		case w.queue <- next:
@@ -935,15 +936,17 @@ func (w *worker) endSnapshot() {
 				unrun = append(unrun, next)
 			}
 		default:
-			w.dropLocked(next)
-			if next.live {
-				w.holdOverflowed = true
+			if total := w.dropLocked(next); total != 0 {
+				warnings = append(warnings, total)
 			}
 			lost = append(lost, next)
 		}
 	}
 	w.holding = false
 	w.mu.Unlock()
+	for _, total := range warnings {
+		w.warnDrop(total)
+	}
 	for _, next := range lost {
 		if next.lost != nil {
 			next.lost()

@@ -1,13 +1,20 @@
-# Getting Started
+# クイックスタート
 
 ## 前提条件
 
-- Linux kernel 6.6 以上 (XDP と、TC の program を attach する TCX を使います)。修正 "bpf: Handle in-place update for full LPM trie correctly" の無い kernel (6.6.66 より前の 6.6、6.7〜6.11、6.12.5 より前の 6.12) は、満杯の LPM trie の entry の書き換えを拒みます。その kernel で `sid_function_map`、headend の map、MUP の uplink の map が満杯のときは、entry を消してから書き直すので、その間その prefix への packet は、それを覆う entry に一致するか、どれにも一致しません。headend entry が local prefix を覆うことを示す flag はこの方法では書かず、local prefix のほうを待たせます ([vrf.md](vrf.md#connected-prefix-と自分のアドレス))
-- Go 1.25.5 以上。先に `mise` を導入すると、`make install-dev-pkg` で指定の toolchain が入ります
-- Docker (`src/` を変更して commit 済みの BPF object を `make bpf-gen` で生成し直すときのみ)
-- root 権限 (eBPF 操作に必要)
+- Linux カーネル 6.6 以上が必要です。Vinbero は XDP と、TC プログラムを取り付ける TCX を使います。なお、満杯の LPM trie の上書き修正が入っていない古いカーネル（6.6.66 未満、6.7〜6.11、6.12.5 未満）でのマップ更新の挙動については [vrf.md](vrf.md#connected-prefix-と自分のアドレス) を参照してください。
+- ソースからビルドする場合は Go 1.25.5 以上が必要です。先に `mise` を導入しておくと、`make install-dev-pkg` で指定バージョンのツールチェーンが入ります。
+- `src/` の eBPF C コードを変更して BPF オブジェクトを `make bpf-gen` で再生成する場合のみ Docker が必要です。
+- `vinberod` の実行には eBPF 操作のための root 権限が必要です。
 
 ## インストール
+
+Linux（`amd64`）環境では、GitHub Releases のビルド済みバイナリを導入スクリプトで `/usr/local/bin` に直接配置できます。
+最新リリースを入れるには `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash` を実行します。
+このスクリプトには `curl`、`jq`、`install` が必要で、SDK のヘッダーも一緒に入れる場合は末尾に `-- --with-sdk` を付けます。
+CNI プラグインのバイナリ（`vinbero-cni`）は v0.2.0 以降のリリース資産から取得し、`/opt/cni/bin/vinbero` として配置します。
+
+ソースからビルドする場合は、リポジトリを取得して次のコマンドを実行します。
 
 ```bash
 git clone https://github.com/takehaya/Vinbero.git
@@ -18,11 +25,14 @@ make install-build-tools
 make build
 ```
 
-ビルドすると `out/bin/` に `vinberod` (daemon)、`vinbero` (CLI)、`vinbero-cni` (CNI plugin)、`vinbero-ecmpdemo` (ECMP デモ用ツール) の 4 つが生成されます。`vinbero-cni` は `/opt/cni/bin/vinbero` として配置します ([cni.md](cni.md))。
+ビルドが完了すると `out/bin/` に、デーモンの `vinberod`、管理 CLI の `vinbero`、CNI プラグインの `vinbero-cni`、ECMP デモ用ツールの `vinbero-ecmpdemo` の4つのバイナリが生成されます。
+`vinbero-cni` の配置と設定方法は [cni.md](cni.md) を参照してください。
 
 ## 最小限の設定ファイル
 
-`vinbero.yml` にはデバイスとサーバーバインドの設定のみ記述します。VRF / Bridge 等のリソースは起動後に API / CLI 経由で設定します。全フィールドの一覧は [configuration.md](configuration.md)、再起動時に何が残る / 消えるかは [persistence.md](persistence.md) を参照してください。
+`vinbero.yml` には、起動時に XDP を取り付けるインターフェース、API サーバーの待受アドレス、BPF マップ容量など、起動時に固定する項目を記述します。
+VRF や Bridge、SID などのリソースは起動後に API や CLI から設定することも、`vinbero.yml` に宣言しておくこともできます。
+全フィールドの仕様は [configuration.md](configuration.md)、再起動時の状態の扱いは [persistence.md](persistence.md) を参照してください。
 
 ```yaml
 internal:
@@ -49,17 +59,18 @@ settings:
 
 ## 起動
 
+設定ファイルを指定して `vinberod` を起動します。
+
 ```bash
 sudo ./out/bin/vinberod -c vinbero.yml
 ```
 
 ## CLI の使い方
 
-`vinbero` CLI はサーバ URL を `--server` (短縮 `-s`) または `VINBERO_SERVER` 環境変数で指定します。以降の例は `http://localhost:8080` を前提とします。
+`vinbero` CLI は接続先のサーバー URL を `--server`（短縮形 `-s`）または環境変数 `VINBERO_SERVER` で指定します。
+以降の例では `http://localhost:8080` へ接続する前提で進めます。
 
-同じ flag の短縮形と長い名前はどちらか一方を使ってください。たとえば `-s` と `--server` を両方指定すると、Tab を押しても CLI は補完候補を返さず、実行時に指定の誤りを知らせます。
-
-別の端末でリポジトリのルートを開き、ビルドした CLI をこの端末で使えるようにします。
+別の端末でリポジトリのルートを開き、ビルドした CLI にパスを通します。
 
 ```bash
 export PATH="$PWD/out/bin:$PATH"
@@ -67,44 +78,54 @@ export VINBERO_SERVER=http://localhost:8080
 # あるいは vinbero -s http://localhost:8080 ... と毎回指定
 ```
 
-主なコマンド:
+主なサブコマンドは次のとおりです。
 
 | コマンド | 役割 |
 |---|---|
-| `sid` (`sid-function`) | SRv6 endpoint function 管理 (End / End.DT4 / End.DT2 / [END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE](usid.md) / ...) |
-| `hv4` / `hv6` (`headend-v4/-v6`) | IPv4/IPv6 trigger の Headend (encap) 管理 |
-| `hl2` (`headend-l2`) | L2 フレームの Headend (H.Encaps.L2) 管理 |
-| `peer` (`bd-peer`) | Bridge Domain のリモート PE (BUM flood 先) 管理 |
-| `vrf` | VRF 管理 (kernel VRF device / L2 bridge facet / ingress AC) |
-| `device` | interface の data plane への実行時 attach / detach |
-| `locator` (`loc`) | SRv6 locator 管理 |
-| `vrf-bgp` (`vbgp`) | VRF や bridge domain と BGP route target の紐付け |
-| `bgp` | BGP peer、policy、認証、BFD、ローカル経路の管理 |
-| `fdb` | FDB エントリ管理 (L2VPN の MAC テーブル) |
-| `vt` (`vlan-table`) | VLAN cross-connect (End.DX2V) テーブル |
-| `stats` | XDP 統計表示 (global + per-slot) |
-| `plugin` | BPF plugin の validate / register / unregister と `plugin cplane` による control plane plugin 管理 |
+| `sid`（`sid-function`） | SRv6 endpoint 機能（`End`、`End.DT4`、`End.DT2`、[uSID / REPLACE-C-SID](usid.md) など）と SID 保留の管理 |
+| `hv4` / `hv6`（`headend-v4/-v6`） | IPv4 / IPv6 トラフィックをカプセル化する Headend の管理 |
+| `hl2`（`headend-l2`） | L2 フレームをカプセル化する Headend（`H.Encaps.L2`）の管理 |
+| `peer`（`bd-peer`） | Bridge Domain の対向 PE（BUM 複製先）の管理 |
+| `vrf` | VRF オブジェクト（Linux VRF デバイス、L2 Bridge、IRB、入力アクセス回線）の管理 |
+| `device` | 稼働中のデータプレーンに対するインターフェースの実行時 attach と detach |
+| `locator`（`loc`） | SRv6 locator プールと SID 割り当ての管理 |
+| `vrf-bgp`（`vbgp`） | VRF や Bridge Domain と BGP Route Target の紐付け |
+| `bgp` | BGP ピア、ピアグループ、経路ポリシー、認証、BFD、ローカル経路広告の管理 |
+| `es`（`ethernet-segment`） | EVPN マルチホーム用の Ethernet Segment（ESI）と DF 選出の管理 |
+| `sr-policy`（`srp`） | Color ベースの SR Policy の管理 |
+| `mup` | モバイルユーザープレーン（BGP MUP、SAFI 85）経路の管理 |
+| `fdb` | L2VPN の MAC アドレステーブル（FDB）エントリの管理 |
+| `vt`（`vlan-table`） | VLAN ごとの L2 クロスコネクト（`End.DX2V`）テーブルの管理 |
+| `headend-group`（`hgroup`） | Headend が参照する ECMP path group の確認 |
+| `prober` | ECMP 経路の死活監視（SRv6 liveness prober）の状態確認 |
+| `stats` | 全体および tail-call slot ごとの XDP 統計表示 |
+| `plugin` | XDP プラグインの検証・登録・解除、および `plugin cplane` による制御プレーンプラグイン管理 |
+| `completion` | bash / zsh 向けシェル補完スクリプトの出力 |
 
-残りのコマンド (`es`、`sr-policy`、`mup`、`headend-group`、`prober`、`completion`) は `vinbero --help` で確認できます。
-`sid list` などの対応するコマンドでは、グローバルフラグ `--json` で JSON 出力に切り替えられます。
-`plugin list` と `plugin cplane list` は配列を返します。
-`plugin cplane stats` は登録と復元失敗を別々の配列で返します。
-[稼働状態の演習](plugin_status.md)では、JSON から停止中の登録を見つける方法を説明します。
+各サブコマンドの詳細なオプションは `vinbero <コマンド> --help` で確認できます。
+一覧系コマンドではグローバルフラグ `--json` を付けると JSON 形式で出力します。
+制御プレーンプラグインの稼働状態の読み方は [plugin の稼働状態を読む](plugin_status.md) を参照してください。
 
 ## L2VPN (P2MP) のセットアップ例
 
-2 拠点間の L2VPN (Bridge Domain + BUM flooding) を CLI で構築します。
+ここでは、2拠点のルーター（router1 と router3）が中継ルーター router2 を経由して IPv6 アンダーレイで結ばれている構成を想定します。
+中継には SID `fc00:2::1` と `fc00:2::2` を使い、Bridge Domain 100 のマルチポイント L2VPN を CLI で組みます。
+router1 は顧客ポート `eth0`、router3 は顧客ポート `eth1` で VLAN 100 のフレームを収容します。
+実際に network namespace で動かして疎通まで試す場合は [examples/end-dt2-p2mp](../../../examples/end-dt2-p2mp/README.ja.md) を利用できます。
 
-### 1. Bridge 作成 (decap 側: router3)
+### 1. Bridge 作成（decap 側の router3）
 
-VRF オブジェクトの L2 facet として attach します ([vrf.md](vrf.md) 参照)。
+router3 側で、VRF オブジェクト `evi-100` の L2 facet として Bridge `br100` を作成し、顧客ポート `eth1` を組み込みます。
+VRF オブジェクトと Bridge の関係は [vrf.md](vrf.md) を参照してください。
 
 ```bash
 vinbero vrf bridge-attach \
   --vrf evi-100 --name br100 --bd-id 100 --members eth1
 ```
 
-### 2. SID 登録 (decap 側: End.DT2)
+### 2. SID 登録（decap 側の End.DT2）
+
+router3 に、SRv6 パケットをデカプセル化して BD 100 と `br100` へ渡す `End.DT2` SID を登録します。
 
 ```bash
 vinbero sid create \
@@ -115,6 +136,8 @@ vinbero sid create \
 ```
 
 ### 3. Headend L2 設定 (両端)
+
+両端のルーターで、顧客ポートの VLAN 100 を BD 100 に関連付けます。
 
 ```bash
 # router1: forward path
@@ -136,6 +159,9 @@ vinbero hl2 create \
 
 ### 4. リモート PE 登録 (両端 / BUM flood 先)
 
+ブロードキャストや未学習ユニキャスト（BUM）を複製して届けるため、両端で互いの対向 PE を登録します。
+`--remote-src-addr` に対向 PE の外側送信元アドレスを指定すると、`End.DT2` が受信フレームから対向側の MAC アドレスを学習できます。
+
 ```bash
 # router1 → router3 へ flood
 vinbero peer create \
@@ -153,6 +179,10 @@ vinbero peer create \
 ```
 
 ## L3VPN のセットアップ例
+
+L3VPN の出口ルーター（router3）でテナント用 VRF `vrf100` を作成し、`End.DT4` SID を紐付ける例です。
+`vrf create` で作成したテーブルには既定で `unreachable default` が入り、テーブルに無い宛先が誤って main テーブルへ抜けるのを防ぎます。
+実際に network namespace で疎通まで試す場合は [examples/end-dt4](../../../examples/end-dt4/README.ja.md) を利用できます。
 
 ```bash
 # VRF 作成 (kernel device + vrf_id を持つ一級 VRF オブジェクトになる)。
@@ -179,13 +209,22 @@ vinbero sid delete --trigger-prefix fc00:3::3/128
 vinbero vrf delete --name vrf100   # → OK (device と identity が消える)
 ```
 
-VRF オブジェクトの設計 (facet、lifecycle、default-deny) は [vrf.md](vrf.md) を参照してください。
+VRF オブジェクトの設計や参照保護の仕組みは [vrf.md](vrf.md) を参照してください。
 
 ## BGP による L3VPN / EVPN のセットアップ例
 
-`vinberod` は `--bgp-enabled` を付けて起動するとプロセス内で GoBGP を動かします。このフラグを省くと、起動時に `bgp.*` の検証だけを行い BGP speaker は動きません。`bgp.global.listen_port` の既定値は `-1` で着信 TCP を待たないため、相手から接続を受ける構成では `listen_port: 179` を設定します。起動前に IPv4 / IPv6 の forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) を有効にします。対向 PE の loopback (`next_hop`) への経路は送信元を自分の loopback にするため `src` 付きで入れます。対向 locator prefix への underlay 経路も入れておきます。
+`vinberod` は `--bgp-enabled` を付けて起動するとプロセス内で GoBGP を動かします。
+このフラグを省いた場合は起動時に `bgp` セクションの構文検査だけを行い、BGP speaker は起動しません。
+`bgp.global.listen_port` の既定値は `-1`（着信待ちなし）なので、相手から TCP 179 の接続を受ける構成では `listen_port: 179` を設定します。
 
-PE 1 の設定例です。PE 2 では `router_id`、`next_hop`、locator の `prefix`、`peers[].neighbor` をその PE の値に変えます。
+起動前に、ホスト側で次の準備を行ってください。
+
+- `sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1` を実行し、IPv4 と IPv6 のフォワーディングを有効にします。
+- 対向 PE のループバック（`next_hop`）への経路を、送信元が自ノードのループバックになるよう `src` 付きで設定します。
+- 対向 PE の locator プレフィックスへのアンダーレイ経路を設定します。
+
+次は PE 1 の設定例です。
+PE 2 では `router_id`、`next_hop`、locator の `prefix`、`peers[].neighbor` を PE 2 側の値に置き換えます。
 
 ```yaml
 internal:
@@ -216,7 +255,7 @@ bgp:
       families: [vpnv4, evpn]
 ```
 
-`--bgp-enabled` を付けて `vinberod` を起動し、L3 VRF (`vrf100`) と L2 の bridge domain (`evi-100`、`bd_id 100`) に BGP の route target を紐付けます。
+`--bgp-enabled` を付けて `vinberod` を起動し、L3 の VRF（`vrf100`）と L2 の Bridge Domain（`evi-100`、BD 100）に BGP の Route Target を紐付けます。
 
 ```bash
 sudo ./out/bin/vinberod --bgp-enabled -c vinbero.yml
@@ -250,17 +289,23 @@ vinbero peer list --bd-id 100
 vinbero fdb list
 ```
 
-`auto_advertise` と `evpn_auto_advertise` を有効にすると、`vinberod` は `LOC1` から End.DT4 / End.DT6 と End.DT2 / End.DT2M の service SID を採番します。そのうえで `vrf100` の `proto static` 経路と `br100` で学習した MAC を広告します (`redistribute static` の対象は `proto static` 付き経路のみ)。対向 PE から受け取った VPNv4 経路や EVPN RT2/RT3 も、RT の一致する VRF と bridge domain に入ります。VRF と `bgp.vrf_bindings` は `vinbero.yml` に直接書くこともできます。詳細は [srv6_bgp.md](srv6_bgp.md) と [cni.md](cni.md#vinberod-側に必要な設定) を参照してください。
+`auto_advertise` と `evpn_auto_advertise` を有効にすると、`vinberod` は `LOC1` から `End.DT4`、`End.DT6`、`End.DT2`、`End.DT2M` のサービス SID を自動で割り当てます。
+そのうえで `vrf100` の `proto static` 経路と、`br100` で学習した MAC アドレスを対向 PE へ広告します。
+なお、`redistribute static` の対象になるのは `proto static` が付いた経路だけです。
+対向 PE から受信した VPNv4 経路や EVPN RT2 / RT3 も、Route Target が一致する VRF と Bridge Domain へ自動で反映されます。
+VRF と `bgp.vrf_bindings` は `vinbero.yml` に直接宣言しておくこともできます。
+詳細は [srv6_bgp.md](srv6_bgp.md) と [cni.md](cni.md#vinberod-側に必要な設定) を参照してください。
 
-## plugin: カスタム XDP 機能の追加
+## カスタム XDP プラグインの追加
 
-[ブラウザで登録と差し替えを試す](plugin_start.md)と、パケットを 3 個送ったときに slot の統計が 3、plugin のカウンタが 30 になる理由を確認できます。
-ここでは同じ [カウンタ](../../../sdk/examples/plugin-counter/README.ja.md) をビルドし、実験用の `vinberod` に登録してから取り外します。
+Vinbero では、稼働中の XDP データプレーンにカスタム eBPF プログラムをプラグインとして登録できます。
+[ブラウザで登録と差し替えを試す](plugin_start.md)と、パケットを3個送ったときに slot 統計が3、プラグイン固有カウンタが30になる仕組みを確認できます。
+ここでは同梱の [パケットカウンタ](../../../sdk/examples/plugin-counter/README.ja.md) をビルドし、実験用の `vinberod` に登録してから取り外す流れを示します。
 
 ### 手元でビルドして検査する
 
 リポジトリのルートで、CLI をビルドした一般ユーザーとして実行します。
-Clang 18 と BPF の開発用ヘッダーを使います。
+Clang 18 と BPF の開発用ヘッダーが必要です。
 
 ```bash
 make -C sdk/examples/plugin-counter BPF_CLANG=clang-18 plugin.o
@@ -268,22 +313,22 @@ vinbero plugin validate --type endpoint \
   --prog sdk/examples/plugin-counter/plugin.o --program plugin_counter
 ```
 
-`passes plugin contract` と出れば静的検査は成功です。
-ここまでは `vinberod` が停止していても試せます。
-カーネルの verifier がプログラムを検査するのは、次の登録時です。
+`passes plugin contract` と表示されれば、静的検査は成功です。
+この検査は `vinberod` が停止していても手元で実行できます。
+カーネルの BPF verifier による検証は、次の登録時に行われます。
 
 ### slot を選んで SID に結び付ける
 
-実験用の VM で `vinberod` を起動し、登録済みのプログラムと SID を確認します。
+実験用の環境で `vinberod` を起動し、現在登録されているプラグインと SID の一覧を確認します。
 
 ```bash
 vinbero plugin list --type endpoint
 vinbero sid list
 ```
 
-同じ slot に登録すると既存のプログラムが置き換わります。
-`endpoint` の slot 32 と `fc00:2::32/128` が空いていて、ほかの SID も slot 32 を参照していない場合にだけ進みます。
-[plugin に割り当てられる slot](plugin-sdk.md) は `sid_endpoint_progs` が 32〜63、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs` が 16〜31 です。
+使用中の slot に登録すると既存のプログラムが置き換わります。
+`endpoint` の slot 32 と `fc00:2::32/128` が空いており、ほかの SID も slot 32 を参照していないことを確認してから進めます。
+[プラグインに使える slot の範囲](plugin-sdk.md) は `sid_endpoint_progs` が 32〜63、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs` が 16〜31 です。
 
 ```bash
 vinbero plugin register --type endpoint --index 32 \
@@ -295,15 +340,14 @@ vinbero plugin list --type endpoint
 vinbero sid list
 ```
 
-`plugin list` に `endpoint`、`32`、`plugin_counter` が並び、`sid list` に `fc00:2::32/128` が出ることを確認します。
-`--action 32` がこの SID を slot 32 に結び付け、`increment` がパケット 1 個あたりの加算量を 10 に設定します。
-サーバーは plugin の BTF を使って JSON を aux のバイト列に変換します。
+`plugin list` に `endpoint`、`32`、`plugin_counter` が表示され、`sid list` に `fc00:2::32/128` が追加されたことを確認します。
+`--action 32` がこの SID を slot 32 に結び付け、`increment` がパケット1個あたりの加算量を 10 に設定します。
+サーバーはプラグインの BTF 型情報を使って JSON をバイナリの aux データへ変換します。
 
 ### 登録を解除する
 
-`plugin unregister` だけでは SID が残ります。
-この例で作成した SID を先に削除し、成功したら slot を空けます。
-登録だけが成功し、SID を作成できなかったときは、自分が登録したプログラムだけを `vinbero plugin unregister --type endpoint --index 32` で外します。
+`plugin unregister` だけでは SID 側の参照が残るため、先に SID を削除し、成功してから slot を空けます。
+もし `plugin register` だけが成功して SID 作成に失敗した場合は、`vinbero plugin unregister --type endpoint --index 32` で登録したプログラムだけを取り外します。
 
 ```bash
 vinbero sid delete --trigger-prefix fc00:2::32/128 &&
@@ -314,9 +358,11 @@ vinbero plugin list --type endpoint
 ```
 
 両方の一覧から今回の項目が消えたことを確認します。
-次は [C の実習](plugin_xdp_lab.md) で 3 台のルーターにパケットを通し、加算量の上限を変えてカウンタを読み比べます。
+実際に3台のルーターへパケットを流して加算量を変更する手順は [C で XDP plugin を作る](plugin_xdp_lab.md) にまとめています。
 
 ## 動作確認
+
+稼働中の `vinberod` の状態は、次のコマンド群で確認できます。
 
 ```bash
 # 管理リソース一覧 (VRF device / bridge facet / AC を 1 テーブルで表示)
@@ -340,7 +386,10 @@ vinbero stats slot show --type endpoint       # builtin + plugin の slot 毎
 vinbero stats slot show --plugin-only --top 10 # 人気の plugin slot
 ```
 
-`hv4` / `hv6` の各 subcommand は `--vrf` を省略すると global VRF を扱います。`list` と `flush` に `--all-vrfs` を付けると全 VRF です。一覧の 2 列目が VRF です (global VRF は `global`)。headend の entry を global VRF 以外に作るには、既存の VRF を `--vrf` で指定します。存在しない VRF は拒否します。data plane はパケットを、入ってきた AC の VRF の entry で引きます。AC の無い口から入るパケットは global VRF の entry を使います ([vrf.md](vrf.md#headend-entry-の-vrf))。
+`hv4` と `hv6` の各サブコマンドは、`--vrf` を省略すると `global` VRF を対象にします。
+`list` と `flush` に `--all-vrfs` を付けるとすべての VRF を対象にします。
+`global` 以外の VRF に Headend エントリを作る場合は、作成済みの VRF 名を `--vrf` で指定します。
+データプレーンは、パケットが入ってきたアクセス回線（AC）の VRF でテーブルを検索し、AC の無いインターフェースから入ったパケットは `global` VRF を使います。詳細は [vrf.md](vrf.md#headend-entry-の-vrf) を参照してください。
 
 ```bash
 vinbero hv4 create --trigger-prefix 10.0.0.0/24 --src-addr fc00::1 --segments fc00::100 --vrf tenant-a
@@ -349,17 +398,21 @@ vinbero hv4 list --all-vrfs
 vinbero hv4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a
 ```
 
-JSON で取りたいときは `--json` を足します (スクリプト向き):
+スクリプトで結果を処理したい場合は、グローバルフラグ `--json` を付けて JSON 出力に切り替えられます。
 
 ```bash
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
-値が `false`、`0`、空文字列の項目も省かずに出し、空の一覧は `[]` になります。たとえば落ちている path は `vinbero --json prober status | jq '.paths[] | select(.up == false)'` で選べます。項目名は `.proto` の field 名で、enum と 64 ビット整数は数値です。出力に無い項目は、daemon が値を設定していない message か `optional` の field です (エージングしない FDB エントリの `age_ns` など)。
+JSON の項目名は `.proto` のフィールド名と一致し、一覧が空の場合は `[]` が返ります。
+たとえば障害中のパスを抽出する場合は、`vinbero --json prober status | jq '.paths[] | select(.up == false)'` のように絞り込めます。
 
 ## 一括削除 (flush)
 
-`flush` サブコマンドは、次の 7 つのコマンドにだけあり、エントリをまとめて削除します。`vrf` など、ほかのコマンドにはありません。`hl2` と `vt` 以外の flush は、BGP や plugin が書いたエントリを残します (`hl2` と `vt` のエントリには owner の記録がありません)。誤操作防止のため **`--yes` 必須**。`--yes=false` を渡した場合は何も削除せず、エラーで終了します。
+`flush` サブコマンドは、次の7つのコマンドで利用でき、エントリをまとめて削除します。
+`vrf` など、ほかのリソースコマンドにはありません。
+`hl2` と `vt` 以外の `flush` は、運用者が登録したエントリだけを削除し、BGP やプラグインが書き込んだエントリを残します。
+誤操作を防ぐため `--yes` の指定が必須です。真偽値フラグに値を明示する場合は、`--yes=false` のように等号でつないで指定します。
 
 ```bash
 vinbero sid flush --yes              # SID function
@@ -371,11 +424,11 @@ vinbero fdb flush --yes [--bd-id N] [--keep-static]
 vinbero vt flush --yes [--table-id N]
 ```
 
-`--bd-id 0` と `--table-id 0` は拒否します。要求の上で 0 は「全部」を表し、ID 0 だけを選べないためです。全部を消すときはフラグを省き、ID 0 のエントリは `delete` で消します。
+`--bd-id` や `--table-id` を省略すると全 ID が対象になります。ID 0 だけを削除したい場合は `flush` ではなく個別の `delete` を使ってください。
+また、フラグの後ろに余分な位置引数が混ざった場合、CLI は安全のため何も削除せずエラーで終了します。
 
-フラグ以外の余分な語があると、flush は何も削除せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま実行すると `peer flush --yes false --bd-id 100` が全 BD の peer を消してしまうからです。真偽値のフラグの値は `--yes=false` のように `=` でつなぎます。位置引数を取る `headend-group get <group-id>` と `sid hold release PREFIX...` を除き、ほかのコマンドも同じように拒否します (`help`、`--help`、`--version` は表示だけで終わり、コマンドを実行しません)。
+`settings.pin_maps.enabled: true` と組み合わせると、次のように安全に状態を初期化できます。
 
-`settings.pin_maps.enabled: true` との併用で安全な使い方:
-- デモ / test 環境の reset: `sid flush --yes && hv4 flush --yes --all-vrfs && ...` で pin 済 map のエントリを消してから再投入
-- FDB の再学習: `fdb flush --yes --keep-static` で動的学習エントリだけ消す
-- BD 単位のマルテナント撤退: `peer flush --yes --bd-id 100 && fdb flush --yes --bd-id 100`
+- デモ環境やテスト環境のリセットでは、`sid flush --yes && hv4 flush --yes --all-vrfs` のように pin 済みマップの中身だけを消して再投入できます。
+- FDB の再学習を行いたいときは、`fdb flush --yes --keep-static` で動的学習エントリだけを削除できます。
+- 特定の Bridge Domain を撤去するときは、`peer flush --yes --bd-id 100 && fdb flush --yes --bd-id 100` で対象 BD だけを片付けられます。

@@ -1,6 +1,6 @@
 # Follow a packet
 
-In the [IPv4 forwarding lab](../../../examples/headend-v4/README.md), a `ping` from host1 to host2 crosses three routers. Vinbero handles ingress on router1. The native Linux SRv6 implementation handles router2 and router3.
+In the [IPv4 forwarding lab](../../../examples/headend-v4/README.md), a `ping` from host1 to host2 crosses three routers. Because this lab script also verifies interoperability with another implementation, router1 runs Vinbero at ingress while router2 at transit and router3 at egress use the Linux kernel's `seg6local` implementation. Vinbero itself implements `H.Encaps`, `End`, `End.DX4`, and `End.DT4` in XDP, so all three routers can also run Vinbero.
 
 Select a hop to see the packet after processing at that hop. The IPv6 and IPv4 fields show the respective destination addresses.
 
@@ -59,7 +59,9 @@ Select a hop to see the packet after processing at that hop. The IPv6 and IPv4 f
 
 ## Two SIDs at ingress
 
-router1 applies `H.Encaps` when the destination matches `172.0.2.0/24`. This is the CLI equivalent of the entry installed by [test.sh](../../../examples/headend-v4/test.sh). To try it manually, run the command from `examples/headend-v4` with `vinberod` running in the lab network namespace. If you use `test.sh`, the script installs the entry for you.
+On router1, Vinbero's ingress XDP program inspects the packet's VRF and IPv4 destination and runs a longest-prefix match in `headend_v4_map`. When the destination matches `172.0.2.0/24`, XDP decrements the inner IPv4 TTL by one, pushes the outer IPv6 header and SRH, resolves the next hop with `bpf_fib_lookup`, and forwards the packet with `XDP_REDIRECT`.
+
+The CLI equivalent of the entry installed on router1 by [test.sh](../../../examples/headend-v4/test.sh) looks like this. To try it manually, start `vinberod` in the lab network namespace and run the command from `examples/headend-v4`. If you run `test.sh` directly, the script installs the entry for you and no manual command is needed.
 
 ```bash
 sudo ip netns exec hv4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
@@ -67,23 +69,23 @@ sudo ip netns exec hv4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
   --segments fc00:2::1,fc00:3::3
 ```
 
-List the SIDs in traversal order in `--segments`. The first SID, `fc00:2::1`, selects `End` to advance to the next SID. The last SID, `fc00:3::3`, selects `End.DX4` to recover the IPv4 packet at egress.
+List the SIDs in traversal order in `--segments`. The first SID, `fc00:2::1`, selects `End` at transit to advance to the next SID. The last SID, `fc00:3::3`, selects `End.DX4` at egress to recover the original IPv4 packet.
 
 ## How transit changes the destination
 
-The **Segment Routing Header (SRH)** is an IPv6 extension header. It carries a list of SIDs and a **Segments Left** field that helps select the next SID. In this example, the SRH stores the SIDs in reverse traversal order.
+The Segment Routing Header (SRH) is an IPv6 extension header that carries a list of SIDs and a Segments Left counter tracking how many hops remain. Inside the SRH, SIDs are stored in reverse traversal order.
 
 | Position in SRH | SID | Role |
 |---|---|---|
 | Segment List[1] | `fc00:2::1` | First destination (router2) |
 | Segment List[0] | `fc00:3::3` | Last destination (router3) |
 
-Segments Left is 1 when router1 sends the packet. router2 decrements it to 0, then copies the SID at index 0 into the outer IPv6 destination. No further SID remains when router3 receives the packet.
+When router1 transmits the packet, the outer IPv6 destination is `fc00:2::1` and Segments Left is 1. When router2 receives it, router2 decrements Segments Left to 0, overwrites the outer IPv6 destination with `fc00:3::3` from Segment List[0], and forwards the packet to the next hop. If router2 also runs Vinbero, XDP looks up `End` in `sid_function_map`, rewrites the outer destination the same way, and sends the packet out with `XDP_REDIRECT`. By the time the packet reaches router3, Segments Left is 0 and no further SID remains.
 
 ## Forwarding beyond the exit
 
-The next hop for `End.DX4` is `172.0.2.1`, configured by [setup.sh](../../../examples/headend-v4/setup.sh). That is host2, directly connected to the exit router. The lab configures a separate return path from router3 to router1 for the reply.
+router3 processes `fc00:3::3` as `End.DX4` and strips the outer IPv6 header and SRH. Because [setup.sh](../../../examples/headend-v4/setup.sh) configures `172.0.2.1` as the `End.DX4` next hop in this lab, the decapsulated IPv4 packet goes straight to the directly attached host2. A separate return path from router3 back to router1 carries the ICMP Echo Reply.
 
-When multiple hosts sit beyond the exit, `End.DT4` can look up the inner destination in a VRF to choose a next hop. [Connect sites with BGP](route_walk.md) shows how to learn the destination network and SID from a peer.
+When multiple networks or customers sit behind the exit router, use `End.DT4` instead of `End.DX4`. With `End.DT4` configured in Vinbero, XDP decapsulates the packet and runs `bpf_fib_lookup` in the Linux VRF device bound to the SID so each customer follows its own routing table. [Connect sites with BGP](route_walk.md) shows how to learn the destination network and `End.DT4` SID from a peer over BGP.
 
-Calculate the overhead for this path in [SRH and path MTU](lab_mtu.md).
+Calculate the outer header overhead for this path in [SRH and path MTU](lab_mtu.md).

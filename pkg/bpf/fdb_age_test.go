@@ -200,3 +200,170 @@ func TestFdbMapUsageAfterAgeing(t *testing.T) {
 		t.Fatalf("later walk: entries %d, refusal sequence %d, want %d and 1", entries, seq, capacity-1)
 	}
 }
+
+// Use the scope check to change each candidate between the walk and the
+// delete. Even another stale entry on the same key must survive.
+func TestAgeFdbRechecksAfterUnlockedWalk(t *testing.T) {
+	m, fdb, _ := fdbAgeMaps(t, newXDPTestHelper(t), false, false)
+	const n = 7
+	for i := range n {
+		k := fdbAgeKey(byte(i))
+		e := FdbEntry{Oif: 1, BdId: k.BdId, LastSeen: 1}
+		if err := fdb.Put(&k, &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	visited := make(map[FdbKey]bool)
+	scope := func(k FdbKey, e FdbEntry) bool {
+		if visited[k] {
+			if k.Mac[5] == 6 {
+				e.LastSeen = CurrentKtimeNs()
+				if err := fdb.Put(&k, &e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return k.Mac[5] != 4 // the BD has left the ageing scope
+		}
+		visited[k] = true
+		if !m.controlLifecycle.TryLock() {
+			t.Fatal("the walk blocked map writers")
+		}
+		m.controlLifecycle.Unlock()
+		switch k.Mac[5] {
+		case 0:
+			e.Oif++ // moved, still stale and in scope
+		case 1:
+			e.IsRemote = 1
+			e.PeerIndex = 42
+		case 2:
+			e.LastSeen++ // refreshed but still older than the threshold
+		case 3:
+			// An RPC took ownership with the same forwarding value.
+			if err := m.CreateFdb(k.BdId, k.Mac[:], &e); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		default:
+			return true
+		}
+		if err := fdb.Put(&k, &e); err != nil {
+			t.Fatal(err)
+		}
+		return true
+	}
+	aged, err := m.ageFdbEntries(uint64(time.Second), scope)
+	if err != nil || len(visited) != n || len(aged) != 1 || aged[0].MAC[5] != 5 {
+		t.Fatalf("visited %d, aged %v, err %v, want only MAC 5", len(visited), aged, err)
+	}
+	k := fdbAgeKey(3)
+	if tag, ok, err := m.fdbOwners.Lookup(&k); err != nil || !ok || tag != OwnerRPC {
+		t.Fatalf("lost RPC owner: %q, %v, %v", tag, ok, err)
+	}
+}
+
+func TestAgeFdbPreservesConcurrentRefusal(t *testing.T) {
+	m, fdb, _ := fdbAgeMaps(t, newXDPTestHelper(t), false, false)
+	k := fdbAgeKey(1)
+	if err := fdb.Put(&k, &FdbEntry{LastSeen: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		_, err := m.ageFdbEntries(0, func(FdbKey, FdbEntry) bool {
+			if !m.controlLifecycle.TryLock() {
+				t.Fatal("the walk blocked a refused insert")
+			}
+			m.observeFdbLocked(-1)
+			m.controlLifecycle.Unlock()
+			return false
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count, _, seq := m.FdbMapUsage(); count != -1 || seq != 1 {
+			t.Fatalf("stale count %d, sequence %d, want -1 and 1", count, seq)
+		}
+	}
+	if _, err := m.AgeFdbEntries(0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if count, _, seq := m.FdbMapUsage(); count != 0 || seq != 1 {
+		t.Fatalf("after recovery got %d, sequence %d, want 0 and 1", count, seq)
+	}
+}
+
+// A hash walk that uses the last key as its cursor restarts at the first
+// bucket when a writer removes that key. With a full map this aborts the
+// walk and no stale entry is removed.
+func TestAgeFdbConcurrentDelete(t *testing.T) {
+	m, fdb, _ := fdbAgeMaps(t, newXDPTestHelper(t), false, false)
+	n := int(fdb.MaxEntries())
+	for i := range n {
+		k := fdbAgeKey(byte(i))
+		if err := fdb.Put(&k, &FdbEntry{Oif: 1, LastSeen: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := make(map[FdbKey]bool)
+	aged, err := m.ageFdbEntries(0, func(k FdbKey, _ FdbEntry) bool {
+		if !seen[k] {
+			seen[k] = true
+			if len(seen) == n/2 {
+				if err := m.DeleteLearnedFdb(k.BdId, k.Mac[:], 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return true
+	})
+	if err != nil || len(aged) != n-1 {
+		t.Fatalf("aged %d of %d remaining entries, err %v", len(aged), n-1, err)
+	}
+	if count, _, _ := m.FdbMapUsage(); count > 1 {
+		t.Fatalf("the walk counted entries twice, reported %d after ageing", count)
+	}
+}
+
+// A writer can delete an entry the walk has counted and insert another in a
+// bucket it has yet to read. Counting both must not report a map that never
+// held more than capacity-1 entries as full.
+func TestFdbMapUsageConcurrentReplace(t *testing.T) {
+	h := newXDPTestHelper(t)
+	// The buckets are seeded per map, so try until the walk sees the new entry.
+	for range 64 {
+		m, fdb, _ := fdbAgeMaps(t, h, false, false)
+		n := int(fdb.MaxEntries()) - 1
+		now := CurrentKtimeNs()
+		for i := range n {
+			k := fdbAgeKey(byte(i))
+			// One second old: due for the scope check, which keeps them all.
+			if err := fdb.Put(&k, &FdbEntry{Oif: 1, LastSeen: now - uint64(time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		added := fdbAgeKey(200)
+		replaced, seen := false, false
+		if _, err := m.ageFdbEntries(0, func(k FdbKey, _ FdbEntry) bool {
+			seen = seen || k == added
+			if replaced {
+				return false
+			}
+			replaced = true
+			if err := m.DeleteLearnedFdb(k.BdId, k.Mac[:], 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := fdb.Put(&added, &FdbEntry{Oif: 1, LastSeen: 1}); err != nil {
+				t.Fatal(err)
+			}
+			return false
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if entries, capacity, _ := m.FdbMapUsage(); entries != n && seen || entries >= capacity {
+			t.Fatalf("reported %d entries, the map holds %d of %d", entries, n, capacity)
+		}
+		if seen {
+			return
+		}
+	}
+	t.Fatal("no walk read the bucket of the new entry after the replacement")
+}

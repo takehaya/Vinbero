@@ -2,9 +2,9 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 End.T (Endpoint with specific IPv6 table lookup) のデモ環境です。
+Vinbero XDP による SRv6 End.T（Endpoint with specific IPv6 table lookup）のデモ環境です。
 
-End.T はEndと同じくSRH処理 (DA更新とSL減算) を行いますが、転送先のFIBルックアップをdefault tableではなく指定VRFのrouting tableで行います。decapはしません。
+End.T は End と同じく SRH 処理（DA の更新と SL の減算）を行います。ただし、転送先の FIB ルックアップは default table ではなく指定 VRF の routing table で行い、decap はしません。
 
 ## トポロジー
 
@@ -16,16 +16,17 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-router2 の `eth` 2本 (`rt2rt1` / `rt2rt3`) は VRF `vrf100` (table 100) に enslave され、router 間経路は table 100 に置かれます。End.T が更新後のDAをこのVRF tableで引きます。
+router2 の 2 本のインターフェース（`rt2rt1` と `rt2rt3`）は VRF `vrf100`（table 100）に enslave され、router 間経路は table 100 に置かれます。End.T は更新後の DA をこの VRF table で引きます。
 
-**パケットの流れ（host1→host2）:**
-1. host1が172.0.2.1にpingを送信 (IPv4)
-2. router1がLinux native H.Encapsを実行し、Segment List `[fc00:2::1, fc00:3::3]` でSRv6カプセル化
-3. **router2 (Vinbero XDP)** がfc00:2::1でEnd.Tを実行:
-   - SRH処理でDAをfc00:3::3に更新、SLを減算
-   - 更新後のDAをVRF table 100でFIBルックアップして転送
-4. router3がfc00:3::3でEnd.DX4を実行し、内側IPv4パケットをhost2へ転送
-5. 戻り方向は対称で、fc00:2::2のEnd.Tがhost2→host1を処理
+host1 から host2 へのパケットの流れは次のとおりです。
+
+1. host1 が `172.0.2.1` に IPv4 の ping を送信します。
+2. router1 が Linux native の H.Encaps を実行し、Segment List `[fc00:2::1, fc00:3::3]` で SRv6 カプセル化します。
+3. router2（Vinbero XDP）が `fc00:2::1` で End.T を実行します。
+   - SRH 処理で DA を `fc00:3::3` に更新し、SL を減算します。
+   - 更新後の DA を VRF table 100 で FIB ルックアップして転送します。
+4. router3 が `fc00:3::3` で End.DX4 を実行し、内側 IPv4 パケットを host2 へ転送します。
+5. 戻り方向も対称で、`fc00:2::2` の End.T が host2 から host1 への通信を処理します。
 
 ## クイックスタート
 
@@ -35,7 +36,7 @@ sudo ./test.sh     # テスト実行（Linux native → Vinbero XDP の2フェ�
 sudo ./teardown.sh # クリーンアップ
 ```
 
-`test.sh` はまずLinux native End.Tで疎通を確認し、native経路を削除してからVinbero XDPで再検証します。
+`test.sh` はまず Linux native の End.T で疎通を確認し、native 経路を削除してから Vinbero XDP で再検証します。
 
 ## 手動実行
 

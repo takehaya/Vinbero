@@ -3,14 +3,14 @@
 *(日本語: [README.ja.md](./README.ja.md))*
 
 Verifies RFC 9252 split-horizon filtering and static DF election on a
-5-namespace topology where **host1 is dual-homed to PE1 and PE2 through a
-shared Linux bridge**.
+5-namespace topology where host1 is dual-homed to PE1 and PE2 through a
+shared Linux bridge.
 
 - ESI: `01:00:00:00:00:00:00:00:01:00` (`local_attached` on both PE1 and PE2)
 - Bridge domain: `bd_id = 100` / VLAN 100
 - host1's MAC is pinned to `02:00:00:00:00:01` with MAC pinning
 - The host1-side veths run `ethtool -K <veth> txvlan off` so the VLAN tag
-  stays in the packet data (veth VLAN offload is a known trap)
+  stays in the packet data instead of being stripped by veth VLAN offload
 
 ## Topology
 
@@ -57,55 +57,58 @@ sudo ./teardown.sh
 ```
 
 `setup.sh` builds only the namespaces and links; `test.sh` starts `vinberod` on
-PE1, PE2 and PE3 itself (starting daemons by hand beforehand conflicts on their
-ports and state files). `sudo BUM_MODE=xdp ./test.sh` runs the same tests with
-`settings.l2.bum_mode: xdp` (BUM replicated in XDP, see
-[bum_mode.md](../../docs/design/en/bum_mode.md)); the default is `tc`. `BUM_MODE=xdp-native` does
-the same in native XDP (`device_mode: driver`).
+PE1, PE2, and PE3 itself, so starting daemons by hand beforehand conflicts on
+their ports and state files. `sudo BUM_MODE=xdp ./test.sh` runs the same tests
+with `settings.l2.bum_mode: xdp`, replicating BUM in XDP; see
+[bum_mode.md](../../docs/design/en/bum_mode.md). The default is `tc`, and
+`BUM_MODE=xdp-native` runs the same XDP path in native mode (`device_mode: driver`).
 
 ## What the test verifies
 
-1. **Split-horizon (phase C)**: `host1 -> broadcast -> PE1` does not come back
+1. Split-horizon (phase C): `host1 -> broadcast -> PE1` does not come back
    to host1 via PE2. It asserts `SPLIT_HORIZON_TX > 0` on both PEs and
    checks a pcap on the host1 side for zero self-sourced ARP frames.
-2. **DF election (phase D)**: `vbctl` in the commands below is a shell
+2. DF election (phase D): `vbctl` in the commands below is a shell
    function that `test.sh` and `smoke_api.sh` define around `vinbero -s
    http://127.0.0.1:<PE port>`; there is no `vbctl` binary inside the
    namespaces. Pass the real ESI from the top of this page to `--esi`.
    - DF starts as PE1. Run
      `vbctl es df-set --esi 01:00:00:00:00:00:00:00:01:00 --pe fc00:1::1`
      on both PEs so they agree on the DF.
-   - `PE3 -> BUM -> host1` from the remote side reaches host1 only via PE1
-     (PE2 drops it as `NON_DF_DROP`).
+   - `PE3 -> BUM -> host1` from the remote side reaches host1 only via PE1,
+     while PE2 drops it as `NON_DF_DROP`.
    - Switch the DF to PE2 with
      `vbctl es df-set --esi 01:00:00:00:00:00:00:00:01:00 --pe fc00:2::2`,
      after which the traffic arrives via PE2.
-3. **Restart (phase E)**: PE1 runs with pinned maps. It is killed, its pinned
-   `headend_l2_map` is removed, and it is started again with nothing
-   configured again. ES-1 (with PE2 as its DF) and the L2 headend circuit
-   come back from PE1's state file (`esi_map` is not pinned, so the state
-   file is the only place they can come from); the End.DT2M SID and the BD
-   peers come back from the pinned maps (see
-   [persistence.md](../../docs/design/en/persistence.md)). host2's broadcast still reaches
-   host1 through PE2 only, and PE1 still sends host1's broadcast to PE3 only.
+3. Restart (phase E): PE1 runs with pinned maps. It is killed, its pinned
+   `headend_l2_map` is removed, and it is started again with no
+   reconfiguration. Because `esi_map` is not pinned, ES-1 (with PE2 as its
+   DF) and the L2 headend circuit come back from PE1's state file, while the
+   End.DT2M SID and the BD peers come back from the pinned maps; see
+   [persistence.md](../../docs/design/en/persistence.md). After restart,
+   host2's broadcast still reaches host1 through PE2 only, and PE1 still
+   sends host1's broadcast to PE3 only.
 
 ## Status
 
-**Data plane** (eBPF logic): covered by the BPF_PROG_TEST_RUN and map
-assertions in `pkg/bpf/split_horizon_test.go` and `pkg/bpf/esi_map_test.go`.
+Data plane (eBPF logic) is covered by the `BPF_PROG_TEST_RUN` and map
+assertions in `pkg/bpf/split_horizon_test.go` and `pkg/bpf/esi_map_test.go`:
+
 - `TestXDPProgEndDT2MSplitHorizonRX` (`split_horizon_test.go`, phase C: RX-side drop)
 - `TestXDPProgEndDT2MNonDFDrop` (`split_horizon_test.go`, phase D: DF gate)
 - `TestBdPeerReverseEsi` (`esi_map_test.go`, ESI propagation into `bd_peer_reverse_map`)
 
-**Control plane API** (Connect RPC): covered by `smoke_api.sh` in this
-directory. It brings up a single vinberod (no data-plane traffic) and walks
-`es create / list / df-set / df-clear / delete` plus `bd-peer create --esi`.
+Control plane API (Connect RPC) is covered by `smoke_api.sh` in this
+directory. It brings up a single `vinberod` with no data-plane traffic and
+walks `es create / list / df-set / df-clear / delete` plus
+`bd-peer create --esi`.
 
-**Full E2E topology**: `setup.sh` and `test.sh` here build the 5-namespace
-shared-CE topology. The BPF code itself is covered by the unit tests above,
-but the E2E run is what exercises the interaction with the Linux bridge (veth
-tx-vlan offload, duplicate ARP, MAC pinning). Getting `smoke_api.sh` green
-first and then moving to `setup.sh` + `test.sh` is the smoother path.
+Full E2E topology is built by `setup.sh` and verified by `test.sh` using the
+5-namespace shared-CE topology. The BPF code itself is covered by the unit
+tests above, while the E2E run exercises interaction with the Linux bridge,
+including veth tx-vlan offload, duplicate ARP, and MAC pinning. Getting
+`smoke_api.sh` green first and then moving to `setup.sh` and `test.sh` is the
+smoother path.
 
 ## Files
 
