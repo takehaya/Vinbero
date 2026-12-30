@@ -1,11 +1,11 @@
 # Announce a service address while its link is up
 
-The anycast controller advertises one IPv6 /128 while the service interface reports `up`.
+The anycast controller advertises one IPv6 `/128` while the service interface reports `up`.
 When the interface goes down, disappears or changes name, the controller submits an empty advertisement set.
 Use an interface whose operational state follows the service.
 A process failure that leaves the link up will leave the route advertised.
 
-Run these commands from the repository root with BGP enabled on vinberod.
+Run these commands from the repository root with BGP enabled on `vinberod`.
 Replace `svc0`, the next hop and the service address with values for the local node.
 The next hop must be reachable from the other routers, and the service address must lie outside every registered locator.
 
@@ -20,8 +20,10 @@ vinbero plugin cplane stats --name edge-service
 ```
 
 Check the grants in the scope table and the advertised route count in the statistics.
-With `svc0` up, expect one route.
-When it goes down, expect zero after withdrawal succeeds.
+Expect one route when `ip -br link show svc0` reports an operational state of `UP`.
+A dummy interface can show `UNKNOWN` even after `ip link set svc0 up`.
+In that state, the controller logs the link state and advertises no route.
+When the link goes down, expect zero routes after withdrawal succeeds.
 To run the same controller natively, replace `--wasm out/cplane-anycast.wasm` with `--native anycast`.
 
 For a service that installs a kernel route when ready, replace `link:svc0` with `route:global:192.0.2.1/32`.

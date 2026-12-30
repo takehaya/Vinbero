@@ -1,10 +1,10 @@
-# End.AS (Static Proxy) Example
+# End.AS (Static Proxy)
 
 *(English: [README.md](./README.md))*
 
-draft-ietf-spring-srv6-service-programming の End.AS を netns で検証する example です。SR-unaware なサービス (素の IPv4 forwarder) を SRv6 chain の途中に挟みます。
+draft-ietf-spring-srv6-service-programming の End.AS を netns で検証する例です。SR-unaware なサービス (素の IPv4 forwarder) を SRv6 chain の途中に挟みます。
 
-## Topology
+## トポロジ
 
 ```mermaid
 graph LR
@@ -30,6 +30,6 @@ sudo ./teardown.sh
 
 ## テスト内容
 
-- Phase 1 は Linux native の End を baseline にして underlay の疎通を確認します (Linux に End.AS は無いため proxy は bypass)。
+- Phase 1 は Linux native の End を baseline にして underlay の疎通を確認します。Linux に End.AS はないため、この段階では proxy を bypass します。
 - Phase 2 は Vinbero の End.AS で svc 経由の chain を検証します。svc 側 veth の rx counter が増えることで、トラフィックが実際にサービスを通過したことを確認します。
-- 同じ IFACE-IN に 2 つ目の proxy SID を作ると reject されること (return circuit の 1:1 制約) も確認します。
+- 同じ IFACE-IN に 2 つ目の proxy SID を作成すると、return circuit の 1:1 制約によって reject されることも確認します。

@@ -698,3 +698,41 @@ func TestWeightedPolicyGCPartialDelete(t *testing.T) {
 		t.Fatal("cleanup did not release ID")
 	}
 }
+
+// A new policy's quota check must not read even one unrelated policy.
+// Leave its state unavailable so a table walk fails without a timing test.
+func TestSRPolicyTable_LocalCapIgnoresOtherKeys(t *testing.T) {
+	tbl, _ := newTestTable()
+	ep := netip.MustParseAddr("2001:db8::1")
+	tbl.byKey[policyKey{color: 99, endpoint: ep}] = nil
+	if err := tbl.applyLocalCapped(LocalSRPolicy(1, ep, segs("fd00:1::1"), 100), 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSRPolicyTable_LocalCapCountsKeys(t *testing.T) {
+	tbl, _ := newTestTable()
+	ep := netip.MustParseAddr("2001:db8::1")
+	p := LocalSRPolicy(1, ep, segs("fd00:1::1"), 100)
+	q := LocalSRPolicy(2, ep, segs("fd00:1::2"), 100)
+	// The key survives even when its last local path goes away.
+	tbl.ref(p.Color, ep)
+	tbl.apply(p, bgp.PathSource{}, false)
+	tbl.apply(p, testSource, false)
+	tbl.apply(p, testSource, true)
+	tbl.apply(p, testSource, true)
+	if err := tbl.applyLocalCapped(q, 1); !errors.Is(err, ErrSRPolicyLimitReached) {
+		t.Fatalf("another source still has the local candidate: %v", err)
+	}
+	tbl.apply(p, bgp.PathSource{}, true)
+	if err := tbl.applyLocalCapped(q, 1); err != nil {
+		t.Fatalf("last local path removed: %v", err)
+	}
+	// A failed save withdraws a new candidate and restores the old one
+	// through the uncapped path.
+	tbl.apply(q, bgp.PathSource{}, true)
+	tbl.apply(p, bgp.PathSource{}, false)
+	if err := tbl.applyLocalCapped(q, 1); !errors.Is(err, ErrSRPolicyLimitReached) {
+		t.Fatalf("restored policy did not count: %v", err)
+	}
+}

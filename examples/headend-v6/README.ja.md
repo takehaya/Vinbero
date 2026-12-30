@@ -2,8 +2,8 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 H.Encaps (Headend Encapsulation) for IPv6のデモ環境です。
-IPv6パケットをIPv6+SRHでカプセル化します（IPv6-in-IPv6）。
+Vinbero XDP による IPv6 向け SRv6 H.Encaps (Headend Encapsulation) のデモ環境です。
+IPv6 パケットを外側 IPv6 と SRH でカプセル化する IPv6-in-IPv6 構成を検証します。
 
 ## トポロジー
 
@@ -15,15 +15,13 @@ graph LR
     router3 -->|IPv6| host2[host2<br/>2001:2::1]
 ```
 
-**パケットの流れ（host1→host2の例）:**
-1. host1が2001:2::1にping6を送信 (IPv6)
-2. **router1 (Vinbero XDP)** がH.Encapsを実行:
-   - IPv6パケットを外側IPv6+SRHでカプセル化
-   - Outer DA: fc00:2::1 (最初のセグメント)
-   - Segment List: [fc00:2::1, fc00:3::3]
-3. router2がfc00:2::1でEnd操作を実行（SL減少、次のセグメントへ）
-4. router3がfc00:3::3でEnd.DX6を実行（内側IPv6を取り出す）
-5. host2がping6を受信
+`host1` から `host2` へのパケットの流れは次のとおりです。
+
+1. `host1` が `2001:2::1` へ IPv6 で ping6 を送信します。
+2. `router1` (Vinbero XDP) が `H.Encaps` を実行し、IPv6 パケットを外側 IPv6 と SRH でカプセル化します。外側宛先アドレスは最初のセグメントである `fc00:2::1`、Segment List は `[fc00:2::1, fc00:3::3]` です。
+3. `router2` が `fc00:2::1` で `End` 操作を実行し、SL を減算して次のセグメントへ転送します。
+4. `router3` が `fc00:3::3` で `End.DX6` を実行し、内側の IPv6 パケットを取り出します。
+5. `host2` が ping6 を受信します。
 
 ## クイックスタート
 
@@ -66,7 +64,7 @@ sudo ip netns exec hv6-host1 ping6 -c 3 2001:2::1
 sudo ip netns exec hv6-router2 tcpdump -i hv6-rt2rt1 -n ip6
 ```
 
-外側IPv6+SRH内に内側IPv6パケットがカプセル化されていることが確認できます。
+外側 IPv6 と SRH の内部に内側 IPv6 パケットがカプセル化されていることを確認できます。
 
 ### 4. 環境のクリーンアップ
 

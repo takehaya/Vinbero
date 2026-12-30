@@ -3,6 +3,8 @@ package bpf
 import (
 	"errors"
 	"fmt"
+
+	"go.uber.org/zap"
 )
 
 // ErrNotInPlace reports that UpdateSidFunctionInPlace found no entry it may
@@ -112,12 +114,13 @@ func (s mapInPlaceSteps) discard(idx uint32) { s.m.releaseAux(s.key, idx) }
 // freeBuiltinAux zeroes sid_aux_map[idx] and frees the index, in one
 // critical section of the allocator, if it is builtin. The caller has
 // checked that no entry refers to it and that it has no grant.
-func (m *MapOperations) freeBuiltinAux(idx uint32) {
-	_ = m.auxAlloc.WithOwnerLocked(idx, AuxOwnerBuiltin, func() error {
+func (m *MapOperations) freeBuiltinAux(idx uint32) error {
+	return m.auxAlloc.WithOwnerLocked(idx, AuxOwnerBuiltin, func() error {
 		var zero SidAuxEntry
-		_ = m.objs.SidAuxMap.Put(idx, &zero)
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
+		if err := m.objs.SidAuxMap.Put(idx, &zero); err != nil {
+			return fmt.Errorf("clear builtin aux %d: %w", idx, err)
+		}
+		return m.auxAlloc.freeOwnerLocked(idx)
 	})
 }
 
@@ -135,7 +138,9 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	n, err := m.collectUnreferencedAuxLocked()
+	log := newRecoveryLog(m.sidLog())
+	defer log.finish()
+	n, err := m.collectUnreferencedAuxLocked(log)
 	// The caller logs this failure; ReleaseDueAux logs only a later one.
 	m.auxCollectLogged = err != nil
 	return n, err
@@ -145,7 +150,7 @@ func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 // the indices already queued, such as the old index of an in-place change
 // still in its grace period. If the scan fails, auxCollectPending makes
 // ReleaseDueAux try again. The caller holds sidLifecycle.
-func (m *MapOperations) collectUnreferencedAuxLocked() (int, error) {
+func (m *MapOperations) collectUnreferencedAuxLocked(log *recoveryLog) (int, error) {
 	refs, err := m.auxReferenceCounts()
 	if err != nil {
 		m.auxCollectPending = true
@@ -166,6 +171,9 @@ func (m *MapOperations) collectUnreferencedAuxLocked() (int, error) {
 		if !m.tryReleaseAux(&r) {
 			m.auxReleases = append(m.auxReleases, r)
 			continue
+		}
+		if log != nil {
+			log.warn("released unreferenced built-in aux reservation", zap.Uint32("aux_index", info.Index))
 		}
 		freed++
 	}

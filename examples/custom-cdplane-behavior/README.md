@@ -84,7 +84,7 @@ sudo ip netns exec cpdp-host1 ping -c 2 -W 1 10.2.0.10
 ```
 
 Expect no replies and ping exit status 1 after the configuration converges.
-This changes the allowed **outer tunnel source**, not Host1's inner IPv4 source.
+This changes the allowed outer tunnel source, not Host1's inner IPv4 source.
 Restore the known-good policy with the same operation:
 
 ```sh
@@ -110,7 +110,8 @@ An invalid JSON configuration is rejected before the running controller is repla
 Other runtime or resource failures can leave retries or partially applied state; inspect the daemon logs and restore the known-good policy if needed.
 Changing the endpoint policy rewrites the SID's aux in place: the SID keeps its address and its route.
 Changing `routing.decap_vrf` hands the SID over, or is refused without the store, and changing `routing.locator` moves it to a new address.
-Loss-free switching is still not measured or promised (the old aux index is released 1 s later, and a backend switch replaces the controller instance).
+Loss-free switching is not measured or guaranteed.
+The old aux index is released 1 s later, and a backend switch replaces the controller instance.
 
 ## Check what is running
 
@@ -171,7 +172,7 @@ vinbero plugin cplane register --name custom-cdplane-behavior \
 
 Native is selected by default, with the implementation ID taken from `--name`.
 For WASM, add `--wasm out/cplane-custom-cdplane-behavior.wasm` to the Cplane registration command and keep all other grants.
-Repeat the **complete** registration command for policy changes or backend switches; omitted permissions are not inherited from an earlier registration.
+Repeat the complete registration command for policy changes or backend switches; omitted permissions are not inherited from an earlier registration.
 The [Cplane SDK example](../../sdk/examples/cplane-custom-cdplane-behavior/README.md) describes the JSON fields.
 The [Dplane example](../../sdk/examples/plugin-custom-cdplane-behavior/README.md) describes the internal aux layout and manual SID configuration.
 

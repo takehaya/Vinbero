@@ -577,40 +577,37 @@ func TestSidHold_StaleRowNeverNamesANewSID(t *testing.T) {
 	}
 }
 
-// H15, the exact sequence: a create over a live entry without an owner row
-// writes its entry and then cannot write the owner row (the owner map is
-// full), and the put-back of the old entry fails too. The new entry stays
-// live, so its aux index stays allocated with its data and a packet is
-// handled by it (End.X keeps the SRH; the old End with PSP strips it).
-func TestSidHold_FailedPutBackKeepsTheNewEntrysAux(t *testing.T) {
+// A full owner map refuses a replacement before it touches the live
+// dispatch. The old End.X still handles packets with its original aux.
+func TestSidHold_FailedReservationKeepsTheOldEntrysAux(t *testing.T) {
 	const capacity = 32
 	for _, hold := range []time.Duration{0, holdTime} {
 		m := holdOps(t, hold, capacity)
+		const p = "fd00:1:100::8/128"
+		aux := NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99"))
+		old := SidFunctionEntry{Action: actionEndX}
+		if err := m.CreateSidFunction(p, &old, aux, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.sidFunctionOwners.Delete(mustKey(t, p)); err != nil {
+			t.Fatal(err)
+		}
 		for i := 1; i <= capacity; i++ {
 			if err := m.sidFunctionOwners.Put(mustKey(t, fmt.Sprintf("fd00:1:14::%x/128", i)), OwnerBuiltin); err != nil {
 				t.Fatal(err)
 			}
 		}
-		const p = "fd00:1:100::8/128"
-		old := SidFunctionEntry{Action: actionEnd, Flavor: flavorPSP}
-		if err := m.objs.SidFunctionMap.Put(mustKey(t, p), &old); err != nil { // no owner row
-			t.Fatal(err)
-		}
-		m.sidPutFault = func(e *SidFunctionEntry) error {
-			if *e == old {
-				return errors.New("injected put-back failure")
-			}
+		m.sidPutFault = func(*SidFunctionEntry) error {
+			t.Fatal("attempted SID write before reserving the key")
 			return nil
 		}
-		aux := NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99"))
-		err := m.CreateSidFunctionAs(p, &SidFunctionEntry{Action: actionEndX}, aux, OwnerRPC, idA)
-		if err == nil || !strings.Contains(err.Error(), "the new entry stays without an owner row") {
+		err := m.CreateSidFunctionAs(p, &SidFunctionEntry{Action: actionEnd, Flavor: flavorPSP}, nil, OwnerRPC, idA)
+		if err == nil || !strings.Contains(err.Error(), "SID function owner") {
 			t.Fatalf("hold %v: create: %v", hold, err)
 		}
-		m.sidPutFault = nil
 		entry, ok, owner, _, _ := rows(t, m, p)
-		if !ok || entry.Action != actionEndX || entry.AuxIndex == 0 || owner != "" {
-			t.Fatalf("hold %v: entry %+v (%v), owner %q: want the new entry, unowned", hold, entry, ok, owner)
+		if !ok || entry != old || owner != "" {
+			t.Fatalf("hold %v: entry %+v (%v), owner %q: want the old entry, unowned", hold, entry, ok, owner)
 		}
 		idx := uint32(entry.AuxIndex)
 		allocated := false
@@ -634,7 +631,7 @@ func TestSidHold_FailedPutBackKeepsTheNewEntrysAux(t *testing.T) {
 			t.Fatalf("hold %v: run = %d, %v", hold, ret, err)
 		}
 		if out = out[:len(pkt)]; out[ethHeaderLen+6] != 43 { // IPv6 next header: SRH kept
-			t.Errorf("hold %v: next header %d: the packet was not handled by the new End.X entry", hold, out[ethHeaderLen+6])
+			t.Errorf("hold %v: next header %d: the packet was not handled by the old End.X entry", hold, out[ethHeaderLen+6])
 		}
 		verifyDAAndSL(t, out, "fd00:1:100::9", 1)
 	}

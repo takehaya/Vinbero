@@ -2,8 +2,8 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 End.DT2 P2MP（Point-to-Multipoint）L2VPNのデモ環境です。
-BUM flood による複数リモートPEへの転送と、bridgeの複数ポートへのfloodを検証します。
+Vinbero XDP による SRv6 End.DT2 P2MP（Point-to-Multipoint）L2VPN のデモ環境です。
+BUM flood による複数リモート PE への転送と、bridge の複数ポートへの flood を検証します。
 
 ## トポロジー
 
@@ -18,11 +18,11 @@ graph LR
     PE3 -->|VLAN 100| host4[host4<br/>VLAN100: .4]
 ```
 
-**テストシナリオ:**
+テストシナリオは次のとおりです。
 
-1. BUM P2MP flood: host1がARP broadcastを送ると、PE1のTCが copy device を通して clone し、PE2 と PE3 の両方にSRv6 encapしたコピーを送出する
-2. Bridge multi-port flood: PE2のEnd.DT2がdecapした後、bridge br100がhost2とhost3の両方にfloodする
-3. ローカルL2: host2とhost3は同じbridge上なので直接通信できる
+1. BUM P2MP flood: host1 が ARP broadcast を送ると、PE1 の TC が copy device を通して clone し、PE2 と PE3 の両方に SRv6 encap したコピーを送出します。
+2. Bridge multi-port flood: PE2 の End.DT2 が decap した後、bridge `br100` が host2 と host3 の両方に flood します。
+3. ローカル L2: host2 と host3 は同じ bridge 上にあるため直接通信できます。
 
 PE1 のアクセスポートは、どの BUM モードでも `vinbero device attach` で実行時に attach し、最後の BUM の確認の前に detach と attach をやり直します。
 
@@ -34,7 +34,7 @@ sudo ./test.sh     # テスト実行
 sudo ./teardown.sh # クリーンアップ
 ```
 
-`sudo BUM_MODE=xdp ./test.sh` で、同じテストを `settings.l2.bum_mode: xdp`（BUM を XDP で複製する。`docs/design/ja/bum_mode.md` を参照）で実行します。既定は `tc` です。`BUM_MODE=xdp-native` は、同じことを native XDP（`device_mode: driver`）で行います。
+`sudo BUM_MODE=xdp ./test.sh` を実行すると、BUM を XDP で複製する `settings.l2.bum_mode: xdp` で同じテストを実行します。詳細は [bum_mode.md](../../docs/design/ja/bum_mode.md) を参照してください。既定は `tc` で、`BUM_MODE=xdp-native` は同じ動作を native XDP（`device_mode: driver`）で行います。
 
 ## 手動実行
 
@@ -57,7 +57,7 @@ sudo ip netns exec p2m-router4 ../../out/bin/vinberod -c vinbero_pe3.yaml &
 
 ### 3. PE設定
 
-`peer create` の peer は、それぞれ Bridge Domain の flood slot 32 個のうち 1 つを使います。1 つの Bridge Domain が flood するリモート PE は 32 台（計 33 node）までです。slot は BGP が入れる EVPN の RT3 の peer と共有します（[bum_mode.md](../../docs/design/ja/bum_mode.md)）。`--bd-id` を指定した回線では `hl2 create` の `--segments` ではなく BD peer の segment list で encap します。PE1（`router1`）は、`setup.sh` が設定した Linux native の End.DX2 で復路（`fc00:1::2`）を decap します。
+`peer create` の peer は、それぞれ Bridge Domain の flood slot 32 個のうち 1 つを使います。1 つの Bridge Domain が flood するリモート PE は 32 台（計 33 node）までです。slot は BGP が入れる EVPN の RT3 peer と共有します。詳細は [bum_mode.md](../../docs/design/ja/bum_mode.md) を参照してください。`--bd-id` を指定した回線では `hl2 create` の `--segments` ではなく BD peer の segment list で encap します。PE1（`router1`）は、`setup.sh` が設定した Linux native の End.DX2 で復路（`fc00:1::2`）を decap します。
 
 ```bash
 # PE1: H.Encaps.L2 + BdPeer（PE2とPE3の2つ）
@@ -111,7 +111,7 @@ sudo ip netns exec p2m-host2 ping -c 3 -I p2m-h2rt3.100 172.16.100.3
 
 ### 再起動
 
-`test.sh` は PE1 を map の pin（専用の bpffs `/run/vinbero_p2mp_bpffs/pe1`）と専用の state ファイルで動かします。最後に PE1 の vinberod を kill し、pin した `headend_l2_map` を消してから起動し直します。実行時に attach した AC と HeadendL2 エントリは state ファイルから、BD peer は pin した map から戻ります（[persistence.md](../../docs/design/ja/persistence.md)）。何も設定し直さずに BUM のコピーと ping が通ります。
+`test.sh` は PE1 を map の pin（専用の bpffs `/run/vinbero_p2mp_bpffs/pe1`）と専用の state ファイルで動かします。最後に PE1 の `vinberod` を kill し、pin した `headend_l2_map` を消してから起動し直します。実行時に attach した AC と HeadendL2 エントリは state ファイルから、BD peer は pin した map から戻ります。永続化の詳細は [persistence.md](../../docs/design/ja/persistence.md) を参照してください。何も設定し直さずに BUM のコピーと ping が通ります。
 
 ### 5. クリーンアップ
 ```bash

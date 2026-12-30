@@ -454,7 +454,7 @@ func (s *EthernetSegments) restore() error {
 		}
 		seen[esi] = true
 		if err := evpn.ValidateESI(esi); err != nil {
-			s.logger.Warn("Ethernet Segment in the state file has an ESI that BGP peers would reject; it is restored to the data plane but not advertised (delete it with vbctl es delete and create it again with a valid ESI)",
+			s.logger.Warn("Ethernet Segment in the state file has an ESI that BGP peers would reject; it is restored to the data plane but not advertised (delete it with vinbero es delete and create it again with a valid ESI)",
 				zap.String("esi", r.ESI), zap.Error(err))
 		}
 	}

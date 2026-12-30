@@ -175,7 +175,7 @@ func (r *Reconciler) PruneUnreferencedMUPGates() error {
 func (r *Reconciler) CheckReplacement(owner bpf.OwnerTag, af Family, key ID, gate, release bool) error {
 	r.gateMu.Lock()
 	defer r.gateMu.Unlock()
-	holder, found, err := getOwner(r.maps, af, key)
+	holder, found, err := ownerForWrite(r.maps, af, key, owner)
 	if err != nil {
 		return err
 	}

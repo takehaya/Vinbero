@@ -6,7 +6,10 @@
 
 ## 自動テストの準備
 
-SRv6 が使える専用の Linux VM で、[ビルド環境](../../../docs/design/ja/getting_started.md) に加えて、Bash、Clang 18、BPF 開発用ヘッダー、`iproute2`、`ping -6`、`curl`、`flock`、`bpftool` を用意します。
+SRv6 が使える専用の Linux VM で、[ビルド環境](../../../docs/design/ja/getting_started.md) に加えて次のツールと開発用パッケージを用意します。
+
+- Bash / Clang 18 / BPF 開発用ヘッダー
+- `iproute2` / `ping -6` / `curl` / `flock` / `bpftool`
 Ubuntu では `clang-18`、`libbpf-dev`、`libelf-dev`、`iputils-ping`、`linux-tools-generic` などを使います。
 リポジトリのルートで一般ユーザーとして `make build` を実行し、次にスクリプトの版を確認します。
 
@@ -17,7 +20,7 @@ test -r counter_lab.sh &&
   grep -Fl counter_lab.sh setup.sh test.sh teardown.sh
 ```
 
-**3 本すべてのファイル名が表示された場合だけ**先に進みます。
+3 本すべてのファイル名が表示された場合だけ先に進みます。
 旧版では同名の namespace を削除したり、ほかの daemon を停止したりすることがあります。
 ファイルが足りない場合は、このページと同じ版のソース一式を用意し、CLI と daemon もその版からビルドします。
 

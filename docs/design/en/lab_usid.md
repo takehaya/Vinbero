@@ -6,13 +6,13 @@
 
 </nav>
 
-The eight cells below show the IPv6 destination in 16-bit words. Apply uN to keep the first 32 bits and shift the remaining words one position to the left. Changing the number of waypoints starts over.
+The eight cells below show the IPv6 destination in 16-bit words. Click `Apply uN` to keep the first 32 bits and shift the remaining words one position to the left. Changing the number of waypoints starts over.
 
 <div data-lab="usid">Enable JavaScript to use the simulation. A worked example follows.</div>
 
 ## Advancing 16 bits at a time
 
-This **F3216** format uses 32 bits for a shared block and 16 bits for each short identifier. With one waypoint, the outer IPv6 destination starts at `fd00:aaaa:b002:b003:d004::`.
+This F3216 format uses 32 bits for a shared block and 16 bits for each short identifier. With one waypoint, the outer IPv6 destination starts at `fd00:aaaa:b002:b003:d004::`.
 
 | Field | Value | Action |
 |---|---|---|

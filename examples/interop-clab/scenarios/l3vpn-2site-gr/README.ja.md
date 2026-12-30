@@ -1,21 +1,21 @@
-# l3vpn-2site-gr — graceful restart の interop (Vinbero ⇄ FRR)
+# l3vpn-2site-gr (graceful restart interop、Vinbero ⇄ FRR)
 
 *(English: [README.md](./README.md))*
 
-[l3vpn-2site-auto](../l3vpn-2site-auto/) の lab で、Vinbero の PE (pe-tokyo) の `settings.graceful_restart` を有効にしたものです。topology、address、FRR の PE (pe-osaka) は同じです。
+[l3vpn-2site-auto](../l3vpn-2site-auto/) のラボで、Vinbero PE（pe-tokyo）の `settings.graceful_restart` を有効にしたシナリオです。トポロジ、アドレス、FRR PE（pe-osaka）の構成は同じです。
 
-`test.sh` は l3vpn-2site-auto の確認を流した後、ce-tokyo から ce-osaka へ 2 ms ごとに ping を送りながら (iputils の ping を起動時に apk で入れます)、pe-tokyo の vinberod を SIGTERM で 3 回、SIGKILL で 3 回再起動します。毎回次のことを確かめます。
+`test.sh` はまず `l3vpn-2site-auto` と同じ確認を実行します。その後、ce-tokyo から ce-osaka へ 2 ms ごとに `ping` を送りながら、pe-tokyo の `vinberod` を SIGTERM で 3 回、SIGKILL で 3 回再起動します。なお、ce-tokyo には起動時に `apk` で iputils の `ping` を導入します。再起動のたびに次の 5 点を確かめます。
 
-- vinberod が止まっている間、FRR が pe-tokyo の経路を stale の印を付けて保つ (graceful restart の helper でない peer は経路を消します)
-- probe を止めた時点でまだ飛んでいる最後の 25 回（50 ms 分）を除き、ping が 1 つも失われない。`RESULT` の行には、返事の間の最長の間隔と、新しい daemon の起動から前回の状態の掃除までの秒数も出します
-- 新しい vinberod が、FRR の End-of-RIB を受けてその状態を掃除した (`restart_time_sec` (60) が過ぎての掃除は失敗とします)
-- FRR が pe-tokyo の経路を持ち直し、stale の印が消えた
-- 掃除の後も ping に返事が来た (ping は FRR の経路が stale でなくなるまで続けるので、再起動の全体を覆います)
+- `vinberod` が止まっている間、FRR が pe-tokyo の経路に stale の印を付けて保持します。graceful restart の helper でない peer はこの経路を削除します。
+- probe を止めた時点でまだ飛んでいる最後の 25 回（50 ms 分）を除き、`ping` が 1 つも失われないことを確認します。`RESULT` 行には、応答間の最長間隔と、新しい daemon 起動から前回状態の掃除完了までの秒数も出力します。
+- 新しい `vinberod` が FRR の End-of-RIB を受けて前回の状態を掃除したことを確認します。`restart_time_sec`（60 秒）の経過による掃除は失敗とみなします。
+- FRR が pe-tokyo の経路を再学習し、stale の印が消えたことを確認します。
+- 掃除の後も `ping` に応答が返ることを確認します。FRR の経路から stale の印が消えるまで `ping` を続けるため、再起動の全体を通して検証できます。
 
-vinberod が止まっている間、graceful restart で両方向の転送が続きます。FRR は helper として、pe-tokyo が伝えた Restart Time の間、pe-tokyo の経路を stale として保ちます。pe-tokyo は XDP と TC の program を map とともに attach したまま残し (pin した link)、FRR の経路を保ち、起動すると End.DT4 の SID を引き継ぎます。
+`vinberod` が止まっている間も、graceful restart により両方向の転送が続きます。FRR は helper として、pe-tokyo が通知した Restart Time のあいだ pe-tokyo の経路を stale として保持します。一方、pe-tokyo は pin した link により XDP と TC のプログラムおよび map を attach したまま残します。これにより FRR の経路を保ちつつ、再起動後に同じ End.DT4 の SID を引き継ぎます。
 
 ## l3vpn-2site-auto との違い
 
-- **vinbero/vinbero.yml**: `settings.pin_maps` と `settings.graceful_restart`。VRF (`vrfs.entries`、eth2 を access circuit に) と `vrf_bindings` を、start.sh の `vbctl` ではなく config に書きます。どの起動でも BGP より前にそろうためです。
-- **vinbero/vinberod.sh**: vinberod を起動し、指定の signal で再起動します。start.sh と test.sh が使います。
-- **clab.yml**: ce-tokyo に iputils を入れます。
+- `vinbero/vinbero.yml`: `settings.pin_maps` と `settings.graceful_restart` を設定します。また、VRF（`vrfs.entries` で `eth2` を access circuit に指定）と `vrf_bindings` を、`start.sh` の `vbctl` ではなく設定ファイルに記述します。どの起動時にも BGP セッションより前に設定をそろえるためです。
+- `vinbero/vinberod.sh`: `vinberod` を起動し、指定された signal で再起動するスクリプトです。`start.sh` と `test.sh` から呼び出します。
+- `clab.yml`: ce-tokyo に `iputils` をインストールします。

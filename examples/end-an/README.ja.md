@@ -1,10 +1,10 @@
-# End.AN (SR-Aware Native Service) Example
+# End.AN (SR-Aware Native Service)
 
 *(English: [README.md](./README.md))*
 
-draft-ietf-spring-srv6-service-programming の End.AN を netns で検証する example です。SR-aware なサービスは SRH を自分で理解するため、proxy の往復や circuit は不要で、パケット処理は End と同一です。
+draft-ietf-spring-srv6-service-programming の End.AN を netns で検証する例です。SR-aware なサービスは SRH を自分で理解するため、proxy の往復や circuit は不要で、パケット処理は End と同一です。
 
-## Topology
+## トポロジ
 
 ```mermaid
 graph LR
@@ -16,7 +16,7 @@ graph LR
 
 - forward 方向は router1 が H.Encaps で `fc00:2::200, fc00:3::3` を積みます。
 - `fc00:2::200` は router2 の Vinbero が End.AN として処理します。転送は End と同じで、専用 slot は per-SID の統計と将来の service liveness 連動のためにあります。
-- `--service-name` で NF catalog の metadata を登録し、`vinbero sid get` で引けることを確認します。netns example のクライアントバイナリは `vinbero` です。`vbctl` は interop-clab の Docker image 内にしかありません。NF discovery はこの SidFunctionList / Get を service の registration point として使います。
+- `--service-name` で NF catalog の metadata を登録し、`vinbero sid get` で取得できることを確認します。netns の検証例で使うクライアントバイナリは `vinbero` です。`vbctl` は interop-clab の Docker image 内にしかありません。NF discovery はこの `SidFunctionList` / `Get` を service の registration point として使います。
 - return 方向 (host2 から host1) は Linux native の経路です。
 
 ## 実行方法

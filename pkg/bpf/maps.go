@@ -198,6 +198,10 @@ type MapOperations struct {
 	policyCount    int
 	policyCountErr error
 
+	// Keep the owner check, path and group changes, and owner cleanup
+	// together. A concurrent delete must not release a fresh reservation.
+	ecmpLifecycle sync.Mutex
+
 	objs *BpfObjects
 	// encapHook receives the outer destinations of every write that can
 	// add an encapsulation (SetEncapChangeHook); nil disables it.
@@ -218,6 +222,11 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// Only one ager walks the FDB at a time. Writers take only
+	// controlLifecycle, which guards fdbAgeWrites and fdbAgeRefused.
+	fdbAgeMu      sync.Mutex
+	fdbAgeWrites  map[FdbKey]struct{} // dynamic RPC entries written during the walk
+	fdbAgeRefused bool                // a refused insert supersedes the walk's count
 	// Both ageing and LearnFdb publish under controlLifecycle. The watcher
 	// can read the latest observation without holding that lock to log it.
 	fdbUsage atomic.Pointer[fdbObservation]
@@ -289,8 +298,8 @@ type MapOperations struct {
 	auxCollectLogged bool
 
 	// headendLifecycle serializes the steps that span a headend_v4 or
-	// headend_v6 entry and its owner record (the owner check, the entry
-	// write or delete, the record write or delete), and the exact read of
+	// headend_v6 entry and its owner record (the owner check, owner
+	// before entry on create, entry before owner on delete), and the exact read of
 	// an entry, which takes a few lookups. The listing and the prune walk
 	// the map without it and take it per entry, so a writer waits for one
 	// entry, not a walk; only the flushes and the VRF purge hold it for a
@@ -453,46 +462,6 @@ func deleteMapKeyExisted(m *ebpf.Map, key any) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// putMainAndOwner writes value to the main map and, when not already
-// owned, mirrors the owner to the paired owner map. A failure on the
-// owner write rolls the main write back so the invariant "main entry =>
-// owner entry (or alreadyOwned)" holds. cleanup runs only when the
-// rollback is taken; pass nil if there is no extra teardown. The main write
-// goes through m.putLPM, so a full trie on an older kernel still takes a
-// change of a key it holds.
-func putMainAndOwner[K, V any](
-	main *ebpf.Map,
-	owners *entryOwnerMap,
-	key K,
-	value *V,
-	owner OwnerTag,
-	alreadyOwned bool,
-	label string,
-	cleanup func(),
-	m *MapOperations,
-) error {
-	if lost, err := m.putLPM(main, key, value, true); err != nil {
-		if lost {
-			err = fmt.Errorf("%w (the entry it replaced is gone: it could not be put back)", err)
-		}
-		if cleanup != nil {
-			cleanup()
-		}
-		return fmt.Errorf("failed to put %s entry: %w", label, err)
-	}
-	if alreadyOwned {
-		return nil
-	}
-	if err := owners.Put(key, owner); err != nil {
-		_ = main.Delete(key)
-		if cleanup != nil {
-			cleanup()
-		}
-		return fmt.Errorf("failed to put %s owner: %w", label, err)
-	}
-	return nil
 }
 
 // AuxOwnerVersion is bumped when the owner tag format changes. Tags
@@ -776,15 +745,16 @@ func (a *indexAllocator) verifyOwnerLocked(idx uint32, owner string) error {
 	return nil
 }
 
-// freeOwnerLocked is the lockless core of FreeOwner. Callers must have
-// already verified ownership and hold a.mu. BPF map clear failures are
-// best-effort: in-memory state advances regardless because blocking the
-// allocator on a transient kernel error would create an ABA hazard for
-// PluginAuxFree -> PluginAuxAlloc retries.
-func (a *indexAllocator) freeOwnerLocked(idx uint32) {
+// freeOwnerLocked releases a verified index while holding a.mu. Keep it
+// allocated on failure so a retry cannot free a later allocation and the
+// next start sees the same ownership as the running daemon.
+func (a *indexAllocator) freeOwnerLocked(idx uint32) error {
+	if err := a.ownerMap.Delete(idx); err != nil {
+		return fmt.Errorf("clear aux owner %d: %w", idx, err)
+	}
 	delete(a.owners, idx)
-	_ = a.ownerMap.Delete(idx)
 	a.freeList = append(a.freeList, idx)
+	return nil
 }
 
 // FreeOwner releases idx only if owner matches the tag recorded at Alloc
@@ -796,8 +766,7 @@ func (a *indexAllocator) FreeOwner(idx uint32, owner string) error {
 	if err := a.verifyOwnerLocked(idx, owner); err != nil {
 		return err
 	}
-	a.freeOwnerLocked(idx)
-	return nil
+	return a.freeOwnerLocked(idx)
 }
 
 // WithOwnerLocked verifies idx is owned by owner and runs fn while holding
@@ -1008,10 +977,13 @@ func (a *indexAllocator) FreeAllByOwner(ownerTag string) int {
 			idxs = append(idxs, idx)
 		}
 	}
+	freed := 0
 	for _, idx := range idxs {
-		a.freeOwnerLocked(idx)
+		if a.freeOwnerLocked(idx) == nil {
+			freed++
+		}
 	}
-	return len(idxs)
+	return freed
 }
 
 // AuxIndexInfo is one entry returned by ListAuxByOwner. Owner uses the
@@ -1667,7 +1639,9 @@ func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionE
 	// value.
 	release := func() {
 		if !m.auxReferencedAt(key, idx) {
-			_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+			if err := m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin); err != nil {
+				m.releaseAuxAt(key, idx, m.sidNow())
+			}
 		}
 	}
 	if idx > math.MaxUint16 {
@@ -1734,10 +1708,10 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 	}
 	if err := m.writeSidInstall(plan, entry); err != nil {
-		// H15: the live entry decides, not the path. A failed put-back
-		// leaves the new entry, and its aux index, live.
-		if aux != nil && !m.auxReferencedAt(key, uint32(entry.AuxIndex)) {
-			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
+		// The aux write succeeded. Clear it before releasing the owner,
+		// unless the live entry now refers to the index.
+		if aux != nil {
+			m.releaseAux(key, uint32(entry.AuxIndex))
 		}
 		return err
 	}
@@ -2037,8 +2011,7 @@ func (m *MapOperations) freePluginAuxLocked(idx uint32, owner string) error {
 		if err := m.objs.SidAuxMap.Put(idx, &zero); err != nil {
 			return fmt.Errorf("failed to zero plugin aux entry %d: %w", idx, err)
 		}
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
+		return m.auxAlloc.freeOwnerLocked(idx)
 	})
 }
 
@@ -2165,7 +2138,9 @@ func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix str
 	// succeeded is the read of the entry H15 asks for: the key no longer
 	// refers to idx.
 	if existed && auxIndex != 0 {
-		m.freeBuiltinAux(uint32(auxIndex))
+		if err := m.freeBuiltinAux(uint32(auxIndex)); err != nil {
+			m.releaseAuxAt(key, uint32(auxIndex), m.sidNow())
+		}
 	}
 	// Cleanup follows the successful main-map deletion even if removing its
 	// owner row fails. A retry can no longer recover the removed aux index.
@@ -2600,13 +2575,12 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	}
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
-	alreadyOwned, err := checkEntryOwner(m.headendV4Owners, key, owner)
-	if err != nil {
-		return err
-	}
 	prefix := netip.PrefixFrom(netip.AddrFrom4(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
 	entry = m.withLocalCover(vrfID, prefix, entry)
-	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
+	if err := putControlEntry(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, true, m); err != nil {
+		return fmt.Errorf("failed to put headend v4: %w", err)
+	}
+	return nil
 }
 
 // DeleteHeadendV4 removes a headend v4 entry of the global VRF after
@@ -3034,13 +3008,12 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	}
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
-	alreadyOwned, err := checkEntryOwner(m.headendV6Owners, key, owner)
-	if err != nil {
-		return err
-	}
 	prefix := netip.PrefixFrom(netip.AddrFrom16(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
 	entry = m.withLocalCover(vrfID, prefix, entry)
-	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
+	if err := putControlEntry(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, true, m); err != nil {
+		return fmt.Errorf("failed to put headend v6: %w", err)
+	}
+	return nil
 }
 
 // DeleteHeadendV6 removes a headend v6 entry of the global VRF after
@@ -3510,6 +3483,8 @@ func (m *MapOperations) PutEcmpGroupPolicy(groupID uint32, paths []EcmpPath, own
 		return err
 	}
 	n := len(paths)
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	alreadyOwned, err := checkEntryOwner(m.ecmpGroupOwners, groupID, owner)
 	if err != nil {
 		return err
@@ -3623,6 +3598,8 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 	if entry == nil || entry.NumSegments < 1 || entry.NumSegments > MaxSegments {
 		return fmt.Errorf("ecmp group %d: invalid path entry", groupID)
 	}
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	if _, err := checkEntryOwner(m.ecmpGroupOwners, groupID, requester); err != nil {
 		return err
 	}
@@ -3645,7 +3622,7 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 
 // DeleteEcmpGroup removes a group after verifying the caller owns it. The
 // info entry goes first so the data plane stops resolving before the paths
-// disappear; the liveness bitmap goes last.
+// disappear. The liveness bitmap goes before the owner record.
 //
 // Ordering contract: delete (or rewrite to group-less) every headend entry
 // referencing this group BEFORE deleting the group. A pure group reference
@@ -3653,18 +3630,20 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 // traffic by design -- there is nothing to fall back to -- and this layer
 // does not track back-references.
 func (m *MapOperations) DeleteEcmpGroup(groupID uint32, requester OwnerTag) error {
-	return m.deleteEcmpGroupInternal(groupID, requester, false)
+	return m.deleteEcmpGroupInternal(groupID, requester, false, nil)
 }
 
 // ForceDeleteEcmpGroup removes a group regardless of recorded owner.
 func (m *MapOperations) ForceDeleteEcmpGroup(groupID uint32) error {
-	return m.deleteEcmpGroupInternal(groupID, "", true)
+	return m.deleteEcmpGroupInternal(groupID, "", true, nil)
 }
 
-func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerTag, force bool) error {
+func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerTag, force bool, log *recoveryLog) error {
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	if !force {
 		if _, err := checkEntryOwner(m.ecmpGroupOwners, groupID, requester); err != nil {
 			return err
@@ -3675,15 +3654,19 @@ func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerT
 	}
 	for i := range EcmpMaxPaths {
 		pk := EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)}
-		if err := deleteMapKey(m.objs.EcmpPathMap, pk); err != nil {
+		removed, err := deleteMapKeyExisted(m.objs.EcmpPathMap, pk)
+		if err != nil {
 			return fmt.Errorf("delete ecmp_path_map[%d,%d]: %w", groupID, i, err)
+		}
+		if removed && log != nil {
+			log.warn("removed stale ECMP path", zap.Uint32("group_id", groupID), zap.Int("path_index", i))
 		}
 	}
 	if err := deleteMapKey(m.objs.EcmpLiveMap, groupID); err != nil {
 		return fmt.Errorf("delete ecmp_live_map[%d]: %w", groupID, err)
 	}
 	if err := m.ecmpGroupOwners.Delete(groupID); err != nil {
-		return fmt.Errorf("delete ecmp group owner: %w", err)
+		return fmt.Errorf("delete owner of ecmp group %d: %w", groupID, err)
 	}
 	return nil
 }
@@ -4198,8 +4181,8 @@ type AgedFdbEntry struct {
 // deleting entries already observed as fresh; refresh-versus-delete is not atomic.
 //
 // keep, when set, leaves the locally learned entries it selects; it is asked
-// with the key and the entry's port. A remote entry ages regardless, even if
-// its MAC is also kept locally.
+// with the key and port during the walk and again before deletion.
+// A remote entry ages regardless, even if its MAC is also kept locally.
 func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(k FdbKey, oif uint32) bool) ([]AgedFdbEntry, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
 		return keep == nil || e.IsRemote != 0 || !keep(k, e.Oif)
@@ -4229,16 +4212,25 @@ func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs
 }
 
 func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]AgedFdbEntry, error) {
+	m.fdbAgeMu.Lock()
+	defer m.fdbAgeMu.Unlock()
 	m.controlLifecycle.Lock()
-	defer m.controlLifecycle.Unlock()
-	now, toDelete, entries, err := m.agedFdbKeysLocked(maxAgeNs, scope)
+	m.fdbAgeWrites = make(map[FdbKey]struct{})
+	m.fdbAgeRefused = false
+	m.controlLifecycle.Unlock()
+	defer func() {
+		m.controlLifecycle.Lock()
+		m.fdbAgeWrites = nil
+		m.controlLifecycle.Unlock()
+	}()
+
+	toDelete, entries, err := m.agedFdbEntries(maxAgeNs, scope)
 	if err != nil {
 		return nil, err
 	}
-
 	deleted := make([]AgedFdbEntry, 0, len(toDelete))
-	for _, k := range toDelete {
-		aged, ok, err := m.deleteAgedFdbEntryLocked(k, now, maxAgeNs)
+	for i := range toDelete {
+		aged, ok, err := m.deleteAgedFdbEntry(&toDelete[i], scope)
 		if err != nil {
 			return deleted, err
 		}
@@ -4246,7 +4238,23 @@ func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEnt
 			deleted = append(deleted, aged)
 		}
 	}
-	m.observeFdbLocked(entries - len(deleted))
+	remaining := entries - len(deleted)
+	if remaining >= int(m.objs.FdbMap.MaxEntries()) {
+		// This would be reported as a full map, and the count can be too high
+		// (agedFdbEntries). Count again; at this age no entry is a candidate.
+		// Writers are not blocked here either, so replacements during both
+		// walks can still give a full count, which the next pass corrects.
+		if _, remaining, err = m.agedFdbEntries(math.MaxUint64, nil); err != nil {
+			// The entries are gone all the same: the caller must withdraw
+			// them. The next pass counts again.
+			return deleted, nil
+		}
+	}
+	m.controlLifecycle.Lock()
+	if !m.fdbAgeRefused {
+		m.observeFdbLocked(remaining)
+	}
+	m.controlLifecycle.Unlock()
 	return deleted, nil
 }
 
@@ -4260,6 +4268,9 @@ type fdbObservation struct {
 // sequence across walks so it can still report that failure before recovery.
 // The caller holds controlLifecycle.
 func (m *MapOperations) observeFdbLocked(entries int) {
+	if entries < 0 {
+		m.fdbAgeRefused = true
+	}
 	var seq uint64
 	if prev := m.fdbUsage.Load(); prev != nil {
 		if prev.entries == entries {
@@ -4282,53 +4293,76 @@ func (m *MapOperations) FdbMapUsage() (entries, capacity int, refusalSeq uint64)
 	return 0, 0, 0
 }
 
-// agedFdbKeysLocked counts all entries, including static and owned ones,
-// and selects dynamic entries older than maxAgeNs that scope accepts.
-// controlLifecycle serializes deletions. The count is best effort because
-// XDP can learn during the walk.
-func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, int, error) {
-	var key FdbKey
-	var entry FdbEntry
-	iter := m.objs.FdbMap.Iterate()
-
-	now := CurrentKtimeNs()
-	var toDelete []FdbKey
-	entries := 0
-	for iter.Next(&key, &entry) {
-		entries++
-		if entry.IsStatic != 0 || entry.LastSeen == 0 {
-			continue
-		}
-		if entry.LastSeen > now {
-			continue // clock skew or corruption
-		}
-		if age := now - entry.LastSeen; age > maxAgeNs && (scope == nil || scope(key, entry)) {
-			toDelete = append(toDelete, key)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return now, nil, 0, fmt.Errorf("failed to iterate fdb map: %w", err)
-	}
-	return now, toDelete, entries, nil
+type fdbAgeCandidate struct {
+	key   FdbKey
+	entry FdbEntry
 }
 
-// deleteAgedFdbEntryLocked deletes the FDB entry k and its owner record if
-// no owner other than the RPC holds it and it is still a dynamic entry
-// older than maxAgeNs at now. It reports whether it deleted the entry; the
-// error is that of the owner record. The caller holds controlLifecycle.
-func (m *MapOperations) deleteAgedFdbEntryLocked(k FdbKey, now, maxAgeNs uint64) (AgedFdbEntry, bool, error) {
-	tag, owned, oerr := m.fdbOwners.Lookup(&k)
-	if oerr != nil {
-		return AgedFdbEntry{}, false, oerr
+// agedFdbEntries counts all entries, including static and owned ones,
+// without blocking writers, so the count is best effort. It is too low when an
+// entry is added to a bucket already read. It is too high when a writer deletes
+// an entry already counted, and can then reach the capacity of a map that has
+// room if another entry is added to a bucket still to be read. Finish the
+// iteration before deleting any of its keys.
+func (m *MapOperations) agedFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]fdbAgeCandidate, int, error) {
+	// The batch cursor advances by hash bucket. A key cursor would
+	// restart the walk if a writer deleted its current key.
+	fdb := m.objs.FdbMap
+	var cursor ebpf.MapBatchCursor
+	keys := make([]FdbKey, 32)
+	values := make([]FdbEntry, len(keys))
+	now := CurrentKtimeNs()
+	var candidates []fdbAgeCandidate
+	entries := 0
+	for {
+		n, err := fdb.BatchLookup(&cursor, keys, values, nil)
+		if errors.Is(err, unix.ENOSPC) && len(keys) < int(fdb.MaxEntries()) {
+			// A batch must fit at least one whole bucket.
+			keys = make([]FdbKey, min(len(keys)*2, int(fdb.MaxEntries())))
+			values = make([]FdbEntry, len(keys))
+			continue
+		}
+		done := errors.Is(err, ebpf.ErrKeyNotExist)
+		if err != nil && !done {
+			return nil, 0, fmt.Errorf("failed to iterate fdb map: %w", err)
+		}
+		// The final batch can return entries together with ErrKeyNotExist.
+		for i, entry := range values[:n] {
+			entries++
+			if entry.IsStatic != 0 || entry.LastSeen == 0 || entry.LastSeen > now || now-entry.LastSeen <= maxAgeNs {
+				continue
+			}
+			if scope == nil || scope(keys[i], entry) {
+				candidates = append(candidates, fdbAgeCandidate{keys[i], entry})
+			}
+		}
+		if done {
+			return candidates, entries, nil
+		}
 	}
-	if owned && tag != OwnerRPC {
+}
+
+// Recheck one candidate under the writer lock. Equality includes LastSeen,
+// the port, peer and remote flag, so even a replacement old enough to expire
+// stays. An RPC can also take ownership without changing any of these fields.
+func (m *MapOperations) deleteAgedFdbEntry(c *fdbAgeCandidate, scope func(FdbKey, FdbEntry) bool) (AgedFdbEntry, bool, error) {
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	k := c.key
+	if _, written := m.fdbAgeWrites[k]; written {
 		return AgedFdbEntry{}, false, nil
 	}
+	tag, owned, err := m.fdbOwners.Lookup(&k)
+	if err != nil || owned && tag != OwnerRPC {
+		return AgedFdbEntry{}, false, err
+	}
+	if scope != nil && !scope(k, c.entry) {
+		return AgedFdbEntry{}, false, nil
+	}
+	// Keep the last lookup next to the delete. A scope check can wait
+	// on the watcher while XDP refreshes the entry.
 	var current FdbEntry
-	if err := m.objs.FdbMap.Lookup(&k, &current); err != nil {
-		return AgedFdbEntry{}, false, nil
-	}
-	if current.IsStatic != 0 || current.LastSeen == 0 || current.LastSeen > now || now-current.LastSeen <= maxAgeNs {
+	if err := m.objs.FdbMap.Lookup(&k, &current); err != nil || current != c.entry {
 		return AgedFdbEntry{}, false, nil
 	}
 	if err := m.objs.FdbMap.Delete(&k); err != nil {
@@ -4945,7 +4979,7 @@ func (m *MapOperations) ForceFlushSidFunctions() (uint32, error) {
 }
 
 // FlushHeadendV4AllVRFs removes the headend_v4 entries of every VRF whose
-// owner matches scope (and those with no owner recorded), and the owner
+// owner matches scope (also untagged entries for OwnerRPC), and the owner
 // records of scope left without an entry. scope must be non-empty; use
 // ForceFlushHeadendV4 to drop every entry.
 func (m *MapOperations) FlushHeadendV4AllVRFs(scope OwnerTag) (uint32, error) {
@@ -4976,7 +5010,7 @@ func (m *MapOperations) ForceFlushHeadendV4() (uint32, error) {
 }
 
 // FlushHeadendV6AllVRFs removes the headend_v6 entries of every VRF whose
-// owner matches scope (and those with no owner recorded), and the owner
+// owner matches scope (also untagged entries for OwnerRPC), and the owner
 // records of scope left without an entry. scope must be non-empty; use
 // ForceFlushHeadendV6 to drop every entry.
 func (m *MapOperations) FlushHeadendV6AllVRFs(scope OwnerTag) (uint32, error) {

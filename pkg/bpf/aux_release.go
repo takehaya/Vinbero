@@ -34,6 +34,7 @@ const (
 	_                    releaseStep = iota // nothing logged yet
 	releaseStepScan                         // reading sid_function_map
 	releaseStepGrantDrop                    // withdrawing the decap-VRF grant
+	releaseStepClear                        // clearing the data and owner
 )
 
 // releaseAuxAt queues idx, which the entry at key referred to, for
@@ -111,7 +112,7 @@ func (m *MapOperations) releaseReplacedAux(key *LpmKeyV6, idx uint32) {
 // returns how many it released. An index an entry refers to after all
 // (H15) is left to that entry, whose removal frees it. One that cannot be
 // released is logged once, with the SID that referred to it, and tried
-// again by the next call. After a read of sid_function_map failed, it also
+// again when due. After a read of sid_function_map failed, it also
 // frees the builtin indices that no entry refers to and none of this queue
 // holds (CollectUnreferencedBuiltinAux): the failed read may have kept one
 // that nothing else would free. vinberod calls it every AuxReleaseTick
@@ -123,7 +124,7 @@ func (m *MapOperations) ReleaseDueAux() int {
 	now := m.sidNow()
 	n := m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
 	if m.auxCollectPending {
-		k, err := m.collectUnreferencedAuxLocked()
+		k, err := m.collectUnreferencedAuxLocked(nil)
 		switch {
 		case err == nil:
 			n += k
@@ -180,7 +181,13 @@ func (m *MapOperations) tryReleaseAux(r *auxRelease) bool {
 		m.logFailedRelease(r, releaseStepGrantDrop, err)
 		return false
 	}
-	m.freeBuiltinAux(r.idx)
+	if err := m.freeBuiltinAux(r.idx); err != nil {
+		// A persistent array write failure must not trigger a full
+		// SID reference scan on every timer tick.
+		r.due = m.sidNow().Add(time.Second)
+		m.logFailedRelease(r, releaseStepClear, err)
+		return false
+	}
 	return true
 }
 

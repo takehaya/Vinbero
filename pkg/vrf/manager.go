@@ -2040,7 +2040,7 @@ func (m *Manager) warnGone(key runtimeACKey, runtime bool) {
 	if !m.noteGone(key, true) {
 		return
 	}
-	msg := "Skipping AC whose interface is gone until it is removed (vbctl vrf ac-remove)"
+	msg := "Skipping AC whose interface is gone until it is removed (vinbero vrf ac-remove)"
 	if !runtime {
 		msg = "Skipping AC of the config whose interface is gone; vinberod does not start again until the interface is back or the config no longer declares the AC"
 	}

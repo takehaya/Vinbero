@@ -795,7 +795,7 @@ func TestEncapMapWritersNotify(t *testing.T) {
 						}
 					}
 				case *ast.Ident:
-					if fun.Name == "putMainAndOwner" || fun.Name == "putControlEntry" {
+					if fun.Name == "putControlEntry" {
 						if len(call.Args) > 0 {
 							if sel, ok := call.Args[0].(*ast.SelectorExpr); ok && encapMaps[sel.Sel.Name] {
 								writes = sel.Sel.Name

@@ -17,7 +17,8 @@ kernel when the FIB does resolve.
 Where it differs from the built-in H.Encaps:
 
 - No SR Policy steering. A headend entry with a policy (color) is dropped,
-  unless the packet comes from a tenant AC (next item but one).
+  unless the packet comes from a tenant AC; as described in the tenant VRF
+  item below, tenant AC packets go to the built-in H.Encaps.
 - No redirect. A plugin cannot call `bpf_redirect`, so when the FIB resolves
   the first segment the packet goes to the kernel, which forwards it. The
   built-in redirects it from XDP with the next hop's MAC addresses. The

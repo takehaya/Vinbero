@@ -124,47 +124,40 @@ func PurgeBuiltinEVPN(ops EVPNPurgeOps, localASN uint32, logger *zap.Logger) (in
 	return n, nil
 }
 
-// PurgeLegacyFloodRangeESPeers removes earlier-layout Ethernet Segment peers
-// sitting in the flood range (bpf.IsFloodRangeEsPeer) that belong to localASN's
-// EVPN applier or have no owner, together with the FDB entries pointing at
-// them. It runs before CheckBdPeerLayout on graceful-restart boots so upgrades
-// from the earlier bd_peer layout succeed while retaining current-layout EVPN
-// state. Peers owned by non-BGP owners are left for CheckBdPeerLayout to
-// report.
+// PurgeLegacyFloodRangeESPeers removes earlier-layout Ethernet Segment
+// peers in flood slots owned by localASN and unowned ES peers in either
+// layout, after removing their FDB pointers. Graceful restart inventories
+// peers by owner, so it cannot adopt or sweep a peer left without its
+// owner pin. Tagged current-layout peers stay for replay.
 func PurgeLegacyFloodRangeESPeers(ops EVPNPurgeOps, localASN uint32, logger *zap.Logger) (int, error) {
 	mine := bpf.OwnerBGPEVPN(localASN)
-	targets, err := collectLegacyFloodRangeESPeers(ops, mine)
+	targets, err := collectESPeersBeforeRestart(ops, mine)
 	if err != nil || len(targets) == 0 {
 		return 0, err
 	}
 	fdbRemoved, stuckPeers, fdbErrs := purgeFDBForPeerSet(ops, targets, mine, logger)
-	peerRemoved, peerErrs := deleteLegacyFloodRangeESPeers(ops, targets, stuckPeers, mine, logger)
+	peerRemoved, peerErrs := deleteESPeersBeforeRestart(ops, targets, stuckPeers, mine, logger)
 	return fdbRemoved + peerRemoved, errors.Join(append(fdbErrs, peerErrs...)...)
 }
 
-func collectLegacyFloodRangeESPeers(ops fdbBdOps, mine bpf.OwnerTag) (map[bpf.BdPeerKey]struct{}, error) {
+func collectESPeersBeforeRestart(ops fdbBdOps, mine bpf.OwnerTag) (map[bpf.BdPeerKey]struct{}, error) {
 	peers, err := ops.ListBdPeers()
 	if err != nil {
-		return nil, fmt.Errorf("list bd_peers for earlier-layout ES sweep: %w", err)
+		return nil, fmt.Errorf("list bd_peers for ES sweep: %w", err)
 	}
-	var candidates []bpf.BdPeerKey
-	for k, e := range peers {
-		if bpf.IsFloodRangeEsPeer(k.Index, e) {
-			candidates = append(candidates, k)
-		}
-	}
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-	targets := make(map[bpf.BdPeerKey]struct{}, len(candidates))
+	targets := make(map[bpf.BdPeerKey]struct{})
 	var errs []error
-	for _, k := range candidates {
+	for k, e := range peers {
+		legacy := bpf.IsFloodRangeEsPeer(k.Index, e)
+		if !legacy && !bpf.EsPeerRange.Contains(k.Index) {
+			continue
+		}
 		tag, owned, oerr := ops.GetBdPeerOwner(k.BdId, k.Index)
 		if oerr != nil {
 			errs = append(errs, fmt.Errorf("read bd_peer owner {bd %d, index %d}: %w", k.BdId, k.Index, oerr))
 			continue
 		}
-		if owned && tag != mine {
+		if owned && (!legacy || tag != mine) {
 			continue
 		}
 		targets[k] = struct{}{}
@@ -182,7 +175,7 @@ func purgeFDBForPeerSet(ops fdbBdOps, targets map[bpf.BdPeerKey]struct{}, mine b
 		for k := range targets {
 			stuck[k] = struct{}{}
 		}
-		return 0, stuck, []error{fmt.Errorf("list fdb for earlier-layout ES sweep: %w", err)}
+		return 0, stuck, []error{fmt.Errorf("list fdb for ES sweep: %w", err)}
 	}
 	removed := 0
 	stuck := make(map[bpf.BdPeerKey]struct{})
@@ -198,7 +191,7 @@ func purgeFDBForPeerSet(ops fdbBdOps, targets map[bpf.BdPeerKey]struct{}, mine b
 		mac := net.HardwareAddr(fk.Mac[:])
 		tag, owned, oerr := ops.GetFdbOwner(fk.BdId, mac)
 		if oerr != nil {
-			logger.Error("read FDB owner for earlier-layout ES peer",
+			logger.Error("read FDB owner for ES peer",
 				zap.Uint16("bd_id", fk.BdId), zap.Uint16("index", fe.PeerIndex), zap.Error(oerr))
 			stuck[pk] = struct{}{}
 			errs = append(errs, fmt.Errorf("read FDB owner {bd %d, mac %s}: %w", fk.BdId, mac, oerr))
@@ -208,7 +201,7 @@ func purgeFDBForPeerSet(ops fdbBdOps, targets map[bpf.BdPeerKey]struct{}, mine b
 			continue
 		}
 		if derr := ops.DeleteFdbOwned(fk.BdId, mac, mine); derr != nil {
-			logger.Error("remove FDB pointer to earlier-layout ES peer",
+			logger.Error("remove FDB pointer to ES peer",
 				zap.Uint16("bd_id", fk.BdId), zap.Uint16("index", fe.PeerIndex), zap.Error(derr))
 			stuck[pk] = struct{}{}
 			errs = append(errs, fmt.Errorf("remove FDB {bd %d, mac %s}: %w", fk.BdId, mac, derr))
@@ -219,7 +212,7 @@ func purgeFDBForPeerSet(ops fdbBdOps, targets map[bpf.BdPeerKey]struct{}, mine b
 	return removed, stuck, errs
 }
 
-func deleteLegacyFloodRangeESPeers(ops fdbBdOps, targets, stuck map[bpf.BdPeerKey]struct{}, mine bpf.OwnerTag, logger *zap.Logger) (int, []error) {
+func deleteESPeersBeforeRestart(ops fdbBdOps, targets, stuck map[bpf.BdPeerKey]struct{}, mine bpf.OwnerTag, logger *zap.Logger) (int, []error) {
 	removed := 0
 	var errs []error
 	for pk := range targets {
@@ -228,13 +221,13 @@ func deleteLegacyFloodRangeESPeers(ops fdbBdOps, targets, stuck map[bpf.BdPeerKe
 		}
 		existed, derr := ops.DeleteBdPeerOwned(pk.BdId, pk.Index, mine)
 		if derr != nil && existed {
-			logger.Error("remove earlier-layout ES peer in flood range",
+			logger.Error("remove ES peer before graceful restart",
 				zap.Uint16("bd_id", pk.BdId), zap.Uint16("index", pk.Index), zap.Error(derr))
 			errs = append(errs, fmt.Errorf("remove bd_peer {bd %d, index %d}: %w", pk.BdId, pk.Index, derr))
 			continue
 		}
 		if derr != nil {
-			logger.Warn("remove earlier-layout ES peer (slot already free)",
+			logger.Warn("remove ES peer before graceful restart (slot already free)",
 				zap.Uint16("bd_id", pk.BdId), zap.Uint16("index", pk.Index), zap.Error(derr))
 		}
 		removed++

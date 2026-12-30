@@ -63,6 +63,7 @@ type macSinkEntry struct {
 type fdbMapOps interface {
 	GetHeadendL2(ifindex uint32, vlanID uint16) (*bpf.HeadendEntry, error)
 	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
+	GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
 	AgeFdbEntries(maxAgeNs uint64, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
 	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
@@ -116,9 +117,8 @@ type FDBWatcher struct {
 	// events are ignored: an idle bridge entry aging out must not delete an
 	// entry the data plane keeps fresh, nor withdraw its RT2. Nil: none.
 	xdpLearned func(bdID uint16) bool
-	// deviceAddr returns a device's hardware address. Tests replace it; the
-	// zero value is the kernel.
-	deviceAddr func(ifindex int) (net.HardwareAddr, error)
+	// deviceAttrs looks up the device's MAC and master. Nil uses the kernel.
+	deviceAttrs func(ifindex int) (*netlink.LinkAttrs, error)
 	// localMu keeps a reconcile re-announcement from landing after the
 	// withdrawal of the MAC it read, and a bridge's FDB entry from being
 	// learned after the bridge domain's local MACs were flushed
@@ -138,14 +138,13 @@ type FDBWatcher struct {
 // NewFDBWatcher creates a new FDB watcher
 func NewFDBWatcher(mapOps *bpf.MapOperations, logger *zap.Logger) *FDBWatcher {
 	return &FDBWatcher{
-		mapOps:     mapOps,
-		logger:     logger,
-		allowed:    make(map[int]uint16),
-		neighList:  netlink.NeighList,
-		subscribe:  netlink.NeighSubscribeWithOptions,
-		subSt:      netlinksub.New(logger, "FDB"),
-		deviceAddr: linkHardwareAddr,
-		done:       make(chan struct{}),
+		mapOps:    mapOps,
+		logger:    logger,
+		allowed:   make(map[int]uint16),
+		neighList: netlink.NeighList,
+		subscribe: netlink.NeighSubscribeWithOptions,
+		subSt:     netlinksub.New(logger, "FDB"),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -879,7 +878,7 @@ func (w *FDBWatcher) logFdbUsageLocked(entries, capacity int) {
 	w.logger.Info("FDB map has room again", fields...)
 }
 
-// withdrawAged reports each aged MAC to the sinks as removed. A remote entry
+// withdrawAged reports each MAC still gone to the sinks. A remote entry
 // is reported too: it may have been a local MAC this PE advertised until the
 // data plane learned it from a frame that came through the core (the host
 // moved to another PE), which sends no event. The sinks withdraw only what
@@ -893,10 +892,22 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 	sinks := w.snapshotMACSinks()
 	w.mu.RUnlock()
 	for _, a := range aged {
-		w.notifyMAC(sinks, a.BDID, a.MAC, false)
+		if len(sinks) != 0 {
+			w.withdrawIfGone(sinks, a.BDID, a.MAC)
+		}
 		w.releaseLocal(a.BDID, a.MAC)
 	}
 	w.logger.Info("FDB aging: deleted stale entries", zap.Int("count", len(aged)))
+}
+
+// The bridge can relearn and advertise this MAC while ageing deletes
+// other entries. Serialize the check and withdrawal with learnFromBridge.
+func (w *FDBWatcher) withdrawIfGone(sinks []MACSink, bdID uint16, mac net.HardwareAddr) {
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	if !w.mapOps.LocalFdbSeen(bdID, mac, 0) {
+		w.notifyMAC(sinks, bdID, mac, false)
+	}
 }
 
 // ForgetPortMACs removes from fdb_map the MACs learned on the ports lost
@@ -998,7 +1009,8 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	err := w.mapOps.DeleteLearnedFdb(bdID, net.HardwareAddr(mac), uint32(neigh.LinkIndex))
+	oif := w.bridgeDeletePort(bdID, neigh)
+	err := w.mapOps.DeleteLearnedFdb(bdID, mac, oif)
 	if err != nil {
 		w.logger.Debug("Failed to delete FDB entry from BPF map",
 			zap.String("mac", mac.String()),
@@ -1009,6 +1021,30 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 		w.notifyMAC(sinks, bdID, mac, false)
 	}
 	w.releaseLocal(bdID, mac)
+}
+
+// When a bridge takes a port's MAC, Linux can report its removal only
+// on the bridge. CNI releases the port before deleting it, so it may
+// still exist. Check its own address to spare MACs XDP learned on an
+// L2 circuit outside the bridge. DeleteLearnedFdb rechecks ownership
+// and the port before deleting.
+func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) uint32 {
+	reported := uint32(n.LinkIndex)
+	if n.LinkIndex != n.MasterIndex || n.State&netlink.NUD_PERMANENT == 0 {
+		return reported
+	}
+	entry, err := w.mapOps.GetFdb(bdID, n.HardwareAddr)
+	if err != nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == reported {
+		return reported
+	}
+	port, err := w.lookupDeviceAttrs(int(entry.Oif))
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return entry.Oif
+	}
+	if err == nil && port.MasterIndex != n.MasterIndex && bytes.Equal(port.HardwareAddr, n.HardwareAddr) {
+		return entry.Oif
+	}
+	return reported
 }
 
 // learnFromBridge applies one bridge FDB entry. The address of a bridge port
@@ -1054,26 +1090,22 @@ func (w *FDBWatcher) isDeviceAddress(n *netlink.Neigh) bool {
 	if n.LinkIndex == n.MasterIndex {
 		return true
 	}
-	addr, err := w.lookupDeviceAddr(n.LinkIndex)
+	port, err := w.lookupDeviceAttrs(n.LinkIndex)
 	if err != nil {
 		return errors.As(err, &netlink.LinkNotFoundError{})
 	}
-	return bytes.Equal(addr, n.HardwareAddr)
+	return bytes.Equal(port.HardwareAddr, n.HardwareAddr)
 }
 
-func (w *FDBWatcher) lookupDeviceAddr(ifindex int) (net.HardwareAddr, error) {
-	if w.deviceAddr != nil {
-		return w.deviceAddr(ifindex)
+func (w *FDBWatcher) lookupDeviceAttrs(ifindex int) (*netlink.LinkAttrs, error) {
+	if w.deviceAttrs != nil {
+		return w.deviceAttrs(ifindex)
 	}
-	return linkHardwareAddr(ifindex)
-}
-
-func linkHardwareAddr(ifindex int) (net.HardwareAddr, error) {
 	l, err := netlink.LinkByIndex(ifindex)
 	if err != nil {
 		return nil, err
 	}
-	return l.Attrs().HardwareAddr, nil
+	return l.Attrs(), nil
 }
 
 // syncAndNotify installs a locally-learned MAC into the BPF fdb_map and, only on

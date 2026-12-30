@@ -1,6 +1,7 @@
 package netresource
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,16 +9,69 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // A missing state file is a fresh install, not an error.
 func TestLoadState_MissingFileStartsEmpty(t *testing.T) {
-	m, err := NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	core, logs := observer.New(zap.WarnLevel)
+	m, err := NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.New(core))
 	if err != nil {
 		t.Fatalf("NewResourceManager on a missing file: %v", err)
 	}
 	if len(m.ListVrfs()) != 0 || len(m.ListBridges()) != 0 {
 		t.Errorf("fresh state not empty: vrfs=%v bridges=%v", m.ListVrfs(), m.ListBridges())
+	}
+	if logs.Len() != 0 {
+		t.Errorf("unexpected warnings: %v", logs.All())
+	}
+}
+
+func TestLoadState_RepeatedSections(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		warnings   []string
+	}{
+		{"ordinary", `{"vrfs":[],"bridges":[]}`, nil},
+		{"null state", `null`, nil},
+		{"nested and unknown", `{"vrfs":[],"extra":{"vrfs":[],"vrfs":[]},"extra":"\"vrfs\":[]"}`, nil},
+		{"arrays", `{"vrfs":[{"name":"old"},{"name":"other"}],"vrfs":[{"name":"new"}]}`, []string{"vrfs"}},
+		{"three aliases", `{"VRFS":[{"name":"old"}],"v\u0072fs":[],"vrfs":[{"name":"new"}]}`, []string{"vrfs"}},
+		{"first repeat order", `{"vrfs":[],"bridges":[],"bridges":null,"vrfs":null}`, []string{"bridges", "vrfs"}},
+		{"disjoint maps", `{"sr_policy_ids":{"a":1},"sr_policy_ids":{"b":2}}`, []string{"sr_policy_ids"}},
+		{"map collision", `{"sr_policy_ids":{"a":1,"b":2},"SR_POLICY_IDS":{"b":3}}`, []string{"sr_policy_ids"}},
+		{"shared port", `{"vrfs":[{"name":"a","members":["p"]}],"bridges":[{"name":"b","members":["p"]}],"vrfs":[{"name":"a","members":["p"]}]}`, []string{"vrfs"}},
+		{"empty then omitted", `{"vrfs":[{"name":"a","members":[]}],"vrfs":[{"name":"a"}]}`, []string{"vrfs"}},
+		{"syntax error", `{"vrfs":[],"vrfs":[],`, nil},
+		{"type error", `{"vrfs":[],"vrfs":123}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the decoder's existing behavior, including map and slice reuse.
+			var want ManagedState
+			parseErr := json.Unmarshal([]byte(tc.data), &want)
+			core, logs := observer.New(zap.WarnLevel)
+			m, err := NewResourceManager(path, zap.New(core))
+			if parseErr != nil {
+				if err == nil || !strings.Contains(err.Error(), "parse state: "+parseErr.Error()) {
+					t.Fatalf("load error = %v, want parse error %v", err, parseErr)
+				}
+			} else if err != nil || !reflect.DeepEqual(m.state, &want) {
+				t.Fatalf("load = %+v, %v, want %+v", m, err, &want)
+			}
+			if logs.Len() != len(tc.warnings) {
+				t.Fatalf("warnings = %v, want %v", logs.All(), tc.warnings)
+			}
+			for i, entry := range logs.All() {
+				fields := map[string]any{"section": tc.warnings[i]}
+				if entry.Level != zap.WarnLevel || entry.Message != "repeated section in state file" || !reflect.DeepEqual(entry.ContextMap(), fields) {
+					t.Errorf("warning %d = %v, want only %v", i, entry, fields)
+				}
+			}
+		})
 	}
 }
 

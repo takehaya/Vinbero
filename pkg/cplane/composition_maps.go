@@ -15,6 +15,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
+	"go.uber.org/zap"
 )
 
 // ForwardingMapOps is the host's owned service surface, never imported by guests.
@@ -84,18 +85,21 @@ type compositionMaps struct {
 	flushOwesReplay map[bpf.OwnerTag]struct{}
 }
 
-func newCompositionMaps(maps ForwardingMapOps, h *headend.Reconciler) (*compositionMaps, error) {
+func restoreCompositionMaps(maps ForwardingMapOps, h *headend.Reconciler, logger *zap.Logger) (*compositionMaps, error) {
 	s := &compositionMaps{maps: maps, headend: h, gates: map[bpf.OwnerTag]map[gateKey]bool{}, peers: map[bpf.OwnerTag]map[string]bpf.BdPeerKey{}, restored: map[bpf.OwnerTag]*restoredEVPN{}}
 	if maps == nil {
 		return s, nil
 	}
+	// One warning per gate, even if several owners or TEIDs share it.
+	conflicts := make(map[bpf.HeadendID]struct{})
+	defer logGateConflicts(logger, conflicts)
 	v4, err := maps.ListMupUplinkV4Owners()
 	if err != nil {
 		return nil, err
 	}
 	for k, o := range v4 {
 		if strings.HasPrefix(string(o), "plugin:") {
-			if err := s.holdGate(o, ownedUplink(k).gate()); err != nil {
+			if err := s.holdGate(o, ownedUplink(k).gate(), conflicts); err != nil {
 				return nil, err
 			}
 		}
@@ -106,7 +110,8 @@ func newCompositionMaps(maps ForwardingMapOps, h *headend.Reconciler) (*composit
 	}
 	for k, o := range v6 {
 		if strings.HasPrefix(string(o), "plugin:") {
-			if err := s.holdGate(o, gateKey{vrf: mupGateVRF(binary.BigEndian.Uint32(k.Instance[:])), endpoint: netip.AddrFrom16(k.Endpoint).String()}); err != nil {
+			g := gateKey{vrf: mupGateVRF(binary.BigEndian.Uint32(k.Instance[:])), endpoint: netip.AddrFrom16(k.Endpoint).String()}
+			if err := s.holdGate(o, g, conflicts); err != nil {
 				return nil, err
 			}
 		}
@@ -115,6 +120,20 @@ func newCompositionMaps(maps ForwardingMapOps, h *headend.Reconciler) (*composit
 		return nil, err
 	}
 	return s, nil
+}
+
+func logGateConflicts(logger *zap.Logger, conflicts map[bpf.HeadendID]struct{}) {
+	const limit = 32
+	n := 0
+	for id := range conflicts {
+		if n == limit {
+			logger.Warn("more plugin MUP gates could not be restored", zap.Int("omitted", len(conflicts)-n))
+			break
+		}
+		logger.Warn("could not restore plugin MUP gate because the headend prefix is in use",
+			zap.Uint32("vrf", id.VRF), zap.String("prefix", id.Prefix))
+		n++
+	}
 }
 
 // gateKey is one endpoint gate an owner depends on: the endpoint in the VRF
@@ -146,12 +165,27 @@ func gateEntry(endpoint string) (headend.Family, string, uint8, error) {
 	return af, netip.PrefixFrom(addr, addr.BitLen()).String(), mode, nil
 }
 
-func (s *compositionMaps) holdGate(owner bpf.OwnerTag, g gateKey) error {
+func (s *compositionMaps) holdGate(owner bpf.OwnerTag, g gateKey, conflicts map[bpf.HeadendID]struct{}) error {
+	recovering := conflicts != nil
+	if recovering && s.gates[owner][g] {
+		return nil
+	}
 	af, prefix, mode, err := gateEntry(g.endpoint)
 	if err != nil {
 		return err
 	}
-	if err := s.headend.SetGateReferences(af, g.vrf, prefix, mode, owner, 1); err != nil {
+	if recovering {
+		// A pinned uplink still needs its gate. Keep its reference even
+		// when the operator must clear the prefix through the RPC first.
+		err = s.headend.KeepGateReferences(af, g.vrf, prefix, mode, owner, 1)
+		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			conflicts[bpf.HeadendID{VRF: g.vrf, Prefix: prefix}] = struct{}{}
+			err = nil
+		}
+	} else {
+		err = s.headend.SetGateReferences(af, g.vrf, prefix, mode, owner, 1)
+	}
+	if err != nil {
 		return err
 	}
 	if s.gates[owner] == nil {
@@ -260,7 +294,7 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 		g := u.gate()
 		var err error
 		if _, tried := held[g]; !tried {
-			err = s.holdGate(owner, g)
+			err = s.holdGate(owner, g, nil)
 			held[g] = err == nil
 		}
 		if held[g] {

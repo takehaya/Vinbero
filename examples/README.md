@@ -6,10 +6,10 @@ Playground environments for trying Vinbero's SRv6 features.
 
 This directory contains two kinds of examples:
 
-- **Network namespace examples** (`end-*`, `headend-*` and `gtp*-*` directly under this directory): self-contained scripts that test individual SRv6 features using Linux network namespaces.
+- Network namespace examples (`end-*`, `headend-*`, and `gtp*-*` directly under this directory): self-contained scripts that test individual SRv6 features using Linux network namespaces.
   CI runs the examples listed in the `test.yaml` matrix in parallel.
   Examples outside that matrix run locally only.
-- **Interoperability labs** ([`interop-clab/`](interop-clab/)): containerlab scenarios for testing Vinbero with third-party implementations such as FRR.
+- Interoperability labs ([`interop-clab/`](interop-clab/)): containerlab scenarios for testing Vinbero with third-party implementations such as FRR.
 
 This page covers the network namespace examples.
 See the [interoperability lab README](interop-clab/README.md) for containerlab scenarios.
@@ -17,15 +17,17 @@ See the [interoperability lab README](interop-clab/README.md) for containerlab s
 ## Build prerequisites
 
 The network namespace examples use `out/bin/vinberod` and `out/bin/vinbero`.
-After cloning the repository, build them from the repository root:
+After cloning the repository, install the [prerequisites](../docs/design/en/getting_started.md#prerequisites) and run this command from the repository root.
 
 ```bash
-make protobuf-gen && make bpf-gen && make build
+make build
 ```
 
 Without the binaries, `setup.sh` may succeed but `test.sh` fails with `Vinbero failed to start`.
 
 ## Quick start
+
+On Ubuntu, the `end` example below also needs `iproute2`, `iputils-ping`, `curl` and `tcpdump`.
 
 ```bash
 cd examples/end
@@ -34,7 +36,8 @@ sudo ./test.sh     # Run the tests
 sudo ./teardown.sh # Clean up
 ```
 
-Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`, so different examples can run in parallel without namespace collisions.
+Examples with separate namespace prefixes and state files (`settings.state_path`), such as `end` and `end-dx4`, can run in parallel.
+Run `evpn-bum-scale` and `evpn-bum-scale-33` one at a time because both use the `ebs-` namespaces and the same state files.
 
 ## Add an example
 
@@ -45,6 +48,12 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
    - `test.sh`: test execution.
    - `teardown.sh`: cleanup.
    - `vinbero_*.yaml`: Vinbero configuration.
+     Give each vinberod its own `settings.state_path`.
+     A second vinberod using the same state file refuses to start.
+     If the example registers XDP plugins, give the state file its own directory too.
+     On startup, vinberod loads plugin records from `xdp-plugins/` beside the state file.
+     Give each control-plane plugin store its own `settings.cplane_plugins.path`, or set `settings.cplane_plugins.enabled` to `false` if the example needs no persistent store.
+     By default, vinberod opens the store even with BGP disabled.
 3. Set `TOPO_NS_PREFIX` to a prefix that does not overlap with other examples.
    Derive it from the directory name or choose a short prefix explicitly:
 
@@ -58,10 +67,10 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
 
 ## Shared helpers
 
-- **`common/netns.sh`**: create and delete namespaces, enable SRv6, and configure sysctls.
-- **`common/veth.sh`**: create veth pairs and configure IP addresses, detecting IPv4 or IPv6 automatically.
-- **`common/test_utils.sh`**: check ping connectivity, start vinberod and check readiness, verify root privileges, and print colored output.
-- **`common/topologies/three_router.sh`**: create and remove a three-router topology, customized through configuration variables.
+- `common/netns.sh`: create and delete namespaces, enable SRv6, and configure sysctls.
+- `common/veth.sh`: create veth pairs and configure IP addresses, detecting IPv4 or IPv6 automatically.
+- `common/test_utils.sh`: check ping connectivity, start `vinberod` and check readiness, verify root privileges, and print colored output.
+- `common/topologies/three_router.sh`: create and remove a three-router topology, customized through configuration variables.
 
 ## Available examples
 

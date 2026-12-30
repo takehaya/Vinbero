@@ -13,6 +13,7 @@ internal:
     no_color: true
 settings:
   state_path: __STATE_PATH__
+  cplane_plugins: {enabled: false}
   pin_maps:
     enabled: true
     path: __PIN_PATH__

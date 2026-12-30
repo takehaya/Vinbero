@@ -1,13 +1,13 @@
-# ecmp-2site — ECMP path groups + prober fast reroute (Vinbero <-> FRR ×2)
+# ecmp-2site (ECMP path groups + prober fast reroute, Vinbero <-> FRR ×2)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
 A [containerlab](https://containerlab.dev/) scenario where the far customer
-site is dual-homed to **two independent FRR PEs** that both advertise the same
+site is dual-homed to two independent FRR PEs that both advertise the same
 prefix. The Vinbero PE aggregates the two VPNv4 paths into one ECMP path
 group, spreads flows across both PEs by inner 5-tuple hash, and runs the SRv6
 liveness prober against each path. Cutting one FRR PE's underlay mid-path is
-masked by the prober in hundreds of milliseconds — the iBGP hold time is 30
+masked by the prober in hundreds of milliseconds. The iBGP hold time is 30
 seconds here, deliberately too slow to be the thing that saves the traffic.
 
 ## Topology
@@ -39,21 +39,21 @@ shared site LAN under its own RD (`65200:200` / `65300:200`) and locator
 
 ## What it proves
 
-1. **Receive-side ECMP aggregation.** The two advertisements of one prefix —
-   different RDs, different SIDs — land in a single ECMP path group with two
-   members instead of last-write-wins.
-2. **Per-flow spread.** Twelve ping flows (distinct inner sources) are hashed
+1. Receive-side ECMP aggregation: The two advertisements of one prefix,
+   with different RDs and different SIDs, land in a single ECMP path group
+   with two members instead of last-write-wins.
+2. Per-flow spread: Twelve ping flows (distinct inner sources) are hashed
    across both members; the test asserts both FRR PEs actually receive
    encapsulated traffic.
-3. **Prober liveness.** `vbctl prober status` shows one probe per path,
+3. Prober liveness: `vbctl prober status` shows one probe per path,
    terminating at each FRR PE's loopback, both up.
-4. **Fast reroute.** `core` removes its routes towards pe-osaka-b (an
+4. Fast reroute: `core` removes its routes towards `pe-osaka-b` (an
    admin link-down would flush the veth pair's IPv6 addresses and break
    the lab beyond what a path failure means). The prober masks the path
-   (three lost 100ms probes) and every flow keeps flowing through
-   pe-osaka-a while BGP still believes both paths exist.
-5. **Recovery.** Restoring the routes brings the path back (three
-   answered probes) and traffic spreads again.
+   after three lost 100ms probes, and every flow keeps flowing through
+   `pe-osaka-a` while BGP still believes both paths exist.
+5. Recovery: Restoring the routes brings the path back after three
+   answered probes, and traffic spreads again.
 
 ## The global VRF
 

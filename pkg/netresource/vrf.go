@@ -366,6 +366,18 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan mem
 	return
 }
 
+// vrfLinkAdd is replaced in tests that need a kernel without the vrf module.
+var vrfLinkAdd = netlink.LinkAdd
+
+// vrfAddError names the likely cause when the kernel does not know the link
+// type: Ubuntu cloud images, for example, have no vrf module.
+func vrfAddError(name string, err error) error {
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		return fmt.Errorf("create VRF %s: %w (is the vrf kernel module available? on Ubuntu, linux-modules-extra-$(uname -r) has it)", name, err)
+	}
+	return fmt.Errorf("create VRF %s: %w", name, err)
+}
+
 // createVrfNetlink creates a VRF and enslaves members via netlink. Like the
 // adopt, it adds the unreachable default before enslaving any member. A
 // failure after the device exists gives the members back to the master they
@@ -385,8 +397,8 @@ func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, ta
 		LinkAttrs: netlink.LinkAttrs{Name: name},
 		Table:     tableID,
 	}
-	if err := netlink.LinkAdd(vrf); err != nil {
-		return 0, nil, fmt.Errorf("create VRF %s: %w", name, err)
+	if err := vrfLinkAdd(vrf); err != nil {
+		return 0, nil, vrfAddError(name, err)
 	}
 
 	var added []string

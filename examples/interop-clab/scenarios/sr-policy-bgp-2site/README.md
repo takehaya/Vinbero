@@ -1,4 +1,4 @@
-# sr-policy-bgp-2site — edge-to-edge SR Policy exchange + TE (Vinbero ⇄ Vinbero)
+# sr-policy-bgp-2site (edge-to-edge SR Policy exchange + TE, Vinbero ⇄ Vinbero)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
@@ -63,10 +63,12 @@ BGP.
 This scenario has no VRF binding with import route targets, so every
 received VPN route is accepted (default-allow) and installed in the global
 VRF. The CE port (`eth2`) has no access circuit, so its packets are looked up
-in the global VRF too. `test.sh` checks the routes there: `headend-v4 list --vrf global` on both PEs. To run it
-as a tenant VRF instead, the CE port needs an access circuit of the VRF
-(`vbctl vrf ac-add`) and the VRF a binding that imports the routes' route
-targets; the routes are then installed in that VRF only, and no packet of
+in the global VRF too. `test.sh` checks the routes there using
+`headend-v4 list --vrf global` on both PEs.
+
+To run it as a tenant VRF instead, add an access circuit for the CE port
+(`vbctl vrf ac-add`) and create a VRF binding that imports the routes' route
+targets. The routes are then installed in that VRF only, and no packet of
 the global VRF reaches them.
 
 ## Run
@@ -99,8 +101,8 @@ deploy, so the test fails at this check and prints the waypoint's
 2. The color routes resolve onto the learned policies: each PE's `headend_v4`
    map holds the peer's prefix and the policy has an active candidate.
 3. The data plane is steered both ways: `ce-tokyo <-> ce-osaka` pings in both
-   directions, and the packets captured on the core<->waypoint link carry the
-   waypoint End SID as their outer destination -- the SR-TE detour.
+   directions, and the packets captured on the `core<->waypoint` link carry the
+   waypoint End SID as their outer destination, confirming the SR-TE detour.
 
 A pass prints `RESULT: 10 passed, 0 failed`.
 
@@ -112,7 +114,7 @@ A pass prints `RESULT: 10 passed, 0 failed`.
   Both PEs use the segment list `[fd00:300:0:ee::1]`; the service SID is
   composed at forward time.
 - To use a third-party controller, peer with an implementation that speaks SR
-  Policy (Cisco IOS XR / Nokia SR OS / GoBGP). FRR cannot be used: it does not
-  implement SR Policy (SAFI 73).
+  Policy, such as Cisco IOS XR, Nokia SR OS, or GoBGP. FRR cannot be used: it
+  does not implement SR Policy (SAFI 73).
 - Like `l3vpn-2site`, XDP attaches in generic mode; each `start.sh` documents
   the remaining setup glue in inline comments.

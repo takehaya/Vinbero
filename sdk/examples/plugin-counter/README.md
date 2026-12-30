@@ -18,7 +18,7 @@ test -r counter_lab.sh &&
   grep -Fl counter_lab.sh setup.sh test.sh teardown.sh
 ```
 
-**Proceed only if all three script names appear.**
+Proceed only if all three script names appear.
 Older scripts can delete existing namespaces with matching names or stop other daemons.
 If any file is missing, get the full source tree for this version of the page and build both the CLI and daemon from that tree.
 
