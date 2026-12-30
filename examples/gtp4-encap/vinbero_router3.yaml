@@ -21,3 +21,4 @@ settings:
   # Each vinberod of this example keeps its own state file: a second
   # vinberod on the same state file refuses to start.
   state_path: /tmp/vinbero_gtp4_encap_router3_state.json
+  cplane_plugins: {enabled: false}

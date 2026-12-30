@@ -13,15 +13,18 @@ Vinbero の SRv6 機能を実際に試せる Playground 環境です。
 
 ## 前提のビルド
 
-netns example は `out/bin/vinberod` と `out/bin/vinbero` を使います。clone 直後は repo ルートで一度ビルドしてください。
+netns example は `out/bin/vinberod` と `out/bin/vinbero` を使います。
+リポジトリを clone し、[前提条件](../docs/design/ja/getting_started.md#前提条件) を満たしてから、リポジトリのルートで次のコマンドを実行します。
 
 ```bash
-make protobuf-gen && make bpf-gen && make build
+make build
 ```
 
 ビルドしていないと `setup.sh` は通っても `test.sh` が Vinbero failed to start で落ちます。
 
 ## クイックスタート
+
+Ubuntu で次の `end` を試すには、`iproute2`、`iputils-ping`、`curl`、`tcpdump` も必要です。
 
 ```bash
 cd examples/end
@@ -30,7 +33,8 @@ sudo ./test.sh     # テスト実行
 sudo ./teardown.sh # クリーンアップ
 ```
 
-各 example は固有のプレフィックスで独自の namespace 空間を持つため（例: `end-host1`、`dx4-router1`）、衝突なく並列実行できます。
+`end` と `end-dx4` のように、namespace 名の prefix と state file（`settings.state_path`）が異なる example は並列に実行できます。
+`evpn-bum-scale` と `evpn-bum-scale-33` はどちらも `ebs-` で始まる namespace と同じ state file を使うため、1 つずつ実行してください。
 
 ## 新しい example を追加する
 
@@ -40,7 +44,13 @@ sudo ./teardown.sh # クリーンアップ
    - `setup.sh`: `common/` の関数を使った環境構築スクリプト
    - `test.sh`: テスト実行スクリプト
    - `teardown.sh`: クリーンアップスクリプト
-   - `vinbero_*.yaml`: Vinbero の設定ファイル
+   - `vinbero_*.yaml`: Vinbero の設定ファイル。
+     `settings.state_path` には vinberod ごとに異なるファイルを指定します。
+     同じ state file を使う 2 つ目の vinberod は起動しません。
+     XDP plugin を登録する場合は、state file を置くディレクトリも分けます。
+     vinberod は起動時に、state file の隣の `xdp-plugins/` から plugin の記録を読み込むためです。
+     制御プレーンの plugin の保存先（`settings.cplane_plugins.path`）も vinberod ごとに分け、永続化が不要なら `settings.cplane_plugins.enabled` を `false` にします。
+     既定では、BGP が無効でも vinberod はこの保存先を開きます。
 3. 他の example と衝突しない固有のプレフィックスを `TOPO_NS_PREFIX` に設定します。ディレクトリ名から導くか、短い固有文字列を直接指定します。
    ```bash
    EXAMPLE_NAME="$(basename "$SCRIPT_DIR")"

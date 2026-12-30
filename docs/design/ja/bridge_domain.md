@@ -257,11 +257,21 @@ link 監視は XDP を attach したインターフェースを対象に行い�
 
 ## 設定例
 
+各 router のシェルで、`curl` を実行する前に、その router で動く vinberod の API の base URL を `API` に設定します。
+JSON のリクエストで `Content-Type` header を省くと、Connect RPC API は本文が空の HTTP 415 を返します。
+
+```bash
+API=http://127.0.0.1:8080
+```
+
+どちらの例も VLAN 100 を使います。
+顧客 host が veth 経由で tag 付きフレームを送る場合は、XDP が tag を読み取れるように、[送信側の親の veth で TX VLAN offload を無効にします](getting_started.md#l2vpn-p2mp-のセットアップ例)。
+
 ### P2P 構成（BD なし）
 
 ```bash
 # router1: 全VLAN 100トラフィックをSRv6 encapする（bd_idは省略して0にする）
-curl -X POST .../HeadendL2Create -d '{
+curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
   "headend_l2s": [{"vlan_id":100, "interface_name":"eth0",
     "src_addr":"fc00:1::1", "segments":["fc00:3::3"]}]
 }'
@@ -272,45 +282,66 @@ ip -6 route add fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
 
 ### P2MP 構成（BD あり）
 
+先に[クイックスタートの手順](getting_started.md#l2vpn-p2mp-のセットアップ例)に従い、3 台のルーターすべてで IPv6 転送を有効にしてアンダーレイ経路を設定します。
+
 ```bash
 # === router1（headend側） ===
 
 # eth0/VLAN100 を BD100 に紐付ける
-curl -X POST .../HeadendL2Create -d '{
+curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
   "headend_l2s": [{"vlan_id":100, "interface_name":"eth0",
     "src_addr":"fc00:1::1", "segments":["fc00:2::1","fc00:3::3"],
     "bd_id":100}]
 }'
 
 # BD100 にリモートPE（router3）を登録する
-curl -X POST .../BdPeerCreate -d '{
+curl -X POST $API/vinbero.v1.BdPeerService/BdPeerCreate -H 'Content-Type: application/json' -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:1::1",
     "remote_src_addr":"fc00:3::3",
     "segments":["fc00:2::1","fc00:3::3"]}]
 }'
 
+# router3 からの復路を decap するため、router1 にも bridge と End.DT2 を設定する
+curl -X POST $API/vinbero.v1.VrfService/VrfBridgeAttach -H 'Content-Type: application/json' -d '{
+  "vrf_name": "evi-100",
+  "bridge": {"name":"br100", "bd_id":100, "members":["eth0"]}
+}'
+curl -X POST $API/vinbero.v1.SidFunctionService/SidFunctionCreate -H 'Content-Type: application/json' -d '{
+  "sid_functions": [{"trigger_prefix":"fc00:1::2/128",
+    "action":"SRV6_LOCAL_ACTION_END_DT2",
+    "bd_id":100, "bridge_name":"br100"}]
+}'
+
+# === router2（中継） ===
+
+curl -X POST $API/vinbero.v1.SidFunctionService/SidFunctionCreate -H 'Content-Type: application/json' -d '{
+  "sid_functions": [
+    {"trigger_prefix":"fc00:2::1/128", "action":"SRV6_LOCAL_ACTION_END"},
+    {"trigger_prefix":"fc00:2::2/128", "action":"SRV6_LOCAL_ACTION_END"}]
+}'
+
 # === router3（decap側） ===
 
 # Bridge を VRF の L2 facet として attach（FDBWatcherにも自動登録される）
-curl -X POST .../VrfService/VrfBridgeAttach -d '{
+curl -X POST $API/vinbero.v1.VrfService/VrfBridgeAttach -H 'Content-Type: application/json' -d '{
   "vrf_name": "evi-100",
   "bridge": {"name":"br100", "bd_id":100, "members":["eth1"]}
 }'
 
 # End.DT2でdecapし、BD100のFDBで転送する。missの場合はbr100にfloodする
-curl -X POST .../SidFunctionCreate -d '{
+curl -X POST $API/vinbero.v1.SidFunctionService/SidFunctionCreate -H 'Content-Type: application/json' -d '{
   "sid_functions": [{"trigger_prefix":"fc00:3::3/128",
     "action":"SRV6_LOCAL_ACTION_END_DT2",
     "bd_id":100, "bridge_name":"br100"}]
 }'
 
 # return path として router3 から router1 への設定を行う
-curl -X POST .../HeadendL2Create -d '{
+curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
   "headend_l2s": [{"vlan_id":100, "interface_name":"eth1",
     "src_addr":"fc00:3::3", "segments":["fc00:2::2","fc00:1::2"],
     "bd_id":100}]
 }'
-curl -X POST .../BdPeerCreate -d '{
+curl -X POST $API/vinbero.v1.BdPeerService/BdPeerCreate -H 'Content-Type: application/json' -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:3::3",
     "remote_src_addr":"fc00:1::1",
     "segments":["fc00:2::2","fc00:1::2"]}]

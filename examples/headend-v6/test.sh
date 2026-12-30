@@ -9,6 +9,9 @@ source "${SCRIPT_DIR}/../common/test_utils.sh"
 
 check_root
 
+# A state file left by an earlier run would bring its records back.
+rm -f /tmp/vinbero_headend_v6_router1_state.json
+
 VINBEROD_BIN="${SCRIPT_DIR}/../../out/bin/vinberod"
 VINBERO_BIN="${SCRIPT_DIR}/../../out/bin/vinbero"
 VINBERO_CONFIG="${SCRIPT_DIR}/vinbero_router1.yaml"

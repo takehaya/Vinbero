@@ -127,6 +127,8 @@ sudo make install-sdk
 
 ## ビルド
 
+ビルドには `clang` と libbpf の header が必要です (Ubuntu では `clang` と `libbpf-dev`)。
+
 1. SDK のテンプレートを include する 1 行の Makefile を作ります。
    ```
    echo 'include /usr/local/include/vinbero/Makefile.plugin' > Makefile

@@ -3,15 +3,21 @@
 ## 前提条件
 
 - Linux カーネル 6.6 以上が必要です。Vinbero は XDP と、TC プログラムを取り付ける TCX を使います。なお、満杯の LPM trie の上書き修正が入っていない古いカーネル（6.6.66 未満、6.7〜6.11、6.12.5 未満）でのマップ更新の挙動については [vrf.md](vrf.md#connected-prefix-と自分のアドレス) を参照してください。
-- ソースからビルドする場合は Go 1.25.5 以上が必要です。先に `mise` を導入しておくと、`make install-dev-pkg` で指定バージョンのツールチェーンが入ります。
+- ソースからビルドするには `git`、`make`、Go 1.25.5 以上が必要です。
+  以下の手順では [`mise`](https://mise.jdx.dev/) で指定のバージョンの Go を導入します。
+  ビルドに使うシェルで `go` コマンドを実行できるように、先に `mise` を導入して有効にします（Bash では `eval "$(mise activate bash)"`）。
 - `src/` の eBPF C コードを変更して BPF オブジェクトを `make bpf-gen` で再生成する場合のみ Docker が必要です。
 - `vinberod` の実行には eBPF 操作のための root 権限が必要です。
+- L3VPN の例で使う `vinbero vrf create` には、VRF device を作成できる kernel が必要です。
+  Ubuntu の cloud image に `vrf` kernel module が入っていない場合は、`linux-modules-extra-$(uname -r)` を導入します。
+  kernel が VRF をサポートしていないと、コマンドは `operation not supported` で失敗します。
 
 ## インストール
 
 Linux（`amd64`）環境では、GitHub Releases のビルド済みバイナリを導入スクリプトで `/usr/local/bin` に直接配置できます。
 最新リリースを入れるには `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash` を実行します。
-このスクリプトには `curl`、`jq`、`install` が必要で、SDK のヘッダーも一緒に入れる場合は末尾に `-- --with-sdk` を付けます。
+このスクリプトには `curl`、`jq`、`install` が必要です。
+SDK のヘッダーも一緒に入れる場合は、`tar` を用意し、末尾の `sudo bash` を `sudo bash -s -- --with-sdk` に変更します。
 CNI プラグインのバイナリ（`vinbero-cni`）は v0.2.0 以降のリリース資産から取得し、`/opt/cni/bin/vinbero` として配置します。
 
 ソースからビルドする場合は、リポジトリを取得して次のコマンドを実行します。
@@ -59,7 +65,8 @@ settings:
 
 ## 起動
 
-設定ファイルを指定して `vinberod` を起動します。
+1 台の host で複数のルーターを動かす場合は、network namespace を分けていても、[state file、pin した map、plugin の保存先](persistence.md#1-つの-host-で複数の-vinberod) を `vinberod` ごとに分けます。
+各ルーターの設定ファイルを指定して `vinberod` を起動します。
 
 ```bash
 sudo ./out/bin/vinberod -c vinbero.yml
@@ -109,25 +116,50 @@ export VINBERO_SERVER=http://localhost:8080
 ## L2VPN (P2MP) のセットアップ例
 
 ここでは、2拠点のルーター（router1 と router3）が中継ルーター router2 を経由して IPv6 アンダーレイで結ばれている構成を想定します。
-中継には SID `fc00:2::1` と `fc00:2::2` を使い、Bridge Domain 100 のマルチポイント L2VPN を CLI で組みます。
+router2 は往路の中継に SID `fc00:2::1`、復路の中継に `fc00:2::2` を使います。
+CLI で Bridge Domain 100 のマルチポイント L2VPN を組みます。
 router1 は顧客ポート `eth0`、router3 は顧客ポート `eth1` で VLAN 100 のフレームを収容します。
+3 台すべてで `sysctl -w net.ipv6.conf.all.forwarding=1` を実行して IPv6 転送を有効にし、ほかのルーターの SID へのアンダーレイ経路を設定します。
+
+network namespace で generic XDP を使う場合は、ルーター間の各アンダーレイ回線に bridge を挟みます。
+veth で直結すると、[ARP 要求などのフレームが flood されても届かないことがあります](configuration.md#internalbpf)。
+XDP が VLAN 100 の tag を読み取れるように、各顧客 host で親の veth の TX VLAN offload を無効にします。
+たとえば `eth0.100` から送信する場合は、その host の namespace で `ethtool -K eth0 txvlan off` を実行します。
 実際に network namespace で動かして疎通まで試す場合は [examples/end-dt2-p2mp](../../../examples/end-dt2-p2mp/README.ja.md) を利用できます。
 
-### 1. Bridge 作成（decap 側の router3）
+### 1. Bridge 作成（両端）
 
-router3 側で、VRF オブジェクト `evi-100` の L2 facet として Bridge `br100` を作成し、顧客ポート `eth1` を組み込みます。
+router1 と router3 で、VRF オブジェクト `evi-100` の L2 facet として Bridge `br100` を作成し、顧客ポートを組み込みます。
 VRF オブジェクトと Bridge の関係は [vrf.md](vrf.md) を参照してください。
 
 ```bash
+# router1
+vinbero vrf bridge-attach \
+  --vrf evi-100 --name br100 --bd-id 100 --members eth0
+
+# router3
 vinbero vrf bridge-attach \
   --vrf evi-100 --name br100 --bd-id 100 --members eth1
 ```
 
-### 2. SID 登録（decap 側の End.DT2）
+### 2. SID 登録（両端の End.DT2 と router2 の End）
 
-router3 に、SRv6 パケットをデカプセル化して BD 100 と `br100` へ渡す `End.DT2` SID を登録します。
+router1 と router3 に、SRv6 パケットをデカプセル化して BD 100 と `br100` へ渡す `End.DT2` SID を登録します。
+router2 には、中継用の SID を 2 つ登録します。
 
 ```bash
+# router1: 復路の decap
+vinbero sid create \
+  --trigger-prefix fc00:1::2/128 \
+  --action END_DT2 \
+  --bd-id 100 \
+  --bridge-name br100
+
+# router2: 中継。方向ごとに SID を 1 つ
+vinbero sid create --trigger-prefix fc00:2::1/128 --action END
+vinbero sid create --trigger-prefix fc00:2::2/128 --action END
+
+# router3: 往路の decap
 vinbero sid create \
   --trigger-prefix fc00:3::3/128 \
   --action END_DT2 \
@@ -222,6 +254,8 @@ VRF オブジェクトの設計や参照保護の仕組みは [vrf.md](vrf.md) �
 - `sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1` を実行し、IPv4 と IPv6 のフォワーディングを有効にします。
 - 対向 PE のループバック（`next_hop`）への経路を、送信元が自ノードのループバックになるよう `src` 付きで設定します。
 - 対向 PE の locator プレフィックスへのアンダーレイ経路を設定します。
+- network namespace で generic XDP を使って EVPN を試すときは、PE 間に bridge を挟みます。
+  veth で直結すると、L3VPN は通っても [EVPN の flood が届かないことがあります](configuration.md#internalbpf)。
 
 次は PE 1 の設定例です。
 PE 2 では `router_id`、`next_hop`、locator の `prefix`、`peers[].neighbor` を PE 2 側の値に置き換えます。

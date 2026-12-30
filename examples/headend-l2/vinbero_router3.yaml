@@ -16,6 +16,7 @@ settings:
   # The L2 headend circuits this daemon creates are saved here, apart
   # from the other daemons of the example.
   state_path: /tmp/vinbero_headend_l2_router3_state.json
+  cplane_plugins: {enabled: false}
   enable_stats: true
   entries:
     sid_function:

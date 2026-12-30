@@ -129,6 +129,8 @@ Use this checkout for the documentation, examples, and Go packages.
 
 ## Build
 
+The build needs `clang` and the libbpf headers (`clang` and `libbpf-dev` on Ubuntu).
+
 1. Create a one-line Makefile that includes the SDK template:
    ```
    echo 'include /usr/local/include/vinbero/Makefile.plugin' > Makefile
