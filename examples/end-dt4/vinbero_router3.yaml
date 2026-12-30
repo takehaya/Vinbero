@@ -24,3 +24,4 @@ settings:
   # test.sh adopts vrf100 in Phase 4; a private state file keeps that record
   # away from the other examples and is removed before every run.
   state_path: /tmp/vinbero_end_dt4_state.json
+  cplane_plugins: {enabled: false}

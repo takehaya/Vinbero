@@ -17,6 +17,7 @@ type Controller struct {
 	topic, key       string
 	route            cplane.AdvertisedRoute
 	up, ready, dirty bool
+	lastLogged       observe.LinkState
 }
 
 func New(config []byte, g cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
@@ -52,15 +53,34 @@ func (c *Controller) Observe(events []cplane.Event) {
 				continue
 			}
 			c.up, c.dirty = !o.Removed, true
+			if o.Removed {
+				c.lastLogged = observe.LinkState{}
+			}
 			if c.up && c.topic == "link" {
 				state, err := observe.DecodeLink(o.Value)
 				c.up = err == nil && state.Oper == "up"
+				if err == nil {
+					c.logOper(state)
+				}
 			}
 		case cplane.EventEndOfReplay:
 			c.ready, c.dirty = true, true
 		}
 	}
 	c.Tick(0)
+}
+
+// Compare the ifindex too. A link can be replaced between snapshots
+// without a removal event reaching the controller.
+func (c *Controller) logOper(state observe.LinkState) {
+	if c.up {
+		c.lastLogged = observe.LinkState{}
+		return
+	}
+	if state.Oper != "" && state != c.lastLogged {
+		c.log(cplane.LogInfo, "link "+c.key+" is "+state.Oper+". Advertising "+c.route.Prefix+" requires an up link")
+		c.lastLogged = state
+	}
 }
 
 func (c *Controller) Tick(int64) {
