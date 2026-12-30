@@ -74,7 +74,7 @@ internal:
 `verifier_log_level` は既定で無効です。ログはプログラムごとに生成されるため、有効にすると load が目に見えて遅くなります。検証に失敗した場合は指定しなくても cilium/ebpf が branch レベルのログ付きで再試行するので、通常は触る必要がありません。設定が変えるのは失敗時の error に載るログの詳細度で、2 にすると命令単位になります。load に成功したプログラムのログは出力しません。
 
 `device_mode` の使い分け:
-- `generic`: どの NIC / veth でも動く汎用モード。dev / test 向け
+- `generic`: どの NIC / veth でも動く汎用モード。dev / test 向け。試験用の PE 同士は veth で直結せず、bridge を挟んでつなぎます。既定の [`bum_mode`](bum_mode.md) の `tc` では、tc が BUM の複製を redirect で送ります。veth で直結すると対向の generic XDP は redirect されたフレームを処理しないので、flood が届きません
 - `driver`: NIC ドライバ (XDP native) モード。本番パフォーマンス最大
 - `offload`: NIC HW へ offload (対応 NIC のみ)
 
@@ -603,7 +603,7 @@ session 1 つ分の BFD です。
 |---|---|---|---|
 | `name` | string | — | 必須で、重複できません。128 byte までで、`/`、空白、制御文字は使えません |
 | `peer_asn` | uint32 | — | 所属する peer の AS |
-| `description` | string | — | peer group に持つ自由な文章で、`PeerGroupList` が返します (`vinbero bgp peer-group list --json` で出ます)。所属する peer には渡さず、peer の status は自分の `description` を出します |
+| `description` | string | — | peer group に持つ自由な文章で、`PeerGroupList` が返します (`vinbero --json bgp peer-group list` で出ます)。所属する peer には渡さず、peer の status は自分の `description` を出します |
 | `local_address` | string | — | 所属する peer の session の送信元 address |
 | `hold_time_sec` | uint32 | `90` | 3..65535 |
 | `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 | `hold_time_sec` より小さくします |
@@ -803,7 +803,7 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 | `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
 | `vrfs.entries[].bridge.name` | string | L2 facet の bridge device 名。End.DT2/DT2M の配送先 |
 | `vrfs.entries[].bridge.bd_id` | uint32 | Bridge Domain ID (1..65535)。EVPN の bridge domain はこの facet が唯一の出所で、同じ VRF の binding が受信した EVPN route はこの bd に install される |
-| `vrfs.entries[].bridge.members` | []string | bridge に enslave する interface |
+| `vrfs.entries[].bridge.members` | []string | bridge に enslave する interface。2 つの device に書いた interface は最後の device に入り、警告が出る ([vrf.md](vrf.md#config)) |
 | `vrfs.entries[].irb.l3_vrf` | string | gateway の経路を入れる VRF の kernel device。既定は同じ entry の VRF で、`table_id` を持つ VRF が必要です。`global` は使えません |
 | `vrfs.entries[].irb.anycast_mac` | string | 必須の gateway の MAC。48 bit で、unicast かつ 0 以外です |
 | `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | gateway の address を CIDR で書きます。どちらか一方は必須です。prefix の長さは IPv4 が 1..32、IPv4-mapped でない IPv6 が 1..128 で、`/0` は拒否します。未指定、loopback、link-local、multicast の address は拒否し、IPv4 では /30 までの prefix の network と broadcast、および 255.255.255.255 も拒否します |

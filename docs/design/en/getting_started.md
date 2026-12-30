@@ -3,9 +3,11 @@
 ## Prerequisites
 
 - Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program). A kernel without the fix "bpf: Handle in-place update for full LPM trie correctly" (6.6 before 6.6.66, 6.7 to 6.11, 6.12 before 6.12.5) refuses to change an entry of a full LPM trie. When `sid_function_map`, a headend map or a MUP uplink map is full there, Vinbero changes an entry by deleting it and writing it again, so for that moment packets to its prefix match a covering entry or none. The flag that marks a headend entry as covering a local prefix is not written that way: the local prefix waits instead ([vrf.md](vrf.md#connected-prefixes-and-own-addresses))
-- Go 1.25.5 or later (`make install-dev-pkg` installs the pinned toolchain with `mise`; install `mise` first)
+- `git` and `make`
+- Go 1.25.5 or later. `make install-dev-pkg` installs the pinned toolchain with [`mise`](https://mise.jdx.dev/). Install `mise` first and activate it in your shell (`eval "$(mise activate bash)"`); without the activation, the next steps stop with `go: command not found`
 - Docker (only when regenerating the committed BPF objects with `make bpf-gen` after editing `src/`)
 - Root privileges (needed for eBPF operations)
+- The `vrf` kernel module, for VRFs with a kernel device (`vinbero vrf create`, used in the L3VPN examples). Ubuntu cloud images do not include it: install `linux-modules-extra-$(uname -r)`. Without it, creating a VRF fails with `operation not supported`
 
 ## Installation
 
@@ -89,20 +91,37 @@ Run `vinbero --help` for the remaining commands (`es`, `sr-policy`, `mup`, `head
 
 ## Example: L2VPN (P2MP) setup
 
-This example builds an L2VPN between two sites (a Bridge Domain with BUM flooding) with the CLI.
+This example builds an L2VPN between two sites (a Bridge Domain with BUM flooding) with the CLI. The hosts send VLAN 100 to `eth0` of router1 and `eth1` of router3. router2 is the SRv6 transit node between them, and each router needs underlay routes to the SIDs of the others. To try this with network namespaces, join the routers through bridges, not direct veths, or flooded frames such as ARP do not arrive ([configuration.md](configuration.md#internalbpf)).
 
-### 1. Create the bridge (decap side: router3)
+### 1. Create the bridge (both ends)
 
 Attach the bridge as the L2 facet of a VRF object (see [vrf.md](vrf.md)).
 
 ```bash
+# router1
+vinbero vrf bridge-attach \
+  --vrf evi-100 --name br100 --bd-id 100 --members eth0
+
+# router3
 vinbero vrf bridge-attach \
   --vrf evi-100 --name br100 --bd-id 100 --members eth1
 ```
 
-### 2. Register the SID (decap side: End.DT2)
+### 2. Register the SIDs (End.DT2 on both ends, End on router2)
 
 ```bash
+# router1: decap of the return path
+vinbero sid create \
+  --trigger-prefix fc00:1::2/128 \
+  --action END_DT2 \
+  --bd-id 100 \
+  --bridge-name br100
+
+# router2: transit, one SID per direction
+vinbero sid create --trigger-prefix fc00:2::1/128 --action END
+vinbero sid create --trigger-prefix fc00:2::2/128 --action END
+
+# router3: decap of the forward path
 vinbero sid create \
   --trigger-prefix fc00:3::3/128 \
   --action END_DT2 \
@@ -179,7 +198,7 @@ For the design of the VRF object (facets, lifecycle, default-deny), see [vrf.md]
 
 ## Example: BGP L3VPN and EVPN setup
 
-`vinberod` runs GoBGP in process when started with `--bgp-enabled` (without that flag, `bgp.*` is checked at startup and the BGP speaker stays off). By default `bgp.global.listen_port` is `-1` (outbound TCP connections only), so set `listen_port: 179` when peers connect to this node. Before starting `vinberod`, enable IPv4 and IPv6 forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) and add underlay routes to each peer's loopback (`next_hop`, with `src` set to this PE's loopback) and locator prefix.
+`vinberod` runs GoBGP in process when started with `--bgp-enabled` (without that flag, `bgp.*` is checked at startup and the BGP speaker stays off). By default `bgp.global.listen_port` is `-1` (outbound TCP connections only), so set `listen_port: 179` when peers connect to this node. Before starting `vinberod`, enable IPv4 and IPv6 forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) and add underlay routes to each peer's loopback (`next_hop`, with `src` set to this PE's loopback) and locator prefix. To try this with network namespaces, join the PEs through a bridge, not a direct veth: over a direct veth, L3VPN works but EVPN flooding does not ([configuration.md](configuration.md#internalbpf)).
 
 Configuration for PE 1 (on PE 2, use its own `router_id`, `next_hop`, locator `prefix`, and `peers[].neighbor`):
 

@@ -3,9 +3,11 @@
 ## 前提条件
 
 - Linux kernel 6.6 以上 (XDP と、TC の program を attach する TCX を使います)。修正 "bpf: Handle in-place update for full LPM trie correctly" の無い kernel (6.6.66 より前の 6.6、6.7〜6.11、6.12.5 より前の 6.12) は、満杯の LPM trie の entry の書き換えを拒みます。その kernel で `sid_function_map`、headend の map、MUP の uplink の map が満杯のときは、entry を消してから書き直すので、その間その prefix への packet は、それを覆う entry に一致するか、どれにも一致しません。headend entry が local prefix を覆うことを示す flag はこの方法では書かず、local prefix のほうを待たせます ([vrf.md](vrf.md#connected-prefix-と自分のアドレス))
-- Go 1.25.5 以上。先に `mise` を導入すると、`make install-dev-pkg` で指定の toolchain が入ります
+- `git` と `make`
+- Go 1.25.5 以上。`make install-dev-pkg` が [`mise`](https://mise.jdx.dev/) で指定の toolchain を入れます。先に `mise` を導入し、使う shell で有効にしておきます (`eval "$(mise activate bash)"`)。有効にしないと、続く手順が `go: command not found` で止まります
 - Docker (`src/` を変更して commit 済みの BPF object を `make bpf-gen` で生成し直すときのみ)
 - root 権限 (eBPF 操作に必要)
+- kernel の `vrf` module。kernel device を持つ VRF (`vinbero vrf create`、L3VPN の例で使います) に必要です。Ubuntu の cloud image には入っていないので、`linux-modules-extra-$(uname -r)` を入れます。無いと VRF の作成が `operation not supported` で失敗します
 
 ## インストール
 
@@ -93,20 +95,37 @@ export VINBERO_SERVER=http://localhost:8080
 
 ## L2VPN (P2MP) のセットアップ例
 
-2 拠点間の L2VPN (Bridge Domain + BUM flooding) を CLI で構築します。
+2 拠点間の L2VPN (Bridge Domain + BUM flooding) を CLI で構築します。host は router1 の `eth0` と router3 の `eth1` に VLAN 100 で送ります。router2 は両者の間の SRv6 の中継 node です。各 router には、ほかの router の SID への underlay 経路が必要です。network namespace で試すときは、router 同士を veth で直結せず、bridge を挟んでつなぎます。直結すると ARP など flood されるフレームが届きません ([configuration.md](configuration.md#internalbpf))。
 
-### 1. Bridge 作成 (decap 側: router3)
+### 1. Bridge 作成 (両端)
 
 VRF オブジェクトの L2 facet として attach します ([vrf.md](vrf.md) 参照)。
 
 ```bash
+# router1
+vinbero vrf bridge-attach \
+  --vrf evi-100 --name br100 --bd-id 100 --members eth0
+
+# router3
 vinbero vrf bridge-attach \
   --vrf evi-100 --name br100 --bd-id 100 --members eth1
 ```
 
-### 2. SID 登録 (decap 側: End.DT2)
+### 2. SID 登録 (両端の End.DT2 と router2 の End)
 
 ```bash
+# router1: return path の decap
+vinbero sid create \
+  --trigger-prefix fc00:1::2/128 \
+  --action END_DT2 \
+  --bd-id 100 \
+  --bridge-name br100
+
+# router2: 中継。方向ごとに SID を 1 つ
+vinbero sid create --trigger-prefix fc00:2::1/128 --action END
+vinbero sid create --trigger-prefix fc00:2::2/128 --action END
+
+# router3: forward path の decap
 vinbero sid create \
   --trigger-prefix fc00:3::3/128 \
   --action END_DT2 \
@@ -183,7 +202,7 @@ VRF オブジェクトの設計 (facet、lifecycle、default-deny) は [vrf.md](
 
 ## BGP による L3VPN / EVPN のセットアップ例
 
-`vinberod` は `--bgp-enabled` を付けて起動するとプロセス内で GoBGP を動かします。このフラグを省くと、起動時に `bgp.*` の検証だけを行い BGP speaker は動きません。`bgp.global.listen_port` の既定値は `-1` で着信 TCP を待たないため、相手から接続を受ける構成では `listen_port: 179` を設定します。起動前に IPv4 / IPv6 の forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) を有効にします。対向 PE の loopback (`next_hop`) への経路は送信元を自分の loopback にするため `src` 付きで入れます。対向 locator prefix への underlay 経路も入れておきます。
+`vinberod` は `--bgp-enabled` を付けて起動するとプロセス内で GoBGP を動かします。このフラグを省くと、起動時に `bgp.*` の検証だけを行い BGP speaker は動きません。`bgp.global.listen_port` の既定値は `-1` で着信 TCP を待たないため、相手から接続を受ける構成では `listen_port: 179` を設定します。起動前に IPv4 / IPv6 の forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) を有効にします。対向 PE の loopback (`next_hop`) への経路は送信元を自分の loopback にするため `src` 付きで入れます。対向 locator prefix への underlay 経路も入れておきます。network namespace で試すときは、PE 同士を veth で直結せず、bridge を挟んでつなぎます。直結すると L3VPN は通りますが、EVPN の flood は届きません ([configuration.md](configuration.md#internalbpf))。
 
 PE 1 の設定例です。PE 2 では `router_id`、`next_hop`、locator の `prefix`、`peers[].neighbor` をその PE の値に変えます。
 

@@ -256,11 +256,17 @@ When an attachment circuit stops running (its carrier is lost or it is set down)
 
 ## Configuration examples
 
+The `curl` commands call the Connect RPC API of the vinberod on each router. Set its base URL first. A request without the `Content-Type` header gets HTTP 415 with an empty body.
+
+```bash
+API=http://127.0.0.1:8080
+```
+
 ### Minimal P2P setup without a BD
 
 ```bash
 # router1: SRv6-encapsulate all VLAN 100 traffic (bd_id left out, so it is 0)
-curl -X POST .../HeadendL2Create -d '{
+curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
   "headend_l2s": [{"vlan_id":100, "interface_name":"eth0",
     "src_addr":"fc00:1::1", "segments":["fc00:3::3"]}]
 }'
@@ -275,41 +281,60 @@ ip -6 route add fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
 # === router1 (headend side) ===
 
 # bind eth0/VLAN100 to BD100
-curl -X POST .../HeadendL2Create -d '{
+curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
   "headend_l2s": [{"vlan_id":100, "interface_name":"eth0",
     "src_addr":"fc00:1::1", "segments":["fc00:2::1","fc00:3::3"],
     "bd_id":100}]
 }'
 
 # register the remote PE (router3) in BD100
-curl -X POST .../BdPeerCreate -d '{
+curl -X POST $API/vinbero.v1.BdPeerService/BdPeerCreate -H 'Content-Type: application/json' -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:1::1",
     "remote_src_addr":"fc00:3::3",
     "segments":["fc00:2::1","fc00:3::3"]}]
 }'
 
+# decap the return path from router3: the bridge and End.DT2, as on router3 below
+curl -X POST $API/vinbero.v1.VrfService/VrfBridgeAttach -H 'Content-Type: application/json' -d '{
+  "vrf_name": "evi-100",
+  "bridge": {"name":"br100", "bd_id":100, "members":["eth0"]}
+}'
+curl -X POST $API/vinbero.v1.SidFunctionService/SidFunctionCreate -H 'Content-Type: application/json' -d '{
+  "sid_functions": [{"trigger_prefix":"fc00:1::2/128",
+    "action":"SRV6_LOCAL_ACTION_END_DT2",
+    "bd_id":100, "bridge_name":"br100"}]
+}'
+
+# === router2 (transit) ===
+
+curl -X POST $API/vinbero.v1.SidFunctionService/SidFunctionCreate -H 'Content-Type: application/json' -d '{
+  "sid_functions": [
+    {"trigger_prefix":"fc00:2::1/128", "action":"SRV6_LOCAL_ACTION_END"},
+    {"trigger_prefix":"fc00:2::2/128", "action":"SRV6_LOCAL_ACTION_END"}]
+}'
+
 # === router3 (decap side) ===
 
 # attach the bridge as the VRF's L2 facet (also registered with FDBWatcher automatically)
-curl -X POST .../VrfService/VrfBridgeAttach -d '{
+curl -X POST $API/vinbero.v1.VrfService/VrfBridgeAttach -H 'Content-Type: application/json' -d '{
   "vrf_name": "evi-100",
   "bridge": {"name":"br100", "bd_id":100, "members":["eth1"]}
 }'
 
 # decap with End.DT2 and forward with the FDB of BD100; on a miss, flood to br100
-curl -X POST .../SidFunctionCreate -d '{
+curl -X POST $API/vinbero.v1.SidFunctionService/SidFunctionCreate -H 'Content-Type: application/json' -d '{
   "sid_functions": [{"trigger_prefix":"fc00:3::3/128",
     "action":"SRV6_LOCAL_ACTION_END_DT2",
     "bd_id":100, "bridge_name":"br100"}]
 }'
 
 # configure the return path from router3 to router1
-curl -X POST .../HeadendL2Create -d '{
+curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
   "headend_l2s": [{"vlan_id":100, "interface_name":"eth1",
     "src_addr":"fc00:3::3", "segments":["fc00:2::2","fc00:1::2"],
     "bd_id":100}]
 }'
-curl -X POST .../BdPeerCreate -d '{
+curl -X POST $API/vinbero.v1.BdPeerService/BdPeerCreate -H 'Content-Type: application/json' -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:3::3",
     "remote_src_addr":"fc00:1::1",
     "segments":["fc00:2::2","fc00:1::2"]}]

@@ -73,7 +73,7 @@ internal:
 `verifier_log_level` is disabled by default. The log is generated for each program, so enabling it makes loading noticeably slower. When verification fails, cilium/ebpf retries with a branch-level log even if you set nothing, so you normally do not need to touch it. The setting only changes how detailed the log attached to the failure error is; 2 makes it per instruction. Logs for programs that load successfully are not printed.
 
 When to use each `device_mode`:
-- `generic`: generic mode that works on any NIC or veth. For dev / test
+- `generic`: generic mode that works on any NIC or veth. For dev / test. Join test PEs through a bridge, not a direct veth: tc sends the BUM copies with a redirect (the default [`bum_mode`](bum_mode.md), `tc`), and over a direct veth the peer's generic XDP skips redirected frames, so flooding does not arrive
 - `driver`: NIC driver (XDP native) mode. Best production performance
 - `offload`: offload to the NIC hardware (supported NICs only)
 
@@ -604,7 +604,7 @@ Settings shared by several peers. A peer that names a group takes the group's se
 |---|---|---|---|
 | `name` | string | — | Required, and unique. At most 128 bytes, without `/`, white space or control characters |
 | `peer_asn` | uint32 | — | The members' AS |
-| `description` | string | — | Free text kept on the peer group and returned by `PeerGroupList` (`vinbero bgp peer-group list --json`). It is not copied to the members, whose status shows their own `description` |
+| `description` | string | — | Free text kept on the peer group and returned by `PeerGroupList` (`vinbero --json bgp peer-group list`). It is not copied to the members, whose status shows their own `description` |
 | `local_address` | string | — | Source address of the members' sessions |
 | `hold_time_sec` | uint32 | `90` | 3..65535 |
 | `keepalive_sec` | uint32 | a third of `hold_time_sec` | Must be smaller than it |
@@ -800,7 +800,7 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 | `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
 | `vrfs.entries[].bridge.name` | string | Name of the L2 facet's bridge device. Delivery target of End.DT2/DT2M |
 | `vrfs.entries[].bridge.bd_id` | uint32 | Bridge Domain ID (1..65535). This facet is the only source of the EVPN bridge domain; EVPN routes received by the same VRF's binding are installed into this bd |
-| `vrfs.entries[].bridge.members` | []string | Interfaces to enslave to the bridge |
+| `vrfs.entries[].bridge.members` | []string | Interfaces to enslave to the bridge. An interface named for two devices ends in the last one, with a warning ([vrf.md](vrf.md#config)) |
 | `vrfs.entries[].irb.l3_vrf` | string | VRF whose kernel device the gateway routes into. The entry's own VRF by default; it must exist with a `table_id`, and cannot be `global` |
 | `vrfs.entries[].irb.anycast_mac` | string | Required gateway MAC: 48 bits, unicast, non-zero |
 | `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | Gateway address as a CIDR. At least one of the two is required. The prefix length is 1..32 for IPv4 and 1..128 for IPv6 that is not IPv4-mapped, so `/0` is refused. An unspecified, loopback, link-local or multicast address is refused; for IPv4, so are the network and broadcast address of a prefix up to /30 and the limited broadcast 255.255.255.255 |
