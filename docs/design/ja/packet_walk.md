@@ -1,10 +1,12 @@
 # パケットの流れを追う
 
-[IPv4 の転送実験](../../../examples/headend-v4/README.ja.md)では、host1 から host2 に送った `ping` が 3 台のルーターを通ります。
-入口の router1 では Vinbero が、router2 と router3 では Linux の SRv6 機能がパケットを処理します。
+[IPv4 の転送実験](../../../examples/headend-v4/README.ja.md)では、host1 から host2 へ送った `ping` が3台のルーターを通過します。
+この実験スクリプトは他実装との相互接続確認を兼ねています。
+そのため入口の router1 で Vinbero を動かし、中継の router2 と出口の router3 では Linux カーネルの `seg6local` を使っています。
+なお Vinbero 自身も `H.Encaps`、`End`、`End.DX4`、`End.DT4` をすべて XDP で実装しており、3台すべてを Vinbero で組むこともできます。
 
-図の地点を選ぶと、その地点で処理を終えたパケットの構成が分かります。
-IPv6 と IPv4 の欄にはそれぞれの宛先を示しています。
+図の地点を選ぶと、その地点で処理を終えたパケットの構成が表示されます。
+IPv6 と IPv4 の欄には、それぞれの宛先アドレスを示しています。
 
 <div class="walk" role="group" aria-label="各地点のパケット">
 <img src="../../../design/packet-path.svg" alt="host1 から host2 までの経路。router1 から router3 までの区間で IPv6 と SRH を使います。" width="900" height="190">
@@ -59,12 +61,14 @@ IPv6 と IPv4 の欄にはそれぞれの宛先を示しています。
 </div>
 </div>
 
-## 入口で指定する 2 つの SID
+## 入口で 2 つの SID を指定する
 
-router1 は宛先が `172.0.2.0/24` に含まれるときに `H.Encaps` を実行します。
-実験の [test.sh](../../../examples/headend-v4/test.sh) が router1 で登録する設定を、CLI で書くと次のようになります。
-手動で試す場合は、実験用の network namespace に `vinberod` を起動し、`examples/headend-v4` ディレクトリで実行してください。
-`test.sh` を使う場合は、スクリプトがこの経路を登録するので、手動で追加する必要はありません。
+router1 の Vinbero は、入口の XDP プログラムでパケットの VRF と IPv4 宛先を確認し、`headend_v4_map` を最長一致で検索します。
+宛先が `172.0.2.0/24` に一致すると、XDP は内側の IPv4 TTL を1減らしたうえで外側の IPv6 ヘッダーと SRH を付与し、`bpf_fib_lookup` で次ホップを引いて `XDP_REDIRECT` で送り出します。
+
+実験の [test.sh](../../../examples/headend-v4/test.sh) が router1 に登録する設定を CLI で書くと、次のようになります。
+手動で試す場合は、実験用の network namespace に `vinberod` を起動したあと、`examples/headend-v4` ディレクトリで実行してください。
+`test.sh` をそのまま使う場合はスクリプトが登録するため、手動で追加する必要はありません。
 
 ```bash
 sudo ip netns exec hv4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
@@ -72,30 +76,33 @@ sudo ip netns exec hv4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
   --segments fc00:2::1,fc00:3::3
 ```
 
-`--segments` には通過順に SID を書きます。
-最初の `fc00:2::1` は中継点で次の SID に進む `End`、最後の `fc00:3::3` は出口で IPv4 パケットを取り出す `End.DX4` に対応します。
+`--segments` には通過する順に SID を並べます。
+先頭の `fc00:2::1` は中継点で次の SID へ進む `End`、末尾の `fc00:3::3` は出口で元の IPv4 パケットを取り出す `End.DX4` に対応します。
 
-## 中継点で宛先が変わる仕組み
+## 中継点で宛先を書き換える
 
-**SRH**（Segment Routing Header）は、SID のリストと、次にどの SID を使うかを決めるための **Segments Left** を持つ IPv6 拡張ヘッダーです。
-この例の SRH では SID を通過順の逆に格納しています。
+SRH（Segment Routing Header）は、経由する SID のリストと、残りの段数を示す Segments Left を格納する IPv6 拡張ヘッダーです。
+SRH の内部では、SID を通過順とは逆向きに格納します。
 
 | SRH の位置 | SID | 役割 |
 |---|---|---|
-| Segment List[1] | `fc00:2::1` | 最初の宛先（router2） |
-| Segment List[0] | `fc00:3::3` | 最後の宛先（router3） |
+| Segment List[1] | `fc00:2::1` | 最初の宛先である router2 |
+| Segment List[0] | `fc00:3::3` | 最後の宛先である router3 |
 
-router1 が送る時点で Segments Left は 1 です。
-router2 はこの値を 0 にしてから、添字 0 の SID を外側の IPv6 宛先に書き込みます。
-router3 が受け取ったときには、もう次の SID はありません。
+router1 が送り出す時点で、外側の IPv6 宛先は `fc00:2::1`、Segments Left は 1 です。
+router2 がこのパケットを受け取ると、Segments Left を 1 減らして 0 にします。
+続けて Segment List[0] にある `fc00:3::3` を外側の IPv6 宛先へ上書きし、次ホップへ転送します。
+router2 に Vinbero を配置した場合も、XDP が `sid_function_map` で `End` を見つけ、同じ手順で宛先を書き換えて `XDP_REDIRECT` で送り出します。
+router3 に届いた時点で Segments Left は 0 になっており、次に進む SID は残っていません。
 
-## 出口から先の転送
+## 出口から先へ転送する
 
-`End.DX4` の転送先は [setup.sh](../../../examples/headend-v4/setup.sh) で指定した `172.0.2.1` です。
-この実験では、出口に直結した host2 がその転送先です。
-応答のパケットには別途、router3 から router1 へ戻る経路を設定しています。
+router3 は `fc00:3::3` を `End.DX4` として処理し、外側の IPv6 ヘッダーと SRH を取り除きます。
+この実験の `End.DX4` には [setup.sh](../../../examples/headend-v4/setup.sh) で転送先として `172.0.2.1` を指定しているため、取り出した IPv4 パケットは直結する host2 へ送られます。
+応答の ICMP Echo Reply には、router3 から router1 へ戻る経路を別に設定しています。
 
-出口の先に複数の端末がある場合は、`End.DT4` で VRF の経路表を引き、内側の宛先ごとに転送先を選べます。
-[BGP で拠点をつなぐ](route_walk.md)では、この方式で運ぶ宛先ネットワークと SID を対向ルーターから学習します。
+出口の先に複数のネットワークや顧客が存在する場合は、`End.DX4` の代わりに `End.DT4` を使います。
+Vinbero で `End.DT4` を設定すると、XDP がデカプセル化後に SID へ紐付けた Linux VRF デバイスで `bpf_fib_lookup` を実行し、顧客ごとの経路表に従って転送します。
+次の [BGP で拠点をつなぐ](route_walk.md) では、この `End.DT4` を使う宛先ネットワークと SID を BGP で対向ルーターから学習する流れを追います。
 
-この経路に必要なヘッダーの長さは [SRH と経路 MTU](lab_mtu.md) で計算できます。
+この経路で必要になる外側ヘッダーの長さは、[SRH と経路 MTU](lab_mtu.md) で計算できます。

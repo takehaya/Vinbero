@@ -1,7 +1,7 @@
-# ping に応答がないときの経路診断
+# ping に応答がないときに経路を診断する
 
 [2 拠点の L3VPN 実験](../../../examples/interop-clab/scenarios/l3vpn-2site/README.ja.md)で、東京の `10.1.0.10` から大阪の `10.2.0.10` に送った `ping` に応答がないとします。
-要求が大阪に届いたことを確認できている場合は、最後の「大阪から東京に応答が戻らない」から調べます。
+要求が大阪に届いたことを確認できている場合は、最後の復路の節から調べます。
 
 | 調べる方向 | 入口で検索する宛先 | 出口で処理する SID |
 |---|---|---|
@@ -19,7 +19,7 @@ core=clab-l3vpn-2site-core
 ```
 
 [この実験の設定](../../../examples/interop-clab/scenarios/l3vpn-2site/vinbero/vinbero.yml)では `enable_stats: false` です。
-`stats show` がすべて 0 でも、パケットが来ていないとは判断できません。
+`stats show` のカウンタがすべて 0 のままでも、パケットが届いたかどうかは分かりません。
 
 ## BGP セッションが確立しない
 

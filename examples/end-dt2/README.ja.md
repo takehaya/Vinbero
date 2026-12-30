@@ -2,8 +2,8 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 End.DT2 (Decapsulation with L2 Table lookup) のデモ環境です。
-Bridge Domain、MAC学習、BUM flooding を含むL2VPNの完全な双方向動作を検証します。
+Vinbero XDP による SRv6 End.DT2（Decapsulation with L2 Table lookup）のデモ環境です。
+Bridge Domain、MAC 学習、BUM flooding を含む L2VPN の完全な双方向動作を検証します。
 
 ## トポロジー
 
@@ -15,19 +15,20 @@ graph LR
     router3 -->|VLAN 100| host2[host2<br/>VLAN100: 172.16.100.2]
 ```
 
-**パケットの流れ（host1 → host2、初回ARP）:**
-1. host1がVLAN 100でARP broadcastを送信する
-2. router1（Vinbero XDP）がBUMフレームを検出し、XDP_PASSでTCに渡す
-3. router1（TC）がリモートPEごとにフレームを copy device へ clone し、各リモートPEにSRv6 encapしたコピーを送出する
-   - VLAN materializationでinner frameにVLAN tagを復元する
-4. router2がEndでSRH transitする
-5. router3（Vinbero XDP）がEnd.DT2を実行する
-   - SRv6 decapしてinner L2 frame（VLAN 100付き）を取り出す
-   - inner src MACをリモートエントリとしてFDBに学習する
-   - FDB miss → bridge br100にredirectしてfloodする
-6. host2がARP requestを受信し、replyを返す
+初回 ARP における host1 から host2 へのパケットの流れは次のとおりです。
 
-2回目以降のユニキャストは、FDB学習済みのため直接対向PEにSRv6 encapされます。End.DT2 は、frame の outer source が `--remote-src-addr`（相手の PE が encap に使う source）に一致する peer に MAC を学習します。`--remote-src-addr` を付けずに作った peer は自分の `--src-addr` で引かれるので、この構成ではどの frame にも一致しません。
+1. host1 が VLAN 100 で ARP broadcast を送信します。
+2. router1（Vinbero XDP）が BUM フレームを検出し、`XDP_PASS` で TC に渡します。
+3. router1（TC）がリモート PE ごとにフレームを copy device へ clone し、各リモート PE に SRv6 encap したコピーを送出します。
+   - VLAN materialization で inner frame に VLAN tag を復元します。
+4. router2 が End で SRH transit します。
+5. router3（Vinbero XDP）が End.DT2 を実行します。
+   - SRv6 decap して VLAN 100 付きの inner L2 frame を取り出します。
+   - inner src MAC をリモートエントリとして FDB に学習します。
+   - FDB miss のため bridge `br100` に redirect して flood します。
+6. host2 が ARP request を受信し、reply を返します。
+
+2 回目以降のユニキャストは FDB 学習済みのため、直接対向 PE に SRv6 encap されます。End.DT2 は、frame の outer source が `--remote-src-addr`（相手の PE が encap に使う source）に一致する peer に MAC を学習します。`--remote-src-addr` を付けずに作った peer は自分の `--src-addr` で引かれるため、この構成ではどの frame にも一致しません。
 
 ## クイックスタート
 
@@ -53,7 +54,7 @@ sudo ip netns exec dt2-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 
 ### 2. router1の設定（forward path）
 
-`--bd-id` を指定した回線では BD peer の segment list で encap するため、`hl2 create` の `--segments` は使われません（省略もできます）。復路（`fc00:1::2`）の decap は、`setup.sh` が router1 に設定した Linux native の End.DX2 が担います。
+`--bd-id` を指定した回線では BD peer の segment list で encap するため、`hl2 create` の `--segments` は使われず省略できます。復路（`fc00:1::2`）の decap は、`setup.sh` が router1 に設定した Linux native の End.DX2 が担います。
 
 ```bash
 # H.Encaps.L2: VLAN 100 → BD 100 → SRv6 encap

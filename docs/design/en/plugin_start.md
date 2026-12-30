@@ -18,11 +18,11 @@ It does not contact a daemon or send real packets.
 
 ## How a SID calls a registered program
 
-A **slot** is a numbered position for a packet processing program.
+A slot is a numbered position for a packet processing program.
 `plugin register` installs the program in `endpoint` slot 32. The `--action 32` argument to `sid create` points the SID to that program.
 The example uses `fc00:2::32`. A different address with the same action would invoke the same slot.
 
-**Aux** is configuration passed to the program for an individual SID.
+Aux is configuration passed to the program for an individual SID.
 The [C counter](../../../sdk/examples/plugin-counter/plugin.c) adds 10 per packet when `increment` is 10.
 If the value is zero or the SID has no aux, it adds 1.
 It then calls the built-in `End` to advance the destination to the next SID.
@@ -38,12 +38,12 @@ It then calls the built-in `End` to advance the destination to the next SID.
 
 Replacing a program in place preserves the slot number referenced by the SID and its aux.
 With `enable_stats` on, Vinbero also retains the cumulative packet count for the slot.
-The **map** that stores the custom counter belongs to this plugin alone.
+The map that stores the custom counter belongs to this plugin alone.
 The new program gets a fresh map initialized to zero.
 
 Change `increment` to 0 at step 6.
 Both versions now add 1, so the slot reads 6 and the replacement's map reads 3.
-The counters use different starting points.
+Both count the same packets, starting at different points.
 
 ## Try it on your own system
 

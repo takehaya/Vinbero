@@ -1,7 +1,7 @@
 # Vinbero Plugin SDK
 
 Vinbero の plugin SDK を使うと、vinbero を変更せずに vinbero を拡張できます。
-SDK は 2 つの half に分かれ、plugin はその片方でも両方でもかまいません。
+SDK は data plane と control plane の 2 つに分かれており、plugin はその片方だけを使っても両方を使ってもかまいません。
 
 data plane plugin は、予約された PROG_ARRAY の slot で動く eBPF object です。
 独自の tail call 先を加えて、XDP の data plane を拡張します。
@@ -20,7 +20,7 @@ native の登録では、daemon にコンパイル済みの実装を選びます
 FDB を読む data plane plugin は、これらの header でビルドし直してください。
 一貫した 1 つの転送の snapshot を得るには `fdb_read_forward()` を使い、peer を引くときは lookup key の BD ID を使います。
 field を別々に load すると、同時に起きた MAC 学習の更新が混ざることがあります。
-local エントリー (`is_remote` が 0) は、remote エントリーが `peer_index` を置く場所に回線の VLAN (`vlan_id`) を持つので、peer の index として読む前に `is_remote` を確かめます。
+local の entry（`is_remote` が 0）は、remote の entry が `peer_index` を置く場所に回線の VLAN（`vlan_id`）を持つので、peer の index として読む前に `is_remote` を確かめます。
 FDB の map の layout は 32 byte のままなので、pin 済みの既存の map を移行する必要はありません。
 
 `headend_v4_map` と `headend_v6_map` の key は `struct headend_v4_key` と `struct headend_v6_key` で、形は `{prefixlen, instance, addr}` です。
@@ -30,7 +30,9 @@ data plane はパケットを入口の VRF で引き、別の VRF で引き直�
 このため、パケットの宛先で引くときは、`instance` にその vrf_id を入れ、`prefixlen` を 64 (IPv4) か 160 (IPv6) にします。
 `<vinbero/maps.h>` はすべての共有 map を宣言するので、data plane plugin はこれらの header (`VINBERO_SDK_VERSION` 8) でビルドしてください。
 登録は、headend map の key の型か大きさが違う ELF を拒否します。
-kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` を除く read-only の共有 map への store をすべて拒否します。この 3 本のうち `fdb_map` と `tailcall_ctx_map` への store は、`ro_enforce` の設定によらず登録時の validator が拒否します。`headend_l2_ext_map` への store を拒否するのは `plugin validate` と `enforce` のときで、`warn` では log に残して load を試みます (kernel が拒否する場合もあります)。
+kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` を除く read-only の共有 map への store をすべて拒否します。
+例外の 3 本のうち、`fdb_map` と `tailcall_ctx_map` への store は、`ro_enforce` の設定によらず登録時の validator が拒否します。
+`headend_l2_ext_map` への store は、`plugin validate` と `enforce` モードでは拒否されます。`warn` モードでは log に記録したうえで load を試みますが、kernel が拒否する場合もあります。
 詳しくは plugin SDK の設計資料を参照してください。
 lookup の例と raw の key の layout は [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) を参照してください。
 
@@ -48,13 +50,13 @@ plugin の範囲より下の index には、built-in の behavior (enum の値�
 
 L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2.Red の circuit のフレームだけです。
 この判定は `src/headend/srv6_headend.h` の `headend_should_encaps_l2_any` にあります。
-tail call の index には、encap 先に選んだ entry の mode を使います (`src/dispatch/l2_headend.c`)。
+tail call の index には、`src/dispatch/l2_headend.c` で encap 先に選んだ entry の mode を使います。
 このため dispatcher が `headend_l2` の slot に登録した plugin を呼ぶのは、mode にその slot の番号を指定した BD peer を経由するときだけです。
 宛先 MAC の FDB entry がその peer を指す unicast のフレームで呼ばれます。headend の plugin が tail call で渡すこともできます。
 
 ## 戻りの契約
 
-plugin は、`tailcall_epilogue(ctx, action)` を通って return する (leaf) か、登録された種類の vinbero の PROG_ARRAY へ `bpf_tail_call` する (handoff) かのどちらかで終わります。
+plugin の終了方法は 2 通りです。`tailcall_epilogue(ctx, action)` を通って return する leaf として終えるか、登録された種類の vinbero の PROG_ARRAY へ `bpf_tail_call` する handoff として終えます。
 tail call 先は、endpoint の slot からは `sid_endpoint_progs`、headend の slot からは `headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs` のどれかで、`service_return_progs` にはどこからも tail call しません。
 server の validator は、どちらも満たさない ELF を拒否します。
 validator はさらに、entry 関数の各 exit の手前 64 命令以内に `tailcall_epilogue` の呼び出しか `bpf_tail_call` があることを求め、entry 関数そのものの中の呼び出しだけを見ます。
@@ -64,7 +66,13 @@ validator はさらに、entry 関数の各 exit の手前 64 命令以内に `t
 そのような関数は `__always_inline` にするか、`bpf_tail_call` を entry に置いたままにしてください。
 詳しくは `docs/design/ja/plugin-sdk.md` を参照してください。
 
-`endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は plugin の SID の `sid_aux_entry` を読みません。固有の aux を要する behavior (`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.M.GTP4.E`、`End.M.GTP6.E`、service proxy、uSID、`REPLACE-CSID`) は aux が `NULL` になるため drop します。`End.B6` と `End.B6.Encaps` は SRH があるときだけ drop し、SRH が無ければ kernel に渡します。組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`) は decapsulation 先の VRF を `plugin_endt_vrf_map` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った plugin の SID も含めて drop します。組み込みの `End`、`End.AN`、`End.T` は、SRH が正しく、`Segments Left > 0` で Hop Limit が 2 以上なら segment list を進めます。`USD` flavor で segment list の終端に達したときは、SRH 無し (reduced encap) では IPv4 / IPv6 の payload に同じ VRF grant が必要で、無ければ drop します。Ethernet の payload はそのまま通します。SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。`USD` flavor と grant を同時に設定する API はありません。`vinbero sid create` は flavor だけを、control plane plugin の local SID は grant だけを設定できます。
+`endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は plugin の SID の `sid_aux_entry` を読みません。各組み込み behavior の動作は次のとおりです。
+
+- 固有の aux を必要とする behavior（`End.X` / `End.DX2` / `End.DX2V` / `End.DT2` / `End.DT2M` / `End.M.GTP4.E` / `End.M.GTP6.E` / service proxy / uSID / `REPLACE-CSID`）は、aux が `NULL` になるため drop します。
+- `End.B6` と `End.B6.Encaps` は SRH があるときだけ drop し、SRH が無ければ kernel に渡します。
+- 組み込みの L3 decapsulation（`End.DT4` / `End.DT6` / `End.DT46` / `End.DX4` / `End.DX6`）は、decapsulation 先の VRF を `plugin_endt_vrf_map` だけから読みます。この grant を設定できるのは `decap_vrf` 付きで local SID を確保した control plane plugin だけです。grant が無ければ、`vinbero sid create` で作った plugin の SID も含めて drop します。
+- 組み込みの `End`、`End.AN`、`End.T` は、SRH が正しく、`Segments Left > 0` で Hop Limit が 2 以上なら segment list を進めます。
+- `USD` flavor で segment list の終端に達したときの挙動は、SRH の有無で分かれます。SRH 無し（reduced encap）では、IPv4 / IPv6 の payload に同じ VRF grant が必要で、無ければ drop します。Ethernet の payload はそのまま通します。SRH あり（`Segments Left == 0`）では、VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。なお、`USD` flavor と grant を同時に設定する API はありません。`vinbero sid create` は flavor だけを、control plane plugin の local SID は grant だけを設定できます。
 
 plugin は `VINBERO_PLUGIN(name)` マクロで書くことを推奨します。
 このマクロは、必ず `tailcall_epilogue` を通って return する `SEC("xdp")` のラッパーを生成します。
@@ -204,7 +212,7 @@ vinbero plugin aux purge  --map-type endpoint --slot 32
 
 `PluginUnregister` は slot が持つ aux の index を解放しません。`purge` は plugin が登録されていない slot にだけ使え、登録中は `FailedPrecondition` を返すので、`vinbero plugin unregister` の後に実行するか、先に個別の index を `free` してください。SID が参照している index は残して報告され、解放または `purge` されるまでは、その slot に次に登録した plugin が引き継ぎます。
 
-独立 aux の entry は、`settings.pin_maps.enabled` が true でない限り、**daemon の再起動を跨いで保存されません**。
+独立 aux の entry は、`settings.pin_maps.enabled` が true でない限り、daemon の再起動を跨いで保存されません。
 詳しくは [`docs/design/ja/persistence.md`](../docs/design/ja/persistence.md) を参照してください。
 
 ### Go の client ラッパー
@@ -222,7 +230,7 @@ _       = aux.Free(ctx, idx)
 
 `MyAuxStruct` は、固定サイズで host byte order の、C の struct と互換な layout でなければなりません。
 wire 上の raw bytes から `encoding/binary` で decode されるためです。
-`encoding/binary` は field を詰めて読むので、C の struct で member の前にある padding は `_` field として宣言します (packed の C struct に対応する型は、代わりに `_ plugin.Packed` field を宣言します)。
+`encoding/binary` は field を詰めて読むため、C の struct で member の前にある padding は `_` field として宣言します。packed の C struct に対応する型では、代わりに `_ plugin.Packed` field を宣言します。
 member の前に padding がある型には、`Get` がエラーを返します。
 
 ## ディレクトリ
@@ -267,7 +275,7 @@ member の前に padding がある型には、`Get` がエラーを返します�
   `vinbero.yml` に `enable_stats: true` が必要です。
   plugin の slot には、登録内容に基づいて `plugin:<program_name>` のラベルが付きます。
 
-パケットのキャプチャや詳しい調査には、外部の `xdp-ninja` ツールを使ってください。
+パケットのキャプチャや詳しい調査には、外部の `bpf-ninja` ツールを使ってください。
 そのために SDK が BPF 側の計装を求めることはありません。
 
 
@@ -350,7 +358,7 @@ module は小さな ABI を export します。
 `alloc`、`free`、`handle_events`、`vinbero_abi_version` と、省略できる `vinbero_guest_features`、`configure`、`on_tick`、reactor initializer の `_initialize` です。
 host function は `vinbero` module から import します。
 `vinbero_abi_version` の無い module は登録時に拒否されます。
-この関数があるので、daemon は、もう実装していない ABI でビルドされた plugin を、signature の変わった関数の最初の呼び出しで trap させずに拒否できます。
+この関数により、非対応の ABI でビルドされた plugin を、signature が変わった関数の呼び出しで trap させる前に拒否できます。
 headend の entry は `PluginHeadendEntry.vrf` で自分の VRF を指定できます。
 entry をその VRF に置く daemon は、`input_features` で `FeatureHeadendVRF` の bit (4) を報告します。
 この bit の無い daemon は field を無視して entry を global VRF に書くので、Go SDK はそうした daemon に VRF を送りません。
@@ -418,7 +426,7 @@ TinyGo は、より小さい artifact を作る選択肢として残っていま
 独自 behavior の例は、`cplane-plugin-2site` の interop ラボで動かしています。
 各例は、その grant、ビルドの option、対応する profile を説明しています。
 
-[context route API](cplane-route-api.ja.md) は、許可された view、汎用の join の rule、MUP と EVPN 向けの完全な composition の出力を定めます。
+許可された view と汎用の join rule、MUP・EVPN 向けの composition 出力は [context route API](cplane-route-api.ja.md) にまとめています。
 
 guest SDK は、この repository の module にある Go package です。
 header と proto の tarball は Go package をインストールしません。
@@ -433,5 +441,5 @@ ABI は小さく、すべて文書化されているので、shim を書くの�
 ### plugin をテストする
 
 `sdk/go/cplaneharness` は、daemon 無しで実際の runtime の上で plugin を動かします。
-重要な流れ (rib の replay、restart、拒否される commit) を順に起こし、plugin が宣言したものを普通の Go の値として返します。
+RIB の replay や restart、拒否される commit といった重要な流れを順に再現し、plugin の宣言結果を通常の Go の値として返します。
 restart の前の状態に暗黙に依存している plugin は、ほかのテストをすべて通っても、ここで失敗します。

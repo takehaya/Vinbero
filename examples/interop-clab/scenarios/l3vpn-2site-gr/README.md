@@ -1,14 +1,14 @@
-# l3vpn-2site-gr — graceful restart interop (Vinbero ⇄ FRR)
+# l3vpn-2site-gr (graceful restart interop, Vinbero ⇄ FRR)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
 The [l3vpn-2site-auto](../l3vpn-2site-auto/) lab with
-`settings.graceful_restart` on the Vinbero PE (pe-tokyo). The topology,
-addressing and FRR PE (pe-osaka) are the same.
+`settings.graceful_restart` enabled on the Vinbero PE, `pe-tokyo`. The topology,
+addressing, and FRR PE (`pe-osaka`) are the same.
 
-`test.sh` runs l3vpn-2site-auto's checks, then restarts pe-tokyo's vinberod
-three times with SIGTERM and three times with SIGKILL while ce-tokyo pings
-ce-osaka every 2 ms (iputils ping, fetched with apk at boot). After each
+`test.sh` runs `l3vpn-2site-auto`'s checks, then restarts `pe-tokyo`'s `vinberod`
+three times with SIGTERM and three times with SIGKILL while `ce-tokyo` pings
+`ce-osaka` every 2 ms using `iputils` `ping` fetched with `apk` at boot. After each
 restart it checks that:
 
 - while vinberod is down, FRR keeps pe-tokyo's route and marks it stale (a
@@ -31,10 +31,10 @@ SID when it starts again.
 
 ## What differs from l3vpn-2site-auto
 
-- **vinbero/vinbero.yml**: `settings.pin_maps` and `settings.graceful_restart`.
-  The VRF (`vrfs.entries`, with eth2 as its access circuit) and the
-  `vrf_bindings` entry are in the config instead of `vbctl` calls in
-  start.sh, so they are in place at every start, before BGP.
-- **vinbero/vinberod.sh**: starts vinberod, and restarts it with a given
-  signal; start.sh and test.sh use it.
-- **clab.yml**: ce-tokyo installs iputils.
+- `vinbero/vinbero.yml`: sets `settings.pin_maps` and `settings.graceful_restart`.
+  The VRF (`vrfs.entries`, with `eth2` as its access circuit) and the
+  `vrf_bindings` entry are defined in the config instead of `vbctl` calls in
+  `start.sh`, so they are in place at every start before BGP.
+- `vinbero/vinberod.sh`: starts `vinberod` and restarts it with a given
+  signal; `start.sh` and `test.sh` call it.
+- `clab.yml`: installs `iputils` on `ce-tokyo`.

@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-RFC 9433に基づくGTP-U/IPv4とSRv6の双方向変換のデモ環境です。
+RFC 9433 に基づく GTP-U/IPv4 と SRv6 の双方向変換のデモ環境です。
 
 ## トポロジー
 
@@ -14,12 +14,13 @@ graph LR
     router3 -->|GTP-U| UPF[UPF/host2<br/>172.0.2.1<br/>GTP-U/IPv4]
 ```
 
-**パケットの流れ（gNB→UPF）:**
-1. gNBがGTP-U/IPv4パケットを送信 (TEID, QFI付き)
-2. **router1 (H.M.GTP4.D)**: GTP-Uを剥離、SRv6でカプセル化。Args.Mob.Session (IPv4Dst, QFI, TEID) を End.M.GTP4.E SID へ single segment で encode
-3. router2: 素の IPv6 として transit (localsid なし、single segment なので End hop は無い)
-4. **router3 (End.M.GTP4.E)**: SRv6を剥離、SIDからTEID/QFIを decode、GTP-U/IPv4で再カプセル化
-5. UPFがGTP-U/IPv4パケットを受信
+gNB から UPF へのパケットの流れは次のとおりです。
+
+1. gNB が TEID と QFI を付けた GTP-U/IPv4 パケットを送信します。
+2. `router1` (`H.M.GTP4.D`) が GTP-U を剥離して SRv6 でカプセル化し、`Args.Mob.Session` (IPv4Dst, QFI, TEID) を `End.M.GTP4.E` SID へ single segment でエンコードします。
+3. `router2` は素の IPv6 として中継します。single segment のため localsid や End hop は不要です。
+4. `router3` (`End.M.GTP4.E`) が SRv6 を剥離し、SID から TEID と QFI をデコードして GTP-U/IPv4 で再カプセル化します。
+5. UPF が GTP-U/IPv4 パケットを受信します。
 
 ## クイックスタート
 
@@ -30,7 +31,7 @@ sudo ./test.sh      # テスト実行 (scapyでGTP-Uパケットを送信)
 sudo ./teardown.sh  # クリーンアップ
 ```
 
-### 手動でGTP-Uパケットを送信
+### GTP-U パケットの手動送信
 
 ```bash
 # QFI=9 (5G) のGTP-Uパケットを送信
@@ -59,7 +60,7 @@ sudo ip netns exec gtp4-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 
 ### 2. エントリ登録
 
-router2 は素の IPv6 transit なので、headend は single segment で End.M.GTP4.E SID へ直接 encap します。End.M.GTP4.E は args-offset 7 で Args.Mob.Session が SID の byte 7-15 に入るため、`/128` ではマッチせず `/56` locator で登録します。
+`router2` は素の IPv6 transit として動作するため、headend は single segment で `End.M.GTP4.E` SID へ直接カプセル化します。`End.M.GTP4.E` は `args-offset` 7 を用いるため、`Args.Mob.Session` が SID の byte 7 から 15 に入ります。したがって `/128` ではマッチせず、`/56` locator として登録します。
 
 ```bash
 # Forward: gNB -> SRv6 (router1: H.M.GTP4.D)
@@ -85,7 +86,7 @@ sudo ip netns exec gtp4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 
 ### 3. Args.Mob.Session
 
-SID内のオフセット7からArgs.Mob.Sessionが encode されます:
+SID 内のオフセット 7 から `Args.Mob.Session` がエンコードされます。
 
 ```
 SID (128 bit): [LOC:FUNCT (56 bit)][IPv4DstAddr (32 bit)][QFI(6)|R(1)|U(1)][TEID (32 bit)]

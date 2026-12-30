@@ -82,7 +82,7 @@ sudo ip netns exec cpdp-host1 ping -c 3 -W 1 10.2.0.10
 古い daemon では、その実装は使えないと報告されます。
 PE1 の behavior と受信する prefix は登録時に指定します。
 [pe1.json](pe1.json) の `routing.headend_vrf` で、受信した経路の headend エントリを置く VRF に `vrf-cust` を指定します。
-PE2 の policy が指定するのは、広告する prefix、next hop、decap 先の VRF、endpoint の policy だけです。
+PE2 の policy では、広告する prefix と next hop に加え、decap 先の VRF と endpoint policy だけを指定します。
 locator、VRF、slot は登録から決まります。
 
 PE1 からのトラフィックを拒否するには、変更した policy を保存して PE2 に適用します。
@@ -94,7 +94,7 @@ sudo ip netns exec cpdp-host1 ping -c 2 -W 1 10.2.0.10
 ```
 
 設定が収束した後は、応答が返らず、ping の終了ステータスが 1 になるはずです。
-これで変わるのは許可する**外側のトンネルの source** で、Host1 の内側の IPv4 source ではありません。
+これで変わるのは許可対象となる外側トンネルの送信元であり、Host1 の内側 IPv4 送信元ではありません。
 同じ操作で、正しく動くと分かっている policy に戻します。
 
 ```sh
@@ -122,7 +122,7 @@ JSON の設定が不正なら、実行中の controller を置き換える前に
 daemon のログを調べ、必要なら正しく動く policy に戻します。
 endpoint の policy を変えると、SID の aux はその場で書き換わります。SID は address と経路を保ちます。
 `routing.decap_vrf` を変えると SID は新しい address に引き継がれ、store が無効なら拒否されます。`routing.locator` を変えると新しい address に移ります。
-更新中のパケットの損失は測っていないので、失われないことは保証しません。
+更新中のパケット損失は計測しておらず、無損失での切り替えは保証対象外です。
 古い aux の index は 1 秒後に解放されます。backend を切り替えると controller の instance が変わります。
 
 ## 動いているものを確認する
@@ -142,7 +142,7 @@ PE1 の `vrf-cust` の headend の entry には、その SID を指す `10.2.0.0
 これらの観測で分かるのは準備が整ったことです。
 設定した behavior のとおりに動くことは、パケットを送って確かめます。
 登録に失敗したら、まずエラーが示す field と、native または WASM の artifact のバージョンを確認します。
-登録は成功してもトラフィックが通らないときは、SID、headend、BGP の session、underlay の source と、ラボが表示した daemon のログを確認します。
+登録は成功してもトラフィックが通らないときは、SID や headend の状態と BGP セッションを確認してください。あわせて underlay の送信元と、ラボが表示した daemon ログも確認します。
 
 instance が 1 つだけのこのラボでは、任意で policy のカウンタを次のように確認できます。
 システムの wrapper が動かない場合は、下の `bpftool` を、対話的なテストが表示した実行ファイルに置き換えます。
@@ -187,7 +187,7 @@ vinbero plugin cplane register --name custom-cdplane-behavior \
 
 既定では native が選ばれ、実装の ID は `--name` から取ります。
 WASM を使うときは、Cplane の登録コマンドに `--wasm out/cplane-custom-cdplane-behavior.wasm` を加え、ほかの grant はすべてそのままにします。
-policy を変えるときや backend を切り替えるときは、登録コマンドを**省略せずに完全な形で**もう一度実行します。
+policy を変更するときや backend を切り替えるときは、登録コマンドを省略せずに完全な形でもう一度実行してください。
 省いた権限は、前の登録から引き継がれません。
 JSON の field は [Cplane の SDK example](../../sdk/examples/cplane-custom-cdplane-behavior/README.ja.md) で説明しています。
 内部の aux の layout と SID の手動設定は [Dplane の example](../../sdk/examples/plugin-custom-cdplane-behavior/README.ja.md) で説明しています。

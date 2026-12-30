@@ -1,4 +1,4 @@
-# evpn-rt5-irb-2site — routing between subnets with EVPN RT5 and IRB (Vinbero ⇄ Vinbero)
+# evpn-rt5-irb-2site (routing between subnets with EVPN RT5 and IRB, Vinbero ⇄ Vinbero)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
@@ -35,13 +35,13 @@ Each host's default route points at its gateway.
 Each command is logged to `/var/log/setup.log`, and `test.sh` fails first if one of them failed.
 `test.sh` then checks:
 
-1. **The guide's checks with RT5s only.** Before either host has sent a packet, `vinbero vrf irb-list` shows the gateway with `L3_VRF` `blue` and `MODE` `symmetric`, `vinbero sid list` has the End.DT4 SID of `blue`, and `vinbero headend-v4 list --vrf blue` has the other PE's `/24` and gateway `/32` with the other PE's End.DT4 SID in `SEGMENTS`, and no host `/32`.
-2. **Host routes.** As the guide says, each host pings its gateway, the first packet it sends. pe1 then has `10.2.0.20/32` and pe2 `10.1.0.10/32` (the RT2s) toward the other PE's End.DT4 SID.
-3. **Host to host.** host1 and host2 ping each other both ways, and core must see each echo request encapsulated toward the other PE's End.DT4 SID.
-4. **Pings over the RT5 only.** Each host gets a second address that nothing has used, `10.1.0.11` and `10.2.0.21`. While the ingress PE has only the other PE's `/24` for it, host1 pings `10.2.0.21` and host2 pings `10.1.0.11`. Each ping must be answered, with the echo request encapsulated toward the other PE's End.DT4 SID.
-5. **Restart.** pe2's vinberod is stopped with SIGTERM. pe1 removes pe2's routes, and a new vinberod is started with nothing done again. It restores the gateway from the IRB record and keeps its End.DT4 SID. pe1 gets pe2's RT5s and host2's RT2 again before host2 has sent anything after the restart, and the pings pass both ways again.
-6. **Asymmetric IRB.** On pe1, as [IRB forwarding](../../../../docs/design/en/fdb_vrf.md#asymmetric-irb) describes: egress BD 200 (`br200`, no port) imports the RT2s of RT `65000:200` and gets a gateway in `10.2.0.0/24`, and both gateways go to `--mode asymmetric`. pe1's br200 then has host2's address at host2's MAC from pe2's RT2. pe1 routes host1's packets into BD 200 and encapsulates them at L2 toward pe2's End.DT2U SID, which core sees. pe1 keeps host1 in br100's neighbour table, and its RT2 for host1 no longer carries an L3 SID, so pe2 removes `10.1.0.10/32` and replies over pe1's RT5 `/24`.
-   pe1 now also has br200's connected `10.2.0.0/24` and `10.2.0.1/32` and advertises them as RT5s; pe2 keeps delivering its own subnet locally ([connected prefixes](../../../../docs/design/en/vrf.md#connected-prefixes-and-own-addresses)), which this section does not check further.
+1. Checks with RT5s only: Before either host has sent a packet, `vinbero vrf irb-list` shows the gateway with `L3_VRF` `blue` and `MODE` `symmetric`, `vinbero sid list` has the End.DT4 SID of `blue`, and `vinbero headend-v4 list --vrf blue` has the other PE's `/24` and gateway `/32` with the other PE's End.DT4 SID in `SEGMENTS`, and no host `/32`.
+2. Host routes: As the guide says, each host pings its gateway as the first packet it sends. `pe1` then has `10.2.0.20/32` and `pe2` has `10.1.0.10/32` (the RT2s) toward the other PE's End.DT4 SID.
+3. Host to host: `host1` and `host2` ping each other both ways, and `core` must see each echo request encapsulated toward the other PE's End.DT4 SID.
+4. Pings over the RT5 only: Each host gets a second address that nothing has used, `10.1.0.11` and `10.2.0.21`. While the ingress PE has only the other PE's `/24` for it, `host1` pings `10.2.0.21` and `host2` pings `10.1.0.11`. Each ping must be answered, with the echo request encapsulated toward the other PE's End.DT4 SID.
+5. Restart: `pe2`'s `vinberod` is stopped with SIGTERM. `pe1` removes `pe2`'s routes, and a new `vinberod` is started with nothing done again. It restores the gateway from the IRB record and keeps its End.DT4 SID. `pe1` gets `pe2`'s RT5s and `host2`'s RT2 again before `host2` has sent anything after the restart, and the pings pass both ways again.
+6. Asymmetric IRB: On `pe1`, as [IRB forwarding](../../../../docs/design/en/fdb_vrf.md#asymmetric-irb) describes, egress BD 200 (`br200`, no port) imports the RT2s of RT `65000:200` and gets a gateway in `10.2.0.0/24`, and both gateways switch to `--mode asymmetric`. `pe1`'s `br200` then has `host2`'s address at `host2`'s MAC from `pe2`'s RT2. `pe1` routes `host1`'s packets into BD 200 and encapsulates them at L2 toward `pe2`'s End.DT2U SID, which `core` sees. `pe1` keeps `host1` in `br100`'s neighbour table, and its RT2 for `host1` no longer carries an L3 SID, so `pe2` removes `10.1.0.10/32` and replies over `pe1`'s RT5 `/24`.
+   `pe1` now also has `br200`'s connected `10.2.0.0/24` and `10.2.0.1/32` and advertises them as RT5s; `pe2` keeps delivering its own subnet locally ([connected prefixes](../../../../docs/design/en/vrf.md#connected-prefixes-and-own-addresses)), which this section does not check further.
 
 When a CI step fails, `diagnostics.sh` prints the setup log, the full vinberod log and the vinbero, ip and bridge state of both PEs, core's tool check, and the addresses, routes and neighbours of every node.
 
@@ -65,4 +65,4 @@ make test    SCENARIO=evpn-rt5-irb-2site
 make destroy SCENARIO=evpn-rt5-irb-2site
 ```
 
-Needs Docker, containerlab and sudo, and the `vrf` kernel module for `blue` (`make deploy` loads it).
+Needs Docker, containerlab, and sudo, plus the `vrf` kernel module for `blue`, which `make deploy` loads.

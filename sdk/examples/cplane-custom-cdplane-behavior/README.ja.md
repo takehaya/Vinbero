@@ -1,11 +1,13 @@
 # JSON 設定の Cplane と Dplane の独自 behavior
 
-この例は、operator が定義した service SID を広告し、eBPF の endpoint に外側 IPv6 の source prefix の filter を設定します。
+この例では、operator が定義した service SID を広告します。
+あわせて、eBPF の endpoint に外側 IPv6 の送信元 prefix フィルタを設定します。
 native の実装 `custom-cdplane-behavior` も、この WASM の入口も、[`cdplanecontroller`](../../go/cplane/cdplanecontroller) を呼びます。
 この adapter は例の JSON を検証し、経路の設定と opaque な endpoint の bytes を既存の [`customcontroller`](../../go/cplane/customcontroller) に渡します。
 経路の選択、replay の処理、SID の確保の通知、広告、再試行は共通です。
 
-実行できる 2 PE のトポロジ、policy の変更、backend の切り替え、削除については、[Cplane と Dplane を組み合わせた例](../../../examples/custom-cdplane-behavior/README.ja.md) に従います。
+実際に動かせる 2 PE トポロジでの構築手順については、[Cplane と Dplane を組み合わせた例](../../../examples/custom-cdplane-behavior/README.ja.md) を参照してください。
+policy の変更、backend の切り替え、および削除の手順もそちらにまとまっています。
 Cplane の backend が変わっても、Dplane は eBPF のままです。
 
 ## 設定
@@ -15,7 +17,8 @@ host はこの schema を解釈せずに bytes を渡します。
 `routing` object は、[`customcontroller`](../../go/cplane/customcontroller) が `custom-behavior` のために読むものと同じで、既定値も同じです。
 この例はこれに `endpoint` を加えます。
 登録ですでに決まる値は省けます。
-claim した behavior、headend scope、それぞれ 1 つだけ指定した locator、VRF、endpoint slot がこれに当たります。
+具体的には、claim した behavior や headend scope がこれに該当します。
+locator、VRF、endpoint スロットのうち登録で 1 つだけ指定したものも同様です。
 plugin は起動時にこれらを登録から読みます。
 登録と食い違う値を設定すると、両方の値を挙げた error で登録が失敗します。
 設定の値は何も grant しません。
@@ -65,8 +68,10 @@ host はすべての宣言を登録と照らして検査します。
 | `endpoint.allowed_underlay_prefix` | SID を確保するときに必須です。許可する外側 IPv6 の source prefix で、すべての source を許す `::/0` も含みます |
 
 prefix は network address に mask されます。
-IPv6 の endpoint policy と next hop の値としては、IPv4-mapped IPv6 address も zone 付きの address も受け付けません。
-未知の key、大文字小文字の違う key、重複した key、null の値、未対応の schema version、複数の JSON 文書は拒否します。
+IPv6 の endpoint policy や next hop には、通常の IPv6 アドレスのみ指定できます。
+IPv4-mapped IPv6 アドレスや zone 付きアドレスは受け付けません。
+未知のキー、大文字と小文字が異なるキー、重複キー、および `null` 値は拒否されます。
+未対応の schema version や複数の JSON 文書も受け付けません。
 書かれている key は書いたとおりに検証します。
 登録の値を取るのは、書かれていない key だけです。
 adapter が経路の controller を呼ぶ前に、設定をこれらの制約と登録に照らして検証します。
@@ -77,8 +82,8 @@ endpoint は、`decap_vrf` と `endpoint` を与えて広告の field を与え�
 受信側の設定は SID を確保せず、endpoint policy と `decap_vrf` を省かなければなりません。
 組み合わせた例では、受信側には headend の書き込みだけを、広告側には local SID と広告の書き込みだけを grant します。
 
-filter が照合するのは、encapsulate された IPv6 パケットの source です。
-顧客の元の source ではなく、BGP の next hop と一致するとも限りません。
+フィルタが照合するのは、カプセル化された IPv6 パケットの送信元アドレスです。
+顧客の元の送信元アドレスとは別であり、BGP の next hop と一致するとも限りません。
 組み合わせた例のトポロジでは、PE1 の headend の source は locator から導いた `fd00:100::` です。
 PE1 で `headend-v4 list --vrf vrf-cust` を実行し、`10.2.0.0/24` の `SRC ADDR` を確認します。
 `--vrf` を省くと global VRF のみが表示されます。
@@ -112,5 +117,5 @@ Cplane が生成した aux を `plugin aux update` で更新しないでくだ�
 
 不正な設定は、既存の controller を置き換える前に拒否します。
 設定の変更が成功すると転送の entry を消して作り直すことがあり、実行時の失敗では再試行が必要になることがあります。
-native と WASM の間の置き換えと policy の更新は、損失の無い転送を約束しません。
+native と WASM の切り替えや policy の更新時には、無停止での転送は保証されません。
 Dplane の endpoint を削除する前に、Cplane の登録を解除して withdraw を確認します。

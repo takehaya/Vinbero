@@ -6,10 +6,10 @@ Checks xdp-mode BUM replication when the peers of a bridge domain are reached
 through a multipath route. The PE has two uplinks to a transit router; the
 peers are locators under `fc00:100::/32`, routed over both uplinks.
 
-The test creates 8 peers with `peer create`, 8 of the bridge domain's 32
-flood slots: a bridge domain floods to at most 32 remote PEs (33 nodes), and
-the slots are shared with the EVPN RT3 peers BGP installs (see
-[bum_mode.md](../../docs/design/en/bum_mode.md)).
+The test creates 8 peers with `peer create`, taking 8 of the bridge domain's
+32 flood slots. A bridge domain floods to at most 32 remote PEs (33 nodes),
+and the slots are shared with the EVPN RT3 peers BGP installs; see
+[bum_mode.md](../../docs/design/en/bum_mode.md).
 
 ```mermaid
 graph LR
@@ -18,7 +18,7 @@ graph LR
     PE -->|up2| rt
 ```
 
-**Test scenarios** (run with `BUM_MODE=tc`, `xdp` or `xdp-native`):
+Test scenarios (run with `BUM_MODE=tc`, `xdp`, or `xdp-native`):
 
 1. Each peer gets exactly one copy of a broadcast frame, and every uplink is
    used. In tc and in the xdp mode, the same peer uses the same uplink, and
@@ -31,7 +31,6 @@ graph LR
    out, with no netlink event. In the xdp mode a dropped copy triggers the
    rebuild; afterwards every peer gets one copy again. The same when it
    comes back.
-
 4. In the xdp modes, two ACs of the BD disagree on a peer's uplink (an iif ip
    rule). One devmap cannot serve that, so the BD falls back to tc mode: every
    peer still gets one copy, and each AC's copies follow its own table. The BD

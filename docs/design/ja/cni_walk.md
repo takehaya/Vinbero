@@ -21,7 +21,7 @@ Vinbero の CNI plugin が設定するのはこの追加接続です。
 L2 では内側の Ethernet ヘッダーも運ぶため、さらに 14 バイトを引きます。
 既定値の計算は [SRH と経路 MTU](lab_mtu.md) で SID 数を 1 にして確認できます。
 
-## Pod を作るときの役割分担
+## Pod を作るときの役割分担を確認する
 
 管理者は追加ネットワークの定義（NetworkAttachmentDefinition）に接続先とモードを書きます。
 たとえば、Pod の annotation に `k8s.v1.cni.cncf.io/networks: tenant-a` を指定すると、Multus がその定義に従って Vinbero の CNI plugin を呼びます。
@@ -37,7 +37,7 @@ flowchart TD
 
 この図ではノード間の IPv6 経路と BGP を設定済みとします。
 両モードとも IPAM から受け取るのは IPv4 アドレス 1 個です。
-L2 で IPv6 フレームを運ぶことはできますが、IPAM が IPv6 アドレスを返すと接続に失敗します。
+L2 で IPv6 フレームを運べますが、IPAM が IPv6 アドレスを返すと接続に失敗します。
 
 ## L3 で同じ宛先を使う 2 社を区別する
 
@@ -58,7 +58,7 @@ PE2 の End.DT4 は内側の IPv4 パケットを取り出し、`tenant-a` の�
 
 [L2 の接続処理](../../../pkg/cni/wiring_l2.go)は、Pod 側を有効にする前に Pod の MAC アドレスをブリッジの転送表（FDB）に静的登録します。
 この設定では `vinberod` がその情報を EVPN のタイプ 2 経路として広告します。
-そのため PE2 は、PE1 の Pod が最初のフレームを送る前から、その MAC アドレス宛ての転送先を知ることができます。
+そのため PE2 は、PE1 の Pod が最初のフレームを送る前から、その MAC アドレス宛ての転送先を把握できます。
 [MAC 学習の実験](lab_mac.md)と比べると、宛先を知るタイミングが違います。
 
 同じ BD 内の Pod は LAN を共有し、通常のクラスタ通信向けの NetworkPolicy は `net1` には適用されません。

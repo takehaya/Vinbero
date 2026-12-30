@@ -3,7 +3,8 @@
 *(日本語: [README.ja.md](./README.ja.md))*
 
 Demo environment for SRv6 H.Encaps (headend encapsulation) of IPv6 traffic on
-Vinbero XDP. The IPv6 packet is encapsulated in IPv6 + SRH (IPv6-in-IPv6).
+Vinbero XDP. It encapsulates an IPv6 packet in an outer IPv6 header and SRH
+for an IPv6-in-IPv6 setup.
 
 ## Topology
 
@@ -15,15 +16,13 @@ graph LR
     router3 -->|IPv6| host2[host2<br/>2001:2::1]
 ```
 
-**Packet walk (host1 to host2):**
-1. host1 pings 2001:2::1 over IPv6
-2. **router1 (Vinbero XDP)** runs H.Encaps:
-   - encapsulates the IPv6 packet in an outer IPv6 + SRH
-   - outer DA: fc00:2::1 (the first segment)
-   - segment list: [fc00:2::1, fc00:3::3]
-3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
-4. router3 runs End.DX6 on fc00:3::3 and extracts the inner IPv6 packet
-5. host2 receives the ping
+Packet flow from `host1` to `host2`:
+
+1. `host1` pings `2001:2::1` over IPv6.
+2. `router1` (Vinbero XDP) runs `H.Encaps`, encapsulating the IPv6 packet in an outer IPv6 header + SRH with outer DA `fc00:2::1` (the first segment) and segment list `[fc00:2::1, fc00:3::3]`.
+3. `router2` runs `End` on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. `router3` runs `End.DX6` on `fc00:3::3` and extracts the inner IPv6 packet.
+5. `host2` receives the ping.
 
 ## Quick start
 

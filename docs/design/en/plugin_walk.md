@@ -14,8 +14,8 @@ The information needed to advertise the route and the information needed to chec
 
 ## When can the plugin make the decision?
 
-A **control-plane plugin** responds to configuration or route changes by telling `vinberod` which routes to advertise and which forwarding entries to install.
-An **XDP plugin** runs in the kernel on each matching packet and can inspect its headers to decide how to handle it.
+A control-plane plugin responds to configuration or route changes by telling `vinberod` which routes to advertise and which forwarding entries to install.
+An XDP plugin runs in the kernel on each matching packet and can inspect its headers to decide how to handle it.
 
 | Desired behavior | Information needed | Example |
 |---|---|---|
@@ -31,11 +31,11 @@ If the system installs and removes a route as the service becomes available or u
 In the [PE2 configuration](../../../examples/custom-cdplane-behavior/pe2.json), `routing.prefix` selects the customer destination to advertise and `endpoint.allowed_underlay_prefix` selects the outer source PE2 accepts.
 The latter setting stays on PE2 and never enters the BGP advertisement.
 
-1. **Prepare the advertisement**. The [Go control plane](../../../sdk/examples/cplane-custom-cdplane-behavior/README.md) encodes the allowed source in 32 bytes of auxiliary data (aux) and requests a service SID.
+1. Prepare the advertisement. The [Go control plane](../../../sdk/examples/cplane-custom-cdplane-behavior/README.md) encodes the allowed source in 32 bytes of auxiliary data (aux) and requests a service SID.
    Once it receives the SID, it advertises the customer route with that SID.
-2. **Send from PE1**. PE1 installs the received route in the `vrf-cust` headend table.
-   For a packet to `10.2.0.10`, it sets the outer destination to PE2’s SID and the outer source to `fd00:100::`.
-3. **Check the source at PE2**. The [XDP implementation](../../../sdk/examples/plugin-custom-cdplane-behavior/plugin.c) compares the outer source with the prefix in the aux data.
+2. Send from PE1. PE1 installs the received route in the `vrf-cust` headend table.
+   For a packet to `10.2.0.10`, it sets the outer destination to PE2's SID and the outer source to `fd00:100::`.
+3. Check the source at PE2. The [XDP implementation](../../../sdk/examples/plugin-custom-cdplane-behavior/plugin.c) compares the outer source with the prefix in the aux data.
    On a match it hands the packet to the built-in `End.DT4` action.
    A separate grant from `vinberod` selects `vrf-cust` for forwarding the recovered IPv4 packet.
 
