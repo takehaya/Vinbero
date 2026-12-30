@@ -12,6 +12,8 @@ import (
 
 // GetFdb lets the applier tell a local entry from a route's (localFdbReader).
 func (f *fakeHeadend) GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error) {
+	f.fdbMu.Lock()
+	defer f.fdbMu.Unlock()
 	e, ok := f.fdb[fdbKey{bdID, mac.String()}]
 	if !ok {
 		return nil, errors.New("no such entry")
@@ -22,6 +24,8 @@ func (f *fakeHeadend) GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, 
 
 // learnLocal writes the local entry the bridge or the XDP learner writes.
 func learnLocal(fh *fakeHeadend) {
+	fh.fdbMu.Lock()
+	defer fh.fdbMu.Unlock()
 	fh.fdb[fdbKey{100, mobilityMAC}] = &bpf.FdbEntry{Oif: 7, BdId: 100, LastSeen: 1}
 }
 

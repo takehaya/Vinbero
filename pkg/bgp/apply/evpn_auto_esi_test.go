@@ -94,7 +94,9 @@ func (p *esiSpeaker) deliver(a *Applier) {
 
 func (p *esiSpeaker) frame(t *testing.T) {
 	t.Helper()
+	p.fdbMu.Lock()
 	f := p.fdb[fdbKey{100, mobilityMAC}]
+	p.fdbMu.Unlock()
 	if f == nil {
 		learnLocal(p.fakeHeadend)
 	} else if f.IsRemote != 0 && !claim(t, p.a, p.fakeHeadend) {

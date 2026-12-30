@@ -71,8 +71,7 @@ type bdState struct {
 	advertised map[bgp.EVPNMACKey]rt2Origin
 	warnedAC   bool
 	draining   bool
-	// Keep the learned location until the FDB changes. A withdrawn
-	// circuit can leave its MACs in the bridge until ageing.
+	// One last circuit per local or localHosts key, removed with it.
 	learnedOn map[bgp.EVPNMACKey]bpf.HeadendL2Key
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.

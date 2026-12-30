@@ -225,9 +225,14 @@ func (e *EVPNExporter) advertiseHostsOfMACLocked(bdID uint16, st *bdState, key b
 // check can free a slot for a queued RT2. The caller holds e.mu.
 func (e *EVPNExporter) withdrawGoneHostsLocked(bdID uint16, st *bdState) {
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
-		if _, local := st.localHosts[key]; !local || e.hostMACRemoteLocked(bdID, key) {
+		_, local := st.localHosts[key]
+		_, tracked := st.learnedOn[key]
+		segment := st.advertisedHosts[key].esi != (esiID{})
+		auto := e.ad.enabled[bdID] > 0 || len(st.learnedOn) > 0
+		if e.hostMACRemoteLocked(bdID, key) || auto && !local {
+			delete(st.learnedOn, key)
 			_ = e.withdrawHostLocked(bdID, st, key)
-		} else if _, tracked := st.learnedOn[key]; tracked || st.advertisedHosts[key].esi != (esiID{}) {
+		} else if auto && (tracked || segment) {
 			// Retry a lost circuit's withdrawal even if ageing already
 			// cleared the ESI before the link notification.
 			_ = e.advertiseHostLocked(bdID, st, key, false)
@@ -238,6 +243,10 @@ func (e *EVPNExporter) withdrawGoneHostsLocked(bdID uint16, st *bdState) {
 // A full reconciliation can add and withdraw routes in the same pass.
 // A host checked before a later withdrawal can now use the freed slot.
 func (e *EVPNExporter) refillIfRoomLocked(bdID uint16, st *bdState) {
+	// Preserve ordinary refill timing in BDs without automatic routes.
+	if e.ad.enabled[bdID] == 0 && len(st.learnedOn) == 0 {
+		return
+	}
 	if e.bdRT2RoomLocked(st) && (st.waitingHosts.Len() != 0 || st.waiting.Len() != 0) {
 		e.refillAllRT2Locked(bdID, st)
 	}

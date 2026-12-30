@@ -752,6 +752,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   自 PE が接続する segment の RT2 を受けても local MAC を上書きせず、同じ segment での引き継ぎは移動に数えません。
 - 重複 MAC の検出: RFC 7432 §15.1 に従い、180 秒間に local port と別 PE の間を 5 回移動した MAC は重複とみなして警告を記録します。移動は FDB エントリ書き込み成功時だけ数えます。5 回目の移動となる local 観測時は引き継がずに重複へ遷移し、local エントリが消えるか同 MAC の RT2 が 0 本になるまで受信 RT2 が FDB エントリを保持し続けます。RT2 が別 SID で届き直しても解除されません。解除後も直近 180 秒の移動履歴は残るため、期間内に再移動すると直ちに重複へ戻ります。
 - core 学習エントリの置換と再起動: core からのフレームで data plane が学習した remote エントリは、bridge が port 学習を通知した MAC で置き換えます。bridge FDB 再読み込み時は置き換えません。applier が bd_peer 削除時に配下の学習 MAC を消す際も、一覧取得後に local MAC へ置き換わったエントリは残します。sequence number は vinberod 再起動をまたいで保存しないため、再起動後の local MAC は未引き継ぎと同様に sequence number なしで広告し、受信 RT2 は sequence number が 0 より大きいか sticky の場合にその MAC を取得します。
+  再起動時に bridge domain の稼働中の回線がなければ、古い SVI neighbour が最初の FDB 照合まで ESI 0 で広告されることがあります。照合を待つか、稼働中の FDB learn で回線を示してから通信を戻してください。
 
 ### multi-homing (RT4 / DF election / split-horizon)
 

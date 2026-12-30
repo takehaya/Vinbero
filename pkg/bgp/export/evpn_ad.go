@@ -735,42 +735,35 @@ func (e *EVPNExporter) segmentOriginLocked(bd uint16, key bgp.EVPNMACKey, id esi
 	return o
 }
 
-// A missing or ambiguous learn uses ESI zero unless its last known
-// circuit went down or left the domain. A fresh learn can move the host.
+// An SVI neighbour can outlive its FDB row. Keep the last circuit's
+// segment while it is up in this BD, withdraw on loss or detach, and let
+// a new learn or static pin supersede it. Opt-out and loss of A-D coverage
+// still select ESI zero in segmentOriginLocked. Ageing alone is not a move.
 func (e *EVPNExporter) learnedESLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (esiID, bool) {
 	prev, tracked := st.learnedOn[key]
-	if !tracked && e.ad.enabled[bd] == 0 {
-		return esiID{}, true
-	}
 	k, remote, static := e.learnedLocationLocked(bd, key.MAC)
 	if remote {
+		delete(st.learnedOn, key)
 		return esiID{}, false
 	}
-	ac, found := e.ad.ports[k.Ifindex][k.VlanId]
-	// A port-only entry can use VLAN zero for an unresolved VLAN or
-	// for the one untagged circuit in this domain.
-	ambiguous := k.VlanId == 0 && e.ad.portBD[k.Ifindex][bd] > 1
-	resolved := ac.bd == bd && ac.up && !ambiguous
-	// The FDB deletion and the link notification can arrive in either
-	// order. An SVI neighbour can outlive both. Keep the last circuit
-	// across an ageing pass solely to reject an unreachable origin.
-	unknown := k.Ifindex == 0 || (static && k.Ifindex == prev.Ifindex && k.VlanId == 0 && !resolved)
-	if tracked && (k == prev || unknown) {
-		last := e.ad.ports[prev.Ifindex][prev.VlanId]
-		if !last.up || last.bd != bd {
-			return esiID{}, false
+	if !tracked && e.ad.enabled[bd] == 0 {
+		return e.learnedESOptOutLocked(k, bd, static)
+	}
+	if tracked && k.Ifindex == 0 {
+		k = prev
+	}
+	portOnly := static && k.Ifindex == prev.Ifindex && k.VlanId == 0
+	if tracked && (k == prev || portOnly) {
+		if id, ok, handled := e.learnedESLastCircuitLocked(st, key, bd, k, prev, portOnly); handled {
+			return id, ok
 		}
 	}
-	// A local static entry can disprove the previous location without
-	// providing a dynamic learn for segment advertisement.
-	if static || !found || ac.bd != bd || ambiguous {
-		if !unknown && k != prev {
-			delete(st.learnedOn, key)
-		}
-		if !st.warnedAC {
-			e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
-			st.warnedAC = true
-		}
+	if static && k.VlanId == 0 {
+		return e.learnedESStaticPortLocked(st, key, k, bd)
+	}
+	ac, found := e.ad.ports[k.Ifindex][k.VlanId]
+	ambiguous := k.VlanId == 0 && e.ad.portBD[k.Ifindex][bd] > 1
+	if e.learnedESUnresolvedLocked(st, key, bd, k, prev, portOnly, static, found, ac, ambiguous) {
 		return esiID{}, true
 	}
 	if e.ad.segments[ac.esi] == nil {
@@ -786,6 +779,57 @@ func (e *EVPNExporter) learnedESLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 	}
 	st.learnedOn[key] = k
 	return ac.esi, ac.up
+}
+
+func (e *EVPNExporter) learnedESOptOutLocked(k bpf.HeadendL2Key, bd uint16, static bool) (esiID, bool) {
+	if static && !e.livePortInBDLocked(k.Ifindex, bd) {
+		return esiID{}, false
+	}
+	return esiID{}, true
+}
+
+func (e *EVPNExporter) learnedESLastCircuitLocked(st *bdState, key bgp.EVPNMACKey, bd uint16, k, prev bpf.HeadendL2Key, portOnly bool) (esiID, bool, bool) {
+	last := e.ad.ports[prev.Ifindex][prev.VlanId]
+	if last.up && last.bd == bd {
+		return esiID{}, false, false
+	}
+	// A port-only pin can still use a different tagged circuit.
+	if portOnly && e.livePortInBDLocked(k.Ifindex, bd) {
+		delete(st.learnedOn, key)
+		return esiID{}, true, true
+	}
+	return esiID{}, false, true
+}
+
+func (e *EVPNExporter) learnedESStaticPortLocked(st *bdState, key bgp.EVPNMACKey, k bpf.HeadendL2Key, bd uint16) (esiID, bool) {
+	delete(st.learnedOn, key)
+	if !e.livePortInBDLocked(k.Ifindex, bd) {
+		return esiID{}, false
+	}
+	return esiID{}, true
+}
+
+func (e *EVPNExporter) learnedESUnresolvedLocked(st *bdState, key bgp.EVPNMACKey, bd uint16, k, prev bpf.HeadendL2Key, portOnly, static, found bool, ac circuit, ambiguous bool) bool {
+	if !static && found && ac.bd == bd && !ambiguous {
+		return false
+	}
+	if k != prev && (static || !portOnly) {
+		delete(st.learnedOn, key)
+	}
+	if !st.warnedAC {
+		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
+		st.warnedAC = true
+	}
+	return true
+}
+
+func (e *EVPNExporter) livePortInBDLocked(port uint32, bd uint16) bool {
+	for _, c := range e.ad.ports[port] {
+		if c.up && c.bd == bd {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *EVPNExporter) learnedLocationLocked(bd uint16, mac string) (location bpf.HeadendL2Key, remote, static bool) {
