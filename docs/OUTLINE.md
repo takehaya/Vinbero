@@ -27,7 +27,6 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [ECMP の経路選択](docs/design/ja/lab_ecmp.md) | 経路の重み、稼働状態、送信元ポートから選択結果を求める
 - [SRH と経路 MTU](docs/design/ja/lab_mtu.md) | SID の数とパケット長を変えて、通常形式と短縮形式を比べる
 - [uSID の書き換え](docs/design/ja/lab_usid.md) | 16 ビットずつ進む IPv6 宛先と出口の /128 を追う
-- [転送の理解度チェック](docs/design/ja/lab_review.md) | パケットと経路表から転送結果を予測する 6 問
 
 ## Part 2: 設計
 

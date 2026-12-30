@@ -28,7 +28,6 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [ECMP path selection](docs/design/en/lab_ecmp.md) | Choose a path by weight, availability and source port
 - [SRH and path MTU](docs/design/en/lab_mtu.md) | Compare full and reduced encapsulation for different packet sizes
 - [Shifting uSIDs](docs/design/en/lab_usid.md) | Advance the IPv6 destination by 16 bits and match the final /128
-- [Check your understanding](docs/design/en/lab_review.md) | Predict the outcome of six forwarding scenarios
 
 ## Part 2: Design
 
