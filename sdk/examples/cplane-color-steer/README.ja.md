@@ -1,8 +1,8 @@
 # Algorithm 128 の locator を使って color 128 の経路を転送する
 
-この plugin で VPN 経路の transport SID を選べます。
-VPN 経路を設定し、末尾に service SID を付けるのは組み込みの applier です。
-この node の全 VRF で color 128 を予約し、vinberod の BGP を有効にしてから、リポジトリのルートで次のコマンドを実行します。
+この plugin を使うと、VPN 経路の transport SID を選択できます。
+VPN 経路の設定と末尾への service SID の付与は、組み込みの applier が行います。
+このノードの全 VRF で color 128 を予約し、`vinberod` の BGP を有効にしてから、リポジトリのルートで次のコマンドを実行します。
 
 ```sh
 make cplane-color-steer
@@ -24,7 +24,7 @@ next hop が許可された endpoint の prefix に含まれない場合、そ�
 `vinbero sr-policy list` で plugin の candidate を確認します。
 優先する candidate がなければ、この color と next hop を持つ VPN 経路は service SID の前に `2001:db8:80::1` を通ります。
 preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よりも、この plugin の fresh な candidate を優先します。
-preference が同じ 100 なら、LOCAL の candidate や再広告で fresh になった BGP の candidate が plugin に勝ちます。
+preference が同じ 100 なら、LOCAL の candidate や再広告で fresh になった BGP の candidate が plugin より優先されます。
 locator の広告を取り下げるか community を外すと、plugin が選び直します。
 
 ## 後片付け
@@ -33,5 +33,5 @@ locator の広告を取り下げるか community を外すと、plugin が選び
 vinbero plugin cplane unregister --name color-steer
 ```
 
-native と WASM の動作を比較するテストでも[共通の controller](../../go/cplane/colorsteer/controller.go) を使います。
-このテストで module をビルドする間は、この例を残してください。
+native と WASM の動作を比較するテストでも [共通の controller](../../go/cplane/colorsteer/controller.go) を使います。
+このテストでモジュールをビルドする間は、この例を残してください。

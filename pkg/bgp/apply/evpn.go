@@ -274,6 +274,8 @@ type evpnMcastKey struct {
 // ReelectDF and operatorWrite, never across the operator's write -- one
 // direction only).
 type evpnTable struct {
+	large struct{ paths, places, fdb, fdbFrom, macContribs bool }
+
 	// paths holds the usable path of each source for every RT1, RT2 and RT3
 	// NLRI, in order of preference (see applyEVPNPath). The ledgers below hold
 	// what the preferred one installed. A path is not copied: the route it
@@ -1471,10 +1473,15 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 		a.logger.Error("list fdb; learned MACs of removed peers may be left behind", zap.Error(err))
 		return nil, 0, false
 	}
-	owners, err := a.fdbBd.ListFdbOwners()
-	if err != nil {
-		a.logger.Error("list fdb owners; learned MACs of removed peers may be left behind", zap.Error(err))
-		return nil, 0, false
+	// MapOperations checks ownership under its lock for each candidate.
+	// Only a writer without that check needs a snapshot of all owners.
+	var owners map[bpf.FdbKey]bpf.OwnerTag
+	if _, conditional := a.fdbBd.(learnedRemoteDeleter); !conditional {
+		owners, err = a.fdbBd.ListFdbOwners()
+		if err != nil {
+			a.logger.Error("list fdb owners; learned MACs of removed peers may be left behind", zap.Error(err))
+			return nil, 0, false
+		}
 	}
 	var left map[bpf.BdPeerKey]struct{}
 	removed := 0
@@ -1602,6 +1609,13 @@ func (a *Applier) withdrawEVPNMacAs(fk evpnFdbKey, st evpnFdbState, gone bool) b
 	return true
 }
 
+// dropFDBSource forgets the writer of an FDB entry. A local claim or a
+// failed delete can do this while the RT2 is still tracked. Caller holds evpnMu.
+func (t *evpnTable) dropFDBSource(mk macDPKey) {
+	delete(t.fdbFrom, mk)
+	trimDrainedIndex(&t.fdbFrom, &t.large.fdbFrom)
+}
+
 // handOffMac gives the FDB entry of mk to the latest contribution other than
 // gone, or removes it without one.
 func (a *Applier) handOffMac(gone evpnFdbKey, mk macDPKey, mac net.HardwareAddr) bool {
@@ -1609,7 +1623,7 @@ func (a *Applier) handOffMac(gone evpnFdbKey, mk macDPKey, mac net.HardwareAddr)
 		return a.installEVPNFdb(fk, st)
 	}
 	err := a.fdbBd.DeleteFdbOwned(mk.bdID, mac, bpf.OwnerBGPEVPN(a.localASN))
-	delete(a.evpn.fdbFrom, mk)
+	a.evpn.dropFDBSource(mk)
 	if err != nil {
 		a.evpn.fdbUnknown[mk] = struct{}{}
 		a.logger.Error("withdraw EVPN MAC", zap.String("mac", mac.String()), zap.Error(err))
@@ -1635,6 +1649,9 @@ func (a *Applier) dropEVPNMac(fk evpnFdbKey, st evpnFdbState, gone bool) {
 			}
 		}
 	}
+	t := a.evpn
+	trimDrainedIndex(&t.fdb, &t.large.fdb)
+	trimDrainedIndex(&t.macContribs, &t.large.macContribs)
 	a.indexMACByES(fk, st, false)
 	a.removeIRBNeighContribLocked(fk, st)
 	a.releaseEVPNMacPeer(st)

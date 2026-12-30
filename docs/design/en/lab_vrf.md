@@ -6,13 +6,13 @@
 
 </nav>
 
-Keep the destination at `10.2.0.10` and switch the ingress VRF from blue to green. The highlighted row shows which SID the packet will use.
+Even with the same destination `10.2.0.10`, the ingress VRF changes which SID the packet uses. Keep the destination at `10.2.0.10` and switch the VRF from blue to green. The highlighted row shows the selected route.
 
 <div data-lab="vrf">Enable JavaScript to use the simulation. A worked example follows.</div>
 
 ## Why the VRF comes first
 
-Two customers both use `10.2.0.0/16`. Suppose the ingress port and VLAN identify their traffic as blue or green. Within that VRF, XDP picks the route with the most matching leading bits. This is **longest prefix match (LPM)**.
+Two customers both use `10.2.0.0/16`. Suppose the ingress port and VLAN identify their traffic as blue or green. Within that VRF, XDP picks the route with the most matching leading bits. This is longest prefix match (LPM).
 
 | Action | Matching prefixes | Selected SID |
 |---|---|---|
@@ -22,7 +22,7 @@ Two customers both use `10.2.0.0/16`. Suppose the ingress port and VLAN identify
 
 ## When no route matches
 
-Select `10.9.0.10` in blue. The result is `XDP_PASS`. The global /8 covers this address but belongs to another VRF. Change the ingress VRF to global and the /8 will match the same packet.
+Select `10.9.0.10` in blue. The result is `XDP_PASS`. The global /8 covers this address but belongs to another VRF. Change the ingress VRF to global and the /8 matches the same packet.
 
 After `XDP_PASS`, Linux continues processing. Its configuration determines which routing table applies and whether delivery succeeds. The example covers remote IPv4 unicast and omits local prefix precedence and SR Policy.
 

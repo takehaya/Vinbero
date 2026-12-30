@@ -17,24 +17,20 @@ graph LR
     router3 -->|GTP-U/IPv6| UPF[UPF/host2<br/>GTP-U/IPv6]
 ```
 
-**Packet walk:**
-1. gNB sends a plain GTP-U/IPv6 packet towards the N3/UPF address
-   (2001:db8:caf::/64), which routes through router1
-2. **router1 (H.M.GTP6.D)** intercepts the GTP-U tunnel by its outer IPv6
-   destination, strips the outer IPv6 + UDP + GTP-U, and encapsulates towards
-   the End.M.GTP6.E SID. TEID and QFI are encoded into the SID's
-   Args.Mob.Session (args_offset 8)
-3. router2 transits the SRv6 packet as plain IPv6 (no localsid)
-4. **router3 (End.M.GTP6.E)** strips SRv6, decodes TEID and QFI from the SID,
-   and re-encapsulates as GTP-U/IPv6
+Packet flow:
 
-End.M.GTP6.E sends the GTP-U/IPv6 with a UDP checksum of zero, which RFC 6935
-and RFC 6936 allow for tunnels, so the receiving gNB or UPF must accept it. A
-plain Linux UDP socket drops such a packet unless the `UDP_NO_CHECK6_RX` socket
-option is set.
+1. gNB sends a plain GTP-U/IPv6 packet towards the N3/UPF address (`2001:db8:caf::/64`), routed through `router1`.
+2. `router1` (`H.M.GTP6.D`) intercepts the GTP-U tunnel by its outer IPv6 destination, strips the outer IPv6, UDP, and GTP-U headers, encodes TEID and QFI into the SID's `Args.Mob.Session` with `args_offset` 8, and encapsulates towards the `End.M.GTP6.E` SID.
+3. `router2` transits the SRv6 packet as plain IPv6 with no localsid.
+4. `router3` (`End.M.GTP6.E`) strips SRv6, decodes TEID and QFI from the SID, and re-encapsulates the packet as GTP-U/IPv6.
 
-With args_offset 8 the five Args.Mob.Session bytes land outside the /64
-locator (bytes 8-12), so the SID stays routable.
+`End.M.GTP6.E` sends the GTP-U/IPv6 packet with a UDP checksum of zero, which
+RFC 6935 and RFC 6936 allow for tunnels, so the receiving gNB or UPF must
+accept it. A plain Linux UDP socket drops such a packet unless the
+`UDP_NO_CHECK6_RX` socket option is set.
+
+With `args_offset` 8, the five `Args.Mob.Session` bytes land outside the `/64`
+locator (bytes 8 to 12), so the SID stays routable.
 
 ## Quick start
 

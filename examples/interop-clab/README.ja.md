@@ -1,6 +1,6 @@
 # Vinbero の interop ラボ (containerlab)
 
-interop テストを集めたライブラリです。各ラボは Vinbero を、独立した第三者のルーティング実装と peer させ、両者が wire 上で相互運用できることを確かめます。対象は control plane (BGP と RFC 9252 の SRv6 Service TLV) と data plane (SRv6 上を流れる実際のトラフィック) の両方です。
+interop テストを集めたライブラリです。各ラボでは Vinbero を独立した第三者のルーティング実装と peer させ、両者が wire 上で相互運用できることを確かめます。対象は control plane と data plane の両方です。BGP と RFC 9252 の SRv6 Service TLV、および SRv6 上を流れる実トラフィックを検証します。
 
 テスト対象の実装は常に Vinbero です。peer には、各シナリオが対象とする機能をいちばんよく試せる独立した実装を使います。現在は FRRouting で、FRR にない機能を持つ peer が今後のシナリオで必要になれば、SR Linux などを使います。このため peer はシナリオごとに決まり、ラボ全体で決まることはありません。
 
@@ -109,7 +109,7 @@ make all SCENARIO=l3vpn-2site     # シナリオを明示して選ぶ
 
 ## FRR の peer と VPNv4
 
-Vinbero は VPNv4 の経路を IPv6 の next hop で送ります。RFC 8950 では、これを送ってよいのは Extended Next Hop Encoding capability に VPNv4 を載せた peer だけです。global の IPv6 address で指定した neighbor に FRR がこれを載せるのは、`neighbor <peer> capability extended-nexthop` を設定したときだけで、ここの FRR の config はどれもこれを設定しています。設定しないと、session は張れて VPNv6 は通りますが、VPNv4 の経路は FRR に届かず、vinberod が peer と `vpnv4` を載せた warning を出します ([srv6_bgp.md](../../docs/design/ja/srv6_bgp.md#vpnv4-の経路と-extended-next-hop-encoding))。
+Vinbero は VPNv4 の経路を IPv6 の next hop で送ります。RFC 8950 の仕様上、この経路を送れる相手は Extended Next Hop Encoding capability に VPNv4 を含めた peer に限られます。FRR が global な IPv6 アドレス指定の neighbor に対してこの capability を載せるには、`neighbor <peer> capability extended-nexthop` の設定が必要です。本リポジトリの FRR 設定には、すべてこの指定を入れています。設定を省くと BGP セッションは確立して VPNv6 は通りますが、VPNv4 の経路は FRR に届きません。その場合、vinberod は対象の peer と `vpnv4` を示した warning を出力します。詳細は [srv6_bgp.md](../../docs/design/ja/srv6_bgp.md#vpnv4-の経路と-extended-next-hop-encoding) を参照してください。
 
 ## シナリオの追加方法
 

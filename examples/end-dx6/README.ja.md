@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 End.DX6 (Decapsulation with IPv6 Cross-connect) のデモ環境です。
+Vinbero XDP による SRv6 End.DX6（Decapsulation with IPv6 Cross-connect）のデモ環境です。
 
 ## トポロジー
 
@@ -14,17 +14,17 @@ graph LR
     router3 -->|IPv6| host2[host2<br/>2001:2::1]
 ```
 
-**パケットの流れ（host1→host2の例）:**
-1. host1が2001:2::1にping6を送信 (IPv6)
-2. router1がLinux native H.Encapsを実行:
-   - IPv6パケットをIPv6+SRHでカプセル化 (IPv6-in-IPv6)
-   - Outer DA: fc00:2::1 (最初のセグメント)
-   - Segment List: [fc00:2::1, fc00:3::3]
-3. router2がfc00:2::1でEnd操作を実行（SL減少、次のセグメントへ）
-4. **router3 (Vinbero XDP)** がfc00:3::3でEnd.DX6を実行:
-   - 外側IPv6+SRHヘッダを除去
-   - 内側IPv6パケットをFIBルックアップで転送 (SID に `--nexthop` が無いため。指定するとその adjacency へ送ります)
-5. host2がping6を受信
+host1 から host2 へのパケットの流れは次のとおりです。
+
+1. host1 が `2001:2::1` に IPv6 の `ping6` を送信します。
+2. router1 が Linux native の H.Encaps を実行します。
+   - IPv6 パケットを IPv6 + SRH でカプセル化（IPv6-in-IPv6）します。
+   - Outer DA は最初のセグメント `fc00:2::1`、Segment List は `[fc00:2::1, fc00:3::3]` になります。
+3. router2 が `fc00:2::1` で End 操作を実行し、SL を減算して次のセグメントへ転送します。
+4. router3（Vinbero XDP）が `fc00:3::3` で End.DX6 を実行します。
+   - 外側の IPv6 + SRH ヘッダを除去します。
+   - 内側 IPv6 パケットを FIB ルックアップで転送します。ここでは SID に `--nexthop` を指定していないため FIB を参照しますが、指定した場合はその adjacency へ送信します。
+5. host2 が `ping6` を受信します。
 
 ## クイックスタート
 

@@ -45,8 +45,6 @@ For example, a `VrfCreate` item with `"member":"eth0"` can succeed without addin
 - [Deleting resources](#deleting-resources)
 - [Reconcile at restart](#reconcile-at-restart)
 
----
-
 ## L2VPN (P2MP) setup
 
 A multipoint L2VPN built on a Bridge Domain. MAC learning plus BUM flooding lets several PEs share one L2 segment.
@@ -68,16 +66,14 @@ On each router, use its column below and make the calls in order.
 
 A circuit with `bd_id > 0` encapsulates using the `src_addr` and `segments` of the BD peers rather than its own, and `remote_src_addr` registers the remote PE's outer source in `bd_peer_reverse_map` so End.DT2 learns MACs arriving from that PE.
 
-Check that each list ends at the other PE’s local SID. Without the SID on R1, traffic from R3 reaches `fc00:1::2` but cannot be decapsulated there.
-
----
+Check that each list ends at the other PE's local SID. Without the SID on R1, traffic from R3 reaches `fc00:1::2` but cannot be decapsulated there.
 
 ## L2VPN (P2P) setup
 
 With `bd_id=0`, you get a simple P2P L2VPN that uses no BD and no MAC learning. Every frame is encapsulated straight into SRv6.
 
 On each router, call `SidFunctionCreate` with `action=End.DX2` and the `trigger_prefix` and `oif` in the second column.
-The `oif` is the receiving router’s output ifindex, stored in the SID’s aux entry.
+The `oif` is the receiving router's output ifindex, stored in the SID's aux entry.
 Then use `HeadendL2Create` with `vlan_id=0`, `bd_id=0` and the last two columns to install the untagged circuit.
 
 | Router | `trigger_prefix` and `oif` | `interface_name` and `src_addr` | `segments` |
@@ -86,12 +82,11 @@ Then use `HeadendL2Create` with `vlan_id=0`, `bd_id=0` and the last two columns 
 | R3 | `fc00:3::3/128`, 3 | `eth1`, `fc00:3::3` | `fc00:2::2` → `fc00:1::2` |
 
 Compared with P2MP:
-- No Bridge or FDBWatcher needs to be created
-- End.DX2 (fixed OIF) is used instead of End.DT2 (which looks up the MAC learning table)
-- No BdPeer needs to be registered (no BUM replication)
-- `HeadendL2Create` encapsulates directly with the circuit's own `src_addr` and `segments` (leaving `src_addr` out sends from `::`)
 
----
+- No Bridge or FDBWatcher needs to be created.
+- End.DX2 with a fixed OIF is used instead of End.DT2, which looks up the MAC learning table.
+- No BdPeer needs to be registered because there is no BUM replication.
+- `HeadendL2Create` encapsulates directly with the circuit's own `src_addr` and `segments`. Omitting `src_addr` sends from `::`.
 
 ## L3VPN setup
 
@@ -99,18 +94,16 @@ An L3VPN built on a VRF. Packets decapsulated by End.DT4/DT6/DT46 are forwarded 
 
 On R3, call `VrfCreate` with `name=vrf100`, `table_id=100`, `members=["eth0"]` and `enable_l3mdev_rule=true`.
 Vinbero sets up the Linux VRF device, unreachable default and rule.
-The response distinguishes the Vinbero `vrf_id` from the device’s `ifindex`.
+The response distinguishes the Vinbero `vrf_id` from the device's `ifindex`.
 
 Use `SidFunctionCreate` to register `trigger_prefix=fc00:3::3/128` with `action=End.DT4` and `vrf_name=vrf100`.
 Vinbero resolves the name to the device ifindex for decapsulation.
 
 End.DT6 / End.DT46 follow the same flow; only `action` changes.
 
----
-
 ## BGP L3VPN (VPNv4/VPNv6) setup
 
-This setup automates the L3VPN of the previous section with BGP. Vinbero has an in-process BGP speaker (gobgp), started with `--bgp-enabled`. It peers over iBGP with a remote PE, FRR in this example, and exchanges VPNv4/VPNv6 routes. Received VPN routes carry an SRv6 service SID (End.DT4/DT6), and the applier turns them into encap entries in the headend_v4/v6 maps. This is the SRv6 L3VPN of RFC 9252.
+This setup automates the L3VPN of the previous section with BGP. Vinbero has an in-process BGP speaker (gobgp), started with `--bgp-enabled`. It peers over iBGP with a remote PE, FRR in this example, and exchanges VPNv4/VPNv6 routes. Received VPN routes carry an SRv6 service SID (End.DT4/DT6), and the applier turns them into encap entries in the `headend_v4` / `headend_v6` maps. This is the SRv6 L3VPN of RFC 9252.
 
 Routes carry an RD and route targets, and the service SID is carried with the transposition of RFC 9252 §4. Vinbero undoes the transposition when it decodes a route and encapsulates toward the full SID.
 
@@ -119,7 +112,7 @@ Set `block_len=32`, `node_len=16`, `function_len=16` and `argument_len=64`, all 
 Set `bgp.global.source_locator` to `LOC1` for encapsulation.
 
 Create the `vrf-cust` device first. Then call `SidFunctionCreate` with `trigger_prefix=fd00:100:0:1::/128`, `action=End.DT4` and `vrf_name=vrf-cust`.
-Use `VrfAcAdd` with `name=vrf-cust` and the CE circuit’s `ac.interface_name` and `ac.vlan`.
+Use `VrfAcAdd` with `name=vrf-cust` and the CE circuit's `ac.interface_name` and `ac.vlan`.
 In `VrfBgpBind` set `vrf_name=vrf-cust`. Under `families["vpnv4"]` add a `route_targets` item with `rt` matching the remote export RT and `direction=import`.
 The two PEs use iBGP in AS 65100 and negotiate VPNv4 for this example.
 
@@ -136,7 +129,7 @@ sequenceDiagram
 ```
 
 Once the session is established, use `BgpAdvertiseVpn` to advertise `prefix=10.1.0.0/24`.
-Set `family=vpnv4`, the route distinguisher in `rd`, the export RTs in `route_targets`, the advertising PE’s IPv6 address in `next_hop` and `srv6_sid=fd00:100:0:1::`.
+Set `family=vpnv4`, the route distinguisher in `rd`, the export RTs in `route_targets`, the advertising PE's IPv6 address in `next_hop` and `srv6_sid=fd00:100:0:1::`.
 On receipt of `10.2.0.0/24`, the applier [writes the ECMP group before the headend entry](srv6_bgp.md#implementation-in-vinbero).
 Traffic from ce-tokyo then follows the remote service SID.
 
@@ -144,40 +137,36 @@ With no RT configured for the family, import defaults to global VRF 0.
 Once any RT is configured, even for export alone, only matching import VRFs qualify.
 For IPv6, enable VPNv6 on both peers and configure the `vpnv6` family in the binding. Advertise an IPv6 prefix with `family=vpnv6` and an End.DT6 SID.
 
----
-
 ## SR Policy (color steering)
 
-This setup forwards VPN routes that carry a color extended community (RFC 9012) over the transport segment list of an SR Policy (RFC 9256 / RFC 9830). An SR Policy is identified by {color, endpoint}; candidates can come from the operator, BGP or a [control-plane plugin](cplane-plugin.md). This section shows an operator-defined policy, and the next section covers learning through BGP.
+This setup forwards VPN routes carrying a color extended community (RFC 9012) over the transport segment list of an SR Policy under RFC 9256 and RFC 9830. An SR Policy is identified by `{color, endpoint}`, and candidates can come from the operator, BGP, or a [control-plane plugin](cplane-plugin.md). This section shows an operator-defined policy; the next section covers learning through BGP.
 
-XDP uses `policy_id` to look up transport SIDs and prepend them to the service SID (RFC 9252 §8 / RFC 9256 §8).
+Following RFC 9252 §8 and RFC 9256 §8, XDP uses `policy_id` to look up transport SIDs and prepend them to the service SID.
 Changing the transport updates the policy maps without rewriting the routes.
 
 First establish the BGP L3VPN session from the previous section. Even for local steering, `SrPolicyCreate` requires the in-process BGP speaker (`--bgp-enabled`).
-Set `color=100`, `endpoint` to pe-osaka’s IPv6 loopback and `segments` to the transport SIDs.
+Set `color=100`, `endpoint` to pe-osaka's IPv6 loopback and `segments` to the transport SIDs.
 When pe-osaka advertises `10.2.0.0/24` with that next hop and color, the applier takes a reference to the policy before adding the path.
 It releases the new reference on refusal and keeps the old one until the forwarding entries that use it have been replaced.
 The ECMP path carries the policy ID, as does the headend entry if this is the first path.
 
 To advertise separately, pass `color`, `endpoint`, `segments`, `distinguisher` and `next_hop` to `BgpAdvertiseSrPolicy`.
 
-If the SR Policy has not arrived yet or has been withdrawn, the sr_policy_map lookup misses and the route falls back to the bare service SID. A policy_id keeps a reference count of the steering routes, and is reclaimed for reuse once neither references nor candidates are left.
+If the SR Policy has not arrived yet or has been withdrawn, the `sr_policy_map` lookup misses and the route falls back to the bare service SID. A `policy_id` keeps a reference count of the steering routes and is reclaimed for reuse once neither references nor candidates remain.
 
-`SrPolicyCreate` also accepts `advertise: true` to advertise the local policy (as distinguisher 0) over BGP directly. For distinguisher 0 of the same `{color, endpoint}`, `SrPolicyCreate{advertise: true}` and `BgpAdvertiseSrPolicy` (as well as `BgpWithdrawSrPolicy`) refuse each other so only one service manages the advertisement. Advertising requires the in-process BGP speaker (`--bgp-enabled`) and a valid IPv6 `bgp.global.next_hop`.
+`SrPolicyCreate` also accepts `advertise: true` to advertise the local policy as distinguisher 0 over BGP directly. For distinguisher 0 of the same `{color, endpoint}`, `SrPolicyCreate{advertise: true}` and `BgpAdvertiseSrPolicy` (including `BgpWithdrawSrPolicy`) reject each other so only one service manages the advertisement. Advertising requires `--bgp-enabled` and a valid IPv6 `bgp.global.next_hop`.
 
 If the first advertisement fails after vinberod installs the local policy, the policy stays local and vinberod saves it without route targets.
 If `SrPolicyCreate` or `SrPolicyUpdate` fails to replace or withdraw an existing advertisement, vinberod restores the previous local candidate and keeps its saved segments, preference and route targets.
 A restart then advertises the previous policy to the same headends.
 
-The first segment is the outer destination at a headend that installs the policy; when it is an address no other node can be reached at, such as a loopback, link-local or multicast address, the advertisement still goes out, and vinberod logs a warning at most once per address. A later segment may be a packed C-SID container and is not checked this way.
+The first segment is the outer destination at a headend that installs the policy. If it is an unreachable address such as loopback, link-local, or multicast, the advertisement still goes out and vinberod logs a warning at most once per address. Later segments may be packed C-SID containers and are not checked this way.
 
-> Note: FRR 10.2, the peer the advertisement is sent to here, does not receive SR Policy (SAFI 73). Interop for `BgpAdvertiseSrPolicy` works when the peer is an implementation that can receive SR Policy (Cisco IOS XR / Nokia SR OS / GoBGP / Vinbero).
-
----
+> FRR 10.2, the peer used here, does not receive SR Policy (SAFI 73). Interop for `BgpAdvertiseSrPolicy` works with peers that can receive SR Policy, such as Cisco IOS XR, Nokia SR OS, GoBGP, or Vinbero.
 
 ## L3VPN + SR Policy (BGP-learned)
 
-In this setup the operator does not define the SR Policy locally. Instead, a separate controller advertises it over BGP (SAFI 73), and the Vinbero PE receives it (origin BGP) and steers with it. Any implementation that speaks SR Policy can be the controller; here Vinbero plays that role. This setup tests the receive and decode path, as a counterpart to the locally defined version of the previous section.
+In this setup an external controller advertises an SR Policy over BGP (SAFI 73), and the Vinbero PE receives it (origin BGP) and steers with it. Any implementation that speaks SR Policy can be the controller; here Vinbero plays that role. This setup verifies the receive and decode path as the counterpart to the locally defined policy above.
 
 Start vinberod with `--bgp-enabled`. Negotiate VPNv4 (VPNv6 for IPv6 routes) with FRR and `sr_policy_ipv6` (SAFI 73) with the controller.
 
@@ -185,9 +174,14 @@ The controller advertises a distinguisher, color 100 and the IPv6 endpoint in th
 The FRR peer advertises `10.2.0.0/24` with color 100, its loopback as next hop and a service SID.
 Both orders work. If the VPN arrives first, XDP uses the service SID alone until the [matching policy](srv6_bgp.md#policy_id-as-an-indirection) supplies the transport.
 
-Best-path selection on receipt prefers non-stale candidates over `LLGR_STALE` ones first (RFC 9494 §4.4), and then follows RFC 9256 §2.9: highest Preference, preferred protocol-origin (local > BGP > PCEP > plugin), lowest originator (AS number and address), and highest distinguisher. Operator-defined policies (origin local) and BGP-learned ones (origin BGP) compete in the same {color, endpoint} table and are selected by the same rules.
+Best-path selection on receipt first prefers non-stale candidates over `LLGR_STALE` ones under RFC 9494 §4.4, and then follows RFC 9256 §2.9. Candidates are compared in this order, and the highest-priority candidate becomes active:
 
----
+1. Higher Preference
+2. Higher protocol-origin priority (local > BGP > PCEP > plugin)
+3. Lower originator (AS number and address)
+4. Higher distinguisher
+
+Operator-defined policies (origin local) and BGP-learned policies (origin BGP) compete in the same `{color, endpoint}` table under the same rules.
 
 ## L3 Headend (IPv4)
 
@@ -198,7 +192,9 @@ For `10.0.0.0/24` use H.Encaps, which includes both SIDs in the SRH.
 For `10.1.0.0/24` use H.Encaps.Red, which puts the first SID only in the outer destination and omits the SRH for a single SID.
 Check both modes in `Headendv4List.headendv4s`.
 
-`mode` accepts only values that have a built-in program in the map's `PROG_ARRAY`, plus the plugin slots (`16-31`); `UNSPECIFIED`, `H.Insert` on IPv4, L2 modes and other unsupported modes are rejected at create time. Whether a plugin is registered in the slot is not checked at create time. While the slot is empty, packets in the global VRF that the kernel would forward are dropped (`SLOT_EMPTY_DROP`) so they do not leave unencapsulated, and packets the kernel does not forward (an address of this node, a destination with no route) go to the kernel. Packets matching a tenant-VRF entry also go to the kernel to be routed in that VRF, except IRB traffic, which drops (`PKT_PARSE_DROP`) when it reaches the failed tail call ([troubleshooting.md](troubleshooting.md#ingress-vrf--parsing--srh--hop-limit)).
+`mode` accepts only values that have a built-in program in the map's `PROG_ARRAY`, plus the plugin slots `16-31`. `UNSPECIFIED`, `H.Insert` on IPv4, L2 modes, and other unsupported modes are rejected at create time. Whether a plugin is registered in the slot is not checked at create time.
+
+While a slot is empty, global-VRF packets that the kernel would forward are dropped with `SLOT_EMPTY_DROP` so they do not leave unencapsulated, whereas packets the kernel does not forward (addresses of this node or destinations with no route) go to the kernel. Packets matching a tenant-VRF entry also go to the kernel to be routed in that VRF, except IRB traffic, which is dropped with `PKT_PARSE_DROP` when the tail call fails. See [troubleshooting.md](troubleshooting.md#ingress-vrf--parsing--srh--hop-limit) for counter details.
 
 | Service and `mode` | `segments` count | `src_addr` check |
 |---|---|---|
@@ -210,7 +206,7 @@ Check both modes in `Headendv4List.headendv4s`.
 
 In `segments`, empty entries and `::` are always rejected. The first entry is the outer destination and must be an IPv6 unicast address that other nodes can reach (IPv4, IPv4-mapped, loopback, link-local, multicast and zones are rejected); the API checks its type and scope, so the operator must verify reachability. Any later entry goes only into the SRH, where RFC 9800 allows a packed REPLACE-C-SID container whose 128 bits can read as any of those ranges, so only IPv4, `::` and zones are rejected. `Get` returns the entry for the exact prefix (`NotFound` when only a wider covering prefix exists), and `Delete` returns an error starting with `not found` when no entry exists for that prefix.
 
-Headend entries are told apart by `{vrf_id, prefix}`. A request without `vrf_name`, List and Flush included, works on the entries of the global VRF (vrf_id 0), and `all_vrfs` selects every VRF. Naming a VRF selects that VRF's entries, and a VRF that does not exist is rejected (no VRF is created). The data plane looks a packet up in the entries of its ingress AC's VRF ([vrf.md](vrf.md#vrfs-of-headend-entries)).
+Headend entries are distinguished by `{vrf_id, prefix}`. A request without `vrf_name`, List and Flush included, works on the entries of the global VRF (`vrf_id` 0), and `all_vrfs` selects every VRF. Naming a VRF selects that VRF's entries, and a VRF that does not exist is rejected without creating a new VRF. As described in [vrf.md](vrf.md#vrfs-of-headend-entries), the data plane looks up a packet in the entries of its ingress AC's VRF.
 
 Keep the global `10.0.0.0/24` above. Once `tenant-a` exists, repeat `Headendv4Create` for that prefix with `vrf_name=tenant-a`.
 Vinbero holds the VRF through the write to `headend_v4_map`. If the VRF has ID 3, the entry in `created` carries `vrf_id=3`.
@@ -219,23 +215,19 @@ If `tenant-x` is unknown, a create for that name returns an item error.
 `all_vrfs=true` returns both and cannot be combined with `vrf_name`.
 `Headendv4Delete` with `vrf_name=tenant-a` and that prefix in `trigger_prefixes` returns it in `deleted_trigger_prefixes` and leaves the global entry intact.
 
----
-
 ## L3 Headend (IPv6)
 
 Adds SRv6 to IPv6 traffic. H.Insert inserts an SRH into the existing IPv6 header, and H.Encaps fully encapsulates the packet in an outer IPv6 header.
 
-H.Insert and H.Insert.Red place the SRH immediately after the IPv6 header, even when the packet carries Hop-by-Hop Options. For such a packet to reach its destination, enable PSP on the last SID in the policy. PSP removes the SRH so the Hop-by-Hop Options header again follows the IPv6 header. If the SRH remains, the destination discards the packet because the options follow another extension header (RFC 8200, Section 4.1). H.Encaps carries the original packet inside an outer IPv6 header and has no such restriction.
+H.Insert and H.Insert.Red place the SRH immediately after the IPv6 header, even when the packet carries Hop-by-Hop Options. For such a packet to reach its destination, enable PSP on the last SID in the policy. PSP removes the SRH so the Hop-by-Hop Options header again follows the IPv6 header. If the SRH remains, the destination discards the packet under RFC 8200 Section 4.1 because the options follow another extension header. H.Encaps carries the original packet inside an outer IPv6 header and has no such restriction.
 
-In `Headendv6Create` set each item’s `trigger_prefix` and `mode`. Give both entries the same `segments`, `fc00:2::1` followed by `fc00:3::3`.
+In `Headendv6Create` set each item's `trigger_prefix` and `mode`. Give both entries the same `segments`, `fc00:2::1` followed by `fc00:3::3`.
 H.Insert for `2001:db8::/32` preserves the original source, while H.Encaps for `2001:db8:1::/48` uses `src_addr=fc00:1::1`.
 `Headendv6Get` with `trigger_prefix=2001:db8::/32` returns the H.Insert entry in `headendv6`. Asking for an absent /64 under it gives `NotFound`.
 
----
-
 ## End.DX4 / End.DX6 (L3 cross-connect)
 
-An L3 cross-connect that decapsulates SRv6 packets and forwards them directly to a specific next hop, without a VRF. `vrf_name` is not used: a SID given one is still created (it must name an existing device), but it is not stored, and vinberod logs a warning when it creates such a SID. Use End.DT4 / End.DT6 to look the packet up in a VRF's table.
+An L3 cross-connect that decapsulates SRv6 packets and forwards them directly to a specific next hop, without a VRF. `vrf_name` is not used: a SID given one is still created if it names an existing device, but it is not stored, and vinberod logs a warning when it creates such a SID. Use End.DT4 or End.DT6 to look the packet up in a VRF table.
 
 On R3, pass the last three columns to `SidFunctionCreate` for each row.
 On R1, use the RPC and `trigger_prefix` in the first column. Set `mode=H.Encaps` and `src_addr=fc00:1::1`. In `segments` put `fc00:2::1` first and the R3 SID without `/128` second.
@@ -245,9 +237,11 @@ On R1, use the RPC and `trigger_prefix` in the first column. Set `mode=H.Encaps`
 | `Headendv4Create` · `192.168.0.0/24` | `fc00:3::10/128` | End.DX4 | `192.0.2.1` |
 | `Headendv6Create` · `2001:db8:a::/48` | `fc00:3::20/128` | End.DX6 | `fc00:34::4` |
 
-Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors send the inner packet to the adjacency `nexthop` names, with no VRF (RFC 8986 Sec.4.4 and 4.5). End.DX4 takes an IPv4 nexthop and End.DX6 an IPv6 one; a link-local End.DX6 nexthop names its interface, as for End.X. The adjacency is looked up as for End.X's USD flavor ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)): an unresolved neighbour goes to tc, a nexthop without a route is dropped, and an inner packet of the other IP version is dropped. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast, loopback or reserved one, or one of the other family) is accepted with a warning in the log and not kept, so that the inner packet is looked up on the ingress interface, as without `nexthop` and with `::` or `0.0.0.0` (no nexthop, as in Linux); only a value that is no IP address, or a zone or `oif` that names no interface or two different ones, is refused. Until this change, a nexthop given at create was not kept and such a SID forwarded by that lookup; it sends to the nexthop once it is created again (a SID kept across a restart keeps its earlier entry until then). A DX SID that a daemon of v0.1.1 or earlier created with `plugin_aux_raw` or `plugin_aux_json` must be created again: those bytes would now be read as its nexthop.
+Whereas End.DT4/DT6 route the destination in a VRF table, End.DX4/DX6 use no VRF. Under RFC 8986 Sec.4.4 and 4.5, they send the inner packet to the adjacency named by `nexthop`. End.DX4 takes an IPv4 nexthop and End.DX6 takes an IPv6 nexthop. A link-local End.DX6 nexthop names its interface, as for End.X.
 
----
+Adjacency lookup works the same way as End.X's USD flavor; see [Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency). An unresolved neighbour is handed to tc, while a nexthop with no route or an inner packet of the wrong IP version is dropped.
+
+A nexthop the data plane cannot forward to is accepted with a warning in the log and not stored. This covers a link-local address without an interface, multicast, loopback, reserved addresses, and addresses of the wrong family. In those cases, as when `nexthop` is omitted or set to `::` or `0.0.0.0`, the inner packet is looked up on the ingress interface. Create rejects only values that are not valid IP addresses, or a zone or `oif` that names a missing interface or two different interfaces.
 
 ## End.X (nexthop cross-connect)
 
@@ -258,33 +252,32 @@ Use the same `trigger_prefix` in `SidFunctionGet`. If eth0 has ifindex 2, `sid_f
 For PSP, register `trigger_prefix=fc00:1::b/128` with `action=End.X`, `nexthop=fc00:12::2` and `flavor=PSP`.
 
 Flavors:
-- PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet
-- USP (Ultimate Segment Pop): removes the SRH at SL=0 and leaves the next header to the kernel
-- USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header of an IPv4 or IPv6 payload; any other payload, such as an ICMPv6 echo request to the SID, goes to the kernel as without USD
 
-A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop names its interface, with a zone (`fe80::1%eth0`, or `%2` by ifindex) or with `oif`, and every packet to it is handed to tc, which sends it with `bpf_redirect_neigh` ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)). Get and List report it as `nexthop` without the zone and `oif` with the ifindex. uA and End.X(REP) take the nexthop the same way. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast or loopback one) is accepted with a warning in the log, as before: End.X and a uA that is the last uSID of its container hand its packets to the kernel, which sends them along the DA's route, and a uA that shifts, End.X(REP) and the USD flavor drop them. A zone on a global nexthop is refused.
+- PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet.
+- USP (Ultimate Segment Pop): removes the SRH at SL=0 and leaves the next header to the kernel.
+- USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header of an IPv4 or IPv6 payload; any other payload, such as an ICMPv6 echo request to the SID, goes to the kernel as without USD.
 
----
+A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop specifies its interface via a zone (`fe80::1%eth0`, or `%2` by ifindex) or via `oif`, and every packet to it is handed to tc to be sent with `bpf_redirect_neigh`; see [Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency). Get and List return `nexthop` without the zone and `oif` with the ifindex.
+
+uA and End.X(REP) accept `nexthop` in the same way. Unforwardable nexthops, such as link-local without an interface, multicast, or loopback, are accepted with a warning in the log. End.X and a uA that is the last uSID of its container hand those packets to the kernel to follow the DA's route, whereas a shifting uA, End.X(REP), and the USD flavor drop them. A zone on a global nexthop is rejected.
 
 ## End.B6 / End.B6.Encaps (policy binding)
 
-Binds another SRv6 policy to a SID, for a hierarchical SRv6 setup.
+Binds another SRv6 policy to a SID for a hierarchical SRv6 setup, primarily to switch SRv6 policies at a domain boundary in inter-domain SRv6.
 
 In `SidFunctionCreate` set `trigger_prefix` and `action` as shown below. Use the same `segments` for both SIDs, `fc00:4::1` followed by `fc00:5::1`.
-The SID’s aux entry holds the policy.
+The SID's aux entry holds the policy.
 
 - `trigger_prefix=fc00:2::b6/128` with End.B6.Encaps, `headend_mode=H.Encaps` and `src_addr=fc00:2::1` advances the original SRH and wraps the packet in a new IPv6 header and SRH.
 - `trigger_prefix=fc00:2::b7/128` with End.B6 and `headend_mode=H.Insert` inserts an SRH ahead of the existing one and keeps the source.
 
-Use case: switching SRv6 policies at a domain boundary (inter-domain SRv6).
-
 The inserted SRH ends at the next segment of the SRH it was put in front of. The policy may end without PSP: a SID that receives an SRH with Segments Left 0 followed by another SRH pops the spent one and serves the one behind it, as RFC 8986 Sec.4.1 goes on to the next header. So the last segment of the inserted policy can be End.DT4, or an End that goes on along the original SRH. This holds for a packet that reaches the SID from the network and for one an End, or a uN shift, on this node hands to it. One spent SRH is popped; a second one behind it is left to the SID's behavior. A compressed binding SID (uB6) pops the first SRH only after checking that it has no C-SID left to process. The other C-SID behaviors (uN, uA, uT, REPLACE-CSID), whose DA can still hold segments at Segments Left 0, and plugin SIDs get the packet as it arrived, so a policy that ends at one of them ends with PSP.
 
-Checks at create time: End.B6 accepts only 1 to 9 segments with `H_INSERT` or `H_INSERT_RED`, and End.B6.Encaps only 1 to 10 segments with `H_ENCAPS` or `H_ENCAPS_RED` (`UNSPECIFIED` works as `H_INSERT` / `H_ENCAPS`). For a SID with no segments, too many segments, or a mode the action does not run, the data plane would drop every packet or run in a different mode, so the create fails. End.DX2 requires a non-zero `oif` for the same reason. End.B6.Encaps writes `src_addr` as the source of the outer IPv6 header, so it requires an IPv6 address other than `::`. The End.B6 insert does not read `src_addr`, so it can be left out. The first segment is the outer destination and must be an IPv6 address: IPv4, IPv4-mapped, `::` and zones are rejected. A later segment travels only in the SRH, where it may be a packed REPLACE-C-SID container whose 128 bits can read as an IPv4-mapped address, so only IPv4, `::` and zones are rejected there, and `Get` and `List` return such a container in IPv4-mapped form (`::ffff:0.3.0.2`), which `Create` accepts back. The segments of End.AS and of End.M.GTP6.D follow the same rule.
+Checks at create time: End.B6 accepts only 1 to 9 segments with `H_INSERT` or `H_INSERT_RED`, and End.B6.Encaps accepts only 1 to 10 segments with `H_ENCAPS` or `H_ENCAPS_RED`. `UNSPECIFIED` works as `H_INSERT` or `H_ENCAPS` respectively. Creating a SID with too few or too many segments, or with a mode the action does not run, fails. End.DX2 requires a non-zero `oif` for the same reason.
+
+End.B6.Encaps writes `src_addr` as the source of the outer IPv6 header, so it requires an IPv6 address other than `::`. End.B6 insert does not read `src_addr`, so it can be omitted. The first segment is the outer destination and must be an IPv6 address: IPv4, IPv4-mapped, `::`, and zones are rejected. Later segments travel only in the SRH, where RFC 9800 allows packed REPLACE-C-SID containers, so only IPv4, `::`, and zones are rejected there. `Get` and `List` return such containers in IPv4-mapped form (`::ffff:0.3.0.2`), which `Create` accepts back. The segments of End.AS and End.M.GTP6.D follow the same rule.
 
 For a [compressed binding SID (uB6)](usid.md), send `END_B6_ENCAPS_NEXT` or `END_B6_ENCAPS_REPLACE` with the same policy fields as End.B6.Encaps. Use the prefix and lengths of uA or End(REPLACE), respectively, or pass `locator_ref` to allocate a function. Get and List report the action and both lengths in bits.
-
----
 
 ## GTP-U/SRv6 integration (RFC 9433)
 
@@ -309,11 +302,11 @@ For `action=End.M.GTP4.E` use `fc00:1:4e::/56`, `args_offset=7` and `gtp_v4_src_
 | `End.M.GTP6.D.Di` (`SidFunction`) and headend modes that do not write `Args.Mob.Session` | Not used | `0` to `11` (`GTP6.D.Di`, `Headendv6`) / `0` to `15` (`Headendv4`) | Ignored | Normal prefix rules |
 | F-TEID gates: `H.M.GTP4.D` (F-TEID, `Headendv4`) / `H.M.GTP6.D` (F-TEID, `Headendv6`) | Not used from the gate | `0` to `15` (`Headendv4`) / `0` to `11` (`Headendv6`) | Ignored: the session entry supplies the source, segments and offset, and `MUP_ARGS_OFFSET_NONE` skips the patch | IPv4 / IPv6 prefix |
 
-Earlier SIDs ahead of `SRH[0]` are sent as configured and still match a `/128` SID (in the example above, `fc00:3::3` receives the arguments while the outer destination `fc00:2::1` is unchanged).
+Earlier SIDs ahead of `SRH[0]` are sent as configured and still match a `/128` SID. In the example above, `fc00:3::3` receives the arguments while the outer destination `fc00:2::1` stays unchanged.
 
-End.M.GTP6.D takes two forms of input. GTP-U/IPv6 without an SRH, sent by a legacy gNB to the SID (RFC 9433 §6.3), is encapsulated into the SR policy given by `segments` from the source `src_addr`, as H.M.GTP6.D does for a headend entry: the destination is the first SID and the arguments go into the last SID. A SID created without `segments` leaves such packets to the kernel, or to an H.M.GTP6.D headend whose prefix covers the SID, as before. GTP-U carried behind an SRH with Segments Left 1 or more is Vinbero's own form: the SID removes the UDP and GTP-U headers and sends the packet to the next SID of that SRH, with or without `segments`. A GTP-U packet behind an SRH with Segments Left 0 is not converted. End.M.GTP6.D.Di has no SR policy: it accepts `segments` and `src_addr` but does not use them, and `SidFunctionCreate` logs a warning that names each such SID it creates.
+End.M.GTP6.D accepts two forms of input. The first is GTP-U/IPv6 without an SRH sent by a legacy gNB to the SID under RFC 9433 §6.3. In this case, as H.M.GTP6.D does for a headend entry, it encapsulates into the SR policy given by `segments` from source `src_addr`, with the first SID as the destination and the arguments written into the last SID. A SID created without `segments` leaves such packets to the kernel or to an H.M.GTP6.D headend whose prefix covers the SID.
 
----
+The second is Vinbero's own form, carrying GTP-U behind an SRH with Segments Left 1 or more. With or without `segments`, the SID removes the UDP and GTP-U headers and forwards the packet to the next SID of that SRH. A GTP-U packet behind an SRH with Segments Left 0 is not converted. End.M.GTP6.D.Di has no SR policy: it accepts `segments` and `src_addr` without using them, and `SidFunctionCreate` logs a warning.
 
 ## FDB dynamic learning flow
 
@@ -325,15 +318,14 @@ The [destination MAC](srv6_bgp.md#data-plane-responsibilities) determines where 
 - On decap, End.DT2 can learn a remote unicast source from the peer identified by the BD and outer source. It preserves static entries and remote entries pointing to Ethernet Segment peers.
 - Independently, FDBWatcher filters `RTM_NEWNEIGH` events for registered bridges (`AF_BRIDGE`) and calls `LearnFdb` with the port ifindex. Its timer sweeps stale dynamic entries.
 
-`fdb_map` stores an `fdb_entry`. The `is_remote` flag selects the forward target, and either kind can be learned or provisioned before any frame arrives (`FdbCreate`, BGP RT2, a control-plane plugin):
-- `is_remote=0`: a local port `oif` (learned by H.Encaps.L2 or FDBWatcher, or written by `FdbCreate`), and in the place of `peer_index` the VLAN of the circuit behind it ([bridge_domain.md](bridge_domain.md#a-frame-from-the-core-gets-the-tag-of-its-circuit))
-- `is_remote=1`: a `peer_index` (learned by End.DT2 when the outer source matches `bd_peer_reverse_map`, or written by BGP RT2 or a plugin). For EVPN peers the reverse-map key is the service SID masked to its locator length, or `/48` when the SID carries no usable structure, so a PE that sources outside its SID locator does not match; `BdPeerCreate` registers `remote_src_addr`, falling back to `src_addr` when it is omitted
+`fdb_map` stores an `fdb_entry`. The `is_remote` flag selects the forward target, and either kind can be learned or provisioned before any frame arrives via `FdbCreate`, BGP RT2, or a control-plane plugin:
 
-New dynamic entries, local and remote, also need room under the bridge domain's learning cap (`settings.l2.bridge_domains[].max_learned_macs`): once the BD holds that many, a frame from a new MAC is still forwarded, but the MAC is not learned and frames to it are flooded. End.DT2 skips plugin-owned peers (the owner tag starts with `plugin:`); the exemption follows the owner tag, not the peer's dispatch mode, so an operator-created peer that uses a plugin slot is still learned from.
+- `is_remote=0`: holds a local port `oif` (learned by H.Encaps.L2 or FDBWatcher, or written by `FdbCreate`), and in the place of `peer_index` holds the VLAN of the egress circuit; see [bridge_domain.md](bridge_domain.md#a-frame-from-the-core-gets-the-tag-of-its-circuit).
+- `is_remote=1`: holds a `peer_index`, learned by End.DT2 when the outer source matches `bd_peer_reverse_map` or written by BGP RT2 or a plugin. For EVPN peers the reverse-map key is the service SID masked to its locator length, or `/48` when the SID carries no usable structure, so a PE that sources outside its SID locator does not match. `BdPeerCreate` registers `remote_src_addr` and falls back to `src_addr` when omitted.
+
+New dynamic entries, local and remote, also need room under the bridge domain's learning cap (`settings.l2.bridge_domains[].max_learned_macs`): once the BD holds that many, a frame from a new MAC is still forwarded, but the MAC is not learned and frames to it are flooded. End.DT2 skips plugin-owned peers whose owner tag starts with `plugin:`. The exemption follows the owner tag rather than the peer's dispatch mode, so an operator-created peer that uses a plugin slot is still learned from.
 
 `settings.fdb_aging_seconds` defaults to 300 seconds. At `0` the full sweep is off, but a 30-second pass still ages local dynamic entries older than 300 seconds in XDP-mode BDs and in TC-mode BDs whose bridge is registered with FDBWatcher, preserving entries the kernel bridge still holds. A TC-mode BD with no registered bridge is outside that pass.
-
----
 
 ## Managing static FDB entries
 
@@ -341,16 +333,15 @@ The operator adds and deletes FDB entries by hand. Aging does not remove static 
 
 Use `FdbCreate` for `bd_id=100`, `mac=aa:bb:cc:dd:ee:01` and `oif=5`, where 5 is an existing interface.
 In `FdbList`, the row in `entries` has `is_static=true`, `is_remote=false`, `last_seen=0` and no `age_ns`.
-A learned remote MAC such as `aa:bb:cc:dd:ee:02` can show `is_static=false`, `is_remote=true` and `age_ns=5000000000` (five seconds).
+A learned remote MAC such as `aa:bb:cc:dd:ee:02` can show `is_static=false`, `is_remote=true` and `age_ns=5000000000`, which is five seconds.
 Pass `bd_id` and `mac` to `FdbDelete`.
 
 The two time fields are:
-- `last_seen`: the value of `bpf_ktime_get_ns()`. It counts from the boot of the host vinberod runs on, so it cannot be compared with another host's clock
-- `age_ns`: the time since the MAC was last seen, in nanoseconds. vinberod computes it with its own host's clock when it builds the response. It is omitted for entries that are not subject to aging (static entries, `last_seen=0`)
+
+- `last_seen`: the value of `bpf_ktime_get_ns()`. It counts from the boot of the host vinberod runs on, so it cannot be compared with another host's clock.
+- `age_ns`: the time since the MAC was last seen, in nanoseconds. vinberod computes it with its own host's clock when building the response, and omits it for entries not subject to aging such as static entries with `last_seen=0`.
 
 The AGE column of `vinbero fdb list` shows `age_ns`. When there is no `age_ns`, which includes connecting to an older vinberod that lacks this field, the column shows `-`.
-
----
 
 ## Plugin extensions
 
@@ -363,14 +354,17 @@ Registers user-defined BPF plugins at run time through the tail call dispatch of
 5. Once the slot is empty, call `PluginAuxPurge` with `map_type=endpoint` and `slot=32`. It frees the indices that no SID references and reports the rest in `in_use_indices`.
 
 Slot ranges:
-- endpoint: 32-63 (dispatch target chosen by a SID's action)
-- headend_v4: 16-31 (dispatch target chosen by an IPv4 headend entry's mode)
-- headend_v6: 16-31 (dispatch target chosen by an IPv6 headend entry's mode)
-- headend_l2: 16-31 (dispatch target chosen by a BD peer's mode)
 
-At every exit, a plugin must either return through `tailcall_epilogue()`, which records the stats, or hand the packet with `bpf_tail_call` to a PROG_ARRAY of the same kind as its slot. The server checks this at registration, but the check is a simple static one and can miss a bare return ([plugin-sdk.md](plugin-sdk.md#return-contract)).
+- `endpoint`: 32-63 (dispatch target chosen by a SID's action)
+- `headend_v4`: 16-31 (dispatch target chosen by an IPv4 headend entry's mode)
+- `headend_v6`: 16-31 (dispatch target chosen by an IPv6 headend entry's mode)
+- `headend_l2`: 16-31 (dispatch target chosen by a BD peer's mode)
 
-`PluginUnregister` does not refuse while SIDs, L3 headend entries or BD peers still refer to the slot, and it does not free standalone aux entries allocated for the slot (it logs a warning if any remain; free them with `PluginAuxFree` or `PluginAuxPurge`). While the slot is empty, a failed initial dispatch drops packets the kernel would forward (`SLOT_EMPTY_DROP`); on a headend entry, packets the kernel does not forward go to the kernel, and on a SID they first continue through the global VRF's `headend_v6_map` lookup before going to the kernel. Without an SRH, only IPv4, IPv6 and Ethernet payloads enter an endpoint plugin slot; a failed hand-off to a local SID from a behavior drops the packet and counts `LOCAL_HANDOFF_DROP`. Tenant-VRF L3 headend entries pass ordinary packets to the kernel in that VRF, except IRB traffic, which drops (`PKT_PARSE_DROP`) when it reaches the failed tail call, and known unicast to a BD peer using an empty `headend_l2` slot is dropped (`PKT_PARSE_DROP`).
+At every exit, a plugin must either return through `tailcall_epilogue()`, which records the stats, or hand the packet via `bpf_tail_call` to a `PROG_ARRAY` of the same kind as its slot. The server checks this at registration, but the check is a simple static one and can miss a bare return; see [plugin-sdk.md](plugin-sdk.md#return-contract).
+
+`PluginUnregister` does not refuse while SIDs, L3 headend entries, or BD peers still refer to the slot, and it does not free standalone aux entries allocated for the slot. If standalone aux entries remain, it logs a warning; free them with `PluginAuxFree` or `PluginAuxPurge`.
+
+While a slot is empty, a failed initial dispatch drops packets the kernel would forward with `SLOT_EMPTY_DROP`. On a headend entry, packets the kernel does not forward go to the kernel; on a SID, they first continue through the global VRF's `headend_v6_map` lookup before going to the kernel. Without an SRH, only IPv4, IPv6, and Ethernet payloads enter an endpoint plugin slot. A failed hand-off to a local SID from a behavior drops the packet and counts `LOCAL_HANDOFF_DROP`. Tenant-VRF L3 headend entries pass ordinary packets to the kernel in that VRF, except IRB traffic, which is dropped with `PKT_PARSE_DROP` when the tail call fails. Known unicast to a BD peer using an empty `headend_l2` slot is also dropped with `PKT_PARSE_DROP`.
 
 ### Plugin aux (per-SID configuration)
 
@@ -391,9 +385,7 @@ For example, use `PluginRegister` with `map_type=endpoint`, `index=32`, `program
 In `SidFunctionCreate` set `trigger_prefix=fc00:1::100/128` and `action=32`. Pass `{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}` as a string in `plugin_aux_json`.
 The server looks up the type by map type and slot. Missing BTF or a struct larger than the limit for `plugin_aux_raw` makes that SID creation fail.
 
-For the well-known typedefs (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`), the encoder parses the string forms (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` and so on) automatically.
-
----
+For the well-known typedefs (`vinbero_mac_t`, `vinbero_ipv4_t`, `vinbero_ipv6_t`, `vinbero_ipv4_prefix_t`, and `vinbero_ipv6_prefix_t`), the encoder parses string forms such as `"aa:bb:cc:dd:ee:ff"` and `"10.0.0.0/24"` automatically.
 
 ## Observing statistics
 
@@ -403,9 +395,7 @@ Reads and resets the XDP packet processing counters. This needs `enable_stats: t
 For example, an entry with `name=RX_PACKETS` can report `packets=10000` and `bytes=1500000`.
 `StatsReset` clears the keys on every CPU in `stats_map` and leaves the slot counters intact.
 
-`StatsShow` returns every counter in `stats_map`: the five overall per-action counters (`RX_PACKETS`, `PASS`, `DROP`, `REDIRECT`, `ABORTED`, where `XDP_ABORTED` marks a BPF runtime failure) together with all per-cause drop, hand-off and BUM counters ([troubleshooting.md](troubleshooting.md)). The number of invocations per tail-call target slot comes from `StatsSlotShow` / `vinbero stats slot show`, for builtins and plugins alike.
-
----
+`StatsShow` returns every counter in `stats_map`: the five overall per-action counters (`RX_PACKETS`, `PASS`, `DROP`, `REDIRECT`, and `ABORTED` for BPF runtime failures) together with all per-cause drop, hand-off, and BUM counters; see [troubleshooting.md](troubleshooting.md). Invocation counts per tail-call target slot are retrieved with `StatsSlotShow` or `vinbero stats slot show`, for both builtins and plugins.
 
 ## Error handling and bulk operations
 
@@ -416,14 +406,20 @@ Send three items to `Headendv4Create` with `trigger_prefix` set to `10.0.0.0/24`
 If `Headendv4Delete` then receives the first prefix and an absent `10.99.0.0/24` in `trigger_prefixes`, `deleted_trigger_prefixes` contains only the first. The missing prefix gets a reason starting with `not found`.
 
 Pass the VRFs to `VrfDelete` in `names`. A reference to `vrf100` from SID `fc00:3::3/128` or a remaining headend in `tenant-a` appears in `errors` for that name.
-For the operator’s IPv4 entry, use `vinbero headend-v4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a`.
+For the operator's IPv4 entry, use `vinbero headend-v4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a`.
 To flush all operator and ownerless IPv4 entries in this VRF use `vinbero headend-v4 flush --yes --vrf tenant-a`.
 Without a VRF, both commands target global.
 
 `VrfBridgeDetach` with `vrf_name=evi-100` checks SID references by following the SID entries to their aux data.
 A blocking reference to `br100` fails the RPC with `FailedPrecondition`.
 
-`VrfDelete` is rejected while any ingress AC, `vrf-bgp` binding, attached bridge facet, attached IRB facet (or an IRB facet on another VRF referencing this L3 VRF), headend entry in this VRF, SID reference, or plugin decap-VRF grant remains. Clear those references first (`VrfAcRemove`, `VrfBgpUnbind`, `VrfIrbDetach`, `VrfBridgeDetach`, `Headendv4/v6Delete` or `Flush`, `SidFunctionDelete`, or by removing them from the control-plane plugin's declaration / `CplanePluginUnregister`), then delete the VRF ([vrf.md](vrf.md#deletion)). A headend entry can be gone while its RPC or plugin owner record remains, and that record alone still refuses the delete: clear RPC records with a scoped flush (`Headendv4Flush` / `Headendv6Flush`) and plugin records through the owning plugin.
+`VrfDelete` is rejected while any of the following remain:
+
+- An ingress AC, `vrf-bgp` binding, or attached bridge facet
+- An IRB facet attached to this VRF, or an IRB facet on another VRF referencing this L3 VRF
+- A headend entry in this VRF, a SID reference, or a plugin decap-VRF grant
+
+Clear those references first with `VrfAcRemove`, `VrfBgpUnbind`, `VrfIrbDetach`, `VrfBridgeDetach`, `Headendv4/v6Delete` or `Flush`, `SidFunctionDelete`, or by updating the control-plane plugin's declaration or calling `CplanePluginUnregister`; see [vrf.md](vrf.md#deletion). A headend entry can be gone while its RPC or plugin owner record remains, and that record alone still blocks deletion. Clear RPC records with a scoped flush (`Headendv4Flush` / `Headendv6Flush`), and clear plugin records through the owning plugin.
 
 Error response structure:
 ```
@@ -433,29 +429,25 @@ OperationError {
 }
 ```
 
----
-
 ## L2 VLAN cross-connect (End.DX2V) setup
 
-End.DX2V cross-connects several VLANs to different output ports with a single SID. It does no MAC address learning, no FDB and no flooding (RFC 8986 Sec.4.10).
+End.DX2V cross-connects several VLANs to different output ports with a single SID. Under RFC 8986 Sec.4.10, it does no MAC address learning, no FDB, and no flooding.
 
 On R3, call `VlanTableCreate` with two items in `entries`. Both use `table_id=1`. Set `vlan_id=100` with `interface_name=eth1` and `vlan_id=200` with `interface_name=eth2`.
 Vinbero resolves the names to ifindexes in `dx2v_map`.
 Call `SidFunctionCreate` with `trigger_prefix=fc00:3::3/128`, `action=End.DX2V` and `table_id=1`.
 An untagged frame or an unknown VLAN drops.
 
----
-
 ## Deleting resources
 
 Remove the references on each PE before deleting the bridge.
 
-1. `BdPeerDelete` with BD 100 in `bd_ids` removes the operator’s peers. BGP and plugin peers remain.
-2. Use `HeadendL2Delete` with one item in `targets` giving `vlan_id=100` and the local `interface_name` (`eth0` on R1, `eth1` on R3).
-3. Use `SidFunctionDelete` with the local SID in `trigger_prefixes` (`fc00:1::2/128` on R1, `fc00:3::3/128` on R3).
+1. `BdPeerDelete` with BD 100 in `bd_ids` removes the operator's peers. BGP and plugin peers remain.
+2. Use `HeadendL2Delete` with one item in `targets` giving `vlan_id=100` and the local `interface_name`: `eth0` on R1, `eth1` on R3.
+3. Use `SidFunctionDelete` with the local SID in `trigger_prefixes`: `fc00:1::2/128` on R1, `fc00:3::3/128` on R3.
 4. `VrfBridgeDetach` with `vrf_name=evi-100` checks references, deletes the bridge and unregisters it from FDBWatcher. Then pass `evi-100` in `names` to `VrfDelete`.
 
-`VrfBridgeDetach` deletes the bridge facet and leaves the VRF object itself; call `VrfDelete` afterwards when removing the VRF altogether. The SID calls resolve `bridge_name` and `vrf_name` against Linux by interface name, so only a missing interface fails (or, for `uT` / `End.T(REP)`, a link that is not a VRF); a headend `vrf_name` must be a known VRF ID.
+`VrfBridgeDetach` deletes the bridge facet and leaves the VRF object itself; call `VrfDelete` afterwards when removing the VRF altogether. The SID calls resolve `bridge_name` and `vrf_name` against Linux by interface name, so only a missing interface fails, except that `uT` and `End.T(REP)` also reject a non-VRF link. A headend `vrf_name` must be a known VRF ID.
 
 | Out-of-order call | Error returned |
 |---|---|
@@ -474,17 +466,24 @@ On success, `deleted_count` counts the removed SIDs.
 A failure on one SID does not stop later removals or a requested release of operator holds.
 The RPC can therefore return an error after some changes have taken effect.
 
-Scoped flushes are supported: `Headendv4Flush` and `Headendv6Flush` take `vrf_name` or `all_vrfs` (defaulting to the global VRF and removing RPC-owned and ownerless entries, leaving BGP and plugin entries intact), `SidFunctionFlush` removes RPC-owned and ownerless SIDs (and ends operator holds when `release_holds` is set), `FdbFlush` can be narrowed by `bd_id` / `keep_static`, `BdPeerFlush` by `bd_id`, and `VlanTableFlush` by `table_id`. The CLI requires `--yes` (`vinbero sid flush --yes`).
-
----
+Scoped flushes are supported: `Headendv4Flush` and `Headendv6Flush` take `vrf_name` or `all_vrfs` (defaulting to the global VRF and removing RPC-owned and ownerless entries, leaving BGP and plugin entries intact), `SidFunctionFlush` removes RPC-owned and ownerless SIDs (and ends operator holds when `release_holds` is set), `FdbFlush` can be narrowed by `bd_id` and `keep_static`, `BdPeerFlush` by `bd_id`, and `VlanTableFlush` by `table_id`. In the CLI, `--yes` is required, as in `vinbero sid flush --yes`.
 
 ## Reconcile at restart
 
-`state.json` restores managed kernel devices (Bridges, VRFs, IRB facets, runtime-attached devices), VRF IDs, runtime ACs and ingress policy, API-created L2 headend circuits (`HeadendL2Create`), Ethernet Segments (`EsCreate`), runtime locators, and runtime `vrf-bgp` bindings, plus (when started with `--bgp-enabled`) auto-advertised service SIDs, local SR Policies, MUP routes, explicit BGP advertisements, and runtime BGP peers, keychains and policies. Missing managed bridges and VRFs are recreated; a runtime-attached device that still exists is reattached and one that is gone is forgotten. A saved L2 circuit comes back only on the interface that has its saved ifindex, name and MAC; if any of them changed, its record and its entry are removed and the circuit must be created again, even with `pin_maps` enabled. With `settings.pin_maps.enabled`, the pinned control BPF maps are also reused from `settings.pin_maps.path` (default `/sys/fs/bpf/vinbero`), carrying over map-only entries (SIDs, L3 headends, static FDB entries, operator BD peers, VLAN tables and SID holds).
+`state.json` restores the following resources:
+
+- Managed kernel devices: Bridges, VRFs, IRB facets, and runtime-attached devices
+- VRF IDs, runtime ACs and ingress policy, and API-created L2 headend circuits (`HeadendL2Create`)
+- Ethernet Segments (`EsCreate`), runtime locators, and runtime `vrf-bgp` bindings
+- When started with `--bgp-enabled`, auto-advertised service SIDs, local SR Policies, MUP routes, explicit BGP advertisements, and runtime BGP peers, keychains, and policies
+
+Missing managed bridges and VRFs are recreated. A runtime-attached device that still exists is reattached, and one that is gone is forgotten. A saved L2 circuit comes back only on the interface that has its saved ifindex, name, and MAC; if any of them changed, its record and entry are removed and the circuit must be created again, even with `settings.pin_maps.enabled` active. With `settings.pin_maps.enabled`, pinned control BPF maps are also reused from `settings.pin_maps.path` (default `/sys/fs/bpf/vinbero`), carrying over map-only entries: SIDs, L3 headends, static FDB entries, operator BD peers, VLAN tables, and SID holds.
 
 1. Open pinned control maps or create fresh maps. Recover aux indices and SID holds.
 2. Read `state.json`. Restore Ethernet Segments in `esi_map`, then write the circuits that reference them from `runtime_l2_circuits` to `headend_l2_map`.
 3. Reconcile managed devices with Linux and save the refreshed ifindexes. Empty state needs no save. A failure to restore a required resource or persist the result stops startup.
 4. Restore ACs from `vrf_objects`, then bindings, then locators from `runtime_locators`, then BGP state if enabled.
 
-See [persistence.md](persistence.md) for details. With pinning disabled, entries written directly to BPF maps without a `state.json` record (`sid create`, `hv4` / `hv6 create`, `peer create`, `vt create`, `fdb create`, and SID holds) start empty and must be pushed again by an external controller. `settings.sid_hold_time_sec` defaults to `0`, which disables holds; a positive value holds a deleted `/48` or longer SID for that long. A hold lasts through a restart only with `pin_maps`, and the restart counts a pinned hold's interval again from the start; an unpinned hold lapses and the controller cannot replay it.
+See [persistence.md](persistence.md) for details. With pinning disabled, entries written directly to BPF maps without a `state.json` record start empty and must be pushed again by an external controller: `sid create`, `hv4` / `hv6 create`, `peer create`, `vt create`, `fdb create`, and SID holds.
+
+`settings.sid_hold_time_sec` defaults to `0`, which disables holds; a positive value holds a deleted `/48` or longer SID for that duration. A hold lasts through a restart only with `pin_maps`, and the restart counts a pinned hold's interval again from the start. An unpinned hold lapses on restart and cannot be replayed by an external controller.

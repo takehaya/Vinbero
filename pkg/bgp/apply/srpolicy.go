@@ -182,6 +182,7 @@ func (st *policyState) dropPath(cid candidateID, src bgp.PathSource) {
 // garbage-collected and its id returned to freeIDs for reuse, so churn does
 // not leak ids.
 type srPolicyTable struct {
+	localCount uint32            // keys with an operator candidate, under mu
 	pluginKeys map[policyKey]int // number of plugin owners per policy, under mu
 	mu         sync.Mutex
 	mapOps     policyMapOps
@@ -359,6 +360,7 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 		}
 		st = t.ensureState(key)
 	}
+	hadLocal := st.hasLocal()
 	for _, cp := range p.Candidates {
 		cid := candidateID{origin: cp.Origin, distinguisher: cp.Distinguisher}
 		if withdraw {
@@ -375,6 +377,15 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 			}
 			t.logInvalidSegmentLists(p, src, cp, st.candidates[cid][src])
 			st.setPath(cid, src, cp)
+		}
+	}
+	// Count the recorded candidate, even while a map write awaits retry.
+	// Uncapped changes (including rollback) pass through here too.
+	if hasLocal := st.hasLocal(); hasLocal != hadLocal {
+		if hasLocal {
+			t.localCount++
+		} else {
+			t.localCount--
 		}
 	}
 	t.reconcile(key, st)
@@ -506,17 +517,9 @@ var ErrSRPolicyLimitReached = errors.New("local SR Policy limit reached")
 // cannot both pass an under-cap check and exceed the limit.
 func (t *srPolicyTable) applyLocalCapped(p bgp.SRPolicy, max uint32) error {
 	t.mu.Lock()
-	if max > 0 && !t.hasLocalLocked(p.Color, p.Endpoint) {
-		n := 0
-		for _, st := range t.byKey {
-			if _, ok := st.candidates[candidateID{origin: bgp.OriginLocal, distinguisher: localDistinguisher}]; ok {
-				n++
-			}
-		}
-		if uint32(n) >= max {
-			t.mu.Unlock()
-			return ErrSRPolicyLimitReached
-		}
+	if max > 0 && t.localCount >= max && !t.hasLocalLocked(p.Color, p.Endpoint) {
+		t.mu.Unlock()
+		return ErrSRPolicyLimitReached
 	}
 	key := policyKey{color: p.Color, endpoint: p.Endpoint}
 	was := t.failedLocked(key)
@@ -533,7 +536,10 @@ func (t *srPolicyTable) applyLocalCapped(p bgp.SRPolicy, max uint32) error {
 
 // hasLocalLocked is hasLocalCandidate with t.mu already held.
 func (t *srPolicyTable) hasLocalLocked(color uint32, endpoint netip.Addr) bool {
-	st := t.byKey[policyKey{color: color, endpoint: endpoint}]
+	return t.byKey[policyKey{color: color, endpoint: endpoint}].hasLocal()
+}
+
+func (st *policyState) hasLocal() bool {
 	if st == nil {
 		return false
 	}

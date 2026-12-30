@@ -24,9 +24,9 @@ Neither the host address `10.1.0.10` nor the BGP next hop participates in that c
 
 | Allowed prefix on PE2 | Decision | Reason |
 |---|---|---|
-| `fd00:100::/128` | Allow | All 128 bits of the outer source match |
-| `fd00:100::bad/128` | Reject | The final word is `0bad` instead of `0000` |
-| `fd00:100::bad/64` | Allow | Only the first 64 bits must match |
+| `fd00:100::/128` | Allow | All 128 bits of the outer source match. |
+| `fd00:100::bad/128` | Reject | The final word is `0bad` instead of `0000`. |
+| `fd00:100::bad/64` | Allow | Only the first 64 bits must match. |
 
 The third policy allows `fd00:100::/64`.
 That includes other addresses in the same prefix. Use the first `/128` if you want just PE1's address.
@@ -89,7 +89,7 @@ The independent `plugin aux update` command cannot change this configuration.
 
 Select the first policy and clear the return route checkbox.
 The allow counter rises by one but the reply never arrives.
-The real counter also increments immediately before the call to `End.DT4`.
+On a real router, the allow counter only shows that processing reached the call to `End.DT4`.
 [Check the forward and return paths separately](diagnose_walk.md) to locate the next failure.
 
 Press Ctrl+C in the original terminal when you finish.

@@ -5,8 +5,9 @@
 
 # Vinbero <span>ドキュメント</span>
 
-Vinbero は Linux で動く SRv6 ルーターです。
-BGP や CLI で受け取った経路を `vinberod` が転送表に書き込み、カーネル内の eBPF プログラムが XDP と TC でパケットを転送します。
+Vinbero は、Linux 上で動く高速な SRv6 ルーター兼 VPN スタックです。
+eBPF（XDP / TC）のデータプレーンに、プロセス内 GoBGP v4 と Connect RPC API を統合しています。
+L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プラグイン、Kubernetes 向け CNI プラグインに対応します。
 
 [クイックスタート](../design/ja/getting_started.md)
 [実験例](../../examples/README.ja.md)

@@ -2,15 +2,15 @@
 
 ## Overview
 
-This document describes the data plane design for L2VPN/L3VPN over SRv6.
-Packets are forwarded on the XDP hot path, and the kernel bridge serves as the slow path and for learning.
+This document describes the data plane design for L2VPN and L3VPN over SRv6.
+Packets are forwarded on the XDP hot path, while the kernel bridge serves as the slow path and supports MAC learning.
 
 ## L3VPN (End.DT4/DT6/DT46)
 
 ### How it works
 
 Vinbero uses `bpf_fib_lookup(params.ifindex=VRF)` on a Linux VRF.
-VRF devices are created with the `VrfService/VrfCreate` API. The device is created as the kernel facet of a first-class VRF object (a vrf_id is assigned at the same time), and the ifindex is resolved from `vrf_name` when the SID is registered. For the VRF object as a whole, see [vrf.md](vrf.md).
+VRF devices are created with the `VrfService/VrfCreate` API as the kernel facet of a first-class VRF object, assigning a `vrf_id` at the same time. When a SID is registered, its `ifindex` is resolved from `vrf_name`. For the VRF object as a whole, see [vrf.md](vrf.md).
 
 ```
 VrfCreate API → netlink: create VRF + unreachable default in the table (+ assign vrf_id)
@@ -26,7 +26,7 @@ Packet processing:
 
 ### Bridge Domain (BD)
 
-The FDB is scoped by Bridge Domain ID. Namespacing the FDB by BD ID instead of by VLAN avoids collisions when VLANs overlap.
+The FDB is scoped by Bridge Domain ID. Namespacing the FDB by BD ID instead of by VLAN prevents collisions when VLANs overlap.
 
 For a detailed explanation of BDs themselves, see [bridge_domain.md](bridge_domain.md).
 
@@ -70,21 +70,46 @@ FDB watcher (auxiliary)
 
 ### BUM forwarding
 
-In the default `tc` mode (`settings.l2.bum_mode: tc`; for `xdp` mode, which floods through a devmap in XDP, see [bum_mode.md](bum_mode.md)), XDP returns only one action per packet and hands BUM replication to TC BPF. TC makes one clone per populated flood slot, skipping a peer with `HEADEND_FLAG_FLOOD_EXCLUDE` set and a peer on the source AC's Ethernet Segment; a slot with no peer gets none. If the frame cannot carry the BUM metadata, TC makes no clone and only the bridge's local flood remains. An xdp-mode BD whose devmap is missing (not built yet, or a BD the control plane cannot serve in xdp mode) keeps the TC path for BUM and leaves local unicast to the bridge, like a tc-mode BD. With a devmap, xdp mode redirects local unicast to another port and drops a frame whose MAC was learned on the ingress port itself (`L2_HAIRPIN_DROP`).
+In the default `tc` mode (`settings.l2.bum_mode: tc`), XDP returns only one action per packet and hands BUM replication to TC BPF. For `xdp` mode, which floods through a devmap in XDP, see [bum_mode.md](bum_mode.md).
 
-Processing goes like this.
-1. XDP detects a BUM frame, writes vlan_id into the metadata with `bpf_xdp_adjust_meta`, and returns XDP_PASS
-2. TC Mode 1 reads the metadata and, for each PE in bd_peer_map the frame is flooded to, injects a clone into the ingress of the copy device (`vinbero-bum`) with clone_redirect
-3. TC Mode 2 adds the SRv6 header to each clone, writes the frame's VLAN tags back into the inner frame, and redirects it
+TC makes one clone per populated flood slot, skipping any peer with `HEADEND_FLAG_FLOOD_EXCLUDE` set, any peer on the source AC's Ethernet Segment, and any empty slot. If the frame cannot carry the BUM metadata, TC makes no clone and only the bridge's local flood remains.
 
-The tags have to be written back because, before tc, the kernel moves the outer VLAN tag out of the packet data into `skb->vlan_tci`, after generic and native XDP alike. When `bpf_skb_vlan_pop` removes it, the next tag, the inner tag of a QinQ frame, moves into `skb->vlan_tci` the same way. A tag left there would go out on the SRv6 packet, so TC Mode 2 removes that one too. The inner frame gets the tags back with their TPID and TCI, priority included, which is how xdp mode and known unicast carry the frame. This includes a priority tag (VID 0) on a frame of an untagged circuit. A tag that the NIC removed before XDP (RX VLAN offload) is in `skb->vlan_tci` too and is written back the same way, although XDP did not see it. A frame with more than two tags is not copied.
+An `xdp`-mode BD whose devmap is missing, either because it is not built yet or because the control plane cannot serve it in `xdp` mode, behaves like a `tc`-mode BD: BUM uses TC replication and local unicast goes to the bridge. When the devmap is present, `xdp` mode redirects local unicast to another port and drops frames whose destination MAC was learned on the ingress port itself (`L2_HAIRPIN_DROP`).
 
-The copy device is a veth that vinberod makes at start. Its other end (`vinbero-bum-p`) stays down, so the copy device sends nothing of its own and receives nothing but the clones. It carries `vinbero_tc_ingress` on TCX ingress and no XDP program. A clone injected back into the ingress port would pass the XDP program again under generic XDP. By then the kernel has moved the outer VLAN tag into `skb->vlan_tci`, so a clone from a tagged circuit is taken for a frame of the port's untagged circuit (`{ifindex, 0}`), and a clone of a QinQ frame for one of the circuit of its inner tag: default-deny drops it, and another customer's circuit there encapsulates it to that circuit's peer. A clone injected into the copy device does not pass XDP, so it is encapsulated the same way under generic and native XDP. TC Mode 2 reads the source AC from `skb->cb` and looks up that AC's ingress VRF and FIB. It takes the request in `skb->cb` only on the copy device, or on the source AC the request names, where the clones go while there is no copy device. On any other device those bytes are someone else's (a qdisc, GRO or the stack of a veth peer leave their own there), and the frame goes on as it is, unless it also carries the BUM metadata of vinbero's XDP program: then it is a copy that is not taken, and is dropped (below). The encapsulated copy leaves with the request cleared, so the tc program of a veth peer, on this node or on another node in generic XDP, does not take it again. A copy on its way back to the source AC when the copy device is named is still taken there. A copy on its way to the copy device when the device is unnamed is not taken, and the device, whose other end is down, sends it nowhere. During a graceful restart vinberod names the copy device to its own programs before its program replaces the earlier one there, so the copies the earlier programs on the ACs still make are taken. A copy that a program built before the copy device made, back on its source AC with the earlier marker, is taken there as long as it carries the BUM metadata of its frame and names the circuit of its AC. A request taken on an AC must name that AC's own circuit, its BD and VLAN, and a peer the flood sends to: a sender behind a veth can choose those bytes. A copy that is not taken, with either marker, is dropped and counted in `BUM_TC_COPY_DROP` when it carries the BUM metadata of its frame, so it is not flooded a second time; without it, it goes on as an ordinary frame. vinberod marks the veth it makes with an interface alias and uses or deletes no device of that name without it. When the copy device cannot be set up (a device of that name exists that vinberod did not make or that carries an XDP program, another TCX program runs on its ingress because a second vinberod in the namespace uses it, its peer is not `vinbero-bum-p` in the same namespace, the TCX program cannot be attached, and so on), or is deleted while vinberod runs, vinberod logs a warning and injects the clones back into the ingress port. While the copy device is down, carries an XDP program, has its peer in another namespace or has lost vinberod's TCX link, the clones go back to the ingress port too, with a warning. The device watch's sweep, which runs every minute while the watch is subscribed, catches a deletion or a change vinberod was not notified of. During a graceful restart, until `TakeOverPrograms`, the earlier process's programs keep their own copy device setting. vinberod keeps the copy device's peer down, also on a device it reuses and when something brings the peer up, and deletes the device only when no TCX program is left on its ingress. `vinbero device attach` refuses a copy device, also one another vinberod marked and under any name of it; another interface named `vinbero-bum` attaches as before. That works under native XDP; under generic XDP the problem above remains. vinberod deletes the copy device when it stops, except with `graceful_restart` ([persistence.md](persistence.md#attaching-the-xdp-program)).
+Processing proceeds in three steps:
+
+1. XDP detects a BUM frame, writes `vlan_id` into the metadata with `bpf_xdp_adjust_meta`, and returns `XDP_PASS`.
+2. TC Mode 1 reads the metadata and, for each PE in `bd_peer_map` that the frame should be flooded to, injects a clone into the ingress of the copy device (`vinbero-bum`) with `clone_redirect`.
+3. TC Mode 2 adds the SRv6 header to each clone, writes the frame's VLAN tags back into the inner frame, and redirects it.
+
+The tags must be written back because, before tc runs, the kernel moves the outer VLAN tag out of the packet data into `skb->vlan_tci` under both generic and native XDP. When `bpf_skb_vlan_pop` removes it, the next tag (the inner tag of a QinQ frame) moves into `skb->vlan_tci` in the same way. Any tag left there would go out on the SRv6 packet, so TC Mode 2 removes that one as well. The inner frame receives its original tags back with their TPID and TCI, including priority, matching how `xdp` mode and known unicast carry frames. This includes a priority tag (VID 0) on a frame from an untagged circuit. A tag removed by the NIC before XDP (RX VLAN offload) also lives in `skb->vlan_tci` and is written back the same way, even though XDP never saw it. Frames with more than two tags are not copied.
+
+The copy device (`vinbero-bum`) is a veth pair created by vinberod at startup. Its peer (`vinbero-bum-p`) stays down, so the copy device transmits nothing on its own and receives nothing except clones. It carries `vinbero_tc_ingress` on TCX ingress and has no XDP program attached.
+
+The copy device prevents re-classification under generic XDP. If a clone were injected back into the ingress port, generic XDP would run the XDP program a second time after the kernel had already moved the outer VLAN tag into `skb->vlan_tci`. A clone from a tagged circuit would then look like a frame from the port's untagged circuit (`{ifindex, 0}`), and a QinQ clone would match the circuit of its inner tag: default-deny would drop it, or another customer's circuit on that key would encapsulate it to that customer's peer. Clones injected into the copy device bypass XDP, so encapsulation works identically under generic and native XDP.
+
+Clone request handling and transitions work as follows:
+
+- TC Mode 2 reads the source AC from `skb->cb` and looks up that AC's ingress VRF and FIB. It accepts the request in `skb->cb` only on the copy device or on the source AC named in the request, where clones are sent while no copy device is available.
+- On any other device, those bytes in `skb->cb` belong to another subsystem such as a qdisc, GRO, or a veth peer's stack, so the frame continues unchanged unless it also carries the BUM metadata of vinberod's XDP program, in which case it is treated as an unaccepted copy and dropped.
+- Each encapsulated copy leaves with the request cleared so that a veth peer's tc program, either on this node or on another node running generic XDP, does not treat it as a request again.
+- A copy already in flight back to the source AC when the copy device becomes active is still accepted on that AC. A copy in flight to the copy device when the copy device is deactivated is not accepted, and because the copy device's peer is down, it goes nowhere.
+- During a `graceful_restart`, vinberod passes the copy device name to its own programs before replacing the earlier program on the copy device, so copies still emitted by the earlier programs on the ACs are accepted. A copy created by an older program from before the copy device existed, sent back to its source AC with the old marker, is also accepted there as long as it carries its frame's BUM metadata and names that AC's circuit.
+- A request accepted on an AC must name that AC's own circuit, BD, VLAN, and a peer targeted by the flood, because a sender behind a veth can set arbitrary bytes in `skb->cb`. Any unaccepted copy with either marker that carries its frame's BUM metadata is dropped and counted in `BUM_TC_COPY_DROP` to prevent double flooding; without BUM metadata, it continues as an ordinary frame.
+
+Copy device lifecycle and failure fallback work as follows:
+
+- vinberod tags the veth it creates with an interface alias and never uses or deletes any device of the same name that lacks that alias.
+- When the copy device cannot be set up or is deleted while vinberod is running, vinberod logs a warning and falls back to injecting clones into the ingress port. Setup can fail if a non-vinberod device or a device carrying an XDP program already exists with that name, if another TCX program is attached to its ingress (such as from a second vinberod in the same namespace), if its peer is not `vinbero-bum-p` in the same namespace, or if the TCX program cannot be attached.
+- Clones also fall back to the ingress port with a warning while the copy device is down, has an XDP program attached, has its peer in another namespace, or has lost vinberod's TCX link. A 1-minute sweep in the device watch catches deletions or state changes whose notifications were missed while subscribed.
+- During a `graceful_restart`, the earlier process's programs keep their own copy device setting until `TakeOverPrograms`. vinberod keeps the copy device's peer down even when reusing an existing device or if something brings the peer up, and deletes the device only when no TCX program remains on its ingress.
+- `vinbero device attach` refuses any copy device, including one tagged by another vinberod and under any name. An unrelated interface named `vinbero-bum` still attaches as before, which works under native XDP while leaving the generic XDP re-classification problem in place.
+- vinberod deletes the copy device on shutdown, except under `graceful_restart`. See [Attaching the XDP program](persistence.md#attaching-the-xdp-program).
 
 ### Port VLAN
 
 The key of `headend_l2_map` is `(ifindex, vlan_id)`.
-The same VLAN can be bound to a different BD on each port. Untagged traffic is expressed as `vlan_id=0`.
+The same VLAN can be bound to a different BD on each port, and untagged traffic uses `vlan_id=0`.
 
 | Case | Key | Meaning |
 |--------|------|------|
@@ -94,12 +119,13 @@ The same VLAN can be bound to a different BD on each port. Untagged traffic is e
 
 ### XDP MAC learning
 
-XDP sees frames before the bridge does, so during H.Encaps.L2 processing XDP writes the src MAC into `fdb_map` itself. The FDB can be built by XDP alone, without relying on the bridge. The FDB watcher helps by learning from the frames that XDP handed to the kernel with XDP_PASS.
+Because XDP sees frames before the bridge does, H.Encaps.L2 writes the source MAC into `fdb_map` directly in XDP. The FDB can be populated by XDP alone without relying on the bridge, while the FDB watcher assists by learning from frames handed to the kernel via `XDP_PASS`.
 
-Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering remote MACs learned by End.DT2. A local frame does not refresh a remote entry's age either, so the frames of a host that moved here do not keep its entry learned from the core alive: the control plane takes the MAC over, or the entry ages out. A source MAC with the group bit (broadcast or multicast) is not learned, and a frame to a group MAC is flooded without an FDB lookup. A MAC the kernel bridge reports learning on a port does replace them, and takes the place of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
-In tc mode, XDP can report a returning source held by a received RT2 even when the bridge silently refreshes its entry.
-This requires the AC port itself to belong to the BD's bridge and the AC to be outside any local Ethernet Segment.
-On a segment, only a live bridge learning notification can trigger takeover.
+Local learning in XDP never overwrites remote entries, preventing local learning on the H.Encaps.L2 path from clobbering remote MACs learned by End.DT2. A local frame does not refresh a remote entry's age either, so traffic from a host that moved locally does not keep its core-learned entry alive; the control plane takes the MAC over or the entry ages out.
+
+A source MAC with the group bit set (broadcast or multicast) is not learned, and a frame addressed to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge reports learning on a port replaces a remote entry and supersedes a received RT2 via MAC Mobility; see [srv6_bgp.md](./srv6_bgp.md#mac-mobility).
+
+In `tc` mode, XDP can report a returning source MAC held by a received RT2 even when the bridge silently refreshes its entry without emitting a notification. This requires the AC port itself to belong to the BD's bridge and the AC to be outside any local Ethernet Segment. On an Ethernet Segment, only a live bridge learning notification triggers takeover.
 
 ### BPF maps
 
@@ -112,15 +138,15 @@ On a segment, only a live bridge learning notification can trigger takeover.
 | `bd_peer_map` | (bd_id, index) | headend_entry | Remote PEs in a BD. Index 0 to 31 are flood slots, 32 to 63 are Ethernet Segment peers, and 64 to 127 are unicast-only peers such as those from RT2 |
 | `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | Reverse lookup from outer src to peer_index |
 
-For the index ranges of `bd_peer_map` and the number of nodes that fit in one BD (32 remote PEs, 33 nodes in total), see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd). MAC learning rewrites an FDB entry in the same way whether the peer it learned from is in a flood slot or in the unicast range. The only entries it does not rewrite are those the control plane pointed at an Ethernet Segment peer.
+For the index ranges of `bd_peer_map` and the per-BD node limit (32 remote PEs, 33 nodes total), see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd). MAC learning rewrites an FDB entry the same way whether the peer sits in a flood slot or in the unicast range; the only entries it does not rewrite are those that the control plane pointed at an Ethernet Segment peer.
 
 ## IRB forwarding
 
 In the [RT5 and IRB example](srv6_bgp.md#routing-between-subnets-with-rt5-and-irb), `10.1.0.10` sends packets for `10.2.0.20` to the gateway MAC of BD 100.
 XDP identifies the BD from the L2 headend circuit and routes in `blue` before consulting the FDB if the destination MAC matches the BD's gateway.
 
-In both modes, XDP checks the TTL or Hop Limit after selecting the headend route or remote BD peer.
-It drops the packet with `HOP_LIMIT_DROP` if the value is 1 or less and decrements it by one otherwise.
+In both symmetric and asymmetric IRB, XDP checks the TTL or Hop Limit after selecting the headend route or remote BD peer.
+It drops the packet with `HOP_LIMIT_DROP` if the value is 1 or less and decrements it by 1 otherwise.
 
 ### Symmetric IRB
 
@@ -140,19 +166,35 @@ Import its RT2s with RT `65000:200`.
 PE 1 looks up the egress SVI and destination MAC in the kernel FIB for `blue`.
 To install imported MAC+IP pairs in the SVI neighbour table, set `--mode asymmetric` on BD 200 too, or keep it symmetric and set `--arp-nd-suppression`.
 
-If the FDB in BD 200 points to a remote PE and the BD peer exists, XDP rewrites both MACs and encapsulates at L2.
-It passes the frame unchanged to the kernel for an unresolved neighbour, a missing or local FDB entry or a missing BD peer.
-If the lookup hits the [unreachable default that closes the table](vrf.md#kernel-device-facet) for `blue`, XDP tries the L3 headend lookup and can use RT5.
-A miss in an open table passes the packet to the kernel.
+If the FDB in BD 200 points to a remote PE and the BD peer exists, XDP rewrites both MACs and encapsulates at L2. It passes the frame unchanged to the kernel in any of these cases:
 
-A BD with an IRB gateway uses tc for [BUM forwarding](bum_mode.md).
+- The neighbour is unresolved
+- The FDB entry is missing or points locally
+- The BD peer is missing
+
+If the lookup hits the [unreachable default that closes the table](vrf.md#kernel-device-facet) for `blue`, XDP tries the L3 headend lookup and can use RT5.
+A miss in an open table passes the packet to the kernel. A BD with an IRB gateway uses `tc` for [BUM forwarding](bum_mode.md).
 
 ## Resource management
 
-Both VRF devices and bridges are managed through the `VrfService` API as facets of a first-class VRF object (see [vrf.md](vrf.md)). Vinbero creates the resources over netlink and persists them in a JSON state file. On restart, Reconcile restores the state, and at boot the resources are seeded into the VRF objects as facets.
+Both VRF devices and bridges are managed through the `VrfService` API as facets of a first-class VRF object; see [vrf.md](vrf.md). Vinbero creates the resources over netlink and persists them in a JSON state file. On restart, Reconcile restores the state, and at boot the resources are seeded into the VRF objects as facets.
 
-Calling VrfBridgeAttach also registers the bridge with FDBWatcher. At registration, the FDB entries the bridge already has go into `fdb_map` as well. At daemon startup, all bridges and bridge facets in the state are registered before FDBWatcher starts, so the MACs the bridge learned before the restart also return to `fdb_map`. FDBWatcher subscribes to neighbour events first and then reads the existing FDB with a separate request. FDBWatcher requests a 1 MiB receive buffer. It uses `SO_RCVBUFFORCE` to exceed `net.core.rmem_max` when permitted and falls back to the kernel limit otherwise. When the subscription ends (for example because the receive buffer overflowed), it subscribes again with the same backoff and logging as the keeper of the encap next hops ([vrf.md](vrf.md#neighbours-of-encap-next-hops)) and reads the existing FDB again. MACs learned or moved in the meantime enter `fdb_map` on that reread. MACs the bridge removed in the meantime stay in `fdb_map` until an ageing pass removes them. Replaying a bridge entry refreshes its timestamp in `fdb_map`, so a bridge expiry (`NUD_STALE`) within the next 30 seconds leaves the entry and its RT2 in place even if XDP has seen no frames from that MAC. When reading the existing FDB fails (including when the kernel interrupts the dump), it reads again with the same backoff as the resubscription, and logs a warning (`netlink listing incomplete; retrying`) only when the error changes.
+Calling `VrfBridgeAttach` also registers the bridge with FDBWatcher. FDBWatcher behaves and recovers from errors as follows:
 
-Circuits created with `HeadendL2Create` (`headend_l2_map` and the ESI) are also saved in the state file and restored on restart. A saved circuit is restored only on the interface that still has its saved ifindex, name and MAC; if any changed, its record and its entry are removed and it must be created again, even with `pin_maps`. Ethernet Segments created with `EsCreate` (`esi_map`, including the DF and the RT4 RD chosen by the operator) are saved in the state file too and restored before the circuits, with or without `pin_maps` ([persistence.md](persistence.md#ethernet-segment)). The ESI of a BD peer created by hand survives only with `pin_maps`; peers and ES members created from BGP RT2 / RT3 / RT4 come back as the routes are received. The EVPN FDB entries and peers written by the previous BGP applier are removed before XDP is attached, with or without BGP, except under `settings.graceful_restart.enabled` with BGP enabled, where current-layout entries of the same local ASN are kept until the restart sweep, after earlier-layout flood-range ES peers of that ASN or with no owner (and the FDB entries pointing at them) are purged ([vrf.md](vrf.md#removing-bgp-entries-at-startup)). When BGP is enabled, routes are written again as they are received. For details on both, see [persistence.md](persistence.md#l2-headend-circuits) and [vrf.md](vrf.md#persistence-and-boot). On delete or detach, both check that no SID refers to them (ignoring the EVPN exporter's own SIDs on bridge detach) and return an error if one does: `VrfBridgeDetach` also refuses while an IRB facet remains, a non-exporter End.DT2/DT2M SID references the bridge by ifindex, or a runtime port is still attached to it, and `VrfDelete` also refuses while any ingress AC, `vrf-bgp` binding, attached bridge, IRB facet (on this VRF or referencing this L3 VRF), headend entry in that VRF (or an RPC/plugin owner record left without one), or plugin decap-VRF grant remains.
+- At registration, any FDB entries the bridge already holds are loaded into `fdb_map`. At daemon startup, all bridges and bridge facets from state are registered before FDBWatcher starts, so MACs learned by the bridge before restart return to `fdb_map`.
+- FDBWatcher subscribes to neighbour events first and then reads the existing FDB with a separate request. It requests a 1 MiB receive buffer using `SO_RCVBUFFORCE` to exceed `net.core.rmem_max` when permitted, and falls back to the kernel limit otherwise.
+- When the subscription ends, for example due to a receive buffer overflow, it resubscribes using the same backoff and logging as the encap next-hop keeper and reads the existing FDB again. See [vrf.md](vrf.md#neighbours-of-encap-next-hops) for backoff and logging details.
+- MACs learned or moved while unsubscribed enter `fdb_map` on that reread, while MACs removed by the bridge in the meantime remain in `fdb_map` until an ageing pass removes them. Replaying a bridge entry refreshes its timestamp in `fdb_map`, so a bridge expiry (`NUD_STALE`) within the next 30 seconds leaves the entry and its RT2 intact even if XDP has seen no frames from that MAC.
+- When reading the existing FDB fails, including when the kernel interrupts the dump, FDBWatcher retries with the same backoff as resubscription and logs `netlink listing incomplete; retrying` only when the error changes.
 
-For the dependencies between API calls and the order in which to use them, see [api_sequence.md](api_sequence.md).
+Persistence and deletion guards for L2 circuits, Ethernet Segments, and EVPN entries work as follows:
+
+- Circuits created with `HeadendL2Create` (`headend_l2_map` and the ESI) are saved in the state file and restored on restart. A saved circuit is restored only if the interface still has the saved ifindex, name, and MAC; if any changed, its record and entry are removed and it must be recreated, even with `pin_maps`.
+- Ethernet Segments created with `EsCreate` (`esi_map`, including the operator-chosen DF and RT4 RD) are also saved in the state file and restored before circuits regardless of `pin_maps`. See [Ethernet Segment](persistence.md#ethernet-segment).
+- The ESI of a manually created BD peer survives only with `pin_maps`. Peers and ES members created from BGP RT2, RT3, and RT4 return as routes are received again.
+- EVPN FDB entries and peers written by the previous BGP applier are removed before XDP attaches, whether BGP is enabled or not. The exception is `settings.graceful_restart.enabled` with BGP enabled, which keeps current-layout entries of the same local ASN until the restart sweep after purging any earlier-layout flood-range ES peers of that ASN or with no owner along with the FDB entries pointing at them; see [vrf.md](vrf.md#removing-bgp-entries-at-startup). When BGP is enabled, routes are rewritten as they arrive; see [L2 headend circuits](persistence.md#l2-headend-circuits) and [Persistence and boot](vrf.md#persistence-and-boot).
+- On delete or detach, both operations verify that no SID refers to the resource and return an error if one does. Bridge detach ignores the EVPN exporter's own SIDs.
+- `VrfBridgeDetach` refuses while an IRB facet remains, a non-exporter End.DT2/DT2M SID references the bridge by ifindex, or a runtime port is still enslaved to it.
+- `VrfDelete` refuses while any ingress AC, `vrf-bgp` binding, attached bridge, IRB facet on this VRF or referencing this L3 VRF, headend entry in that VRF (including an RPC or plugin owner record left without an entry), or plugin decap-VRF grant remains.
+
+For API call dependencies and ordering, see [api_sequence.md](api_sequence.md).

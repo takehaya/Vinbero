@@ -15,15 +15,13 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-**Packet walk (host1 to host2):**
-1. host1 pings 172.0.2.1 over IPv4
-2. **router1 (Vinbero XDP)** runs H.Encaps:
-   - encapsulates the IPv4 packet in IPv6 + SRH
-   - outer DA: fc00:2::1 (the first segment)
-   - segment list: [fc00:2::1, fc00:3::3]
-3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
-4. router3 runs End.DX4 on fc00:3::3 and restores the IPv4 packet
-5. host2 receives the ping
+Packet flow from `host1` to `host2`:
+
+1. `host1` pings `172.0.2.1` over IPv4.
+2. `router1` (Vinbero XDP) runs `H.Encaps`, encapsulating the IPv4 packet in IPv6 + SRH with outer DA `fc00:2::1` (the first segment) and segment list `[fc00:2::1, fc00:3::3]`.
+3. `router2` runs `End` on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. `router3` runs `End.DX4` on `fc00:3::3` and restores the original IPv4 packet.
+5. `host2` receives the ping.
 
 ## Quick start
 
@@ -67,14 +65,14 @@ sudo ip netns exec hv4-router2 tcpdump -i hv4-rt2rt1 -n ip6
 ```
 
 The SRv6 Routing Header (RT6) carries the segment list
-[fc00:2::1, fc00:3::3].
+`[fc00:2::1, fc00:3::3]`.
 
 ### Headend entry in a named VRF
 
 A headend entry belongs to a VRF: without `--vrf` every `hv4` command acts on
 the global VRF, and `list` / `flush` take `--all-vrfs` for every VRF. The
-same prefix can also be installed in a named VRF that already exists
-(`--vrf` with an unknown name is refused). The data plane looks a packet up
+same prefix can also be installed in an existing named VRF. Passing an
+unknown VRF name to `--vrf` is refused. The data plane looks a packet up
 in the VRF of the access circuit it arrived on; the ping above enters on a
 port with no access circuit, so it keeps using the global entry.
 

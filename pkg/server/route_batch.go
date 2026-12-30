@@ -28,6 +28,12 @@ import (
 // A daemon that stops in the middle of a request may lose that request's
 // changes, never one saved before it.
 type routeBatch struct {
+	// Optional incremental save when exactly one record changed. A
+	// reinsert after a failed withdrawal always saves the full set.
+	saveOne func() error
+	// The store can keep reinserted records even on a write failure.
+	saveAgain func() error
+
 	cur     int
 	changes []routeChange
 	afters  []routeAfter
@@ -160,7 +166,7 @@ func runRouteBatch[T any](ctx context.Context, opMu *sync.Mutex, items []T, appl
 	opMu.Lock()
 	defer opMu.Unlock()
 	errs := make([]error, len(items))
-	b := &routeBatch{}
+	b := &routeBatch{saveAgain: save}
 	for i, item := range items {
 		if err := ctx.Err(); err != nil {
 			for j := i; j < len(items); j++ {
@@ -176,7 +182,11 @@ func runRouteBatch[T any](ctx context.Context, opMu *sync.Mutex, items []T, appl
 	ctx = context.WithoutCancel(ctx)
 	defer b.resolveAliases(errs)
 	if len(b.changes) > 0 {
-		if err := save(); err != nil {
+		commit := save
+		if len(b.changes) == 1 && b.saveOne != nil {
+			commit = b.saveOne
+		}
+		if err := commit(); err != nil {
 			b.revertAll(ctx, errs, err)
 			return errs
 		}
@@ -188,7 +198,7 @@ func runRouteBatch[T any](ctx context.Context, opMu *sync.Mutex, items []T, appl
 		}
 	}
 	if len(b.resave) > 0 {
-		if err := save(); err != nil {
+		if err := b.saveAgain(); err != nil {
 			for _, e := range b.resave {
 				errs[e] = errors.Join(errs[e], fmt.Errorf("save the record put back: %w", err))
 			}

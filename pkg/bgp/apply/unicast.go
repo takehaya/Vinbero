@@ -72,9 +72,10 @@ func defaultResolveIface(name string) (int, error) {
 // (unwarnedRefusedLocked).
 //
 // mu is held across a kernel write and its record, by applyUnicast, the
-// unicast pass, the sweep and CleanupFIB, so one that runs off the route
-// goroutine (the retry, the restart timer) cannot write a prefix between
-// another's write and its record.
+// unicast pass and the sweep, so a retry or restart timer cannot write a
+// prefix between another's write and its record. At shutdown CleanupFIB
+// snapshots and forgets the records under mu. A retry with an older list
+// rechecks pending under mu and finds no work during the kernel cleanup.
 type unicastPath struct {
 	nextHop   netip.Addr
 	llgrStale bool
@@ -92,6 +93,7 @@ type unicastHeld struct {
 	gateways  map[netip.Prefix][]netip.Addr
 	hopVia    map[netip.Addr][]fib.NextHop
 	resolver  nextHopResolver
+	large     struct{ paths, installed, gateways bool }
 }
 
 // nextHopResolver resolves a next hop (netlinkwatch.MainTable). A next hop is
@@ -182,6 +184,7 @@ func (u *unicastHeld) dropPath(p netip.Prefix, src bgp.PathSource) {
 	delete(u.paths[p], src)
 	if len(u.paths[p]) == 0 {
 		delete(u.paths, p)
+		trimDrainedIndex(&u.paths, &u.large.paths)
 	}
 }
 
@@ -230,7 +233,10 @@ func (u *unicastHeld) forget() {
 func (u *unicastHeld) setInstalled(p netip.Prefix, r unicastRoute) { u.installed[p] = r }
 
 // dropInstalled forgets p's route.
-func (u *unicastHeld) dropInstalled(p netip.Prefix) { delete(u.installed, p) }
+func (u *unicastHeld) dropInstalled(p netip.Prefix) {
+	delete(u.installed, p)
+	trimDrainedIndex(&u.installed, &u.large.installed)
+}
 
 // setGateways records, after a write of p, the gateways p's next hops
 // resolved to: tried, those of the paths the write tried, and those of the
@@ -255,6 +261,7 @@ func (u *unicastHeld) setGateways(p netip.Prefix, tried []fib.NextHop) {
 	}
 	if len(gws) == 0 {
 		delete(u.gateways, p)
+		trimDrainedIndex(&u.gateways, &u.large.gateways)
 		return
 	}
 	u.gateways[p] = gws

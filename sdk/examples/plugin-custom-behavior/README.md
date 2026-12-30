@@ -20,7 +20,7 @@ Together they are one operator-defined SRv6 endpoint behavior, end to end:
 ## What it does
 
 The plugin counts each packet addressed to its SID.
-With `next_csid_format` set, the control-plane half requests NEXT and writes the format to `plugin_raw[0]` (1 for F3216, 2 for F4816, 3 for F3232).
+With `next_csid_format` set, the control-plane half requests NEXT and writes the format code to `plugin_raw[0]`: 1 for F3216, 2 for F4816, and 3 for F3232.
 When the argument is nonzero, the plugin consumes the node and function and returns `XDP_PASS` for Linux to forward the shifted packet.
 The next destination needs a kernel route, even if it is local.
 
