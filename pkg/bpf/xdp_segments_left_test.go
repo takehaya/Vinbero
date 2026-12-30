@@ -222,95 +222,123 @@ func TestXDPProgTransitSRHBounds(t *testing.T) {
 	}
 }
 
-// With Segments Left above 0, End.M.GTP6.D and End.M.GTP6.D.Di handle GTP-U
-// only and do not advance the segment list for anything else. A tunnel
-// payload (IPv4, IPv6, Ethernet) that the kernel would forward would go,
-// unchanged, back towards the route covering the SID: it is dropped, as with
-// Segments Left 0. One for an address of this node, any other upper-layer
-// header and GTP-U itself are treated as before.
-func TestXDPProgEndMGtp6DSegmentsLeftNotGTPU(t *testing.T) {
+// RFC 9433 Sec.6.3 and 6.4 discard a packet with Segments Left above 0 at
+// End.M.GTP6.D and End.M.GTP6.D.Di. The first converts GTP-U with segments
+// left, an extension of Vinbero's; the second converts nothing and leaves the
+// packet to the kernel's SRv6 stack. Any packet that is not converted and
+// that the kernel would forward, unchanged, back towards the route covering
+// the SID, is dropped, whatever its payload. The kernel gets it when it would
+// not forward it: one for an address of this node, or without a route.
+func TestXDPProgEndMGtp6DSegmentsLeftNotConverted(t *testing.T) {
 	port := slotEmptyEnv(t) // routes fd00:5e:5e::/48, owns fd00:5e::1
 	neighAdd(t, int(port), "fd00:5e::2")
 	h := newXDPTestHelperWithStats(t)
 	const routed, own, noRoute = "fd00:5e:5e::d6", "fd00:5e::1", "fd00:7f::d6"
 	outer := net.ParseIP("2001:db8:1::1")
-	next := []net.IP{net.ParseIP("fd00:5e:5e::101"), net.ParseIP("fd00:5e:5e::102")}
 	in4s, in4d := net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2")
-	// SRH[0] is the last segment; the SID is the one Segments Left names.
-	segments := func(sid net.IP, sl uint8) []net.IP { return append(append([]net.IP(nil), next[:sl]...), sid) }
-	tunnel := map[string]func(sid net.IP, sl uint8) ([]byte, error){
-		"IPv4": func(sid net.IP, sl uint8) ([]byte, error) {
-			return buildEncapsulatedPacket(outer, sid, segments(sid, sl), sl, in4s, in4d, innerTypeIPv4)
-		},
-		"IPv6": func(sid net.IP, sl uint8) ([]byte, error) {
-			return buildEncapsulatedPacket(outer, sid, segments(sid, sl), sl,
-				net.ParseIP("2001:db8:9::1"), net.ParseIP("2001:db8:9::2"), innerTypeIPv6)
-		},
-		"Ethernet": func(sid net.IP, sl uint8) ([]byte, error) {
-			return buildL2EncapsulatedPacket(outer, sid, segments(sid, sl), sl, 100, in4s, in4d, true)
-		},
+	// segs[0] is the last segment; the SID is the one Segments Left names.
+	segments := func(sid net.IP, sl uint8, n int) []net.IP {
+		segs := make([]net.IP, n)
+		for i := range segs {
+			segs[i] = net.ParseIP("fd00:5e:5e::100")
+			segs[i][15] = byte(i + 1)
+		}
+		segs[sl] = sid
+		return segs
+	}
+	// payload puts body, of the protocol nh, behind an SRH of n segments
+	// (0 for the shortest that Segments Left allows).
+	payload := func(nh byte, n int, body []byte) func(net.IP, uint8) ([]byte, error) {
+		return func(sid net.IP, sl uint8) ([]byte, error) {
+			segs := segments(sid, sl, max(n, int(sl)+1))
+			pkt, err := buildSRv6Packet(outer, sid, segs, sl)
+			if err != nil {
+				return nil, err
+			}
+			const srh = ethHeaderLen + ipv6HeaderLen
+			end := srh + srhBaseLen + len(segs)*ipv6AddrLen
+			pkt = append(pkt[:end:end], body...)
+			pkt[srh] = nh
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], uint16(len(pkt)-srh))
+			return pkt, nil
+		}
 	}
 	gtpu := func(sid net.IP, sl uint8) ([]byte, error) {
-		return buildSRv6WithGTPUPayloadSegs(outer, sid, next[:sl], 0x12345678, 9, in4s.To4(), in4d.To4())
+		return buildSRv6WithGTPUPayloadSegs(outer, sid, segments(sid, sl, int(sl)+1)[:sl], 0x12345678, 9, in4s.To4(), in4d.To4())
 	}
-	other := map[string]func(sid net.IP, sl uint8) ([]byte, error){
-		"ICMPv6": func(sid net.IP, sl uint8) ([]byte, error) {
-			return buildSRv6Packet(outer, sid, segments(sid, sl), sl)
-		},
-		"UDP to another port": func(sid net.IP, sl uint8) ([]byte, error) {
-			pkt, err := gtpu(sid, sl)
-			if err == nil {
-				binary.BigEndian.PutUint16(pkt[ethHeaderLen+ipv6HeaderLen+srhBaseLen+(int(sl)+1)*ipv6AddrLen+2:], 2153)
-			}
-			return pkt, err
-		},
+	// The UDP and GTP-U headers and the inner packet of gtpu.
+	gpdu := func(edit func([]byte)) []byte {
+		pkt, err := gtpu(net.ParseIP(routed), 1)
+		must(t, "build GTP-U", err)
+		body := bytes.Clone(pkt[ethHeaderLen+ipv6HeaderLen+srhBaseLen+2*ipv6AddrLen:])
+		edit(body)
+		return body
 	}
+	ip4 := gpdu(func([]byte) {})[8+16:] // behind UDP and GTP-U with its PDU Session Container
+	if ip4[0] != 0x45 {
+		t.Fatalf("no IPv4 header behind GTP-U: %x", ip4[:4])
+	}
+	type packet struct {
+		name  string
+		build func(sid net.IP, sl uint8) ([]byte, error)
+	}
+	notGTPU := []packet{
+		{"IPv4", payload(4, 0, ip4)},
+		{"IPv6", func(sid net.IP, sl uint8) ([]byte, error) {
+			return buildEncapsulatedPacket(outer, sid, segments(sid, sl, int(sl)+1), sl,
+				net.ParseIP("2001:db8:9::1"), net.ParseIP("2001:db8:9::2"), innerTypeIPv6)
+		}},
+		{"Ethernet", func(sid net.IP, sl uint8) ([]byte, error) {
+			return buildL2EncapsulatedPacket(outer, sid, segments(sid, sl, int(sl)+1), sl, 100, in4s, in4d, true)
+		}},
+		{"ICMPv6", func(sid net.IP, sl uint8) ([]byte, error) {
+			return buildSRv6Packet(outer, sid, segments(sid, sl, int(sl)+1), sl)
+		}},
+		{"TCP", payload(6, 0, make([]byte, 20))},
+		{"GRE", payload(47, 0, append([]byte{0, 0, 8, 0}, ip4...))},
+		{"No Next Header", payload(59, 0, nil)},
+		{"IPv4 behind Destination Options", payload(60, 0, append([]byte{4, 0, 1, 4, 0, 0, 0, 0}, ip4...))},
+		{"UDP to another port", payload(17, 0, gpdu(func(b []byte) { binary.BigEndian.PutUint16(b[2:], 2153) }))},
+		{"a cut UDP header", payload(17, 0, gpdu(func([]byte) {})[:7])},
+		{"a cut GTP-U header", payload(17, 0, gpdu(func([]byte) {})[:8+7])},
+		{"GTP-U Echo Request", payload(17, 0, gpdu(func(b []byte) { b[8+1] = 1 }))},
+	}
+	longSRH := packet{"GTP-U behind an SRH of 10 segments", payload(17, 10, gpdu(func([]byte) {}))}
 	policySrc, _ := ParseIPv6("fd00:200::1")
 	policy, n, _ := ParseSegments([]string{"fd00:d1::100"})
 
 	for _, c := range []struct {
-		name   string
-		action uint8
-		aux    func() *SidAuxEntry
+		name    string
+		action  uint8
+		aux     func() *SidAuxEntry
+		packets []packet
 	}{
-		{"End.M.GTP6.D", actionEndMGTP6D, func() *SidAuxEntry { return NewSidAuxGtp6d(8) }},
-		{"End.M.GTP6.D bound to a policy", actionEndMGTP6D, func() *SidAuxEntry { return NewSidAuxGtp6dPolicy(8, policySrc, policy, n) }},
-		{"End.M.GTP6.D.Di", actionEndMGTP6DDI, func() *SidAuxEntry { return nil }},
+		{"End.M.GTP6.D", actionEndMGTP6D, func() *SidAuxEntry { return NewSidAuxGtp6d(8) }, []packet{longSRH}},
+		{"End.M.GTP6.D bound to a policy", actionEndMGTP6D, func() *SidAuxEntry { return NewSidAuxGtp6dPolicy(8, policySrc, policy, n) }, []packet{longSRH}},
+		{"End.M.GTP6.D.Di", actionEndMGTP6DDI, func() *SidAuxEntry { return nil }, []packet{longSRH, {"GTP-U", gtpu}}},
 	} {
-		// Not subtests: the namespace belongs to this goroutine's thread.
-		check := func(name string, sid string, sl uint8, build func(net.IP, uint8) ([]byte, error), want uint32) {
-			t.Helper()
-			for _, tag := range gtpTagCases {
-				pkt, err := build(net.ParseIP(sid), sl)
-				must(t, "build "+name, err)
-				pkt = tag.tag(pkt)
-				delta := statDelta(t, h)
-				ret, out := h.runOnIfindex(pkt, port)
-				var drops uint64
-				if want == XDP_DROP {
-					drops = 1
-				}
-				if ret != want || delta("DECAP_PROTO_DROP") != drops || delta("DROP") != drops || !bytes.Equal(out, pkt) {
-					t.Errorf("%s at %s, SL=%d, %s, %s: action %d, DECAP_PROTO_DROP +%d, DROP +%d, changed %v; want %d, +%d, +%d, unchanged",
-						c.name, sid, sl, name, tag.name, ret, delta("DECAP_PROTO_DROP"), delta("DROP"), !bytes.Equal(out, pkt), want, drops, drops)
-				}
-			}
-		}
 		for _, sid := range []string{routed, own, noRoute} {
 			must(t, "create "+sid, h.mapOps.CreateSidFunction(sid+"/128", &SidFunctionEntry{Action: c.action}, c.aux(), OwnerRPC))
 			for _, sl := range []uint8{1, 2} {
-				want := uint32(XDP_PASS)
+				want, drops := uint32(XDP_PASS), uint64(0)
 				if sid == routed {
-					want = XDP_DROP
+					want, drops = XDP_DROP, 1
 				}
-				for name, build := range tunnel {
-					check(name, sid, sl, build, want)
-				}
-				for name, build := range other {
-					check(name, sid, sl, build, XDP_PASS)
+				for _, p := range append(notGTPU[:len(notGTPU):len(notGTPU)], c.packets...) {
+					// Not subtests: the namespace belongs to this goroutine's thread.
+					for _, tag := range gtpTagCases {
+						pkt, err := p.build(net.ParseIP(sid), sl)
+						must(t, "build "+p.name, err)
+						pkt = tag.tag(pkt)
+						delta := statDelta(t, h)
+						ret, out := h.runOnIfindex(pkt, port)
+						if ret != want || delta("SEGMENTS_LEFT_DROP") != drops || delta("DROP") != drops || !bytes.Equal(out, pkt) {
+							t.Errorf("%s at %s, SL=%d, %s, %s: action %d, SEGMENTS_LEFT_DROP +%d, DROP +%d, changed %v; want %d, +%d, +%d, unchanged",
+								c.name, sid, sl, p.name, tag.name, ret, delta("SEGMENTS_LEFT_DROP"), delta("DROP"), !bytes.Equal(out, pkt), want, drops, drops)
+						}
+					}
 				}
 				if c.action == actionEndMGTP6DDI {
-					check("GTP-U", sid, sl, gtpu, XDP_PASS)
 					continue
 				}
 				pkt, err := gtpu(net.ParseIP(sid), sl)

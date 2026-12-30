@@ -62,9 +62,8 @@ static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_off
     return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
 }
 
-// The SID has no segment left to advance, or is an End.M.GTP6.D that takes
-// GTP-U only, and leaves the packet intact.
-// nh is the Next Header of the SRH, or of IPv6 without an SRH.
+// The SID has no segment left to advance and leaves the packet intact.
+// nh is the Next Header of the spent SRH, or of IPv6 without an SRH.
 // A tunnel payload (IPv4, IPv6, Ethernet) without the USD flavor, or an
 // Ethernet frame, which USD does not take, is treated as at an L2 SID
 // (l2_nosrh_not_a_frame): the kernel gets it when it is for this node, and
