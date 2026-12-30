@@ -57,9 +57,29 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 )
 
-// The fork follows osrg/gobgp at 463bc5ff (after v4.12.0). It adds
-// draft-01 MUP framing and padded ISD input, opaque families, deferred
-// listening, OPEN and restart handling, and the EVPN MAC path lookup.
-// It also preserves BGP-LS wire identity, queued path IDs and withdrawals
-// at the prefix limit. The guest modules need their own replacements.
-replace github.com/osrg/gobgp/v4 => ../gobgp
+// The gobgp fork is upstream master at 463bc5ff (after v4.12.0) plus:
+//   - draft-mpmz-bess-mup-safi-01 T1ST framing (a source-less T1ST route has
+//     no source length octet; -03 framing is still accepted and sent on
+//     unchanged), and ISD routes with a padded prefix;
+//   - plugin-defined opaque families with a route-key framing hook;
+//   - BgpServer.StartListening, which opens the BGP listeners after the
+//     neighbors are configured;
+//   - graceful restart: a connection collision is not a restart of the peer,
+//     neighbors of a dynamic range and of a peer group take part in our own
+//     restart, and each peer only within its restart window;
+//   - session handling: OpenConfirm timers from the current OPEN, socket and
+//     OPEN kept together through a collision, Cease on removal before
+//     Established;
+//   - withdrawals: those in an UPDATE that hits the prefix limit reach the
+//     RIB, skipped ones do not become an End-of-RIB, and queued path IDs
+//     survive an inbound soft reset;
+//   - BGP-LS NLRI kept as received, one TLV per SRv6 End.X SID, SR Policy
+//     segment lists with unsupported types kept opaque, and tunnel sub-TLV
+//     lengths encoded without shared writes;
+//   - EVPN MAC paths listed by route target and MAC, and MAC mobility that
+//     compares the ESI as RFC 7432 defines it;
+//   - policies match and remove only transitive extended communities;
+//   - literal MRT directories, and RPKI clients that stop when deleted.
+// Go does not apply these replacements to the guest modules, which carry their
+// own. If these land in upstream gobgp the replace directive can be dropped.
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.0.0-20261230112133-8907b6c0f8af
