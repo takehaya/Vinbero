@@ -51,11 +51,15 @@ func (f *fakeFdbMapOps) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, _ ui
 		return nil
 	}
 	f.deleted = append(f.deleted, mac.String())
+	f.markGone(mac)
+	return nil
+}
+
+func (f *fakeFdbMapOps) markGone(mac net.HardwareAddr) {
 	if f.gone == nil {
 		f.gone = make(map[string]bool)
 	}
 	f.gone[mac.String()] = true
-	return nil
 }
 
 // oifOf is the port of the aged entry a.
@@ -70,6 +74,7 @@ func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey, uint32) bo
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
 		if a.IsRemote || !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}, f.oifOf(a)) {
+			f.markGone(a.MAC)
 			out = append(out, a)
 		}
 	}
@@ -82,6 +87,7 @@ func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, kee
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
 		if !a.IsRemote && inBD(a.BDID) && !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}, f.oifOf(a)) {
+			f.markGone(a.MAC)
 			out = append(out, a)
 		}
 	}
@@ -344,6 +350,26 @@ func TestAgeAndWithdrawReportsLocalAndRemote(t *testing.T) {
 	}
 }
 
+// A bridge learn can publish an entry again while the ageing pass is
+// still deleting other keys. Its later report describes the old entry.
+func TestWithdrawAgedPreservesRelearnedMAC(t *testing.T) {
+	live := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
+	gone := net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	ops.aged = []bpf.AgedFdbEntry{{BDID: 100, MAC: live}, {BDID: 100, MAC: gone}}
+	aged, err := ops.AgeFdbEntries(1e9, func(bpf.FdbKey, uint32) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_NEWNEIGH, Neigh: bridgeNeigh(live)})
+	w.withdrawAged(aged)
+	want := []macEvent{{bdID: 100, mac: live.String(), added: true}, {bdID: 100, mac: gone.String()}}
+	if !slices.Equal(sink.events, want) {
+		t.Fatalf("events = %+v, want %+v", sink.events, want)
+	}
+}
+
 // reconcilingSink is a MACSink that counts the reconciliation passes it is
 // asked to withdraw gone MACs in.
 type reconcilingSink struct {
@@ -473,6 +499,10 @@ func TestMACSinksGetIndependentCopies(t *testing.T) {
 type macSinkFunc func(bdID uint16, mac net.HardwareAddr, added bool)
 
 func (f macSinkFunc) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool) { f(bdID, mac, added) }
+
+func (f *fakeFdbMapOps) GetFdb(uint16, net.HardwareAddr) (*bpf.FdbEntry, error) {
+	return nil, unix.ENOENT
+}
 
 func (f *fakeFdbMapOps) GetHeadendL2(uint32, uint16) (*bpf.HeadendEntry, error) {
 	return nil, unix.ENOENT

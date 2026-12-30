@@ -38,7 +38,7 @@ cp -i plugin.c capped.c
         step = 4;
 ```
 
-ここまでに、プログラムは SID ごとの設定データ（**aux**）から `increment` を読み、加算する量を `step` に入れています。
+ここまでに、プログラムは SID ごとの設定データ（aux）から `increment` を読み、加算する量を `step` に入れています。
 aux がない場合と `increment` が 0 の場合は、初期値の 1 が残ります。
 新しい 2 行は、この値が決まった後に上限を適用します。
 
@@ -66,7 +66,7 @@ test -r counter_lab.sh &&
   grep -Fl counter_lab.sh setup.sh test.sh teardown.sh
 ```
 
-**3 本すべてのファイル名が表示された場合だけ**先に進みます。
+3 本すべてのファイル名が表示された場合だけ、先に進みます。
 旧版のスクリプトは同名の namespace を削除したり、ほかの daemon を停止したりすることがあります。
 
 端末 A で [setup.sh](../../../sdk/examples/plugin-counter/setup.sh) が生成した設定を使い、daemon を前面で動かしたままにします。
@@ -118,7 +118,7 @@ ip netns exec plgcnt-host1 ping -6 -c 3 -W 2 fc00:3::3
 起動直後は、最初の ping だけがタイムアウトする場合があります。
 その場合は同じ ping をもう一度実行し、3 個とも応答が戻ることを確認してから測定に進んでください。
 
-応答があれば、元のプログラムを endpoint の **slot** 32 に登録します。
+応答があれば、元のプログラムを endpoint の slot 32 に登録します。
 slot は、Vinbero が呼び出すプログラムを格納する表の番号です。
 
 ```bash
@@ -180,7 +180,7 @@ probe_counter
     return XDP_DROP;
 ```
 
-plugin は固有の map に `step` を加算し、**tail call** で組み込みの `End` に処理を渡します。
+plugin は固有の map に `step` を加算し、tail call で組み込みの `End` に処理を渡します。
 成功すると plugin には戻らず、`End` が宛先を `fc00:3::3` に進めます。
 最後の `return XDP_DROP;` は tail call に失敗したときだけ実行されます。
 

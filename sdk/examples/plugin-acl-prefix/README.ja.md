@@ -11,7 +11,7 @@ rule は plugin aux (`vinbero_ipv6_prefix_t`) にあり、`--plugin-aux-json` �
 - plugin はパケットごとに外側の IPv6 の src を調べます。
   それが `prefix_len` bit で `deny_src` に一致し、かつ `action == 1` (DROP) なら、パケットを drop します。
   それ以外のパケットは `bpf_tail_call` で vinbero の built-in の End に渡します。End が segment list を進めて転送するので、SID は ACL の付いた End として働きます。
-  `XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡り、その SID を持たないカーネルは処理しません。
+  `XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡ります。カーネル側にその SID は存在しないため、パケットはそのまま破棄されます。
 - 同じ plugin の slot を指し、異なる aux の rule を持つ SID を 2 つ作ります。
   rule を plugin 自身の map ではなく aux に置くのは、このためです。
 

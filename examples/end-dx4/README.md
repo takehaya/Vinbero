@@ -15,17 +15,17 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-**Packet walk (host1 to host2):**
-1. host1 pings 172.0.2.1 over IPv4
+Packet walk from host1 to host2:
+
+1. host1 pings `172.0.2.1` over IPv4.
 2. router1 runs Linux native H.Encaps:
-   - the IPv4 packet is encapsulated in IPv6 + SRH
-   - outer DA: fc00:2::1 (the first segment)
-   - segment list: [fc00:2::1, fc00:3::3]
-3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
-4. **router3 (Vinbero XDP)** runs End.DX4 on fc00:3::3:
-   - strips the outer IPv6 + SRH headers
-   - forwards the inner IPv4 packet via a FIB lookup (the SID has no `--nexthop`; with one it sends the packet to that adjacency)
-5. host2 receives the ping
+   - The IPv4 packet is encapsulated in IPv6 + SRH.
+   - Outer DA is `fc00:2::1` (the first segment), and the segment list is `[fc00:2::1, fc00:3::3]`.
+3. router2 runs End on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. router3 (Vinbero XDP) runs End.DX4 on `fc00:3::3`:
+   - Strips the outer IPv6 + SRH headers.
+   - Forwards the inner IPv4 packet via a FIB lookup. Because the SID has no `--nexthop`, it uses the FIB; when `--nexthop` is set, it sends the packet to that adjacency.
+5. host2 receives the ping.
 
 ## Quick start
 

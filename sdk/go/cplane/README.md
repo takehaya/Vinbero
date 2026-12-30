@@ -64,7 +64,13 @@ Call `guest.Grants()` from `Configure` to read them as a `cplane.Grants`, and ke
 For example, the [custom-behavior example](../../examples/cplane-custom-behavior/README.md) takes its behavior from the claim and its receive prefixes from the headend scope, so a receiver is registered with no configuration at all.
 A native adapter decodes the same bytes with `cplane.DecodeGrants` and passes the result to the shared controller.
 
-The host enforces `FeatureLocalSIDArgument` (parameterized local SIDs and SID Structure co-binding), `FeatureScopedBGPMetadata` (scope-authorized Prefix-SID Sub-Sub-TLVs 2..254 and RFC 8092 BGP Large Communities), and `FeatureOpaqueFamilies` (operator-defined opaque BGP families and composite route keys) fail-closed before opening a transaction on older hosts.
+The host exposes three optional feature flags:
+
+- `FeatureLocalSIDArgument`: parameterized local SIDs and SID Structure co-binding
+- `FeatureScopedBGPMetadata`: scope-authorized Prefix-SID Sub-Sub-TLVs 2..254 and RFC 8092 BGP Large Communities
+- `FeatureOpaqueFamilies`: operator-defined opaque BGP families and composite route keys
+
+On older hosts, the client enforces these flags fail-closed before opening a transaction.
 
 Grants are information, not authority.
 The host checks every declaration against the registration whatever the plugin does with them, so a plugin that misreads its grants loses declarations but gains nothing.
@@ -131,7 +137,7 @@ See [grouping route updates](../../cplane-route-api.md#grouping-route-updates) f
 
 ## Building
 
-Build with standard Go (Go 1.24 or later supports WASI reactors). This
+Build with standard Go; Go 1.24 or later supports WASI reactors. This
 repository builds its committed WASM artifacts with the `go.mod` version
 (currently 1.26.0) through `GOTOOLCHAIN`; the Go 1.27.3 that `mise.toml` pins
 is for daemon builds and tests:
@@ -179,7 +185,7 @@ still apply. Both compilers use the same SDK callbacks and ABI 1.
 
 Construct `cplane.Client{Host: guest.Host{}}` and call `ApplyHeadendV4`,
 `ApplyHeadendV6`, `ApplyAdvertise`, `ApplyLocalSIDs`, `ApplySRPolicies` or
-`Publish`. Each slice is the **complete desired set for that kind**; an empty
+`Publish`. Each slice is the complete desired set for that kind; an empty
 slice removes that kind's entries belonging to this plugin. `ApplyGroups`
 declares headends per group under an input policy, `ApplyMaps` replaces the rows
 of the maps it names, and `ApplyComposition` submits a complete composition. The client stages chunks of at most 32 KiB
@@ -371,7 +377,7 @@ if !cplane.Accepted(err) {
 Read `SRPolicyColors`, `SRPolicyEndpoints` and `SRPolicyMaxPreference` from `Grants`.
 A zero preference selects 100.
 For multiple transports set `Lists` to a slice of `cplane.SegmentList` and leave `Segments` empty on the candidate.
-Each list takes 1–9 IPv6 SIDs in `Segments` and a relative `Weight` (zero defaults to one).
+Each list takes 1–9 IPv6 SIDs in `Segments` and a relative `Weight`, where zero defaults to one.
 The first 16 usable lists share flows by weight.
 Older hosts that accept only a single list reject multi-list declarations.
 The client returns `ErrNoSRPolicy` before opening a transaction when the host lacks `FeatureSRPolicy` (2048).
@@ -383,7 +389,7 @@ When testing with `cplaneharness`, include `sr_policy` in `Options.Capabilities`
 Use `Paths` to give a prefix up to eight paths.
 Register with `--capability headend` and the prefix in `--headend-prefix`.
 The host uses the live paths in tier 0 first and turns to tier 1 when all primaries are down.
-Within one tier, `Weight` controls each path's share (zero defaults to one).
+Within one tier, `Weight` controls each path's share, with zero defaulting to one.
 Grant the echo destination with `--probe-dst 2001:db8:4::1/128` and enable the prober as in the [service chain example](../../examples/cplane-service-chain/README.md).
 Set `FailClosed` to drop packets when every path is down.
 A path without a probe always counts as up.

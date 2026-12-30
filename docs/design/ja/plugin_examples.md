@@ -1,4 +1,4 @@
-# 目的から探す plugin のサンプル
+# 目的から plugin のサンプルを探す
 
 使いたい処理を選ぶと、リポジトリのルートから実行できるコマンドが開きます。
 まず [ビルド環境](getting_started.md) を用意し、XDP の例を試すときは `make build` で CLI を作ります。
@@ -306,7 +306,7 @@ test -s out/cplane-srpce-policies.wasm
 
 </div>
 
-## XDP と制御プレーンを組み合わせるとき
+## XDP と制御プレーンを組み合わせる
 
 | 目的 | XDP | 制御プレーン |
 |---|---|---|

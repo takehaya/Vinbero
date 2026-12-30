@@ -2,6 +2,7 @@ package demux
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -134,8 +135,40 @@ func (v *builtinView) release(codepoints map[uint16]struct{}) {
 	}
 }
 
-func (v *builtinView) handle(ev bgp.RouteEvent) {
-	v.handleWithClaim(ev, false)
+func (c *consumer) viewFor(family bgp.Family) *builtinView {
+	if family == bgp.FamilyIPv4Unicast || family == bgp.FamilyIPv6Unicast {
+		return c.unicast
+	}
+	return c.view
+}
+
+// replayFamilies fixes the read set before choosing the locks. A scope
+// or route handler can reuse the caller's slice during the replay.
+func (c *consumer) replayFamilies(families []bgp.Family) []bgp.Family {
+	if len(families) != 0 {
+		return slices.Clone(families)
+	}
+	want := bgp.WildcardFamilies()
+	if c.builtin {
+		want = append(want, bgp.FamilyIPv4Unicast)
+	}
+	return want
+}
+
+// lockReplay keeps the tracked families together even for a single-family
+// replay. VPN and EVPN RT5 can share a prefix, and the applier suppresses
+// tracked retries throughout the scope. Unicast has its own retry pass.
+// Take the tracked view first whenever both are needed.
+func (c *consumer) lockReplay(want []bgp.Family) func() {
+	c.view.mu.Lock()
+	if !slices.Contains(want, bgp.FamilyIPv4Unicast) && !slices.Contains(want, bgp.FamilyIPv6Unicast) {
+		return c.view.mu.Unlock
+	}
+	c.unicast.mu.Lock()
+	return func() {
+		c.unicast.mu.Unlock()
+		c.view.mu.Unlock()
+	}
 }
 
 func (v *builtinView) handleWithClaim(ev bgp.RouteEvent, claimedWithdraw bool) {

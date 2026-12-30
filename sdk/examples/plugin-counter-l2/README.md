@@ -1,6 +1,6 @@
 # plugin-counter-l2
 
-A minimal L2 headend plugin. The `headend_l2` slot was added in Vinbero SDK v3; build the plugin against the current headers (v5 or later, `VINBERO_SDK_VERSION` 8), because older headers declare shared maps with superseded key and value sizes that registration refuses.
+A minimal L2 headend plugin. Build the plugin against the current headers (`VINBERO_SDK_VERSION` 8), because older headers declare shared maps with superseded key and value sizes that registration refuses.
 It is registered in one of the `headend_l2_progs` plugin slots, 16-31, which by convention is slot 16.
 The dispatcher calls it right after BD forwarding decides to encapsulate towards a remote peer whose mode is this slot.
 
@@ -63,11 +63,11 @@ The `plugin-custom-sh` example shows them in use.
 - `vinbero_l2_frame_len(ctx)` returns the length of the inner L2 frame before encap.
 - `vinbero_l2_lookup_esi(ifindex, vlan_id, out_esi)` looks up the source ESI of the local AC.
 - `vinbero_l2_dst_peer_esi(ctx, bd_id, out_esi)` looks up the ESI of the destination peer, going from the FDB to bd_peer_l2_ext_map.
-- `vinbero_l2_is_df(bd_id)` tells whether the local PE is the DF of the BD's local ES (RFC 7432 §8.5).
-  Rebuild the plugin before switching to `rfc7432` so the helper checks the first segment’s rank and the BD’s election ID.
+- `vinbero_l2_is_df(bd_id)` reports whether the local PE is the DF of the BD's local ES under RFC 7432 §8.5.
+  Rebuild the plugin before switching to `rfc7432` so the helper checks the first segment's rank and the BD's election ID.
 
 ## Notes
 
-- The plugin sits at post-BD-forwarding (HOOK BETA). It is not called on the BUM or dst==LOCAL path. vinbero encapsulates BUM copies to a peer whose mode is a slot with H.Encaps.L2.
+- The plugin runs at the post-BD-forwarding HOOK BETA stage, not on the BUM or `dst==LOCAL` path. Vinbero encapsulates BUM copies to a peer whose mode is a plugin slot with H.Encaps.L2.
 - aux (PluginAux) is not supported in Phase 2. To keep per-instance configuration, use a plugin-owned map, the same way this example keeps its counter.
 - `tctx->headend` is the same union variant as for L3 plugins. `tctx->l3_offset` is not used on L2; the dispatcher writes 0 to it.

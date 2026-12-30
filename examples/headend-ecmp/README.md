@@ -1,4 +1,4 @@
-# headend-ecmp — Headend ECMP path group + liveness fast reroute
+# Headend ECMP path group and liveness fast reroute (headend-ecmp)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
@@ -21,11 +21,11 @@ graph LR
     router3 --- host2
 ```
 
-- `router1` runs Vinbero (XDP H.Encaps). The trigger prefix `172.0.2.0/24`
+- `router1` runs Vinbero with XDP `H.Encaps`. The trigger prefix `172.0.2.0/24`
   references ECMP group 1 with two equal-weight paths.
-- `router2a` / `router2b` are plain Linux SRv6 transit nodes (`End`).
+- `router2a` and `router2b` are plain Linux SRv6 transit nodes running `End`.
 - `router3` terminates with `End.DX4` towards `host2`.
-- The return path (`host2` → `host1`) is a single Linux native encap via
+- The return path from `host2` to `host1` is a single Linux native encap via
   `router2a`.
 
 ## What the test verifies
@@ -42,10 +42,10 @@ graph LR
 
 The BGP applier is the intended writer of ECMP groups. `vinbero hgroup list`
 and `vinbero hgroup get <group-id>` (`HeadendGroupList` / `HeadendGroupGet`)
-inspect installed groups, while no operator RPC writes them yet, so this
-example uses `vinbero-ecmpdemo` (built by `make build` into `out/bin/`), a
-demo tool that writes global-VRF triggers and the daemon's group tables
-through its map file descriptors:
+inspect installed groups, while no operator RPC writes them yet. This example
+uses `vinbero-ecmpdemo`, built by `make build` into `out/bin/`, to write
+global-VRF triggers and the daemon's group tables directly through its map
+file descriptors:
 
 ```bash
 # Install a 2-path group, cloning mode/src from the trigger entry

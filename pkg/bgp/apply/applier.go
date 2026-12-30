@@ -348,8 +348,9 @@ func (a *Applier) Close() {
 func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 
 // CleanupFIB removes every kernel FIB route Vinbero installed for
-// BGP-learned prefixes. It is meant for graceful shutdown so those
-// routes do not outlive the process. Nothing stays recorded, so neither a
+// BGP-learned prefixes. Call it at shutdown after draining route delivery
+// and stopping the kernel watcher. No new announcements may arrive while
+// the kernel routes are removed. Nothing stays recorded, so neither a
 // unicast pass still running nor a late withdraw installs a route again after
 // it. It lists the routes until a listing has none it has not removed or
 // tried to (listUntilNoneLeft), since a listing can miss one, and then
@@ -362,6 +363,8 @@ func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
 	recorded := a.unicast.recordedPrefixesLocked()
 	a.unicast.forget()
+	a.unicast.mu.Unlock()
+
 	var errs []error
 	tried := make(map[netip.Prefix]struct{})
 	remove := func(p netip.Prefix) bool {
@@ -390,7 +393,6 @@ func (a *Applier) CleanupFIB() error {
 		errs = append(errs, fmt.Errorf("list BGP FIB routes (removing the %d this run recorded; any other is not checked): %w",
 			len(recorded), err))
 	}
-	a.unicast.mu.Unlock()
 	if irbErr := a.cleanupIRBNeighbors(); irbErr != nil {
 		errs = append(errs, irbErr)
 	}
@@ -459,7 +461,7 @@ func (a *Applier) ApplyLocalSRPolicyCapped(p bgp.SRPolicy, max uint32) error {
 // one log line: VPN and EVPN RT5 routes no VRF imports, and EVPN RT1, RT2 and
 // RT3 routes no bridge domain imports. A loc-rib replay revisits every route
 // this PE does not import, so warning for each would repeat the whole rib.
-// replay must hold off live delivery for its duration, as ReplayBuiltin does.
+// replay must hold off live VPN and EVPN delivery, as ReplayBuiltin does.
 func (a *Applier) QuietVPNDenials(replay func() error) error {
 	a.vpnMu.Lock()
 	a.vpnQuiet, a.vpnQuietDenied = true, 0
@@ -486,8 +488,8 @@ func (a *Applier) QuietVPNDenials(replay func() error) error {
 }
 
 // ReplayScope runs deliver, the delivery of a loc-rib replay, and must call
-// it with live delivery held off (demux.ReplayBuiltinScoped does), so that
-// what fails inside it is the replay's own.
+// it with live delivery of tracked families held off (demux.ReplayBuiltinScoped
+// does). Unicast has its own retry pass (ReconcileUnicast).
 type ReplayScope func(deliver func() error) error
 
 // ReplayAndReconcile is the loc-rib replay the daemon runs off the RPC

@@ -3,9 +3,12 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -14,6 +17,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
@@ -163,40 +167,157 @@ func TestSrPolicyServer_ListShowsCandidateForAnotherHeadend(t *testing.T) {
 	}
 }
 
-// When an update cannot change the advertisement, BGP keeps the earlier
-// one, and the stored record keeps its route targets, so a restart
-// advertises what was advertised. The table's local candidate carries no
-// route targets: they describe only the advertisement.
-func TestSrPolicyServer_FailedAdvertiseKeepsStoredRouteTargets(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	res, err := netresource.NewResourceManager(path, zap.NewNop())
+// Record what the session accepted, refusing only the middle item of a batch.
+type policySession struct {
+	*gobgp.Session
+	refuse   uint32
+	accepted map[uint32]bgp.SRPolicy
+}
+
+func (a *policySession) PushPolicy(ctx context.Context, p bgp.SRPolicy) error {
+	if p.Color == a.refuse {
+		return errors.New("replacement refused")
+	}
+	if err := a.Session.PushPolicy(ctx, p); err != nil {
+		return err
+	}
+	a.accepted[p.Color] = p
+	return nil
+}
+
+func (a *policySession) WithdrawPolicy(ctx context.Context, k bgp.SRPolicyKey) error {
+	if k.Color == a.refuse {
+		return errors.New("withdrawal refused")
+	}
+	if err := a.Session.WithdrawPolicy(ctx, k); err != nil {
+		return err
+	}
+	delete(a.accepted, k.Color)
+	return nil
+}
+
+func openPolicySession(t *testing.T, path, nextHop string) (*SrPolicyServer, *statefulSRPolicyCtrl, *policySession) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := netresource.NewResourceManager(path, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrl := &fakeSRPolicyCtrl{}
-	adv := &fakeSRPolicyAdv{}
-	s := NewSrPolicyServer(ctrl, adv, "2001:db8:ff::1", 0)
-	s.SetStore(res)
-	def := &v1.SrPolicyDef{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}, Advertise: true, RouteTargets: []string{"192.0.2.12"}}
-	if resp, err := s.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{Policies: []*v1.SrPolicyDef{def}})); err != nil || len(resp.Msg.Errors) != 0 {
-		t.Fatalf("SrPolicyCreate: err=%v opErrs=%v", err, resp.Msg.Errors)
+	adv := &policySession{Session: gobgp.NewSession(zap.NewNop()), accepted: make(map[uint32]bgp.SRPolicy)}
+	if err := adv.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "192.0.2.1", ListenPort: -1}); err != nil {
+		t.Fatal(err)
 	}
-	if rts := ctrl.applied[0].p.Candidates[0].RouteTargets; rts != nil {
-		t.Errorf("table candidate route targets = %v, want none", rts)
+	t.Cleanup(func() { _ = adv.Stop(ctx) })
+	ctrl := newStatefulSRPolicyCtrl()
+	s := NewSrPolicyServer(ctrl, adv, nextHop, 0)
+	s.SetStore(db)
+	err = s.Restore(ctx, db.RuntimeSrPolicies())
+	if nextHop == "" {
+		if err == nil || !strings.Contains(err.Error(), "next_hop") {
+			t.Fatalf("restore without next hop: %v", err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
 	}
+	return s, ctrl, adv
+}
 
-	adv.err = errors.New("gobgp refused")
-	for _, upd := range []*v1.SrPolicyDef{
-		{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}},
-		{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}, Advertise: true, RouteTargets: []string{"192.0.2.13"}},
-	} {
-		resp, err := s.SrPolicyUpdate(context.Background(), connect.NewRequest(&v1.SrPolicyUpdateRequest{Policies: []*v1.SrPolicyDef{upd}}))
-		if err != nil || len(resp.Msg.Errors) != 1 {
-			t.Fatalf("SrPolicyUpdate advertise=%v: err=%v opErrs=%v, want one error", upd.Advertise, err, resp.Msg.Errors)
+func TestSrPolicyServer_FailedChangeReplay(t *testing.T) {
+	const nextHop = "2001:db8::1"
+	const endpoint = "2001:db8::2"
+	ctx := context.Background()
+	policies := func(rev uint32) []*v1.SrPolicyDef {
+		var defs []*v1.SrPolicyDef
+		for _, color := range []uint32{10, 20, 30} {
+			defs = append(defs, &v1.SrPolicyDef{
+				Color: color, Endpoint: endpoint, Preference: rev * 100, Advertise: true,
+				Segments:     []string{fmt.Sprintf("fd00:%d::%d", color, rev)},
+				RouteTargets: []string{fmt.Sprintf("192.0.2.%d", 10+rev)},
+			})
 		}
-		saved := res.RuntimeSrPolicies()
-		if len(saved) != 1 || !saved[0].Advertise || !slices.Equal(saved[0].RouteTargets, []string{"192.0.2.12"}) {
-			t.Errorf("after failed update advertise=%v: saved %+v, want advertised with route targets [192.0.2.12]", upd.Advertise, saved)
-		}
+		return defs
+	}
+	for _, mode := range []string{"replace", "make local", "weighted", "missing next hop", "save", "delete"} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			s, ctrl, adv := openPolicySession(t, path, nextHop)
+			create, err := s.SrPolicyCreate(ctx, connect.NewRequest(&v1.SrPolicyCreateRequest{Policies: policies(1)}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			noOpErrors(t, "create", nil, create.Msg.Errors)
+			previous := adv.accepted[20]
+			adv.refuse = 20
+			update := policies(2)
+			want := map[uint32]uint32{10: 200, 20: 100, 30: 200}
+			wantErrors, reason := 1, "refused"
+			switch mode {
+			case "make local", "weighted":
+				update[1].Advertise, update[1].RouteTargets = false, nil
+				if mode == "weighted" {
+					update[1].Lists = []*v1.SrPolicyTransport{{Segments: update[1].Segments, Weight: 2}, {Segments: []string{"fd00:20::3"}, Weight: 1}}
+					update[1].Segments = nil
+				}
+			case "missing next hop":
+				s, ctrl, _ = openPolicySession(t, path, "")
+				reason = "next_hop"
+				update = update[1:2]
+				want[10], want[30] = 100, 100
+			case "save":
+				adv.refuse = 0
+				reason = "save failed"
+				s.SetStore(failingSrPolicyStore{err: errors.New("save failed")})
+				want[10], want[30], wantErrors = 100, 100, 3
+			case "delete":
+				want = map[uint32]uint32{20: 100}
+			}
+			var errs []*v1.OperationError
+			if mode == "delete" {
+				req := &v1.SrPolicyDeleteRequest{}
+				for _, p := range update {
+					req.Keys = append(req.Keys, &v1.SrPolicyKey{Color: p.Color, Endpoint: endpoint})
+				}
+				resp, err := s.SrPolicyDelete(ctx, connect.NewRequest(req))
+				if err != nil {
+					t.Fatal(err)
+				}
+				errs = resp.Msg.Errors
+			} else {
+				resp, err := s.SrPolicyUpdate(ctx, connect.NewRequest(&v1.SrPolicyUpdateRequest{Policies: update}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				errs = resp.Msg.Errors
+			}
+			if len(errs) != wantErrors || (wantErrors == 1 && errs[0].TriggerPrefix != srPolicyTrigger(20, endpoint)) {
+				t.Fatalf("operation errors = %v", errs)
+			}
+			for _, opErr := range errs {
+				if !strings.Contains(opErr.Reason, reason) {
+					t.Fatalf("got %v, want %q", opErr, reason)
+				}
+			}
+			if len(adv.accepted) != len(want) || !reflect.DeepEqual(adv.accepted[20], previous) {
+				t.Fatalf("advertisements after failure = %+v", adv.accepted)
+			}
+			_, restored, replay := openPolicySession(t, path, nextHop)
+			for color, pref := range want {
+				p := adv.accepted[color]
+				if len(p.Candidates) != 1 || p.Candidates[0].Preference != pref {
+					t.Fatalf("color %d: got %+v, want preference %d", color, p, pref)
+				}
+				key := srPolicyLocalKey{color, p.Endpoint}
+				local := localCandidate(p).Candidates
+				if !reflect.DeepEqual(ctrl.local[key].Candidates, local) || !reflect.DeepEqual(restored.local[key].Candidates, local) {
+					t.Errorf("color %d: local %v, restored %v, want %v", color, ctrl.local[key].Candidates, restored.local[key].Candidates, local)
+				}
+				if got := replay.accepted[color]; !reflect.DeepEqual(got, p) {
+					t.Errorf("color %d: advertised on restart %v, want %v", color, got.Candidates, p.Candidates)
+				}
+			}
+			if len(ctrl.local) != len(want) || len(restored.local) != len(want) || len(replay.accepted) != len(want) {
+				t.Errorf("want %d policies, got %d local, %d restored, %d advertised", len(want), len(ctrl.local), len(restored.local), len(replay.accepted))
+			}
+		})
 	}
 }

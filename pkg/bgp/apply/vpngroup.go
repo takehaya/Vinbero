@@ -204,11 +204,10 @@ type ecmpOps interface {
 // withdrew, the surviving PE's path was never retried, so the prefix went
 // dark until something re-advertised it.
 //
-// All of it is touched from the single GoBGP RouteHandler goroutine, plus
-// reset() before any route arrives, so it needs no lock of its own; the
-// srPolicyTable it references is separately mutex-guarded for the
-// concurrent RPC path.
+// The applier holds vpnMu while updating the table once routes can
+// arrive. The srPolicyTable it references has its own mutex.
 type vpnGroupTable struct {
+	large struct{ placed, dests bool }
 	stats *ImportStats // guarded by vpnMu
 	dests map[vpnDestKey]*vpnDest
 	// placed is, for each received path, the VRFs whose destination holds
@@ -320,6 +319,7 @@ func newVPNGroupTable(ecmp ecmpOps, localASN uint32, logger *zap.Logger) *vpnGro
 func (t *vpnGroupTable) setPlaced(rk vpnRouteKey, vrfs []uint32) {
 	if len(vrfs) == 0 {
 		delete(t.placed, rk)
+		trimDrainedIndex(&t.placed, &t.large.placed)
 		return
 	}
 	t.placed[rk] = slices.Sorted(slices.Values(vrfs))
@@ -1130,6 +1130,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.prober.Unregister(d.groupID)
 	a.releaseHeldPolicies(d, nil)
 	delete(a.vpnGroups.dests, dk)
+	trimDrainedIndex(&a.vpnGroups.dests, &a.vpnGroups.large.dests)
 	a.vpnGroups.settled(dk, nil)
 	a.freeVPNGroupIDLocked(d.groupID)
 	if d.groupWritten {

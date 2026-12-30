@@ -59,7 +59,7 @@ vinbero plugin cplane register \
   --tick-ms 1000
 ```
 
-The write policy delegates ST1 and ST2 processing for the global MUP instance (`mup_vrf` is empty).
+The write policy delegates ST1 and ST2 processing for the global MUP instance, with `mup_vrf` left empty.
 It bounds ST2 outputs to endpoints in `192.0.2.0/24` and permits all TEIDs with `0/0`.
 The command grants headend keys for downlink trigger prefixes in `10.0.0.0/24` and uplink endpoint gates in `192.0.2.0/24`.
 Choose these scopes deliberately: delegation hands the selected built-in processing to the plugin, including routes the builders cannot turn into an output.

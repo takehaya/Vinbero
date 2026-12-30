@@ -47,14 +47,15 @@ func init() {
 func main() {}
 ```
 
-`Configure func([]byte) error` は plugin の設定の bytes を受け取ります。
+各 callback の役割は次のとおりです。
+設定の bytes を受け取るのは `Configure func([]byte) error` です。
 戻った後も保持する bytes はコピーします。
-`Events` は event のデータを所有権ごと受け取り、event ごとに理由を付けた `Quarantine` の結果を返せます。
+event の処理は `Events` が受け持ち、所有権ごとデータを受け取って event ごとに理由付きの `Quarantine` を返せます。
 結果が nil なら、すべての event を処理したという意味です。
-`Events` に届くのは `EventRoute`、`EventMAC`、`EventLocalSID` と、経路の replay の `EventStartOfReplay` / `EventEndOfReplay` の marker です。
-`EventObservation` の batch は、topic の replay の marker も含めて `Observe` に届きます。
-`Tick func(int64)` は単調増加の時刻をナノ秒で受け取ります。
-`guest.NowMonotonic` も同じ clock を使います。
+通常の `Events` に届くのは `EventRoute`、`EventMAC`、`EventLocalSID` と、経路の replay の `EventStartOfReplay` / `EventEndOfReplay` の marker です。
+一方、`EventObservation` の batch は、topic の replay の marker も含めて `Observe` に届きます。
+また、`Tick func(int64)` は単調増加の時刻をナノ秒で受け取ります。
+同じ clock を `guest.NowMonotonic` でも参照できます。
 callback は直列に実行されます。
 定期的に再試行させるには、`--tick-ms 1000` で登録するか、API で `TickInterval` を設定します。
 間隔を省くと `Tick` は呼ばれません。
@@ -64,29 +65,34 @@ callback は直列に実行されます。
 登録には、plugin の behavior claim、family、capability、scope がすでに書かれています。
 `Configure` から `guest.Grants()` を呼ぶとそれらを `cplane.Grants` として読めるので、設定は plugin だけが決める選択に使います。
 例えば [custom-behavior の例](../../examples/cplane-custom-behavior/README.ja.md) は、behavior を claim から、受信する prefix を headend scope から取ります。
-そのため受信側は、設定をまったく渡さずに登録します。
+受信側は設定をまったく渡さずに登録できます。
 native adapter は同じ bytes を `cplane.DecodeGrants` で decode し、結果を共有の controller に渡します。
 
-`FeatureLocalSIDArgument` は argument 付きの local SID と SID Structure の co-binding、`FeatureScopedBGPMetadata` は scope で認可された Prefix-SID の Sub-Sub-TLV 2..254 と RFC 8092 の BGP Large Communities、`FeatureOpaqueFamilies` は operator が定義する opaque な BGP family と複合の経路 key の機能です。
-host はこれらの機能を、古い host では transaction を開く前に fail-closed で強制します。
+host が提供する追加機能の flag は次のとおりです。
+
+- `FeatureLocalSIDArgument`: argument 付きの local SID と SID Structure の co-binding
+- `FeatureScopedBGPMetadata`: scope で認可された Prefix-SID の Sub-Sub-TLV 2..254 と RFC 8092 の BGP Large Communities
+- `FeatureOpaqueFamilies`: operator が定義する opaque な BGP family と複合の経路 key
+
+古い host では、これらの機能は transaction を開く前に fail-closed で強制されます。
 
 grant は情報であり、権限ではありません。
 plugin が grant をどう扱っても、host はすべての宣言を登録と照らして検査します。
-そのため grant を読み違えた plugin は宣言を失うだけで、何も得ません。
+仮に plugin が grant を読み違えても、宣言を失うだけで何も得られません。
 grant は instance の間は変わらず、新しい登録で新しい instance が始まります。
 `Grants` の空の list は、その軸で何も grant されていないことを表します。
 ただし `Families` の空の list は、デフォルトの family と、grant があれば `ls` を表します。
 grant と矛盾する設定値は `Configure` から報告します。
 そうすれば、宣言が拒否される plugin を起動する代わりに、登録がその message で失敗します。
 
-この accessor は read-only の `vinbero.grants` host function を import します。
-`guest.Grants` を呼ばない guest は、これを import しません。
-これを提供しない host は、import する guest を登録時、`Configure` の実行前に拒否します。
+read-only の `vinbero.grants` host function は、`guest.Grants` を呼ぶときに import されます。
+呼び出さない guest はこの関数を import しません。
+この関数を提供しない host は、import する guest を登録時の `Configure` 実行前に拒否します。
 
 host は設定の bytes を decode せずにそのまま渡します。
 設定形式は plugin が決めます。
 以下の例では `schema_version` key を持つ JSON を使い、`jsonconfig.Decode` で decode します。
-`jsonconfig.Decode` は期待する version の object がちょうど 1 つあることを求め、`null`、重複した key、対象の json 名と完全には一致しない key をどの階層でも (配列の中と map の値の中でも) 拒否し、固定長の配列より多い要素も拒否します。
+`jsonconfig.Decode` は、期待する version の object がちょうど 1 つであることを求めます。配列の中や map の値の中も含め、すべての階層で `null`、重複 key、JSON 名と完全一致しない key、固定長配列の要素数超過を拒否します。
 そのため綴りを誤った key があると、既定値が使われずに登録が失敗します。
 `jsonconfig` は、両方の compiler で動く `encoding/json` を使います。
 base SDK が reflection を使わずに済むよう、別の package にしています。
@@ -123,7 +129,7 @@ guest.Register(guest.Handlers{
 context 入力の登録で健全な instance を置き換えるとき、新しい登録が許す出力は、新しい instance が宣言し終えるまで残ります。
 設定の bytes、入力の権限、制限が変わらなければ、native と WASM の間の置き換えでも、時間の上限なしに残ります。
 どれかを変えると、新しい instance が宣言しない出力は、5 秒か `stale_seconds` の長いほうまでに消えます。
-何も変えなくても、前の instance に渡されていない event があったときと、前の instance の最後の composition が適用されていなかったときは同じです。
+設定などを変えなくても、前の instance に未配送の event がある場合や、最後の composition が未適用の場合も同様です。
 書き込みから観測だけの mode に変えるときも、observer は空の集合を送る必要も、書き込みの capability を得る必要もありません。
 再起動の後と同じく、replay の後に集合の全体を宣言してください。変わらない entry は転送を続けます。
 host は plugin の設定を解釈しません。
@@ -139,7 +145,7 @@ operator の設定と回復の意味は [経路の更新をまとめる](../../c
 
 ## ビルド
 
-WASI reactor には Go 1.24 以降が対応しています。この repository は、commit 済みの WASM の成果物を、`GOTOOLCHAIN` で `go.mod` の版 (現在は 1.26.0) を指定してビルドします。`mise.toml` が固定する Go 1.27.3 は daemon の build と test に使います。
+WASI reactor には Go 1.24 以降が対応しています。commit 済みの WASM の成果物は、`GOTOOLCHAIN` で `go.mod` の版（現在は 1.26.0）を指定してビルドします。`mise.toml` が固定する Go 1.27.3 は daemon の build と test に使います。
 標準の Go で次のようにビルドします。
 
 ```sh
@@ -160,7 +166,7 @@ guest の処理は host が module を呼んでいる間だけ動きます。
 定期的な処理には `Tick` を使い、callback のデータに触れる goroutine は戻る前に終わらせます。
 ほかの goroutine が CPU を得るのは、呼び出しを処理している goroutine が block するか CPU を譲る間だけです。
 そのため adapter は、`configure`、`handle_events`、`on_tick` の各呼び出しが戻る前に 1 回 CPU を譲ります。
-これにより、callback が一度も block しない場合でも、garbage collector の background の mark worker と sweeper が回収を終えられます。
+これにより、callback が一度も block しなくても、GC のバックグラウンド処理がメモリを回収できます。
 譲らなければ、heap は呼び出しのたびに増え、memory の上限に達することがあります。
 
 `make cplane-example` は、コミットされている example を標準の Go でビルドします。
@@ -186,7 +192,7 @@ TinyGo の標準 library と scheduler の制約は、引き続き当てはま�
 ## 状態の宣言
 
 `cplane.Client{Host: guest.Host{}}` を作り、`ApplyHeadendV4`、`ApplyHeadendV6`、`ApplyAdvertise`、`ApplyLocalSIDs`、`ApplySRPolicies`、`Publish` のいずれかを呼びます。
-各 slice は、**その種類の desired set の全体**です。
+各 slice は、その種類の desired set の全体を表します。
 空の slice を渡すと、この plugin が持つその種類の entry を消します。
 `ApplyGroups` は input policy の下で headend を group ごとに宣言し、`ApplyMaps` は名指した map の行を置き換え、`ApplyComposition` は composition 全体を送ります。
 client は既定で最大 32 KiB の chunk を積み、chunk が失敗すると staging を abort し、commit は 1 回だけ行います。
@@ -206,7 +212,7 @@ ABI は、受理と適用を区別する世代も、種類をまたぐ依存の 
 同名で置き換えるとき、host は新しい capability か scope から外れた既存の状態を prune します。
 capability を取り消された後は、guest はその種類を消せません。
 1 つの daemon run の中では、すべての種類の宣言が対象です。
-daemon の再起動の後に見つけられるのは、pin した map に残る headend の entry と XDP program の map の行、store が有効なら inventory にある local SID です。
+daemon 再起動後に復元・検出できるのは、pin した map に残る headend の entry と XDP program の map の行です。store が有効であれば、inventory にある local SID も対象になります。
 graceful restart では、store に保存した SR Policy の candidate も対象です。
 広告と公開値は復元しません。
 認可の prune の間は、消える SID を参照する広告を、その SID を解放する前に withdraw しなければなりません。
@@ -228,7 +234,7 @@ input policy の下では、`Client.ApplyGroups` が headend を group ごとに
 headend を持たない group は削除されます。
 空の key は予約されています。
 key は NUL で始まらない UTF-8 の文字列です。
-IP、VPN、opaque の family の BGP の経路の key は生の byte 列 (VPN の family では RD から始まる) なので、RD と prefix の形か 16 進の文字列にしてから key に使います。
+IP・VPN・opaque の各 family の BGP 経路 key は生の byte 列（VPN では RD から開始）です。そのため、RD と prefix の形式や 16 進文字列へ変換してから key に使います。
 `Sources` には、その group を作るのに使った各 path の `Route.SourceHandle` を挙げます。
 host は handle を path の識別子から導くので、更新とその withdraw は同じ handle を持ちます。
 
@@ -240,8 +246,8 @@ replay の間に望む group をすべて宣言します。
 host が replay で宣言されなかった group を消すのは、その後だけです。
 それも、replay が始まってからの group の宣言をすべて受け取っていた場合に限ります。
 この表明が無ければ、宣言されなかったことを理由に消えるものはありません。
-group を作れなかったか送れなかったときは `CompleteGroups` を呼ばないでください。host は plugin が持っていたものを残します。
-key 付きの group を、適用済みか保留中かを問わず持ったまま、表明せずに replay を終えた plugin は、host の log と plugin の出力の状態で 1 回報告されます。
+group の作成や送信に失敗したときは `CompleteGroups` を呼ばないでください。host は plugin が持っていたものを残します。
+適用済みか保留中かを問わず key 付きの group を持ったまま、表明せずに replay を終えた plugin は、host の log と出力状態で 1 回報告されます。
 そうした group を持たない plugin は表明をする必要がありません。
 
 host が返した結果を理由に、group を宣言し直してはいけません。
@@ -251,7 +257,7 @@ commit が失敗するのは、host がその中身を何も受け取らなか�
 保留の上限、失敗した chunk、開いている transaction の数の上限、host の障害がこれに当たります。
 そのとき host は遅延を置いてから plugin の入力を replay し、その replay で plugin が宣言したものが、失敗した commit の代わりになります。
 host が受け取らないと client が判断できる group は、何も送る前に、その group を名指しする `GroupError` で失敗します。
-不正な key や source の list、UTF-8 でない文字列、1 つの chunk より大きいもの、host が対応しない VRF がこれに当たります。
+不正な key や source list、UTF-8 以外の文字列が対象です。1 chunk に収まらないデータや host 非対応の VRF も該当します。
 その group は外してほかの group を宣言し、その replay の宣言が完全だとは表明しないでください。
 `TrackPrefixes` を付けた `RouteView` は、直前の `Applied` 以降に path が変わった prefix を `ChangedPrefixes` として保持し、1 つの prefix の path を `RangePrefix` で返します。
 replay はこの集合を最初から作り直すので、replay の終わりの `ChangedPrefixes` は view が持つすべての prefix を挙げます。
@@ -269,7 +275,7 @@ uSID の container を function まで照合するには、uSID locator で `Loc
 host が `FeatureLocalSIDCSID` に対応していなければ、`ApplyLocalSIDs` は何も送らずに `ErrNoLocalSIDCSID` を返します。
 container を shift するのは [XDP plugin](../../../docs/design/ja/plugin-sdk.md) です。
 
-argument 付きの SRv6 behavior (`LOC:FUNC:ARG::`、RFC 8986 §3.1) を確保するには、`LOC:FUNC` の直後で受け付ける argument の bit 幅を、`0 < ArgumentLen <= locator.ArgumentLen` の範囲で `LocalSID.ArgumentLen` に設定します。
+argument 付きの SRv6 behavior（`LOC:FUNC:ARG::`、RFC 8986 §3.1）を確保するには、`LocalSID.ArgumentLen` に `LOC:FUNC` 直後の argument の bit 幅を指定します。指定できる範囲は `0 < ArgumentLen <= locator.ArgumentLen` です。
 0 でない `ArgumentLen` を設定するには、`input_features` の bit 8 である `FeatureLocalSIDArgument` を報告する host が必要です。
 そうでなければ `ApplyLocalSIDs` は、何も送る前に `ErrNoLocalSIDArgument` で拒否します。
 `ArgumentLen > 0` のとき、host は BPF の `sid_function_map` の LPM entry を `/128` ではなく `/(block_len + node_len + function_len)` で install します。
@@ -278,7 +284,7 @@ argument 付きの SRv6 behavior (`LOC:FUNC:ARG::`、RFC 8986 §3.1) を確保�
 `WithSIDArgument` / `ExtractSIDArgument` は argument の bit を fail-closed で埋め込み、読み取ります。
 structure が無いもの、transposition を使う layout、`AL=0` を含む `ArgumentLen < required` は拒否します。
 host は、SID を受信した時点では、それが最初の segment になれるかを確かめません。
-ただし、最初の segment が node を指せない entry (IPv4-mapped、`::`、`::1`、link-local、multicast) を 1 つでも含む headend の宣言は、全体を拒否します。
+ただし、最初の segment が node を指せない entry を 1 つでも含む headend 宣言は全体が拒否されます。IPv4-mapped、`::`、`::1`、link-local、multicast の各アドレスがこれに当たります。
 この判定は `IsSRv6NodeAddr` で行えます。同梱の opaque controller は、argument を書き込んだ後の segment がこれを満たさない route を除外します。
 
 SID の entry を変更または削除する前に、host はそれを参照する広告を withdraw します。
@@ -287,8 +293,8 @@ SID の変更に成功した後、plugin は望む広告を宣言し直さなけ
 SDK は宣言の順序を自動では決めず、それらの広告も復元しません。
 host は VPN の RD/RT を、宣言された VRF から導きます。
 同じ locator を使う限り、安定した SID の名前は guest を置き換えても address を保ちます。
-store (`settings.cplane_plugins.enabled`、既定で有効) が有効なら、同じ plugin 名、SID 名、locator、SID structure なら daemon の再起動の後も同じ address になります。store を無効にすると、名前と address の対応は 1 回の daemon run の間だけです。
-locator を変えると SID は新しい address に移り、store が有効なら古い SID は、それを名指す最後の経路が消えてから 30 秒、遅くとも 10 分まで、その経路のトラフィックを処理し続けます。
+store（`settings.cplane_plugins.enabled`、既定で有効）が有効な場合、daemon 再起動後も同じ address が保たれます。対象は plugin 名と SID 名、locator と SID structure が一致する項目です。store を無効にすると、名前と address の対応は 1 回の daemon 起動中だけ保持されます。
+locator を変えると SID は新しい address へ移ります。store が有効な場合、古い SID はそれを参照する最後の経路が消えてから 30 秒（最長 10 分）までトラフィックを処理し続けます。
 
 ### XDP program の map に書き込む
 
@@ -362,7 +368,7 @@ if !cplane.Accepted(err) {
 `Grants` から `SRPolicyColors`、`SRPolicyEndpoints`、`SRPolicyMaxPreference` を読み取れます。
 preference に 0 を指定すると 100 になります。
 複数の転送列を指定するには、candidate の `Segments` を空にして `Lists` に `cplane.SegmentList` の slice を渡します。
-各 list の `Segments` に 1〜9 個の IPv6 SID を、`Weight` に重みを指定します (0 は既定値の 1)。
+各 list の `Segments` には 1〜9 個の IPv6 SID を、`Weight` には重みを指定します。`Weight` に 0 を指定した場合は既定値の 1 になります。
 使える list の先頭 16 本に重みの比で flow を振り分けます。
 list を 1 本しか扱えない旧版の host は複数の list を含む宣言を拒否します。
 host が `FeatureSRPolicy` (2048) に対応していなければ、client は transaction を開く前に `ErrNoSRPolicy` を返します。
@@ -374,7 +380,7 @@ host が `FeatureSRPolicy` (2048) に対応していなければ、client は tr
 `Paths` で 1 つの prefix に最大 8 本の path を指定します。
 登録では `--capability headend` と、prefix を `--headend-prefix` で指定します。
 host は tier 0 で生きている path を優先し、すべて停止すると tier 1 に切り替えます。
-同じ tier 内では `Weight` で通信を振り分ける割合を決めます (0 は 1 として扱います)。
+同じ tier 内では `Weight` で通信の振り分け比率を決めます。0 は 1 として扱います。
 [service chain の例](../../examples/cplane-service-chain/README.ja.md) のように `--probe-dst 2001:db8:4::1/128` で echo の宛先を許可し、prober を有効にします。
 全 path が停止したときに packet を捨てるには `FailClosed` を指定します。
 probe のない path は常に生きているものとして扱います。
@@ -430,7 +436,7 @@ SDK は UTF-8 として不正な byte も含めて、key をそのまま Go の�
 集合全体を使うには、`EventStartOfReplay` でその topic の表を作り直し、key ごとに更新し、`Removed` が立った key は消します。
 表全体を使うのは `EventEndOfReplay` が届いてからです。
 途中で新しい開始の印が届いたら、そこから作り直します。
-印の `PublicationState` を見ると、空の集合の宣言と、公開元がいない場合、宣言待ちの場合、以前の値が残っている場合を区別できます。
+印の `PublicationState` を確認すると、空集合の宣言・公開元の不在・宣言待ち・以前の値の残存を区別できます。
 詳しくは[公開値の状態](../../../docs/design/ja/cplane-plugin.md#plugin-の公開値を読む)を参照してください。
 
 ## commit 後の宣言を追う
@@ -441,7 +447,7 @@ SDK は UTF-8 として不正な byte も含めて、key をそのまま Go の�
 `Observe` で batch ごとに `view.Update(events)` を呼び、error を確認します。
 従来の `Events` や `Update` には観測の event もその replay の印も届きません。
 `view.Replaying` が true の間は、表全体に基づく判断を待ちます。
-それ以外のときは、`view.Items` で未完了の項目の最新の状態を key ごとに引けます。
+それ以外のときは、`view.Items` を使って未完了項目の最新状態を key ごとに引けます。
 問題が解消すると key は消えます。
 
 Go の plugin をビルドし直しても、`Observe` を設定するまでは届く event は変わりません。
@@ -470,7 +476,7 @@ daemon はこの family を peer との間で negotiate するだけで、この
 拒否された更新は、その path の以前の版を消します。
 withdraw は、behavior の属性が無くても、記録した path と照合されます。
 識別子には family、RD、mask 済みの prefix、peer、ADD-PATH ID が含まれます。
-input policy の下では、host は最後の context を失った path を、prefix も RD も付けずに BGP path の識別子だけで withdraw します。
+input policy の下では、最後の context を失った path は prefix も RD も付けず、BGP path の識別子だけで withdraw されます。
 view は path ごとに BGP の識別子を覚えているので、そうした withdraw でも path を消せます。
 EVPN と MUP は別の NLRI の識別子が必要なので、この view では追跡しません。
 ただし、型付き event の decoder は、これらの経路で利用できる field を提供します。
@@ -479,7 +485,7 @@ EVPN と MUP は別の NLRI の識別子が必要なので、この view では�
 BGP の replay は view を空にし、終わりの marker が来るまで、batch と tick をまたいで `Pending()` を抑えます。
 ほかの source の marker は、これを変えません。
 `TrackPrefixes` を使わない場合は、空のまま完了した replay も pending になるので、古い headend の entry を prune できます。
-`TrackPrefixes` を使う場合の `Pending()` は変わった prefix だけを表すので、prefix を 1 つも変えなかった replay (view が保持する経路を 1 つも渡さなかった replay など) の後は false のままです。
+`TrackPrefixes` を使う場合、`Pending()` は変化した prefix だけを対象にします。そのため、view が保持する経路を 1 つも渡さないなど、prefix に変化がない replay の後は false のままです。
 group を宣言する plugin は、replay が終わるたび (batch に BGP の終わりの marker があるとき) に `CompleteGroups` を呼びます。
 変わった group が無ければ group を渡さずに呼びます。
 呼ばないと、host は replay で宣言されなかった group を残します。
@@ -505,9 +511,9 @@ view は path を選ばず、その SID を組み合わせることもしませ�
 登録では `--family ls` を指定し、peer と `ls` の family を名指す input policy を使います。
 `ls` の event が届いたら、withdraw のときも差し替えに失敗したときも、`Route.BGPKey()` で元の path を削除します。
 広告には `gobgppath.DecodeLS(route)` を使います。
-Node、Link、IPv4 Prefix、IPv6 Prefix、SRv6 SID の各 NLRI を読み、入力の buffer から独立した `LSPath` を返します。
+Node / Link / IPv4 Prefix / IPv6 Prefix / SRv6 SID の各 NLRI を読み、入力の buffer から独立した `LSPath` を返します。
 
-`Attributes` には IGP、TE、prefix の metric、administrative group の bitmask、SR algorithm、広告された SID の endpoint behavior と algorithm、End.X SID が入ります。
+`Attributes` には IGP・TE・prefix の各 metric と、administrative group の bitmask、SR algorithm が入ります。広告された SID については、endpoint behavior と algorithm、End.X SID も含まれます。
 metric の nil は値がないことを表し、0 は有効な cost です。
 未知の TLV があっても受け取った key を保ちます。
 `DecodeLS` が LS 属性の破損を検出すると、`Attributes.Discarded` を true にして属性の各値を消し、NLRI を残します。
@@ -516,7 +522,7 @@ replay の後で経路を計算する方法は [srpce の例](../../examples/cpl
 
 ## GoBGP のパケットモデルを読む
 
-`Route.BGPPath` には、従来の field に加えて、serialize した NLRI、完全な path 属性、opaque な destination の key、source の metadata が入ります。
+`Route.BGPPath` には従来の field に加え、serialize した NLRI と完全な path 属性が入ります。さらに opaque な destination key と source の metadata も含まれます。
 host は、現在対応している受信 BGP family について、live の event と RIB の snapshot の両方でこのモデルを渡します。
 これは GoBGP が parse したモデルを serialize したもので、元の BGP message を capture したものではありません。
 属性の順序、重複、未知の属性の値は、GoBGP が表現したとおりに保たれます。
@@ -531,17 +537,16 @@ GoBGP の native なパケットの型を使うには、任意の `cplane/gobgpp
 この adapter は GoBGP の server の呼び出しを提供せず、書き込みの権限も変えません。
 codec は host の MUP fork に固定されています。
 この package を使う module は、[observer の例](../../examples/cplane-bgp-observer/go.mod) にある GoBGP の replace を同じように書かなければなりません。
-`cplane.BGPPathCodec` はこの codec を `gobgp-463bc5ff-mup-draft01/binary-v1` と名付け、host は自分の値を configure の envelope とすべての `BGPPath` に載せて送ります。
-以前の codec では、再符号化すると Color と EVPN の一部のフラグが失われます。更新前に、host と同じ SDK と GoBGP の replace を使って plugin をビルドし直してください。
+`cplane.BGPPathCodec` はこの codec を `gobgp-463bc5ff-mup-draft01/binary-v1` と定義しています。host は自身の値を configure の envelope とすべての `BGPPath` に載せて送ります。
 `DecodeInputConfig` は別の codec の envelope を拒否します。
-そのため、別の版の Vinbero の SDK でビルドした guest は `Configure` で失敗します。
+そのため、異なる版の Vinbero SDK でビルドした guest は `Configure` で失敗します。host と同じ版の SDK と GoBGP の replace でビルドし直してください。
 そのような path には、`gobgppath.Decode` が `ErrCodec` を返します。
 base SDK は GoBGP に依存しないままです。
 
 保持した入力の識別には `Route.BGPKey()` を使います。
-この key には、codec、AFI/SAFI、host の opaque な destination の識別子、peer、受信した ADD-PATH ID が含まれます。
+この key には codec と AFI/SAFI、host の opaque な destination 識別子が入ります。さらに peer と受信した ADD-PATH ID も含まれます。
 destination の識別子は、固定した GoBGP の RIB に従います。
-VPN の label、EVPN の key でない field、MUP ST1 の TEID/QFI/endpoint の parameter は、新しい destination を作らずに変わることがあります。
+VPN の label や EVPN の非 key field は、新しい destination を作らずに変化することがあります。MUP ST1 の TEID/QFI/endpoint の parameter も同様です。
 NLRI の完全な bytes は、これらの field を payload として保持します。
 guest の中で、serialize した NLRI や整形したパケットの値から識別子を導かないでください。
 codec を更新するときは、この識別子の意味を見直さなければなりません。
@@ -554,7 +559,7 @@ view を保つときは、置き換わる値を decode や filter にかける�
 key が無いときは、view の作り直しのような明示的な回復の policy が必要です。
 SDK はまだ MUP と EVPN の汎用の view を提供していません。
 withdraw は destination の key を保ち、属性を省きます。
-input policy が無ければ NLRI も保ちます。input policy があると host は `BGPPath.NLRI` 無しで送り ([context route API](../../cplane-route-api.ja.md) を参照)、`gobgppath.Decode` はその withdraw を `ErrMalformed` として拒否するので、`BGPKey()` で照合します。
+input policy が無ければ NLRI も保ちます。一方、input policy があると host は `BGPPath.NLRI` を付けずに送ります。詳しくは [context route API](../../cplane-route-api.ja.md) を参照してください。この場合 `gobgppath.Decode` は withdraw を `ErrMalformed` として拒否するため、`BGPKey()` で照合してください。
 
 `guest.InputFeatures()` は対応状況の bitmap を返します。
 この入力を必須にする前に `cplane.FeatureBGPPath` を検査します。
@@ -571,10 +576,10 @@ base package は native な Go のテストで動きます。
 codec のテストは、SDK の message を daemon の生成済み protobuf の型と比べます。
 
 [`cplaneharness`](../cplaneharness/harness.go) は、コンパイルした WASM を実際の runtime で動かします。
-`Deliver`、`Route`、`Tick`、`Restart`、`Reconfigure`、`SetDenyCommits` で replay の境界と回復を試し、`Declarations` で commit に成功した集合を取り出せます。
+replay の境界や回復は `Deliver` / `Route` / `Tick` / `Restart` / `Reconfigure` / `SetDenyCommits` で試せます。commit に成功した集合は `Declarations` で取り出せます。
 配備の制約をテストするときは、capability と scope を明示的に設定します。
 harness の scope がゼロ値のときは、daemon の登録なら強制する検査を意図的に省きます。
-scope があるときは、daemon と同じく、behavior が `Behaviors` のどれでも family の既定値でもない広告を harness も拒否します。
+scope があるときは daemon と同様に、`Behaviors` にも family の既定値にも該当しない behavior の広告を harness が拒否します。
 harness の option の `Capabilities`、`Scope`、`Behaviors`、`Families` は、`guest.Grants` が返す grant にもなります。
 daemon がその登録を拒否するので、`Families` に `ipv4_unicast` を入れるとテストは失敗します。
 opaque な family の名前を含むほかの名前は検査しません。

@@ -33,7 +33,7 @@ in vinbero or in BGP knows what `0x8001` means, and nothing in the config
 names the address: the daemon picked it.
 
 pe-tokyo's plugin claims that codepoint, which withholds the route from
-vinbero's own appliers -- they read a service SID without consulting its
+vinbero's own appliers. Those appliers read a service SID without consulting its
 behavior, so an unrecognized one would be installed with the wrong meaning
 and then collide with the plugin's own write. The plugin reads the route
 instead and declares the headend entry.
@@ -43,13 +43,14 @@ a plugin put it there, and the test pings through it.
 
 Neither plugin is granted more than it needs. pe-tokyo's has `headend`
 alone and cannot originate a route; pe-osaka's has `advertise` and
-`local_sid` and cannot write forwarding state -- with declaration kinds checked by the shared host at transaction begin.
+`local_sid` and cannot write forwarding state, with declaration kinds checked
+by the shared host at transaction begin.
 WASM registrations without any write capability cannot import the apply functions.
 
 Each is also given a scope, which says where that capability may be
 exercised. pe-tokyo's plugin may install headend entries only inside
 10.2.0.0/16, so it cannot write a longer prefix over traffic this node
-already forwards -- pe-tokyo's customer port has no access circuit, so its
+already forwards. pe-tokyo's customer port has no access circuit, so its
 packets and the plugin's entries are in the global VRF, where a longer
 prefix would win on longest match without ever touching the entry it
 shadows.
@@ -99,8 +100,8 @@ allocation, in the scope that bounds it, or in dispatch to a plugin's slot
 shows up here as a customer ping that does not complete.
 
 The eBPF half hands the packet to vinbero's `End.DT4` to finish the decap.
-A plugin cannot call `bpf_redirect` -- packet-level redirects go through
-the epilogue or a vinbero PROG_ARRAY -- so tail-calling into a validated
+A plugin cannot call `bpf_redirect` (packet-level redirects go through
+the epilogue or a vinbero PROG_ARRAY), so tail-calling into a validated
 slot is how a plugin completes a packet's journey, not a shortcut around
 writing one. The per-slot invocation counter is what the test reads to
 show the packets really went through slot 32.
@@ -113,8 +114,8 @@ the host records the VRF's ifindex in a grant it owns and the plugin cannot
 write; `End.DT4` reads the VRF from there. Here that VRF is `vrf-cust`, and
 pe-osaka's customer interface is enslaved to it, so ce-osaka's subnet is a
 connected route in the VRF's table and absent from the main table. A decap
-that fell back to the main table -- what a plugin handoff did before the
-grant existed -- would find nothing and drop. The test asserts that split
+that fell back to the main table (which is what a plugin handoff did before
+the grant existed) would find nothing and drop. The test asserts that split
 directly, so the customer ping completing proves the grant is what carried
 the traffic into the VRF.
 

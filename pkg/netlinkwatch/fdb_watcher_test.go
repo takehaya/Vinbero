@@ -1,6 +1,7 @@
 package netlinkwatch
 
 import (
+	"errors"
 	"net"
 	"testing"
 
@@ -12,6 +13,11 @@ import (
 
 func newTestFDBWatcher(t *testing.T) (*FDBWatcher, *bpf.MapOperations) {
 	t.Helper()
+	return newTestFDBWatcherOnBridge(t, 10)
+}
+
+func newTestFDBWatcherOnBridge(t *testing.T, index int) (*FDBWatcher, *bpf.MapOperations) {
+	t.Helper()
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
 		t.Fatalf("Failed to load BPF objects: %v", err)
@@ -22,8 +28,7 @@ func newTestFDBWatcher(t *testing.T) (*FDBWatcher, *bpf.MapOperations) {
 	logger := zap.NewNop()
 
 	w := NewFDBWatcher(mapOps, logger)
-	// Dynamically register a test bridge
-	w.RegisterBridge(10, 100) // bridge ifindex 10 → bd_id 100
+	w.RegisterBridge(index, 100)
 
 	return w, mapOps
 }
@@ -130,6 +135,72 @@ func TestFDBWatcherHandleNeighUpdate(t *testing.T) {
 			t.Errorf("Expected no fdb entry for multicast MAC, but entry exists")
 		} else {
 			t.Logf("SUCCESS: multicast MAC → skipped")
+		}
+	})
+}
+
+// When the bridge takes a port's MAC, the kernel can report its deletion
+// only on the bridge. Ageing must not advertise a port that has left.
+func TestFDBWatcherBridgeMACRemoval(t *testing.T) {
+	w, maps := newTestFDBWatcher(t)
+	w.neighList = func(int, int) ([]netlink.Neigh, error) { return nil, nil }
+	for _, tt := range []struct {
+		name    string
+		state   int
+		master  int
+		portErr error
+		keep    bool
+	}{
+		{"gone port", netlink.NUD_PERMANENT, 0, netlink.LinkNotFoundError{}, false},
+		{"live port still on bridge", netlink.NUD_PERMANENT, 10, nil, true},
+		{"live port left the bridge", netlink.NUD_PERMANENT, 0, nil, false},
+		{"lookup failed", netlink.NUD_PERMANENT, 0, errors.New("busy"), true},
+		{"learned MAC", netlink.NUD_REACHABLE, 0, netlink.LinkNotFoundError{}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sink := &fakeMACSink{}
+			w.SetMACSink(sink)
+			w.deviceAttrs = bridgePortAttrs
+			w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, ownMAC, tt.state))
+			if entry, err := maps.GetFdb(100, ownMAC); err != nil || entry.Oif != 3 {
+				t.Fatalf("initial port entry = %+v, %v", entry, err)
+			}
+
+			w.deviceAttrs = func(index int) (*netlink.LinkAttrs, error) {
+				if index != 3 {
+					t.Fatalf("looked up ifindex %d, want port 3", index)
+				}
+				return &netlink.LinkAttrs{MasterIndex: tt.master, HardwareAddr: ownMAC}, tt.portErr
+			}
+			del := bridgeUpdate(unix.RTM_DELNEIGH, ownMAC, tt.state)
+			del.LinkIndex = del.MasterIndex
+			w.handleNeighUpdate(del)
+			if got := maps.LocalFdbSeen(100, ownMAC, 0); got != tt.keep {
+				t.Errorf("port entry present = %v, want %v", got, tt.keep)
+			}
+			if !tt.keep {
+				w.ageAndWithdraw(300e9)
+				if got := addsOf(sink); len(got) != 0 {
+					t.Errorf("advertised port MACs %v", got)
+				}
+			}
+		})
+	}
+
+	t.Run("XDP learned the MAC on a circuit outside the bridge", func(t *testing.T) {
+		sink := &fakeMACSink{}
+		w.SetMACSink(sink)
+		if ok, err := maps.LearnFdb(100, otherMAC, 4, true); err != nil || !ok {
+			t.Fatalf("learn MAC on circuit: %v, %v", ok, err)
+		}
+		w.deviceAttrs = func(index int) (*netlink.LinkAttrs, error) {
+			return &netlink.LinkAttrs{Index: index, HardwareAddr: ownMAC}, nil
+		}
+		del := bridgeUpdate(unix.RTM_DELNEIGH, otherMAC, netlink.NUD_PERMANENT)
+		del.LinkIndex = del.MasterIndex
+		w.handleNeighUpdate(del)
+		if entry, err := maps.GetFdb(100, otherMAC); err != nil || entry.Oif != 4 || len(sink.events) != 0 {
+			t.Fatalf("circuit entry = %+v, %v, events = %+v", entry, err, sink.events)
 		}
 	})
 }

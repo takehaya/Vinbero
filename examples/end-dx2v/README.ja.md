@@ -2,9 +2,9 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 End.DX2V (Decapsulation and VLAN L2 cross-connect) のデモ環境です。
+Vinbero XDP による SRv6 End.DX2V（Decapsulation and VLAN L2 cross-connect）のデモ環境です。
 
-End.DX2V は外側のIPv6+SRHを除去したあと、内側L2フレームのVLAN IDを見て出力ポートを選ぶVLAN単位のクロスコネクトです。この example はVLAN 100と200を同じ物理ポートへ振り分けます。
+End.DX2V は外側の IPv6 + SRH を除去したあと、内側 L2 フレームの VLAN ID を見て出力ポートを選ぶ VLAN 単位のクロスコネクトです。この example では VLAN 100 と 200 を同じ物理ポートへ振り分けます。
 
 往路と復路の H.Encaps.L2 のため、Vinbero は router1 と router3 で動きます。router1 が往路を encap し、router3 が End.DX2V で decap と VLAN クロスコネクトを行って復路も encap します。復路（`fc00:1::2`）の decap は、`setup.sh` が router1 に設定した Linux native の End.DX2 が担います。
 
@@ -18,17 +18,18 @@ graph LR
     router3 -->|L2 + VLAN| host2[host2<br/>VLAN100 172.16.100.2<br/>VLAN200 172.16.200.2]
 ```
 
-**パケットの流れ（host1→host2, VLAN 100）:**
-1. host1がVLAN 100で172.16.100.2へpingを送信
-2. **router1 (Vinbero XDP)** がH.Encaps.L2を実行し、L2フレームをSegment List `[fc00:2::1, fc00:3::3]` でSRv6カプセル化
-3. router2がfc00:2::1でEndを実行 (SL減算、次セグメントへ)
-4. **router3 (Vinbero XDP)** がfc00:3::3でEnd.DX2Vを実行:
-   - 外側IPv6+SRHを除去
-   - 内側フレームのVLAN ID 100をVLAN tableで引き、対応する出力ポートへL2転送
-5. host2がVLAN 100でpingを受信
-6. VLAN 200も同じ仕組みで同じポートへクロスコネクト
+VLAN 100 における host1 から host2 へのパケットの流れは次のとおりです。
 
-veth pairではtx-vlan-offloadが有効だとVLAN tagが `skb->vlan_tci` に退避してXDPから見えなくなるため、setup.shで送信側の `txvlan` / 受信側の `rxvlan` をoffにしています。
+1. host1 が VLAN 100 で `172.16.100.2` へ ping を送信します。
+2. router1（Vinbero XDP）が H.Encaps.L2 を実行し、L2 フレームを Segment List `[fc00:2::1, fc00:3::3]` で SRv6 カプセル化します。
+3. router2 が `fc00:2::1` で End を実行し、SL を減算して次のセグメントへ転送します。
+4. router3（Vinbero XDP）が `fc00:3::3` で End.DX2V を実行します。
+   - 外側の IPv6 + SRH を除去します。
+   - 内側フレームの VLAN ID 100 を VLAN table で引き、対応する出力ポートへ L2 転送します。
+5. host2 が VLAN 100 で ping を受信します。
+6. VLAN 200 も同じ仕組みで同じポートへクロスコネクトされます。
+
+veth pair では tx-vlan-offload が有効だと VLAN tag が `skb->vlan_tci` に退避し、XDP から見えなくなります。そのため、`setup.sh` で送信側の `txvlan` と受信側の `rxvlan` を無効にしています。
 
 ## クイックスタート
 
@@ -38,7 +39,7 @@ sudo ./test.sh     # テスト実行（Linux native End.DX2 baseline → Vinbero
 sudo ./teardown.sh # クリーンアップ
 ```
 
-`test.sh` はrouter1/router3でVinberoを起動してH.Encaps.L2を登録し、Phase 1でLinux native End.DX2をbaseline確認、Phase 2でrouter3のEnd.DX2Vに置き換えてVLAN 100/200のクロスコネクトを検証、Phase 3でVLAN table APIを確認します。
+`test.sh` は router1 と router3 で Vinbero を起動して H.Encaps.L2 を登録し、3 段階で検証します。Phase 1 で Linux native の End.DX2 を baseline として確認します。Phase 2 で router3 を End.DX2V に置き換え、VLAN 100 と 200 のクロスコネクトを検証します。最後に Phase 3 で VLAN table API を確認します。
 
 ## 手動実行
 
@@ -53,7 +54,7 @@ sudo ip netns exec dx2v-router1 ../../out/bin/vinberod -c vinbero_router1.yaml &
 sudo ip netns exec dx2v-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 ```
 
-### 2. router1: H.Encaps.L2 登録（VLAN 100 / 200）
+### 2. router1 に H.Encaps.L2 を登録する（VLAN 100 / 200）
 
 ```bash
 sudo ip netns exec dx2v-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
@@ -62,7 +63,7 @@ sudo ip netns exec dx2v-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
   hl2 create --interface dx2v-rt1h1 --vlan-id 200 --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3
 ```
 
-### 3. router3: VLAN table と End.DX2V SID 登録
+### 3. router3 に VLAN table と End.DX2V SID を登録する
 
 ```bash
 # router3のLinux native End.DX2経路を削除

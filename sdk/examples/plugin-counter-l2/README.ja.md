@@ -1,6 +1,6 @@
 # plugin-counter-l2
 
-L2 headend plugin の最小の例です。`headend_l2` の slot は Vinbero SDK v3 で加わりましたが、ビルドには現行の header (v5 以降、`VINBERO_SDK_VERSION` 8) を使ってください。古い header は共有 map を前の key や値の大きさで宣言するため、登録で拒否されます。
+L2 headend plugin の最小の例です。ビルドには現行の header（`VINBERO_SDK_VERSION` 8）を使ってください。古い header は共有 map を以前の key や値の大きさで宣言するため、登録時に拒否されます。
 `headend_l2_progs` の plugin slot (16-31 の範囲で、慣例では 16) に登録されます。
 BD の転送が remote peer に encap すると決めた直後、その peer の mode がこの slot のときに呼ばれます。
 
@@ -34,7 +34,7 @@ vinbero bd-peer create --bd-id 100 --src-addr fc00:1::1 \
 plugin を通るのは、宛先 MAC の FDB entry がこの peer を指すフレームだけです。
 その entry は、End.DT2 で受けたフレームの外側の送信元が peer の `--src-addr` と一致したときに学習されます。
 一致しない間は unknown unicast として BUM の複製になり、plugin は呼ばれません。
-同じ BD に `--src-addr` が同じ peer を複数作ると、その後に学習する entry は最後に作った peer を指し、それまでに学習した entry は前の peer を指したままになります。
+同じ BD に同じ `--src-addr` を持つ peer を複数作ると、以降に学習する entry は最後に作った peer を指します。一方で、すでに学習済みの entry は前の peer を指したままになります。
 plugin を通す peer の `--src-addr` は、BD の中で重ねないようにします。
 
 HL2 回線 (`hl2 create`) の mode は `H_ENCAPS_L2` か `H_ENCAPS_L2_RED` だけを受け付け、slot の値は拒否します。

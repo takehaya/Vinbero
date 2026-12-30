@@ -19,13 +19,13 @@ graph LR
     PE3 -->|VLAN 100| host4[host4<br/>VLAN100: .4]
 ```
 
-**Test scenarios:**
+Test scenarios:
 
 1. BUM P2MP flood: when host1 broadcasts an ARP request, PE1's TC
-   clones it through the copy device and sends one SRv6-encapsulated copy to PE2 and one to PE3
-2. Bridge multi-port flood: after PE2's End.DT2 decapsulates, bridge br100
-   floods to both host2 and host3
-3. Local L2: host2 and host3 sit on the same bridge and talk directly
+   clones it through the copy device and sends one SRv6-encapsulated copy to PE2 and one to PE3.
+2. Bridge multi-port flood: after PE2's End.DT2 decapsulates, bridge `br100`
+   floods to both host2 and host3.
+3. Local L2: host2 and host3 sit on the same bridge and talk directly.
 
 PE1's access port is attached at runtime with `vinbero device attach`, in every
 BUM mode, and is detached and attached again before a last BUM round.
@@ -38,9 +38,10 @@ sudo ./test.sh     # run the tests
 sudo ./teardown.sh # clean up
 ```
 
-`sudo BUM_MODE=xdp ./test.sh` runs the same tests with `settings.l2.bum_mode: xdp`
-(BUM replicated in XDP, see `docs/design/en/bum_mode.md`); the default is `tc`.
-`BUM_MODE=xdp-native` does the same in native XDP (`device_mode: driver`).
+`sudo BUM_MODE=xdp ./test.sh` runs the same tests with `settings.l2.bum_mode: xdp`,
+replicating BUM in XDP; see [bum_mode.md](../../docs/design/en/bum_mode.md).
+The default is `tc`, and `BUM_MODE=xdp-native` runs the same XDP path in
+native mode (`device_mode: driver`).
 
 ## Running it by hand
 
@@ -64,12 +65,12 @@ sudo ip netns exec p2m-router4 ../../out/bin/vinberod -c vinbero_pe3.yaml &
 ### 3. Configure the PEs
 
 Each `peer create` takes one of the bridge domain's 32 flood slots, so a
-bridge domain floods to at most 32 remote PEs (33 nodes). The slots are shared with the
-EVPN RT3 peers BGP installs; see
+bridge domain floods to at most 32 remote PEs, or 33 nodes total. The slots
+are shared with the EVPN RT3 peers BGP installs; see
 [bum_mode.md](../../docs/design/en/bum_mode.md). When `--bd-id` is set,
 encapsulation uses the BD peers' segment lists rather than `--segments` on
 `hl2 create`, and PE1 (`router1`) decapsulates the return path (`fc00:1::2`)
-with Linux native End.DX2 configured by `setup.sh`.
+with the Linux native End.DX2 configured by `setup.sh`.
 
 ```bash
 # PE1: H.Encaps.L2 + two BdPeers (PE2 and PE3)
@@ -123,12 +124,12 @@ sudo ip netns exec p2m-host2 ping -c 3 -I p2m-h2rt3.100 172.16.100.3
 
 ### Restart
 
-`test.sh` runs PE1 with pinned maps (`/run/vinbero_p2mp_bpffs/pe1`, a bpffs of its own) and its
-own state file. At the end it kills PE1's vinberod, removes the pinned
-`headend_l2_map` and starts it again: the runtime-attached AC and the
-HeadendL2 entry come back from the state file, the BD peers from the pinned
-maps (see [persistence.md](../../docs/design/en/persistence.md)), and the BUM
-copies and the ping work with nothing configured again.
+`test.sh` runs PE1 with pinned maps in its own bpffs (`/run/vinbero_p2mp_bpffs/pe1`)
+and its own state file. At the end, it kills PE1's `vinberod`, removes the
+pinned `headend_l2_map`, and starts `vinberod` again. The runtime-attached AC
+and the HeadendL2 entry come back from the state file, and the BD peers come
+back from the pinned maps; see [persistence.md](../../docs/design/en/persistence.md).
+The BUM copies and ping continue to work with nothing configured again.
 
 ### 5. Clean up
 

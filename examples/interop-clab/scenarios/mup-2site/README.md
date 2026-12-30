@@ -1,12 +1,12 @@
-# mup-2site — BGP MUP controller + GW/PE + gNB/DN data path
+# mup-2site (BGP MUP controller + GW/PE + gNB/DN data path)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
 A [containerlab](https://containerlab.dev/) scenario for SRv6 MUP (Mobile User
-Plane; SAFI 85, `draft-mpmz-bess-mup-safi`, RFC 9433). A **MUP Controller**
-signals UE-session state over iBGP, two Vinbero MUP edge nodes — a **MUP-GW**
-(access side) and a **MUP-PE** (data side) — program the SRv6 GTP data plane
-from it, and emulated **gNB / DN** endpoints drive real GTP-U ⇄ SRv6 traffic in
+Plane; SAFI 85, `draft-mpmz-bess-mup-safi`, RFC 9433). A MUP Controller
+signals UE-session state over iBGP, two Vinbero MUP edge nodes (a MUP-GW on
+the access side and a MUP-PE on the data side) program the SRv6 GTP data plane
+from it, and emulated gNB / DN endpoints drive real GTP-U ⇄ SRv6 traffic in
 both directions.
 
 ## Topology
@@ -32,11 +32,11 @@ Roles (RFC 9433):
 
 | Node | Role |
 |------|------|
-| `mup-c` | MUP Controller. Advertises **only T1ST/T2ST**, and carries **no SRv6 SID** on them (the per-UE-session state, as a real controller learns it from the mobile control plane); forwards no data. |
-| `mup-gw` | gNB-facing **MUP-GW** (MUP Gateway). Hosts the interwork segment `End.M.GTP4.E` (downlink SRv6→GTP) and **advertises its ISD**; resolves the T2ST against mup-pe's DSD to get the direct SID, and installs the uplink `H.M.GTP4.D_TEID` gate + F-TEID (GTP→SRv6). |
-| `mup-pe` | DN-facing **MUP-PE** (MUP Provider Edge). Hosts the direct segment `End.DT4`→DN VRF (uplink delivery) and **advertises its DSD**; resolves the T1ST against mup-gw's ISD to get the interwork SID, and installs the downlink `H.Encaps` onto the UE prefix `10.1.0.1/32`. |
-| `gnb` / `dn` | Traffic endpoints. gNB sends/receives GTP-U/IPv4 on N3 (`172.16.0.0/24`); DN is the data network (`10.0.0.0/24`). |
-| `core` | Plain IPv6 backbone (SRv6 underlay + iBGP transport). |
+| `mup-c` | MUP Controller. Advertises only T1ST/T2ST and carries no SRv6 SID on them (the per-UE-session state, as a real controller learns it from the mobile control plane); forwards no data. |
+| `mup-gw` | gNB-facing MUP-GW (MUP Gateway), which hosts the interwork segment `End.M.GTP4.E` (downlink SRv6→GTP) and advertises its ISD; resolves the T2ST against `mup-pe`'s DSD to get the direct SID, and installs the uplink `H.M.GTP4.D_TEID` gate and F-TEID for GTP→SRv6. |
+| `mup-pe` | DN-facing MUP-PE (MUP Provider Edge), which hosts the direct segment `End.DT4`→DN VRF (uplink delivery) and advertises its DSD; resolves the T1ST against `mup-gw`'s ISD to get the interwork SID, and installs the downlink `H.Encaps` onto the UE prefix `10.1.0.1/32`. |
+| `gnb` / `dn` | Traffic endpoints. gNB sends and receives GTP-U/IPv4 on N3 (`172.16.0.0/24`); DN is the data network (`10.0.0.0/24`). |
+| `core` | Plain IPv6 backbone providing the SRv6 underlay and iBGP transport. |
 
 iBGP (AS 65100) is a full mesh: `mup-c` ↔ each edge node carries the session
 routes, and `mup-gw` ↔ `mup-pe` carries the segment-discovery routes.
@@ -48,10 +48,10 @@ The controller advertises session state but no SID. Each edge node resolves the
 SID from the peer's discovery route, so the controller never needs to know the
 SRv6 locators:
 
-- **T1ST → ISD** (downlink): mup-pe resolves the T1ST's interwork SID from the
+- T1ST → ISD (downlink): `mup-pe` resolves the T1ST's interwork SID from the
   ISD whose prefix (`172.16.0.0/24`) contains the T1ST's gNB endpoint
   (`172.16.0.1`) → `fd00:a:0:100::`.
-- **T2ST → DSD** (uplink): mup-gw resolves the T2ST's direct SID from the DSD
+- T2ST → DSD (uplink): `mup-gw` resolves the T2ST's direct SID from the DSD
   carrying the same MUP segment id (`1:2`) → `fd00:d:0:1::`.
 
 VPN membership and SID resolution are RT-scoped across RDs (RFC 4364 §4.3),
@@ -85,12 +85,12 @@ direction it does not face stays deferred or dormant.
 
 ## Data path
 
-- **Uplink** `gNB → DN`: gNB sends GTP-U/IPv4 (TEID 0x100) to the N3 endpoint
-  `172.16.0.254`. mup-gw's gate + F-TEID entry (`{172.16.0.254, TEID}` →
-  direct SID `fd00:d:0:1::`) strip the GTP and encap SRv6 toward mup-pe, whose
+- Uplink (`gNB → DN`): gNB sends GTP-U/IPv4 (TEID 0x100) to the N3 endpoint
+  `172.16.0.254`. `mup-gw`'s gate and F-TEID entry (`{172.16.0.254, TEID}` →
+  direct SID `fd00:d:0:1::`) strip the GTP and encap SRv6 toward `mup-pe`, whose
   `End.DT4` decaps into the DN VRF. DN receives the inner packet `10.1.0.1 →
   10.0.0.1`.
-- **Downlink** `DN → gNB`: DN sends to the UE `10.1.0.1`. mup-pe's H.Encaps
+- Downlink (`DN → gNB`): DN sends to the UE `10.1.0.1`. `mup-pe`'s H.Encaps
   (UE prefix → interwork SID `fd00:a:0:100::` with `Args.Mob.Session(gNB, QFI,
   TEID)` at offset 7) sends SRv6 toward mup-gw, whose `End.M.GTP4.E`
   (`fd00:a:0:100::/56`, args offset 7) reads the arguments and emits
@@ -125,8 +125,8 @@ It then asserts that mup-gw advertised its ISD with the SID Structure of its
 offset 7 from that structure (its `MUP ISD downlink args offset` log line),
 that each edge node received
 its peer's discovery route and then
-resolved + installed the session (apply log + `headend_v4` map) — proving SID
-resolution, since the controller's routes carry no SID — that the downlink
+resolved and installed the session (apply log and `headend_v4` map), proving SID
+resolution since the controller's routes carry no SID, that the downlink
 headend source embeds the UPF anchor (RFC 9433 §6.6), and both data directions
 (tcpdump on DN for the decapped uplink inner packet, on gNB for the downlink
 GTP-U sourced from the UPF anchor). The downlink check also decodes every
@@ -137,7 +137,7 @@ address, TEID and QFI from the `Args.Mob.Session` mup-pe wrote into the SID, so
 if mup-pe and mup-gw disagree on the argument offset or layout, either no
 G-PDU reaches the gNB or it carries a wrong TEID or QFI, and the check fails.
 The uplink GTP-U is generated by a stdlib-only `send_gtpu.py`, and the
-downlink pcap is decoded by a stdlib-only `check_gtpu.py` (no scapy).
+downlink pcap is decoded by a stdlib-only `check_gtpu.py`, without scapy.
 
 Each capture must have opened (tcpdump printed `listening on`) before its
 burst and still be running after it. If not, the checks that read it fail

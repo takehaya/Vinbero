@@ -2,7 +2,7 @@
 
 `plugin_custom_cdplane_behavior` は外側の IPv6 の送信元 prefix を許可し、許可したパケットを built-in の End.DT4 に渡します。
 decap 先の VRF は、host が持つ VRF の grant で決まります。
-policy が無いか不正なとき、送信元が一致しないとき、grant が無いとき、tail call 先が使えないときは DROP になります。
+policy が無い・不正である場合や送信元が一致しない場合のほか、grant が無い場合や tail call 先が使えない場合も DROP になります。
 prefix の検査は underlay の policy で、暗号による認証ではありません。
 
 リポジトリの root でビルドします。
@@ -71,5 +71,5 @@ private な per-CPU array の `cdplane_policy` は 2 つの entry を持ちま�
 policy が許可しても、届いたことの確認にはなりません。
 その後も host の grant と End.DT4 がパケットを拒否することがあります。
 組み合わせた example は、policy のカウンタと実際のトラフィックの両方を確かめます。
-BPF のテストは、SRH のあるパケットと無いパケット、/0、/64、/65、/128 の一致、不一致、不正なヘッダと policy、grant や tail call 先が無い場合を扱います。
+BPF のテストでは、SRH の有無や各 prefix 長（`/0`・`/64`・`/65`・`/128`）の一致と不一致を検証します。さらに、不正なヘッダや policy、grant や tail call 先が無い異常系も扱います。
 server のテストは、この ELF の BTF encoder の出力を、共有の Go adapter の byte 列と比べます。
