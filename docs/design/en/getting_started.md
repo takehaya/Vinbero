@@ -14,7 +14,9 @@
 
 ## Installation
 
-On Linux (`amd64`), you can install prebuilt binaries from GitHub Releases directly into `/usr/local/bin` with the install script: `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash`. The script requires `curl`, `jq`, and `install`; append `-- --with-sdk` to install the SDK headers alongside the binaries. Download the `vinbero-cni` binary from v0.2.0 or later release assets and install it as `/opt/cni/bin/vinbero`.
+On Linux (`amd64`), you can install prebuilt binaries from GitHub Releases directly into `/usr/local/bin` with the install script: `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash`. The script requires `curl`, `jq`, and `install`.
+To install the SDK headers as well, install `tar` and end the pipeline with `sudo bash -s -- --with-sdk`.
+Download the `vinbero-cni` binary from v0.2.0 or later release assets and install it as `/opt/cni/bin/vinbero`.
 
 To build from source, clone the repository and run the build commands:
 
@@ -107,11 +109,13 @@ Run `vinbero <command> --help` for detailed options on each subcommand. List com
 
 This example connects two edge routers (`router1` and `router3`) through a transit router (`router2`) over an IPv6 underlay.
 `router2` uses SID `fc00:2::1` on the forward path and `fc00:2::2` on the return path.
-Each router needs routes to the other routers' SIDs.
+On all three routers, enable IPv6 forwarding with `sysctl -w net.ipv6.conf.all.forwarding=1` and add underlay routes to the other routers' SIDs.
 On Bridge Domain 100, `router1` accepts VLAN 100 frames on customer port `eth0` and `router3` on `eth1`.
 
 In network namespaces with generic XDP, put a bridge on each underlay link between routers.
 With a direct veth pair, [flooded frames such as ARP requests can be lost](configuration.md#internalbpf).
+On each customer host, disable TX VLAN offload on the parent veth so XDP can see the VLAN 100 tag.
+For example, if the host sends on `eth0.100`, run `ethtool -K eth0 txvlan off` in that host's namespace.
 For an end-to-end test, see [examples/end-dt2-p2mp](../../../examples/end-dt2-p2mp/README.md).
 
 ### 1. Create the bridge (both ends)

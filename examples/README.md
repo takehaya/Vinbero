@@ -27,6 +27,8 @@ Without the binaries, `setup.sh` may succeed but `test.sh` fails with `Vinbero f
 
 ## Quick start
 
+On Ubuntu, the `end` example below also needs `iproute2`, `iputils-ping`, `curl` and `tcpdump`.
+
 ```bash
 cd examples/end
 sudo ./setup.sh    # Set up the environment
@@ -49,6 +51,8 @@ Different examples can run in parallel because they use distinct namespace prefi
      A second vinberod using the same state file refuses to start.
      If the example registers XDP plugins, give the state file its own directory too.
      On startup, vinberod loads plugin records from `xdp-plugins/` beside the state file.
+     Give each control-plane plugin store its own `settings.cplane_plugins.path`, or set `settings.cplane_plugins.enabled` to `false` if the example needs no persistent store.
+     By default, vinberod opens the store even with BGP disabled.
 3. Set `TOPO_NS_PREFIX` to a prefix that does not overlap with other examples.
    Derive it from the directory name or choose a short prefix explicitly:
 

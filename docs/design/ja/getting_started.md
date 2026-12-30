@@ -16,7 +16,8 @@
 
 Linux（`amd64`）環境では、GitHub Releases のビルド済みバイナリを導入スクリプトで `/usr/local/bin` に直接配置できます。
 最新リリースを入れるには `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash` を実行します。
-このスクリプトには `curl`、`jq`、`install` が必要で、SDK のヘッダーも一緒に入れる場合は末尾に `-- --with-sdk` を付けます。
+このスクリプトには `curl`、`jq`、`install` が必要です。
+SDK のヘッダーも一緒に入れる場合は、`tar` を用意し、末尾の `sudo bash` を `sudo bash -s -- --with-sdk` に変更します。
 CNI プラグインのバイナリ（`vinbero-cni`）は v0.2.0 以降のリリース資産から取得し、`/opt/cni/bin/vinbero` として配置します。
 
 ソースからビルドする場合は、リポジトリを取得して次のコマンドを実行します。
@@ -118,10 +119,12 @@ export VINBERO_SERVER=http://localhost:8080
 router2 は往路の中継に SID `fc00:2::1`、復路の中継に `fc00:2::2` を使います。
 CLI で Bridge Domain 100 のマルチポイント L2VPN を組みます。
 router1 は顧客ポート `eth0`、router3 は顧客ポート `eth1` で VLAN 100 のフレームを収容します。
-各ルーターには、ほかのルーターの SID へのアンダーレイ経路が必要です。
+3 台すべてで `sysctl -w net.ipv6.conf.all.forwarding=1` を実行して IPv6 転送を有効にし、ほかのルーターの SID へのアンダーレイ経路を設定します。
 
 network namespace で generic XDP を使う場合は、ルーター間の各アンダーレイ回線に bridge を挟みます。
 veth で直結すると、[ARP 要求などのフレームが flood されても届かないことがあります](configuration.md#internalbpf)。
+XDP が VLAN 100 の tag を読み取れるように、各顧客 host で親の veth の TX VLAN offload を無効にします。
+たとえば `eth0.100` から送信する場合は、その host の namespace で `ethtool -K eth0 txvlan off` を実行します。
 実際に network namespace で動かして疎通まで試す場合は [examples/end-dt2-p2mp](../../../examples/end-dt2-p2mp/README.ja.md) を利用できます。
 
 ### 1. Bridge 作成（両端）

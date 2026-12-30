@@ -24,6 +24,8 @@ make build
 
 ## クイックスタート
 
+Ubuntu で次の `end` を試すには、`iproute2`、`iputils-ping`、`curl`、`tcpdump` も必要です。
+
 ```bash
 cd examples/end
 sudo ./setup.sh    # 環境構築
@@ -46,6 +48,8 @@ sudo ./teardown.sh # クリーンアップ
      同じ state file を使う 2 つ目の vinberod は起動しません。
      XDP plugin を登録する場合は、state file を置くディレクトリも分けます。
      vinberod は起動時に、state file の隣の `xdp-plugins/` から plugin の記録を読み込むためです。
+     制御プレーンの plugin の保存先（`settings.cplane_plugins.path`）も vinberod ごとに分け、永続化が不要なら `settings.cplane_plugins.enabled` を `false` にします。
+     既定では、BGP が無効でも vinberod はこの保存先を開きます。
 3. 他の example と衝突しない固有のプレフィックスを `TOPO_NS_PREFIX` に設定します。ディレクトリ名から導くか、短い固有文字列を直接指定します。
    ```bash
    EXAMPLE_NAME="$(basename "$SCRIPT_DIR")"
