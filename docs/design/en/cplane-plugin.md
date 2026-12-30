@@ -1157,7 +1157,15 @@ The dedicated JSON-configured example is `custom-cdplane-behavior` (version `1`)
 
 Without an input policy, custom behavior receives raw JSON config; with an input policy, it reads the same JSON from the envelope payload. Under an input policy, the host accepts only compositions and per-group declarations: by default custom behavior emits compositions, or per-prefix groups with `routing.headend_groups` at up to 1,024 groups per commit, ending replay with `groups_complete`. `routing.headend_source` is required. Advertising under an input policy is unsupported, so register without an input policy to advertise. While input is incomplete, declarations are skipped until the next replay completes.
 
-`BGPPath` uses the host's pinned GoBGP packet codec (`gobgp-463bc5ff-mup-draft01/binary-v1`). Plugins built with a mismatched codec fail in `Configure`; rebuild with the same SDK version and GoBGP replace as the host. Strict JSON decoding is shared via `jsonconfig`.
+`BGPPath` uses the host’s GoBGP packet codec (`gobgp-463bc5ff-mup-draft01/binary-v1`). The previous codec loses some Color and EVPN flags when re-encoding paths. Both backends use `jsonconfig` for strict JSON decoding.
+
+When changing codecs, upgrade the daemon and plugins together. The old and new versions are incompatible in either direction.
+
+1. Build the new WASM plugins offline with the new host’s SDK. Copy its GoBGP `replace` into each plugin’s own `go.mod`. Go ignores replacements in dependencies. At initialization, `gobgppath` checks the linked codec against EVPN and Color flags and a draft-01 MUP T1ST route without a source address.
+2. Restart `vinberod` with the new binary.
+3. Immediately register the rebuilt plugins again under the same names with the original grants and configuration. Re-register native plugins whose implementation identity changed. Check `vinbero plugin cplane stats` for failed restores and verify that replay completes.
+
+During this gap, an old input-policy plugin that rejects the new codec in `Configure` stays unrestored. Its pinned BPF map entries and local SIDs remain in place. Behavior claims and MUP or EVPN delegations stay reserved. The plugin cannot apply new BGP updates or re-advertise its routes. An observer without an input policy can restore but `gobgppath.Decode` returns `ErrCodec` for the new paths.
 
 ## Writing a plugin
 

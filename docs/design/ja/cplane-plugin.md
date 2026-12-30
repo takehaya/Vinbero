@@ -1174,7 +1174,15 @@ JSON で設定する専用例は `custom-cdplane-behavior` (version `1`) で、�
 
 独自 behavior を input policy なしで登録すると、JSON 設定をそのまま受け取ります。input policy 付きで登録すると、envelope の payload を同じ JSON 設定として読みます。input policy 付きでは、host が composition と group 単位の宣言のみを受け付けます。既定では headend 集合を composition で宣言します。`routing.headend_groups` を指定すると、prefix ごとに group で宣言します。1 commit あたり最大 1,024 group で、replay 完了時に `groups_complete` を宣言します。`routing.headend_source` は必須です。input policy 付きの広告には対応していないため、広告する場合は input policy なしで登録してください。入力が不完全な間は宣言を開かず、次の replay 完了時に宣言し直します。
 
-BGPPath は host が固定した GoBGP の packet codec (`gobgp-463bc5ff-mup-draft01/binary-v1`) で符号化します。codec が異なる SDK で build した plugin は `Configure` で失敗します。host の Vinbero と同じ版の SDK と GoBGP の replace でビルドし直してください。JSON の厳密な decode は SDK の `jsonconfig` で共通化しています。
+`BGPPath` は host が固定した GoBGP の packet codec (`gobgp-463bc5ff-mup-draft01/binary-v1`) で符号化します。旧 codec では、再符号化すると Color と EVPN の一部のフラグが失われます。どちらの backend でも、JSON の厳密な検証には `jsonconfig` を使います。
+
+codec を変更するときは、daemon と plugin を一緒に更新します。新旧の組み合わせには、どちらの方向にも互換性がありません。
+
+1. 新しい host と同じ SDK で、先に WASM plugin をオフラインでビルドします。Go は依存先の `replace` を無視するため、各 plugin の `go.mod` にも host と同じ GoBGP の `replace` を記載してください。`gobgppath` は初期化時に、リンクした codec が EVPN と Color のフラグ、および送信元アドレスのない draft-01 の MUP T1ST 経路を正しく再符号化できるか検査します。
+2. 新しいバイナリで `vinberod` を再起動します。
+3. 再起動後すぐに、ビルドし直した plugin を同じ名前、権限、設定で再登録します。実装の識別子が変わった native plugin も再登録します。`vinbero plugin cplane stats` で復元に失敗した plugin がないか調べ、replay の完了を確認してください。
+
+再登録までの間、input policy を持つ旧 plugin が `Configure` で新しい codec を拒否すると、未復元のままになります。pin された BPF map の entry と local SID は残り、behavior の予約と MUP や EVPN の委譲も維持されます。plugin は新しい BGP 更新を反映できず、自身の経路も再広告できません。input policy のない observer は復元できても、新しい経路に対して `gobgppath.Decode` が `ErrCodec` を返します。
 
 ## plugin を書く
 
