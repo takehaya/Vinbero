@@ -17,7 +17,7 @@ type Controller struct {
 	topic, key       string
 	route            cplane.AdvertisedRoute
 	up, ready, dirty bool
-	oper             string // the state last logged, of a link that is not up
+	lastLogged       observe.LinkState
 }
 
 func New(config []byte, g cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
@@ -54,13 +54,13 @@ func (c *Controller) Observe(events []cplane.Event) {
 			}
 			c.up, c.dirty = !o.Removed, true
 			if o.Removed {
-				c.oper = "" // a link made again under this name is a new one
+				c.lastLogged = observe.LinkState{}
 			}
 			if c.up && c.topic == "link" {
 				state, err := observe.DecodeLink(o.Value)
 				c.up = err == nil && state.Oper == "up"
 				if err == nil {
-					c.logOper(state.Oper)
+					c.logOper(state)
 				}
 			}
 		case cplane.EventEndOfReplay:
@@ -70,16 +70,17 @@ func (c *Controller) Observe(events []cplane.Event) {
 	c.Tick(0)
 }
 
-// logOper logs a link state other than up once: a dummy or tun link stays
-// "unknown" when it is set up, and nothing else says why no route appears.
-func (c *Controller) logOper(oper string) {
+// Compare the ifindex too. A link can be replaced between snapshots
+// without a removal event reaching the controller.
+func (c *Controller) logOper(state observe.LinkState) {
 	if c.up {
-		oper = ""
+		c.lastLogged = observe.LinkState{}
+		return
 	}
-	if oper != "" && oper != c.oper {
-		c.log(cplane.LogInfo, "link "+c.key+" is "+oper+". Advertising "+c.route.Prefix+" requires an up link")
+	if state.Oper != "" && state != c.lastLogged {
+		c.log(cplane.LogInfo, "link "+c.key+" is "+state.Oper+". Advertising "+c.route.Prefix+" requires an up link")
+		c.lastLogged = state
 	}
-	c.oper = oper
 }
 
 func (c *Controller) Tick(int64) {
