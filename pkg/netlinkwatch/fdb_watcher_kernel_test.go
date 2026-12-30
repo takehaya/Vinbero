@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -90,5 +91,73 @@ func TestFDBWatcherBridgeMACRemovalKernel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Hold back the old bridge's notification until RegisterBridge has
+// replayed the port on the replacement, as can happen during reattach.
+func TestFDBWatcherBridgeReplacementKernel(t *testing.T) {
+	t.Run("reported on bridge", func(t *testing.T) { testBridgeReplacement(t, true) })
+	t.Run("reported on port", func(t *testing.T) { testBridgeReplacement(t, false) })
+}
+
+func testBridgeReplacement(t *testing.T, adopted bool) {
+	inTestNetns(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br0"}}
+	if !adopted {
+		old.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 2}
+	}
+	next := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br1"}}
+	for _, br := range []*netlink.Bridge{old, next} {
+		check(netlink.LinkAdd(br))
+		check(netlink.LinkSetUp(br))
+	}
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	port := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vb1", HardwareAddr: mac}, PeerName: "peer"}
+	check(netlink.LinkAdd(port))
+	check(netlink.LinkSetMaster(port, old))
+	check(netlink.LinkSetUp(port))
+	w, maps := newTestFDBWatcherOnBridge(t, old.Index)
+	updates, stop, err := w.subscribeFDB()
+	check(err)
+	defer close(stop)
+	w.started = true // replay registrations, deliver notifications by hand
+	check(netlink.LinkSetNoMaster(port))
+	check(netlink.LinkSetMaster(port, next))
+	w.RegisterBridge(next.Index, 100)
+	assertPort := func() {
+		t.Helper()
+		entry, err := maps.GetFdb(100, mac)
+		if err != nil || entry.Oif != uint32(port.Index) {
+			t.Fatalf("FDB entry for %s = %+v, %v, want port %d", mac, entry, err, port.Index)
+		}
+	}
+	assertPort()
+	reported := port.Index
+	if adopted {
+		reported = old.Index
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case u, ok := <-updates:
+			if !ok {
+				t.Fatal("FDB subscription closed")
+			}
+			if u.Type == unix.RTM_DELNEIGH && u.MasterIndex == old.Index && u.LinkIndex == reported &&
+				u.State&netlink.NUD_PERMANENT != 0 && bytes.Equal(u.HardwareAddr, mac) {
+				w.handleNeighUpdate(u)
+				assertPort()
+				return
+			}
+		case <-timeout:
+			t.Fatalf("missing delete for %s on ifindex %d", mac, reported)
+		}
 	}
 }

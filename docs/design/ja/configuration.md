@@ -133,7 +133,7 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御 map です。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。Ethernet Segment の `esi_map` と `esi_peer_map`（`pinnedRebuiltMaps`）も pin しますが、中身を残すのは graceful restart だけで、レイアウトの違う pin は起動を止めずに作り直します。詳しくは [persistence.md](persistence.md#ethernet-segment) を参照してください。stats、slot_stats、PROG_ARRAY、`ecmp_live_map` などは pin しません。ただし `settings.graceful_restart` 有効時は、PROG_ARRAY をロードごとの名前で pin します。詳細は [persistence.md](persistence.md#xdp-program-の-attach) を参照してください。既存の pin を使える条件は [persistence.md](persistence.md#pin-の互換条件) にまとめています。
+pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御 map です。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、`sr_policy_lists_map`、ECMP group、`service_ingress_map` と、これらに対応する owner map がこれにあたります。Ethernet Segment の `esi_map` と `esi_peer_map`（`pinnedRebuiltMaps`）も pin しますが、中身を残すのは graceful restart だけで、レイアウトの違う pin は起動を止めずに作り直します。詳しくは [persistence.md](persistence.md#ethernet-segment) を参照してください。stats、slot_stats、PROG_ARRAY、`ecmp_live_map` などは pin しません。ただし `settings.graceful_restart` 有効時は、PROG_ARRAY をロードごとの名前で pin します。詳細は [persistence.md](persistence.md#xdp-program-の-attach) を参照してください。既存の pin を使える条件は [persistence.md](persistence.md#pin-の互換条件) にまとめています。
 
 ### `settings.graceful_restart.*`
 
@@ -224,7 +224,7 @@ F3216 の uN、uT、End.LBS が /48 であるように、通常の SID は /48 �
 
 [満杯の LPM trie の更新を拒む kernel](getting_started.md#前提条件) では、`sid_function_map` が満杯だと削除してから印を書きます。
 書けなければ保留せず、`SID removed without a hold` と警告します。
-所有者が取り戻す際に削除後の SID も印も書けなければ、印のない保留になり、再起動で消えます。
+所有者が取り戻す際に削除後の SID も印も書けなければ、期限切れ、手動での解除、daemon の再起動のいずれかまで、印のない保留が続きます。
 他者は同じアドレスを使えませんが、より短い prefix の SID は登録でき、該当するパケットはその SID に届きます。
 
 ### `settings.l2.*`
@@ -259,6 +259,7 @@ ageing で古い entry を削除したあとも `fdb_map` が満杯なら、vinb
 
 `capacity` は 0〜4294967295 の整数で指定します。
 `ecmp_group.capacity` は 1 group に 8 path 分の領域が必要なため、上限は 536870911 です。
+`sr_policy.capacity` は trie に差し替え用の 1 枠を追加するため、上限は 4294967294 です。
 
 各 BPF map の `max_entries` で、ロード時に決まります。キーがなければ下の表のデフォルトになり、ELF にコンパイルした値より小さいことがあります。ELF では `fdb_map` が 8192、ECMP group の table が 4096 (`ecmp_path_map` は 32768) ですが、ロード時は 1024 (`ecmp_path_map` は 8192) です。`capacity: 0` と書くと ELF の値のままです。pin した map は作成時の大きさのまま残るため、capacity を変えると pin と整合しなくなります。互換条件は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
 
@@ -272,7 +273,7 @@ ageing で古い entry を削除したあとも `fdb_map` が満杯なら、vinb
 | `fdb.capacity` | `1024` | `fdb_map`, `fdb_owner_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_owner_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
-| `sr_policy.capacity` | `1024` | `sr_policy_map` |
+| `sr_policy.capacity` | `1024` | `sr_policy_map`、`sr_policy_lists_map`（差し替え用に 1 枠追加） |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map`, `ecmp_group_owner_map`, `ecmp_live_map` (`ecmp_path_map` はこの 8 倍) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` と `ad_cache_map` (どちらも proxy circuit がキー) |
 | `max_segments` | `10` | 効果はありません。segment list は最大 10 個で、data plane の build 時に決まります。別の値も受け付け、vinberod は起動時に warning を出します |
@@ -687,7 +688,7 @@ VRF オブジェクトを起動時に宣言します。設計の詳細は [vrf.m
 | `vrfs.entries[].name` | string | VRF 名。予約名 `global` は vrf_id 0 (underlay) に対応し、AC は持てるが kernel device は持てない |
 | `vrfs.entries[].table_id` | uint32 | 0 以外で kernel VRF device を作成 (既存 device は adopt)。End.DT4/DT6/DT46 の FIB lookup 先。kernel が予約する 253 (default)、254 (main)、255 (local) は使えず、指定すると起動を止める ([vrf.md](vrf.md#kernel-device-facet)) |
 | `vrfs.entries[].members` | []string | device に enslave する interface。`table_id` が必要 |
-| `vrfs.entries[].enable_l3mdev_rule` | bool | 省略: AC を持つ間、l3mdev ip rule が無ければ prio 1000 に足す。`true`: device の作成と adopt でも足す。`false`: 足さず、AC を持つ間は warning を出す。`table_id` が必要 ([vrf.md](vrf.md#l3mdev-rule)) |
+| `vrfs.entries[].enable_l3mdev_rule` | bool | 省略すると、有効な AC または IRB の bridge SVI を持つ間、l3mdev rule がなければ優先度 1000 で追加する。`true` なら device の作成時または adopt 時から rule を保つ。`false` なら追加せず、AC または SVI が有効な間は warning を出す。`table_id` が必要 ([vrf.md](vrf.md#l3mdev-rule)) |
 | `vrfs.entries[].no_unreachable_default` | bool | device の table に IPv4 / IPv6 の `unreachable default` を足さない。既定 (false) では足すので、table に無い宛先は main table へ進まずに止まる。値は起動時に state の記録より優先して当てはめ、変えた値は次の起動で効く (opt-out にすると Vinbero が足した経路を外す)。`table_id` が必要 |
 | `vrfs.entries[].acs[].interface` | string | この VRF に分類する ingress interface |
 | `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |

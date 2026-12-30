@@ -39,7 +39,7 @@ H.Encaps.L2 sender (customer port)
     ① headend_l2_map[(ifindex, vlan_id)] → headend_entry (includes bd_id)
     ② src MAC learning: fdb_map[(bd_id, src_MAC)] = {oif=ingress_ifindex}
        read-before-write skips the write if the existing entry is the same
-       a remote entry (is_remote=1) is not overwritten
+       remote and static entries are not overwritten
     ③ dst MAC check
        ├─ broadcast/multicast → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
        ├─ IRB gateway MAC → route in the L3 VRF
@@ -57,7 +57,7 @@ End.DT2 receiver
     ② decapsulate → inner L2 frame
     ③ learn the inner src MAC as a remote entry
        bd_peer_reverse_map resolves outer src → peer_index in O(1)
-       an entry that points at an Ethernet Segment peer (index 32 to 63) is not rewritten
+       skip plugin peers and preserve static entries and entries pointing at an ES peer (32 to 63)
     ④ fdb_map[(bd_id, dst_MAC)] lookup
        ├─ hit, local → redirect to oif (fast path)
        ├─ hit, remote → flood: devmap (xdp mode) or bridge_ifindex; drop if neither
@@ -134,11 +134,11 @@ In `tc` mode, XDP can report a returning source MAC held by a received RT2 even 
 | `sid_function_map` | IPv6 prefix (LPM) | action, flavor, aux_index | SID → endpoint function |
 | `sid_aux_map` | aux_index | vrf_ifindex, bd_id, bridge_ifindex | Per-behavior parameters of a SID |
 | `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap settings |
-| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index (local: the circuit's VLAN), bd_id | MAC in a BD → where to send it |
+| `fdb_map` | (bd_id, MAC) | oif, is_remote, is_static, peer_index (local: the circuit's VLAN), bd_id (legacy), last_seen, esi | MAC in a BD → where to send it |
 | `bd_peer_map` | (bd_id, index) | headend_entry | Remote PEs in a BD. Index 0 to 31 are flood slots, 32 to 63 are Ethernet Segment peers, and 64 to 127 are unicast-only peers such as those from RT2 |
-| `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | Reverse lookup from outer src to peer_index |
+| `bd_peer_reverse_map` | (bd_id, src_addr) | index (peer_index), esi | Reverse lookup from outer src to peer_index |
 
-For the index ranges of `bd_peer_map` and the per-BD node limit (32 remote PEs, 33 nodes total), see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd). MAC learning rewrites an FDB entry the same way whether the peer sits in a flood slot or in the unicast range; the only entries it does not rewrite are those that the control plane pointed at an Ethernet Segment peer.
+For the index ranges of `bd_peer_map` and the per-BD node limit (32 remote PEs, 33 nodes total), see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd). Remote learning updates dynamic entries in the flood and unicast ranges alike. It skips peers owned by control plane plugins. Neither local nor remote XDP learning overwrites static entries (from `FdbCreate`, BGP RT2 or control plane plugins) or entries pointing to an Ethernet Segment peer. Forwarding uses the BD ID in the key and ignores the legacy copy in the value.
 
 ## IRB forwarding
 
@@ -166,13 +166,16 @@ Import its RT2s with RT `65000:200`.
 PE 1 looks up the egress SVI and destination MAC in the kernel FIB for `blue`.
 To install imported MAC+IP pairs in the SVI neighbour table, set `--mode asymmetric` on BD 200 too, or keep it symmetric and set `--arp-nd-suppression`.
 
-If the FDB in BD 200 points to a remote PE and the BD peer exists, XDP rewrites both MACs and encapsulates at L2. It passes the frame unchanged to the kernel in any of these cases:
+Asymmetric IRB passes non-IP frames, priority-tagged frames (VLAN ID 0) and frames with multiple VLAN tags to the kernel unchanged.
+XDP handles untagged IP frames and IP frames with one nonzero VLAN ID. If the FDB in BD 200 points to a remote PE and the BD peer exists, XDP removes the ingress tag if present, rewrites both MACs and encapsulates at L2.
+If the ECMP group or selected path cannot be resolved, XDP uses the peer's own segments. BGP records the first member's SID on each ES peer for this fallback.
+Only an unresolved reference with no fallback segments causes `ECMP_DEAD_DROP`. An empty L2 headend slot causes `PKT_PARSE_DROP`. XDP passes the frame unchanged to the kernel in these cases:
 
 - The neighbour is unresolved
 - The FDB entry is missing or points locally
 - The BD peer is missing
 
-If the lookup hits the [unreachable default that closes the table](vrf.md#kernel-device-facet) for `blue`, XDP tries the L3 headend lookup and can use RT5.
+If the lookup hits the [unreachable default that closes the table](vrf.md#kernel-device-facet) for `blue`, returns `blackhole` or `prohibit`, or selects an interface with no SVI-to-BD mapping, XDP tries the L3 headend lookup and can use RT5.
 A miss in an open table passes the packet to the kernel. A BD with an IRB gateway uses `tc` for [BUM forwarding](bum_mode.md).
 
 ## Resource management
@@ -192,7 +195,7 @@ Persistence and deletion guards for L2 circuits, Ethernet Segments, and EVPN ent
 - Circuits created with `HeadendL2Create` (`headend_l2_map` and the ESI) are saved in the state file and restored on restart. A saved circuit is restored only if the interface still has the saved ifindex, name, and MAC; if any changed, its record and entry are removed and it must be recreated, even with `pin_maps`.
 - Ethernet Segments created with `EsCreate` (`esi_map`, including the operator-chosen DF and RT4 RD) are also saved in the state file and restored before circuits regardless of `pin_maps`. See [Ethernet Segment](persistence.md#ethernet-segment).
 - The ESI of a manually created BD peer survives only with `pin_maps`. Peers and ES members created from BGP RT2, RT3, and RT4 return as routes are received again.
-- EVPN FDB entries and peers written by the previous BGP applier are removed before XDP attaches, whether BGP is enabled or not. The exception is `settings.graceful_restart.enabled` with BGP enabled, which keeps current-layout entries of the same local ASN until the restart sweep after purging any earlier-layout flood-range ES peers of that ASN or with no owner along with the FDB entries pointing at them; see [vrf.md](vrf.md#removing-bgp-entries-at-startup). When BGP is enabled, routes are rewritten as they arrive; see [L2 headend circuits](persistence.md#l2-headend-circuits) and [Persistence and boot](vrf.md#persistence-and-boot).
+- EVPN FDB entries and peers written by the previous BGP applier are removed before XDP attaches, whether BGP is enabled or not. The exception is `settings.graceful_restart.enabled` with BGP enabled, which keeps current-layout entries of the same local ASN until the restart sweep after removing legacy flood-range ES peers of that ASN and unowned ES peers in either range (0–31 or 32–63), together with their FDB entries. See [vrf.md](vrf.md#removing-bgp-entries-at-startup). When BGP is enabled, routes are rewritten as they arrive; see [L2 headend circuits](persistence.md#l2-headend-circuits) and [Persistence and boot](vrf.md#persistence-and-boot).
 - On delete or detach, both operations verify that no SID refers to the resource and return an error if one does. Bridge detach ignores the EVPN exporter's own SIDs.
 - `VrfBridgeDetach` refuses while an IRB facet remains, a non-exporter End.DT2/DT2M SID references the bridge by ifindex, or a runtime port is still enslaved to it.
 - `VrfDelete` refuses while any ingress AC, `vrf-bgp` binding, attached bridge, IRB facet on this VRF or referencing this L3 VRF, headend entry in that VRF (including an RPC or plugin owner record left without an entry), or plugin decap-VRF grant remains.
