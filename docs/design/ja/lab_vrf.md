@@ -2,7 +2,7 @@
 
 <nav class="lab-nav" aria-label="転送実験">
 
-**VRF** [MAC 学習](lab_mac.md) [ECMP](lab_ecmp.md) [MTU](lab_mtu.md) [uSID](lab_usid.md) [確認問題](lab_review.md)
+**VRF** [MAC 学習](lab_mac.md) [ECMP](lab_ecmp.md) [MTU](lab_mtu.md) [uSID](lab_usid.md)
 
 </nav>
 

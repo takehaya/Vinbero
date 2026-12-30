@@ -1,6 +1,8 @@
 <div class="docs-home">
 <div class="docs-hero">
 
+<img src="../../design/prime.png" width="240" height="240" alt="">
+
 # Vinbero <span>ドキュメント</span>
 
 Vinbero は Linux で動く SRv6 ルーターです。
@@ -46,8 +48,8 @@ BGP や CLI で受け取った経路を `vinberod` が転送表に書き込み�
 - [ECMP の経路選択](../design/ja/lab_ecmp.md)
 - [SRH と経路 MTU](../design/ja/lab_mtu.md)
 - [uSID の書き換え](../design/ja/lab_usid.md)
-- [転送の理解度チェック](../design/ja/lab_review.md)
 - [XDP plugin の登録と差し替え](../design/ja/plugin_start.md)
+- [XDP と制御プレーンを組み合わせる](../design/ja/plugin_pair.md)
 - [制御プレーン plugin の状態を読む](../design/ja/plugin_status.md)
 
 </div>
@@ -75,7 +77,6 @@ BGP や CLI で受け取った経路を `vinberod` が転送表に書き込み�
 
 - [C で XDP plugin を作る](../design/ja/plugin_xdp_lab.md)
 - [Go で WASM plugin を作る](../design/ja/plugin_wasm_lab.md)
-- [XDP と制御プレーンを組み合わせる](../design/ja/plugin_pair.md)
 - [plugin の登録を診断する](../design/ja/plugin_debug.md)
 - [目的別のサンプル集](../design/ja/plugin_examples.md)
 - [Plugin SDK](../../sdk/README.ja.md)

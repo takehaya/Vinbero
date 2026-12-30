@@ -1,5 +1,4 @@
-/* The title page and packet walkthrough share an annotated network drawing.
-   Previous releases have a different index and use the older illustration. */
+/* The title page and packet walkthrough share an annotated network drawing. */
 .docs-home {
     display: grid;
     grid-template-columns: repeat(2, minmax(0,1fr));
@@ -12,7 +11,20 @@
 .docs-home > h3:nth-of-type(odd), .docs-home > h3:nth-of-type(odd) + ul { grid-column: 1; }
 .docs-home > h3:nth-of-type(even), .docs-home > h3:nth-of-type(even) + ul { grid-column: 2; }
 .docs-home > h2 { margin: 3.4rem 0 0; font-size: 2.25rem; }
-.docs-hero { padding-block: 2rem 0; }
+.docs-hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) min(29%, 240px);
+    column-gap: clamp(2rem, 4vw, 5rem);
+    align-content: center;
+    padding-block: 2rem 0;
+}
+.docs-hero > img {
+    grid-area: 1 / 2 / 4 / 3;
+    align-self: center;
+    width: 100%;
+    height: auto;
+}
+.docs-hero > :not(img) { grid-column: 1; }
 .docs-hero h1 {
     font-size: clamp(4.4rem, 4.55vw, 6.2rem);
     letter-spacing: -.054em;
@@ -27,7 +39,7 @@
     white-space: nowrap;
 }
 .docs-hero h1:lang(en) span { font-size: .52em; letter-spacing: -.02em; }
-.content .docs-hero > p { margin: 1.5rem 0; font-size: 1.68rem; }
+.content .docs-hero > p { margin: 1.5rem 0 0; font-size: 1.68rem; }
 .content .docs-hero > p:last-child {
     display: flex;
     flex-wrap: wrap;
@@ -142,7 +154,15 @@
 
 @media (max-width: 740px) {
     .docs-home { display: block; }
-    .docs-hero { padding-top: .8rem; }
+    .docs-hero {
+        grid-template-columns: minmax(0, 1fr) min(34%, 168px);
+        column-gap: 1.6rem;
+        padding-top: .8rem;
+    }
+    .docs-hero > img { grid-row: 1; }
+    .docs-hero > h1 { align-self: center; }
+    .docs-hero h1 span { display: block; margin-top: .5rem; }
+    .docs-hero > p { grid-column: 1 / -1; }
     .content .docs-hero > p { font-size: 1.6rem; }
     .content .docs-hero > p:last-child { gap: .55em 1.2em; font-size: 1.4rem; }
     .guide-index li { display: block; }
@@ -161,8 +181,7 @@
     .route-figure small { font-size: 1.08rem; }
 }
 
-/* Released books use a shorter list and the original project logo. */
-.docs-hero > img { float: right; max-width: 28%; margin-left: 1.5em; }
+/* Released books use a shorter list. */
 .guide-grid ul { padding: 0; list-style: none; }
 .guide-grid li { padding-block: .65em; border-bottom: 1px solid var(--line); }
 .guide-grid i { display: none; }
