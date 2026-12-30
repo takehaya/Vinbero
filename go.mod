@@ -57,7 +57,8 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 )
 
-// The gobgp fork is upstream master at 463bc5ff (after v4.12.0) plus:
+// The gobgp fork, tag v4.12.1-mup-draft01.1.g463bc5ff, is osrg/gobgp at 463bc5ff
+// (v4.12.0 plus 78 commits) plus:
 //   - draft-mpmz-bess-mup-safi-01 T1ST framing (a source-less T1ST route has
 //     no source length octet; -03 framing is still accepted and sent on
 //     unchanged), and ISD routes with a padded prefix;
@@ -79,9 +80,10 @@ require (
 //     lengths encoded without shared writes;
 //   - EVPN MAC paths listed by route target and MAC, and MAC mobility that
 //     compares the ESI as RFC 7432 defines it and rechecks the owner before
-//     it restores or withdraws a local MAC;
+//     it restores or withdraws a local MAC (two MAC routes with ESI 0 from
+//     different PEs both stay, as in upstream);
 //   - policies match and remove only transitive extended communities;
 //   - literal MRT directories, and RPKI clients that stop when deleted.
 // Go does not apply these replacements to the guest modules, which carry their
 // own. If these land in upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.0.0-20261230112133-8907b6c0f8af
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.12.1-mup-draft01.1.g463bc5ff
