@@ -171,7 +171,7 @@ func (s *Session) demoteLiveUnnumberedLocked(
 		if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{
 			Address:   resolved,
 			Interface: "",
-		}); err != nil && !strings.Contains(err.Error(), "can't delete a peer configuration") {
+		}); err != nil && !peerAlreadyGone(err, resolved) {
 			return fmt.Errorf("demote unnumbered peer %s: %w", iface, err)
 		}
 	}

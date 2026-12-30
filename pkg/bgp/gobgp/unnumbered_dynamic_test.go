@@ -2172,3 +2172,23 @@ func runNetnsCmd(t *testing.T, ns string, name string, args ...string) {
 		t.Fatalf("ip %v failed: %v (%s)", full, err, string(out))
 	}
 }
+
+func TestPeerAlreadyGone(t *testing.T) {
+	s := NewSession(zap.NewNop())
+	ctx := t.Context()
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "192.0.2.1", ListenPort: -1}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Stop(context.Background()) })
+	const address = "2001:0db8::1"
+	missing := s.bgpServer().DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: address})
+	if !peerAlreadyGone(missing, address) || peerAlreadyGone(missing, "2001:db8::2") {
+		t.Fatalf("unexpected missing-peer error for %s: %v", address, missing)
+	}
+	for _, err := range []error{nil, errors.New("can't find a peer configuration for interface eth0"),
+		fmt.Errorf("cleanup: %w", missing), errors.New(missing.Error() + "0"), context.Canceled} {
+		if peerAlreadyGone(err, address) {
+			t.Errorf("ignored %v", err)
+		}
+	}
+}

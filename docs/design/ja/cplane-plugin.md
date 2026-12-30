@@ -3094,11 +3094,11 @@ replay、restart、commit 拒否といった本番で耐える必要のある流
 
 標準 Go の WASI reactor を既定にします。Go 1.24 以降が対応し、コミットする example は
 `make cplane-example` で build できます。この target は `go.mod` の Go version
-（現在は 1.25.5）を `GOTOOLCHAIN` で指定し、CI と成果物を揃えます。
+（現在は 1.26.0）を `GOTOOLCHAIN` で指定し、CI と成果物を揃えます。
 mise の Go 1.27.3 は通常の daemon build や test に使います。
 
 ```sh
-GOTOOLCHAIN=go1.25.5 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
+GOTOOLCHAIN=go1.26.0 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
     -buildvcs=false -ldflags="-s -w" -o plugin.wasm .
 ```
 

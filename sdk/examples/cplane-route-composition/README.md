@@ -12,7 +12,7 @@ These are application selection rules; they do not run BGP best-path selection.
 
 ## Build and observe
 
-Run these commands from this directory with Go 1.25.5 or later:
+Run these commands from this directory with Go 1.26.0 or later:
 
 ```sh
 (cd ../../.. && go test -race ./sdk/go/cplane/mupcontroller)

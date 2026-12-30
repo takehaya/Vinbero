@@ -1,12 +1,12 @@
 module github.com/takehaya/vinbero/sdk/examples/cplane-evpn-imet
 
-go 1.25.5
+go 1.26.0
 
 require github.com/takehaya/vinbero v0.0.0
 
-require github.com/osrg/gobgp/v4 v4.11.0 // indirect
+require github.com/osrg/gobgp/v4 v4.12.0 // indirect
 
 replace github.com/takehaya/vinbero => ../../..
 
 // Dependency-module replacements are not inherited by this guest module.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.5
+replace github.com/osrg/gobgp/v4 => ../../../../gobgp

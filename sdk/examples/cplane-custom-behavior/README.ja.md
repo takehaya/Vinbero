@@ -81,7 +81,7 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
     -buildvcs=false -ldflags="-s -w" -o plugin.wasm .
 ```
 
-既定は標準の Go で、このリポジトリでは Go 1.25.5 に固定しています。
+既定は標準の Go で、このリポジトリでは Go 1.26.0 に固定しています。
 reactor 形式のビルドは `_initialize` と SDK の callback を export し、daemon は wazero を使って WASI preview 1 でそれらを呼び出します。
 `-trimpath`、`-buildvcs=false`、debug 情報の除去により、commit した artifact を再現可能に保ちます。
 

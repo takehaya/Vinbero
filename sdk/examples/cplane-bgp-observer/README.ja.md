@@ -5,7 +5,7 @@ log には経路の family、source、属性の数を出します。
 転送の宣言も BGP の広告もせず、書き込みの capability も要りません。
 共有の [`bgpobserver`](../../go/cplane/bgpobserver) package が、WASM と native のどちらで実行するときも使う controller を実装しています。
 
-repository の root で、Go 1.25.5 を使って次のようにビルドします。
+repository の root で、Go 1.26.0 を使って次のようにビルドします。
 
 ```sh
 make cplane-bgp-observer

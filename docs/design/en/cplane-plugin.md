@@ -3176,11 +3176,11 @@ refusal, as methods.
 
 The standard Go WASI reactor is the default. Go 1.24 and later support it, and the committed example
 can be built with `make cplane-example`. This target sets the Go version in `go.mod`
-(currently 1.25.5) through `GOTOOLCHAIN`, keeping CI and artifacts aligned.
+(currently 1.26.0) through `GOTOOLCHAIN`, keeping CI and artifacts aligned.
 mise's Go 1.27.3 is used for ordinary daemon builds and tests.
 
 ```sh
-GOTOOLCHAIN=go1.25.5 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
+GOTOOLCHAIN=go1.26.0 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
     -buildvcs=false -ldflags="-s -w" -o plugin.wasm .
 ```
 

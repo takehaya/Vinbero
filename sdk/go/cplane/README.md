@@ -133,7 +133,7 @@ See [grouping route updates](../../cplane-route-api.md#grouping-route-updates) f
 
 Build with standard Go (Go 1.24 or later supports WASI reactors). This
 repository builds its committed WASM artifacts with the `go.mod` version
-(currently 1.25.5) through `GOTOOLCHAIN`; the Go 1.27.3 that `mise.toml` pins
+(currently 1.26.0) through `GOTOOLCHAIN`; the Go 1.27.3 that `mise.toml` pins
 is for daemon builds and tests:
 
 ```sh

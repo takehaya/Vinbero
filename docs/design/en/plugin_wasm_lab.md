@@ -12,7 +12,7 @@ The observer only reads routes. It needs no write permissions or additional XDP 
 
 ## Test the code without starting BGP
 
-Use Go 1.25.5 with cgo enabled and a C compiler for `-race`. Run these commands from the repository root.
+Use Go 1.26.0 with cgo enabled and a C compiler for `-race`. Run these commands from the repository root.
 
 ```sh
 make cplane-bgp-observer

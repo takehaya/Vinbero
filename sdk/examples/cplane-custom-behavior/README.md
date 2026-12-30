@@ -95,7 +95,7 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
     -buildvcs=false -ldflags="-s -w" -o plugin.wasm .
 ```
 
-The default is standard Go, pinned to Go 1.25.5 by this repository. The reactor
+The default is standard Go, pinned to Go 1.26.0 by this repository. The reactor
 build exports `_initialize` and the SDK callbacks; the daemon invokes them via
 wazero with WASI preview 1. `-trimpath`, `-buildvcs=false` and stripped debug
 information keep the committed artifact reproducible.

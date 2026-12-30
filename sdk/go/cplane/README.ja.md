@@ -139,7 +139,7 @@ operator の設定と回復の意味は [経路の更新をまとめる](../../c
 
 ## ビルド
 
-WASI reactor には Go 1.24 以降が対応しています。この repository は、commit 済みの WASM の成果物を、`GOTOOLCHAIN` で `go.mod` の版 (現在は 1.25.5) を指定してビルドします。`mise.toml` が固定する Go 1.27.3 は daemon の build と test に使います。
+WASI reactor には Go 1.24 以降が対応しています。この repository は、commit 済みの WASM の成果物を、`GOTOOLCHAIN` で `go.mod` の版 (現在は 1.26.0) を指定してビルドします。`mise.toml` が固定する Go 1.27.3 は daemon の build と test に使います。
 標準の Go で次のようにビルドします。
 
 ```sh

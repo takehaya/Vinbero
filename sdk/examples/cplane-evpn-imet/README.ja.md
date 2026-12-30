@@ -23,7 +23,7 @@ bridge domain、interface、受信側の SRv6 behavior は別途用意します�
 
 ## ビルドと登録
 
-repository の root で、Go 1.25.5 以降を使って次を実行します。
+repository の root で、Go 1.26.0 以降を使って次を実行します。
 
 ```sh
 make cplane-parity-wasm
