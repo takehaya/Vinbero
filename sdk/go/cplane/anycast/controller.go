@@ -53,10 +53,15 @@ func (c *Controller) Observe(events []cplane.Event) {
 				continue
 			}
 			c.up, c.dirty = !o.Removed, true
+			if o.Removed {
+				c.oper = "" // a link made again under this name is a new one
+			}
 			if c.up && c.topic == "link" {
 				state, err := observe.DecodeLink(o.Value)
 				c.up = err == nil && state.Oper == "up"
-				c.logOper(state.Oper)
+				if err == nil {
+					c.logOper(state.Oper)
+				}
 			}
 		case cplane.EventEndOfReplay:
 			c.ready, c.dirty = true, true

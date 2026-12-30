@@ -8,8 +8,8 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane/wire"
 )
 
-// A link that exists but is not up gets one log line per state, so an operator
-// sees why a dummy link, which stays "unknown", has no route.
+// A link that exists but is not up gets one log line per state, again after it was
+// removed, so an operator sees why a dummy link, which stays "unknown", has no route.
 func TestObserveLogsALinkThatIsNotUp(t *testing.T) {
 	var logs []string
 	grants := cplane.Grants{Capabilities: []string{cplane.CapabilityAdvertise}, AdvertisePrefixes: []string{"2001:db8:10::1/128"}, Observe: []string{"link:svc0"}}
@@ -18,15 +18,16 @@ func TestObserveLogsALinkThatIsNotUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Without an end of replay the controller declares nothing, so it needs no client.
-	for _, oper := range []string{"unknown", "unknown", "up", "down"} {
+	for _, oper := range []string{"unknown", "unknown", "", "unknown", "up", "down"} {
 		var e wire.Encoder
-		e.String(1, oper)
-		c.Observe([]cplane.Event{{Kind: cplane.EventObservation, Observation: cplane.Observation{Topic: "link", Key: "svc0", Value: e}}})
+		e.String(1, oper) // "" stands for the removed link
+		c.Observe([]cplane.Event{{Kind: cplane.EventObservation, Observation: cplane.Observation{Topic: "link", Key: "svc0", Value: e, Removed: oper == ""}}})
 		if c.up != (oper == "up") {
 			t.Errorf("state %q: up = %t", oper, c.up)
 		}
 	}
 	want := []string{
+		"link svc0 is unknown, not up: 2001:db8:10::1/128 is not advertised",
 		"link svc0 is unknown, not up: 2001:db8:10::1/128 is not advertised",
 		"link svc0 is down, not up: 2001:db8:10::1/128 is not advertised",
 	}
