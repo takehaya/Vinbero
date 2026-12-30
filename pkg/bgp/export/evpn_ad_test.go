@@ -1157,12 +1157,25 @@ func TestAutoESIHostMemoryLifetime(t *testing.T) {
 func TestAutoESIStaticFDBWithoutCircuit(t *testing.T) {
 	e, a, row := newADExporter(t)
 	row.IsStatic, row.Oif, row.PeerIndex = 1, 99, 0
+	e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
 	if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
 		t.Fatal(err)
 	}
+	e.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.9"), true)
 	e.OnLocalMAC(100, adMAC, true)
-	if len(a.pushed) != 1 || a.pushed[0].MAC != adMAC.String() || a.pushed[0].ESI != (esiID{}) {
+	if len(a.pushed) != 2 {
 		t.Fatalf("ordinary static FDB was suppressed: pushed=%v events=%v", a.pushed, a.events)
+	}
+	var mac, host bool
+	for _, route := range a.pushed {
+		mac = mac || route.IPAddr == "" && route.MAC == adMAC.String()
+		host = host || route.IPAddr != ""
+		if route.ESI != (esiID{}) {
+			t.Fatalf("ordinary static FDB acquired an ESI: %+v", a.pushed)
+		}
+	}
+	if !mac || !host {
+		t.Fatalf("ordinary static FDB missed MAC or SVI host: pushed=%v", a.pushed)
 	}
 }
 
