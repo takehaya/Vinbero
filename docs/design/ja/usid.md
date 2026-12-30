@@ -123,7 +123,12 @@ neighbour 未解決を表す `BPF_FIB_LKUP_RET_NO_NEIGH` だけは扱いを分�
 
 ### container の終端処理
 
-Argument がゼロになると classic behavior へ fall through します。SRH がある場合は uN が `process_end`、uA が `process_end_x`、uT が `process_end_t` を呼びます。SRH がなければ segment list なしの classic End として RFC 8986 Sec.4.1 に従いカーネルへ渡します。未 decap の tunnel（IPIP、IPv6、Ethernet）は、USD flavor なし時や Ethernet payload 時に該当します。これらは自ノード宛てのようにカーネルが転送しない場合だけ渡し、転送する場合は `DECAP_PROTO_DROP` として破棄します。SRH なしの classic SID、REPLACE-C-SID、および残余 C-SID のない uB6 でも同じ扱いです。
+Argument が 0 なら、uN は End、uA は End.X、uT は End.T の処理に進みます。
+SRH がないか Segments Left が 0 なら、通常は kernel が次の header を処理します ([RFC 8986 §4.1.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1.1))。
+ただし、SID が IPv4、IPv6、Ethernet の payload を decapsulate しないと、kernel がパケットをそのまま SID を含む経路へ転送することがあります。
+Vinbero はその場合にパケットを drop し (`DECAP_PROTO_DROP`)、この node のアドレスあてなど、kernel が転送しない場合は kernel に渡します。
+classic の End、End.AN、End.T、End.X、End.B6、End.B6.Encaps、End.M.GTP6.D、End.M.GTP6.D.Di と、進める C-SID が残っていない NEXT-C-SID、REPLACE-C-SID でこの判定を行います。
+USP は従来どおり SRH を取り除いて kernel に渡します。
 
 この終端経路には、1 度も shift しなかった場合と、自ノードの uSID だけの container が shift されて縮んだ場合の 2 通りがあります。どちらもカーネルが見る DA は自ノードの SID になるため、書き換え済みパケットを渡せるのはここだけです。ただし uN SID が自ノードのローカルアドレスとして設定されている必要があり、未設定だとカーネルは locator prefix 経路でルーティングを試みます。
 
@@ -265,8 +270,8 @@ vinbero sid create --action END_B6_ENCAPS_REPLACE --trigger-prefix fd00:aaaa:b00
   --usid-block-len 32 --csid-len 32 --src-addr fc00:2::1 --segments fc00:4::1
 ```
 
-- `END_B6_ENCAPS_NEXT`（105）は uA と同じく node と function をまとめて消費します。prefix 長は F3216 で `/64`、F4816 で `/80`、F3232 で `/96` です。最初の例では SRH の有無や Segments Left 0 にかかわらず、内側 DA が `fd00:aaaa:b002:d006:b003:d004::` から `fd00:aaaa:b003:d004::` へ進みます。Argument が全ゼロなら通常の `End.B6.Encaps` に進み、次 segment がなければパケットをカーネルへ渡します。ただし SRH がない場合、カーネルが転送する tunnel payload（IPv4、IPv6、Ethernet）は classic End と同じく `DECAP_PROTO_DROP` として破棄します。
-- `END_B6_ENCAPS_REPLACE`（106）の prefix 長は block 長と C-SID 長の和です。index に従って SRH から次の C-SID を読み、終端の次に 128 bit SID があればそれを内側 DA に書きます。SRH がない場合と列末尾ではカーネルへ渡しますが、SRH なしでカーネルが転送する tunnel payload は `DECAP_PROTO_DROP` として破棄します。
+- `END_B6_ENCAPS_NEXT`（105）は uA と同じく node と function をまとめて消費します。prefix 長は F3216 で `/64`、F4816 で `/80`、F3232 で `/96` です。最初の例では SRH の有無や Segments Left 0 にかかわらず、内側 DA が `fd00:aaaa:b002:d006:b003:d004::` から `fd00:aaaa:b003:d004::` へ進みます。Argument が全ゼロなら通常の `End.B6.Encaps` に進み、次 segment がなければパケットをカーネルへ渡します。ただし SRH の有無にかかわらず、カーネルが転送する tunnel payload（IPv4、IPv6、Ethernet）は classic End と同じく `DECAP_PROTO_DROP` として破棄します。
+- `END_B6_ENCAPS_REPLACE`（106）の prefix 長は block 長と C-SID 長の和です。index に従って SRH から次の C-SID を読み、終端の次に 128 bit SID があればそれを内側 DA に書きます。SRH がない場合と列末尾ではカーネルへ渡しますが、SRH の有無にかかわらず、カーネルが転送する tunnel payload は `DECAP_PROTO_DROP` として破棄します。
 
 policy の指定方法はどちらも `End.B6.Encaps` と同じです。送信元 IPv6 アドレスと 1〜10 個の segment を指定します。既定 mode は `H_ENCAPS` で、`H_ENCAPS_RED` を選ぶと segment 1 個時に外側 SRH を省きます。`--flavor`、`--nexthop`、`--oif`、`--vrf-name` は指定しません。
 

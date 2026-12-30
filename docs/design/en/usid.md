@@ -131,7 +131,12 @@ Only `BPF_FIB_LKUP_RET_NO_NEIGH`, which means the neighbour is not resolved, is 
 
 ### When the container ends at this node
 
-When the Argument becomes zero, processing falls through to the classic behavior. With an SRH, uN calls `process_end`, uA calls `process_end_x` and uT calls `process_end_t`. Without an SRH, it is a classic End with no segment list, so per RFC 8986 Sec.4.1 the packet goes to the upper layer, that is, the kernel. A tunnel payload (IPIP, IPv6 or Ethernet) that the SID does not decapsulate, because it has no USD flavor or because the payload is an Ethernet frame, goes to the kernel only when the kernel would not forward it, for an address of this node, say. The kernel would send it unchanged towards the route covering the SID, so then it is dropped as `DECAP_PROTO_DROP`. Classic End, End.T and End.X, the REPLACE-C-SID SIDs, End.B6, End.B6.Encaps, End.M.GTP6.D, End.M.GTP6.D.Di and a uB6 with no C-SID left to advance do the same without an SRH.
+When the Argument is zero, uN, uA and uT fall through to End, End.X and End.T respectively.
+Without an SRH or with Segments Left 0, the kernel normally processes the next header ([RFC 8986 §4.1.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1.1)).
+If the SID leaves an IPv4, IPv6 or Ethernet payload encapsulated, the kernel might forward the packet unchanged along the route covering the SID.
+Vinbero drops it in that case (`DECAP_PROTO_DROP`) and passes it to the kernel otherwise, for example when the SID is a local address.
+This check applies to classic End, End.AN, End.T, End.X, End.B6, End.B6.Encaps, End.M.GTP6.D and End.M.GTP6.D.Di, and to NEXT-C-SID and REPLACE-C-SID once no C-SID remains.
+USP still removes the SRH and passes the packet to the kernel.
 
 This path comes in two forms. In one, no shift happened at all and the DA is the uN SID itself. In the other, the container held only this node's uSIDs, and the DA has been shifted down to the uN SID. Either way the DA the kernel sees is this node's SID, so this is the only place where a rewritten packet may be handed over. This assumes the uN SID is configured as a local address of the node. Without that, the kernel tries to route the packet by the route for the locator prefix.
 
@@ -279,8 +284,8 @@ vinbero sid create --action END_B6_ENCAPS_REPLACE --trigger-prefix fd00:aaaa:b00
   --usid-block-len 32 --csid-len 32 --src-addr fc00:2::1 --segments fc00:4::1
 ```
 
-- `END_B6_ENCAPS_NEXT` (105) consumes the node and function just like uA. Use /64 for F3216, /80 for F4816 or /96 for F3232. In the first example, `fd00:aaaa:b002:d006:b003:d004::` becomes `fd00:aaaa:b003:d004::` even without an SRH or with Segments Left zero. An all-zero Argument falls back to classic End.B6.Encaps. Without another segment, the packet goes to the kernel unchanged. Without an SRH, a tunnel payload (IPv4, IPv6 or Ethernet) the kernel would forward is dropped as `DECAP_PROTO_DROP` instead, as at classic End.
-- `END_B6_ENCAPS_REPLACE` (106) uses a prefix of block length plus C-SID length. The index selects the next C-SID in the SRH. At a terminator followed by a full SID, the full SID becomes the inner DA. With no SRH or at the end of the list, the packet goes to the kernel unchanged. Without an SRH, a tunnel payload the kernel would forward is dropped as `DECAP_PROTO_DROP` instead.
+- `END_B6_ENCAPS_NEXT` (105) consumes the node and function just like uA. Use /64 for F3216, /80 for F4816 or /96 for F3232. In the first example, `fd00:aaaa:b002:d006:b003:d004::` becomes `fd00:aaaa:b003:d004::` even without an SRH or with Segments Left zero. An all-zero Argument falls back to classic End.B6.Encaps. Without another segment, the packet goes to the kernel unchanged. With or without an SRH, a tunnel payload (IPv4, IPv6 or Ethernet) the kernel would forward is dropped as `DECAP_PROTO_DROP` instead, as at classic End.
+- `END_B6_ENCAPS_REPLACE` (106) uses a prefix of block length plus C-SID length. The index selects the next C-SID in the SRH. At a terminator followed by a full SID, the full SID becomes the inner DA. With no SRH or at the end of the list, the packet goes to the kernel unchanged. With or without an SRH, a tunnel payload the kernel would forward is dropped as `DECAP_PROTO_DROP` instead.
 
 Both actions use the End.B6.Encaps policy fields. Supply an IPv6 source and 1 to 10 segments. The default mode is `H_ENCAPS`. With `H_ENCAPS_RED`, a one-segment policy has no outer SRH. Omit `--flavor`, `--nexthop`, `--oif` and `--vrf-name`.
 

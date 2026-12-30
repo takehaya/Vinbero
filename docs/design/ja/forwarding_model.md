@@ -32,6 +32,10 @@ default-deny (`vrfs.default_deny: true`) の下では、未分類の AC は `vrf
 - 第 2 段階では `try_l2_headend` が `headend_l2_map` を調べます。`bd_id` が 0 の回線はフレームをそのまま直接 encap します。bridge domain の回線は送信元 MAC を BD の学習上限まで学習したうえで `fdb_map` を引きます。
 - bridge domain のユニキャストフレームが EVPN IRB の anycast gateway MAC 宛てのときは、IRB の方式に応じて処理が分かれます。symmetric IRB は `vrf_id` を IRB の L3 VRF に切り替えて L3 headend の段階へ直接進みます。asymmetric IRB は VRF FIB で解決して出力 SVI から転送します。ただし FIB の結果が UNREACHABLE、BLACKHOLE、PROHIBIT のいずれかである場合や出力先に SVI の対応が無い場合は、同じく IRB の L3 VRF に切り替えて L3 headend の段階へ進み、一致する RT5 で encap できます。そのため、IRB の VRF に blackhole route を置いても、一致する RT5 があればパケットはリモートの PE へ送られます。
 
+End、End.X、End.T、End.AN、End.B6 が受信した SRH を進めるときは、次の segment が 11 番目以降にあっても転送できます。
+次の segment の index が Last Entry 以下で、segment list が Hdr Ext Len に収まり、SRH 全体が受信フレームと IPv6 の Payload Length の両方に収まることを確認します ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1))。
+この node で設定する policy、REPLACE-C-SID の container、service proxy にはそれぞれの上限があります。
+
 `sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB のパケットは、宛先が自ノードの local SID でも SID の表を引きません。そのまま headend の lookup へ進みます。AC と local SID の関係は [vrf.md](vrf.md#local-sid-と-ac) で解説しています。
 
 `/48` 以上の SID を削除すると、`settings.sid_hold_time_sec` のあいだ `sid_function_map` に保持状態の entry が残ります。既定の `0` では保持しません。保持中の entry に一致したパケットは、SID の behavior もそのアドレスを含む headend entry も動かさずに drop します。確認と解除には `vinbero sid hold list` と `vinbero sid hold release` を使います。運用手順は [troubleshooting.md](troubleshooting.md) を参照してください。
@@ -153,6 +157,11 @@ decap した後、Vinbero は内側のパケットの宛先を `bpf_fib_lookup` 
 | neighbour が未解決 | kernel へ渡す | lookup の答えを付けて tc へ渡す |
 | 転送しない宛先 (local address、経路が無い、broadcast など)、IP forwarding が無効、LWT の経路 | kernel へ渡す | drop |
 | lookup の error (VRF device が無いなど) | drop | 同じ |
+
+内側の宛先が multicast、IPv4 の limited broadcast (`255.255.255.255`)、loopback (`127.0.0.0/8`、`::1`)、未指定アドレス (`0.0.0.0`、`::`) でも、unicast の lookup が default gateway を返すことがあります。
+こうした宛先に next hop が見つかっても、Vinbero は neighbour の解決状況にかかわらず `NOT_FWDED` として扱います。
+TTL や Hop Limit は減らさず、入口で引いた場合は kernel に渡し (`DECAP_KERNEL`)、VRF device で引いた場合と FIB mode の service proxy では drop します (`DECAP_NOT_HANDED`)。
+この判定は内側の宛先で経路を引く場合に限ります。adjacency を指定した場合は、その指定に従います。
 
 入口の interface で引いた lookup は、kernel がそのパケットを受け取って引く lookup と同じです。そのため XDP で扱わない結果は `XDP_PASS` で kernel へ渡し、kernel が経路を引き直して neighbour を解決するか ICMP を返します。
 

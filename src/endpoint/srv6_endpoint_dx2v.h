@@ -62,9 +62,8 @@ static __always_inline int process_end_dx2v(
     __u16 table_id = aux->dx2v.table_id;
 
     // Strip outer headers (Eth + IPv6 + SRH)
-    int strip_len = calc_decap_strip_len(srh, l3_offset);
-    if (bpf_xdp_adjust_head(ctx, strip_len)) {
-        DEBUG_PRINT("End.DX2V: bpf_xdp_adjust_head failed\n");
+    if (srv6_strip_outer(ctx, srh, l3_offset)) {
+        DEBUG_PRINT("End.DX2V: failed to strip outer headers\n");
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 

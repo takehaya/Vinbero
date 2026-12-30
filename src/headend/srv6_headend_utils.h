@@ -176,16 +176,13 @@ static __always_inline int copy_segment_by_index(
     void *data_end,
     __u8 index)
 {
-    // Validate index (0-9 for MAX_SEGMENTS=10)
-    if (index >= MAX_SEGMENTS)
+    // The caller checks the index against the SRH. Check the same
+    // packet pointer we copy from, including for a reduced SRH.
+    void *segment = seg_base + (__u32)index * 16;
+    if (segment + 16 > data_end)
         return -1;
 
-    // Boundary check: need to access seg_base + (index+1)*16
-    if (seg_base + ((index + 1) * 16) > data_end)
-        return -1;
-
-    // Copy the segment at the specified index
-    __builtin_memcpy(dst, seg_base + (index * 16), 16);
+    __builtin_memcpy(dst, segment, 16);
     return 0;
 }
 

@@ -19,6 +19,32 @@ func tagFrame(pkt []byte, vid uint16) []byte {
 	return append(out, pkt[12:]...)
 }
 
+// DT2 and DT2M share the same strip path at all three L3 offsets. Only
+// the outer tags disappear, including when there is no SRH to strip.
+func TestXDPProgDT2UnderlayTags(t *testing.T) {
+	const src, sid = "fd00:1::1", "fd00:1:100::10"
+	reduced, err := buildL2EncapsulatedPacketNoSRH(net.ParseIP(src), net.ParseIP(sid), 300,
+		net.ParseIP("10.0.0.1"), net.ParseIP("192.0.2.100"), true)
+	must(t, "build reduced packet", err)
+	inner := reduced[ethHeaderLen+ipv6HeaderLen:]
+	full := encapInnerFrame(t, src, sid, inner)
+	h := newXDPTestHelper(t)
+	h.createFdbEntry(100, net.HardwareAddr(inner[:6]), 1)
+	for _, action := range []uint8{actionEndDT2, actionEndDT2M} {
+		h.createSidFunctionWithBD(sid+"/128", action, 100)
+		for _, tc := range gtpTagCases {
+			for _, pkt := range [][]byte{full, reduced} {
+				ret, out := h.run(tc.tag(pkt))
+				if ret != XDP_REDIRECT || !bytes.Equal(out, inner) {
+					t.Errorf("action %d, %s, next header %d: got %d, want redirect with inner VLAN 300 intact",
+						action, tc.name, pkt[ethHeaderLen+6], ret)
+				}
+			}
+		}
+		must(t, "delete SID", h.mapOps.DeleteSidFunction(sid+"/128", OwnerRPC))
+	}
+}
+
 // A decapsulating SID on a VLAN-tagged underlay strips the tag with the
 // outer headers; the Ethernet header it puts back must carry the inner
 // packet's EtherType, not the tag's.
