@@ -209,6 +209,9 @@ int prog_name(struct xdp_md *ctx)                                             \
 // reduced-encap form lacks an SRH so callers cannot rely on a Routing header
 // being present. Current users: End.DT2, End.DT2M, End.M.GTP4.E and End.M.GTP6.E.
 #define DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(prog_name, srh_fn, nosrh_fn)        \
+    DEFINE_ENDPOINT_DUAL_WITH(prog_name, srh_fn, nosrh_fn, CALL_WITH_CONST_L3)
+
+#define DEFINE_ENDPOINT_DUAL_WITH(prog_name, srh_fn, nosrh_fn, call_l3)       \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \
 {                                                                             \
@@ -225,7 +228,7 @@ int prog_name(struct xdp_md *ctx)                                             \
         if ((void *)(ip6h + 1) > _data_end)                                   \
             TAILCALL_RETURN(ctx, XDP_DROP);                                   \
                                                                               \
-        int action = CALL_WITH_CONST_L3(l3_off, nosrh_fn, ctx, ip6h,          \
+        int action = call_l3(l3_off, nosrh_fn, ctx, ip6h,                     \
                                         tctx->inner_proto,                    \
                                         &tctx->sid_entry, aux);               \
         TAILCALL_RETURN(ctx, action);                                         \
@@ -236,7 +239,7 @@ int prog_name(struct xdp_md *ctx)                                             \
     struct ipv6_sr_hdr *srh;                                                  \
     TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);                          \
                                                                               \
-    int action = CALL_WITH_CONST_L3(l3_off, srh_fn, ctx, ip6h, srh,           \
+    int action = call_l3(l3_off, srh_fn, ctx, ip6h, srh,                      \
                                     &tctx->sid_entry, aux);                   \
     TAILCALL_RETURN(ctx, action);                                             \
 }

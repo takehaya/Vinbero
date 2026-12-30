@@ -288,10 +288,16 @@ DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_m_gtp4_e,
                                   process_end_m_gtp4_e, process_end_m_gtp4_e_nosrh)
 DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_m_gtp6_e,
                                   process_end_m_gtp6_e, process_end_m_gtp6_e_nosrh)
-DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_dt2,
-                                  process_end_dt2, process_end_dt2_nosrh)
-DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_dt2m,
-                                  process_end_dt2m, process_end_dt2m_nosrh)
+
+// DT2 and DT2M only add the VLAN-dependent offset to the length to
+// strip. No later packet access needs it to be constant. Keep one copy
+// of the bridge and Ethernet Segment processing for all three depths.
+#define CALL_DT2(l3_off, fn, ...) fn(__VA_ARGS__, l3_off)
+DEFINE_ENDPOINT_DUAL_WITH(tailcall_endpoint_end_dt2,
+                          process_end_dt2, process_end_dt2_nosrh, CALL_DT2)
+DEFINE_ENDPOINT_DUAL_WITH(tailcall_endpoint_end_dt2m,
+                          process_end_dt2m, process_end_dt2m_nosrh, CALL_DT2)
+#undef CALL_DT2
 
 // End.M.GTP6.D handles the spent SRH once, before CALL_WITH_CONST_L3.
 // Duplicating the lookup across the three VLAN depths in the GTP-U
