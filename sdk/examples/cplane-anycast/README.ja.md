@@ -21,6 +21,7 @@ vinbero plugin cplane stats --name edge-service
 
 scope の表で grant を、統計で広告中の経路数を確認します。
 `svc0` が up なら 1 本で、down になって撤回が済むと 0 本になります。
+up かどうかは `ip -br link show svc0` に出る operational state で決まります。dummy や tun の interface は up にしても `UNKNOWN` のままなので、controller は経路を広告せず、その状態を log に出します。
 同じ controller を native で動かすには、`--wasm out/cplane-anycast.wasm` を `--native anycast` に置き換えます。
 
 サービスが準備を終えたときに kernel に経路を追加する構成なら、`link:svc0` を `route:global:192.0.2.1/32` に置き換えます。

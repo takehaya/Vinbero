@@ -17,6 +17,7 @@ type Controller struct {
 	topic, key       string
 	route            cplane.AdvertisedRoute
 	up, ready, dirty bool
+	oper             string // the state last logged, of a link that is not up
 }
 
 func New(config []byte, g cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
@@ -55,12 +56,25 @@ func (c *Controller) Observe(events []cplane.Event) {
 			if c.up && c.topic == "link" {
 				state, err := observe.DecodeLink(o.Value)
 				c.up = err == nil && state.Oper == "up"
+				c.logOper(state.Oper)
 			}
 		case cplane.EventEndOfReplay:
 			c.ready, c.dirty = true, true
 		}
 	}
 	c.Tick(0)
+}
+
+// logOper logs a link state other than up once: a dummy or tun link stays
+// "unknown" when it is set up, and nothing else says why no route appears.
+func (c *Controller) logOper(oper string) {
+	if c.up {
+		oper = ""
+	}
+	if oper != "" && oper != c.oper {
+		c.log(cplane.LogInfo, "link "+c.key+" is "+oper+", not up: "+c.route.Prefix+" is not advertised")
+	}
+	c.oper = oper
 }
 
 func (c *Controller) Tick(int64) {

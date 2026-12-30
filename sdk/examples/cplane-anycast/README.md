@@ -21,6 +21,7 @@ vinbero plugin cplane stats --name edge-service
 
 Check the grants in the scope table and the advertised route count in the statistics.
 With `svc0` up, expect one route.
+Up is the operational state that `ip -br link show svc0` prints: a dummy or tun interface shows `UNKNOWN` even when it is set up, and the controller then advertises nothing and logs the state.
 When it goes down, expect zero after withdrawal succeeds.
 To run the same controller natively, replace `--wasm out/cplane-anycast.wasm` with `--native anycast`.
 
