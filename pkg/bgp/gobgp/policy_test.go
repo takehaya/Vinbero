@@ -902,3 +902,44 @@ func assertPathAttrs(t *testing.T, p *apiutil.Path, wantLP, wantMED uint32, want
 		t.Errorf("LargeCommunities = %v, want %s", gotLarge, wantLarge)
 	}
 }
+
+func TestPolicyStandardCommunityWildcard(t *testing.T) {
+	ctx := t.Context()
+	s := startPolicyTestSession(t, 65001, "192.0.2.1", -1, false)
+	if err := s.PutDefinedSet(ctx, bgp.DefinedSet{
+		Type: bgp.DefinedSetCommunity, Name: "wildcard", List: []string{"65.00:100"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPolicy(ctx, bgp.RoutePolicy{
+		Name: "in",
+		Statements: []bgp.PolicyStatement{{
+			Name:       "10",
+			Conditions: bgp.PolicyConditions{CommunitySet: &bgp.MatchSetRef{Name: "wildcard"}},
+			Actions: bgp.PolicyActions{
+				Disposition: bgp.RouteDispositionAccept,
+				Community:   &bgp.CommunityModAction{Op: bgp.CommunityModRemove, Values: []string{"65.00:100"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionImport,
+		Policies: []string{"in"}, DefaultAction: bgp.RouteDispositionReject,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "192.0.2.0/24"
+	const keep = 65000<<16 | 101
+	addTestIPv4Path(t, s, prefix, "192.0.2.2", []uint32{65000<<16 | 100, keep})
+	for _, attr := range getRibPath(t, s, gobgppkt.RF_IPv4_UC, prefix).Attrs {
+		if comms, ok := attr.(*gobgppkt.PathAttributeCommunities); ok {
+			if !slices.Equal(comms.Value, []uint32{keep}) {
+				t.Fatalf("communities after removal = %v, want only 65000:101", comms.Value)
+			}
+			return
+		}
+	}
+	t.Fatal("missing 65000:101 after removal")
+}

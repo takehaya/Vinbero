@@ -47,6 +47,7 @@ func TestListedRouteEqualsTheLiveOne(t *testing.T) {
 	sender := start(bgp.GlobalConfig{LocalASN: 65001, RouterID: "10.0.0.1", ListenPort: senderPort},
 		bgp.PeerConfig{PeerASN: 65002, RemotePort: uint16(receiverPort)})
 
+	var source bgp.PathSource
 	// The second round replaces the path of the first.
 	for _, sid := range []string{"fd00:1:1:d4::", "fd00:1:2:d4::"} {
 		if err := sender.Advertise(ctx, bgp.VPNRoute{
@@ -60,6 +61,7 @@ func TestListedRouteEqualsTheLiveOne(t *testing.T) {
 			select {
 			case ev := <-live:
 				if ev.VPN != nil && ev.VPN.SRv6SID == sid {
+					source = ev.Source
 					got = cplane.EncodeRouteEvent(ev)
 				}
 			case <-time.After(20 * time.Second):
@@ -81,6 +83,36 @@ func TestListedRouteEqualsTheLiveOne(t *testing.T) {
 		listed[0].BgpPath.Metadata.Best = nil
 		if !proto.Equal(got, listed[0]) {
 			t.Fatalf("live\n%s\nlisted\n%s", prototext.Format(got), prototext.Format(listed[0]))
+		}
+	}
+
+	if err := sender.ListRoutes(bgp.FamilyVPNv4, func(ev bgp.RouteEvent) {
+		t.Errorf("listed a locally originated route: %v", ev)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.1.0.0/24", RD: "65000:1"}.Key()
+	if err := sender.Withdraw(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(20 * time.Second)
+	for {
+		select {
+		case ev := <-live:
+			if ev.EndOfRIB {
+				continue
+			}
+			if !ev.IsWithdraw || ev.Source != source {
+				t.Fatalf("expected withdrawal for %v, got %+v", source, ev)
+			}
+			if err := receiver.ListRoutes(bgp.FamilyVPNv4, func(ev bgp.RouteEvent) {
+				t.Errorf("listed a withdrawn route: %v", ev)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return
+		case <-deadline:
+			t.Fatal("the withdrawal did not arrive")
 		}
 	}
 }

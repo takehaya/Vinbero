@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
@@ -64,7 +65,8 @@ func TestGoBGPRemoveRTKeepsValidationState(t *testing.T) {
 	}
 	keep := gobgppkt.NewValidationExtended(gobgppkt.VALIDATION_STATE_VALID)
 	rt := gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, true)
-	ext := gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{keep, rt})
+	nonTransitive := gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, false)
+	ext := gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{keep, rt, nonTransitive})
 	if _, err := s.bgpServer().AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
 		Family: gobgppkt.RF_IPv4_UC, Nlri: nlri,
 		Attrs: []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), nh, ext},
@@ -73,8 +75,8 @@ func TestGoBGPRemoveRTKeepsValidationState(t *testing.T) {
 	}
 	for _, attr := range getRibPath(t, s, gobgppkt.RF_IPv4_UC, prefix).Attrs {
 		if got, ok := attr.(*gobgppkt.PathAttributeExtendedCommunities); ok {
-			if len(got.Value) != 1 || got.Value[0].String() != keep.String() {
-				t.Fatalf("extended communities = %v, want only %v", got.Value, keep)
+			if len(got.Value) != 2 || got.Value[0].String() != keep.String() || got.Value[1] != nonTransitive {
+				t.Fatalf("extended communities = %v, want validation and non-transitive RT", got.Value)
 			}
 			return
 		}
@@ -97,5 +99,19 @@ func TestGoBGPMRTLiteralDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(name); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// docs/design/en/srv6_bgp.md states the wire type of an lb: value.
+func TestGoBGPLinkBandwidthActionIsTransitive(t *testing.T) {
+	act := extCommunityModToAPI(&bgp.CommunityModAction{Op: bgp.CommunityModAdd, Values: []string{"lb:65001:1000"}})
+	_, value, _ := strings.Cut(act.Communities[0], ":")
+	ec, err := gobgppkt.ParseExtendedCommunity(gobgppkt.EC_SUBTYPE_LINK_BANDWIDTH, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ec.Serialize()
+	if want := []byte{0x00, 0x04, 0xfd, 0xe9, 0x44, 0x7a, 0, 0}; err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("lb:65001:1000 = %x, %v, want %x", got, err, want)
 	}
 }

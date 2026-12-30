@@ -20,7 +20,7 @@ Provision the bridge domain, interfaces and receiving SRv6 behaviors separately.
 
 ## Build and register
 
-From the repository root with Go 1.25.5 or later:
+From the repository root with Go 1.26.0 or later:
 
 ```sh
 make cplane-parity-wasm

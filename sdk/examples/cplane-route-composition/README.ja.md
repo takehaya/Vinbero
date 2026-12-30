@@ -13,7 +13,7 @@ uplink の規則は、ST2 と DSD の Direct Segment community を照合し、�
 
 ## ビルドして観測する
 
-このディレクトリで、Go 1.25.5 以降を使って次のコマンドを実行します。
+このディレクトリで、Go 1.26.0 以降を使って次のコマンドを実行します。
 
 ```sh
 (cd ../../.. && go test -race ./sdk/go/cplane/mupcontroller)

@@ -22,18 +22,21 @@ func TestExtCommunityPatternToAPI(t *testing.T) {
 		{"rt:0.65000:100", `rt:^0\.65000:100$`, "rt:0.65000:100"},
 		{"soo:70000:7", `soo:^1\.4464:7$`, "soo:1.4464:7"},
 		{"rt:192.0.2.1:100", `rt:^192\.0\.2\.1:100$`, "rt:192.0.2.1:100"},
-		// Regular expressions, bare numbers, values that name nothing and other
-		// subtypes go as written.
+		// Preserve explicit regexps and the bare number shorthand.
 		{`rt:^1\.4464:.*$`, `rt:^1\.4464:.*$`, `rt:^1\.4464:.*$`},
 		{"rt:65000:.*", "rt:65000:.*", "rt:65000:.*"},
 		{"rt:70000", "rt:70000", "rt:70000"},
 		// A leading zero: the pattern never matched and still does not; the
 		// value of an add drops it.
-		{"rt:065000:1", "rt:065000:1", "rt:65000:1"},
-		{"rt:070000:01", "rt:070000:01", "rt:1.4464:1"},
-		{"rt:70000:70000", "rt:70000:70000", "rt:70000:70000"},
-		{"rt:2001:db8::1:10", "rt:2001:db8::1:10", "rt:2001:db8::1:10"},
-		{"lb:65000:1000", "lb:65000:1000", "lb:65000:1000"},
+		{"rt:065000:1", "rt:^065000:1$", "rt:65000:1"},
+		{"rt:070000:01", "rt:^070000:01$", "rt:1.4464:1"},
+		{"rt:70000:70000", "rt:^70000:70000$", "rt:70000:70000"},
+		{"rt:2001:db8::1:10", "rt:(?:2001:db8::1:10)", "rt:2001:db8::1:10"},
+		{"lb:65000:1000", "lb:^65000:1000$", "lb:65000:1000"},
+		{"rt:1.2.3:100", "rt:^1.2.3:100$", "rt:1.2.3:100"},
+		{"sOo:65.00:100", "sOo:^65.00:100$", "sOo:65.0:100"},
+		{"SOO:2001:db8::1:70000", "SOO:(?:2001:db8::1:70000)", "SOO:2001:db8::1:70000"},
+		{"rt:1x2:100", "rt:^1x2:100$", "rt:1x2:100"},
 		{"encap:vxlan", "encap:vxlan", "encap:vxlan"},
 	}
 	for _, tc := range cases {
@@ -73,12 +76,15 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 			SRv6SID: "fd00:1:1:e001::", NextHop: "2001:db8::1",
 		}))
 	}
-	adv("65101:1", "172.16.1.0/24", "70000:100")            // set rt:70000:100
-	adv("65101:2", "172.16.2.0/24", "101:200")              // rt:1.1:200 must not match it
-	adv("65101:3", "172.16.3.0/24", "65537:200")            // 1.1:200
-	adv("65101:4", "172.16.4.0/24", "70000:300")            // regexp on the dotted text
-	adv("65101:5", "172.16.5.0/24", "65100:1", "70000:400") // remove 70000:400, add 70000:500
-	adv("65101:6", "172.16.6.0/24", "65100:2")              // replace with 70000:600
+	adv("65101:1", "172.16.1.0/24", "70000:100")                                    // set rt:70000:100
+	adv("65101:2", "172.16.2.0/24", "101:200")                                      // rt:1.1:200 must not match it
+	adv("65101:3", "172.16.3.0/24", "65537:200")                                    // 1.1:200
+	adv("65101:4", "172.16.4.0/24", "70000:300")                                    // regexp on the dotted text
+	adv("65101:5", "172.16.5.0/24", "65100:1", "70000:400", "65000:1", "10203:100") // remove 70000:400, add 70000:500
+	adv("65101:6", "172.16.6.0/24", "65100:2")                                      // replace with 70000:600
+	adv("65101:7", "172.16.7.0/24", "65000:1")                                      // leading zero must not match
+	adv("65101:8", "172.16.8.0/24", "10203:100")                                    // both dots are wildcards
+	adv("65101:9", "172.16.9.0/24", "65000:100")                                    // 65.00 is a regexp
 
 	put := func(name string, list ...string) {
 		t.Helper()
@@ -87,7 +93,7 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 	put("common", "rt:65100:1")
 	put("four", "rt:65099:9") // replaced below, once a policy refers to it
 	put("dot", "rt:1.1:200")
-	put("re", `rt:^1\.4464:3.*$`)
+	put("re", `rt:^1\.4464:3.*$`, "rt:065000:1", "rt:1.2.3:100", "rt:65.00:100")
 	put("repl", "rt:65100:2")
 	accept := func(name, set string) bgp.PolicyStatement {
 		return bgp.PolicyStatement{
@@ -97,7 +103,7 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 		}
 	}
 	rm := accept("10", "common")
-	rm.Actions.ExtCommunity = &bgp.CommunityModAction{Op: bgp.CommunityModRemove, Values: []string{"rt:70000:400"}}
+	rm.Actions.ExtCommunity = &bgp.CommunityModAction{Op: bgp.CommunityModRemove, Values: []string{"rt:70000:400", "rt:065000:1", "rt:1.2.3:100"}}
 	add := accept("11", "common")
 	add.Actions.Disposition = ""
 	add.Actions.ExtCommunity = &bgp.CommunityModAction{Op: bgp.CommunityModAdd, Values: []string{"rt:70000:500"}}
@@ -142,6 +148,9 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 		"172.16.1.0/24": true,
 		"172.16.2.0/24": false,
 		"172.16.4.0/24": true,
+		"172.16.7.0/24": false,
+		"172.16.8.0/24": true,
+		"172.16.9.0/24": true,
 	} {
 		if got := hasRibPrefix(s2, gobgppkt.RF_IPv4_VPN, prefix); got != want {
 			t.Errorf("%s in loc-rib = %v, want %v", prefix, got, want)
@@ -149,7 +158,7 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 	}
 	got := decodeRouteTargets(getRibPath(t, s2, gobgppkt.RF_IPv4_VPN, "172.16.5.0/24").Attrs)
 	slices.Sort(got)
-	if want := []string{"65100:1", "70000:500"}; !slices.Equal(got, want) {
+	if want := []string{"65000:1", "65100:1", "70000:500"}; !slices.Equal(got, want) {
 		t.Errorf("route targets of 172.16.5.0/24 after add rt:70000:500 and remove rt:70000:400 = %v, want %v", got, want)
 	}
 	got = decodeRouteTargets(getRibPath(t, s2, gobgppkt.RF_IPv4_VPN, "172.16.6.0/24").Attrs)
@@ -170,7 +179,7 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 	if len(pols) != 1 || len(pols[0].Statements) != 6 {
 		t.Fatalf("listed policies = %+v, want in with 6 statements", pols)
 	}
-	if got := pols[0].Statements[1].Actions.ExtCommunity.Values; !slices.Equal(got, []string{"rt:70000:400"}) {
-		t.Errorf("listed remove values = %v, want [rt:70000:400]", got)
+	if got := pols[0].Statements[1].Actions.ExtCommunity.Values; !slices.Equal(got, []string{"rt:70000:400", "rt:065000:1", "rt:1.2.3:100"}) {
+		t.Errorf("listed remove values = %v, want original patterns", got)
 	}
 }

@@ -940,10 +940,17 @@ func (s *Session) selectDynamicPeersForDeletedRangeLocked(rk dynamicRangeKey, ca
 	return out
 }
 
+// DeletePeer can race a disconnect. GoBGP reports an absent peer by
+// its parsed address and does not expose a sentinel for this error.
+func peerAlreadyGone(err error, address string) bool {
+	addr, parseErr := netip.ParseAddr(address)
+	return err != nil && parseErr == nil && err.Error() == "can't find a peer configuration for "+addr.String()
+}
+
 func (s *Session) disconnectDynamicPeers(ctx context.Context, srv *gobgpsrv.BgpServer, rk dynamicRangeKey, addrs []string) {
 	for _, addr := range addrs {
 		if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: addr}); err != nil {
-			if strings.Contains(err.Error(), "can't delete a peer configuration") {
+			if peerAlreadyGone(err, addr) {
 				s.logger.Debug("dynamic peer already disconnected during range deletion",
 					zap.String("peer", addr), zap.String("prefix", rk.prefix))
 				continue

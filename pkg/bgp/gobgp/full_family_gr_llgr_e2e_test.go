@@ -1024,7 +1024,8 @@ func testLivePart2LLGR(t *testing.T) {
 			slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:a:a:3::", "fd00:b:b:3::"})
 	})
 
-	phase := func(want string) bool {
+	// ListPeer counts paths retained in Adj-RIB-In during restart.
+	phase := func(want string, received uint64) bool {
 		peers, err := sp.Peers(ctx)
 		if err != nil {
 			return false
@@ -1035,7 +1036,7 @@ func testLivePart2LLGR(t *testing.T) {
 			}
 			for _, f := range p.Families {
 				if f.Family == bgp.FamilyVPNv4 {
-					return f.RestartPhase == want && f.Received == 0
+					return f.RestartPhase == want && f.Received == received
 				}
 			}
 		}
@@ -1047,13 +1048,13 @@ func testLivePart2LLGR(t *testing.T) {
 	// - 10.90.3.0/24 excludes LLGR_STALE Peer A and forwards ONLY via healthy Peer B!
 	_ = helperA.StopBgp(ctx, &gobgpapi.StopBgpRequest{AllowGracefulRestart: true})
 	helperA.Stop()
-	waitFor(t, "GR helper active", 5*time.Second, func() bool { return phase("stale") })
+	waitFor(t, "GR helper active", 5*time.Second, func() bool { return phase("stale", 3) })
 
 	waitFor(t, "LLGR stale de-preference and NO_LLGR withdrawal", 15*time.Second, func() bool {
 		_, err1 := m.GetHeadendV4("10.90.1.0/24")
 		_, err2 := m.GetHeadendV4("10.90.2.0/24")
 		h3, err3 := m.GetHeadendV4("10.90.3.0/24")
-		return phase("llgr_stale") && applier.ImportStats().StaleVPNv4 == 2 && err1 != nil && err2 == nil && err3 == nil &&
+		return phase("llgr_stale", 2) && applier.ImportStats().StaleVPNv4 == 2 && err1 != nil && err2 == nil && err3 == nil &&
 			slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:b:b:3::"})
 	})
 
@@ -1076,7 +1077,7 @@ func testLivePart2LLGR(t *testing.T) {
 	waitFor(t, "LLGR expiry sweeps sole stale route", 15*time.Second, func() bool {
 		_, err2 := m.GetHeadendV4("10.90.2.0/24")
 		h3, err3 := m.GetHeadendV4("10.90.3.0/24")
-		return phase("idle") && applier.ImportStats().StaleVPNv4 == 0 && err2 != nil && err3 == nil && slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:b:b:3::"})
+		return phase("idle", 0) && applier.ImportStats().StaleVPNv4 == 0 && err2 != nil && err3 == nil && slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:b:b:3::"})
 	})
 }
 

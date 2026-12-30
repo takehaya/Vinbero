@@ -195,7 +195,8 @@ func faultConfig(kind, extra string) string {
 // spin is stopped by the call budget and costs the instance; a restarted
 // instance, replayed the trigger, recovers.
 func TestWASMSpinIsStoppedByTheCallBudget(t *testing.T) {
-	limits := wasm.Limits{CallTimeout: 300 * time.Millisecond}
+	// Long enough for the Go runtime of the guest to start under -race.
+	limits := wasm.Limits{CallTimeout: time.Second}
 	inst, _ := instantiate(t, faultConfig("spin", ""), limits)
 	if err := deliver(t, inst, replayEvents(routeEvent("10.99.1.0/24"))...); err != nil {
 		t.Fatalf("replay: %v", err)

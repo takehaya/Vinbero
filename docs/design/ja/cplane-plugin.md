@@ -1188,7 +1188,30 @@ JSON で設定する専用例は `custom-cdplane-behavior` (version `1`) で、�
 
 独自 behavior を input policy なしで登録すると、JSON 設定をそのまま受け取ります。input policy 付きで登録すると、envelope の payload を同じ JSON 設定として読みます。input policy 付きでは、host が composition と group 単位の宣言のみを受け付けます。既定では headend 集合を composition で宣言します。`routing.headend_groups` を指定すると、prefix ごとに group で宣言します。1 commit あたり最大 1,024 group で、replay 完了時に `groups_complete` を宣言します。`routing.headend_source` は必須です。input policy 付きの広告には対応していないため、広告する場合は input policy なしで登録してください。入力が不完全な間は宣言を開かず、次の replay 完了時に宣言し直します。
 
-BGPPath は host が固定した GoBGP の packet codec (`gobgp-v4.11.0-mup-draft01/binary-v1`) で符号化します。codec が異なる SDK で build した plugin は `Configure` で失敗します。host の Vinbero と同じ版の SDK と GoBGP の replace でビルドし直してください。JSON の厳密な decode は SDK の `jsonconfig` で共通化しています。
+`BGPPath` は host が固定した GoBGP の packet codec (`gobgp-463bc5ff-mup-draft01/binary-v1`) で符号化します。旧 codec では、再符号化すると Color と EVPN の一部のフラグが失われます。どちらの backend でも、JSON の厳密な検証には `jsonconfig` を使います。
+
+### codec が異なる版への更新
+
+codec は `gobgp-v4.11.0-mup-draft01/binary-v1` から `gobgp-463bc5ff-mup-draft01/binary-v1` に変わります。新旧の daemon と plugin は互いの path を読めないため、次の順序でまとめて更新してください。
+
+1. 旧 daemon を動かしたまま、新しい版の SDK で WASM plugin をビルドします。Go 1.26.0 以上が必要です。Go は依存先の `replace` を無視するため、`gobgppath` を直接、または `routes` や `evpn` などの SDK の package を通して使う plugin の `go.mod` には、新しい版の `go.mod` にある GoBGP の `replace` を書き写します。upstream の GoBGP や以前の fork のままビルドした plugin は `_initialize` で停止し、登録は `incompatible GoBGP` で拒否されます。
+2. [新しい版に更新する](persistence.md#新しい版に更新する) の手順に従い、新しいバイナリで `vinberod` を再起動します。
+3. すぐに、ビルドし直した plugin を同じ名前、input policy、権限、設定で登録し直します。native plugin のビルドは不要ですが、登録に記録した識別子は `go.mod` と SDK の内容で変わるため、すべて元のフラグで登録し直してください。
+4. `vinbero plugin cplane stats` で、未復元の plugin がなく、各 plugin の `DELIVERY_IDLE` が `true` であることを確認します。
+
+手順 3 を終えるまで、native plugin と、`Configure` で新しい codec を拒否する WASM plugin は未復元のままです。input policy を持つ plugin は、設定を `DecodeInputConfig` で読んでいれば拒否します。未復元の plugin は次の状態になります。
+
+- pin した map の entry は旧 daemon が残した内容のままで、BGP の更新を反映しません。すでに drain 中だった local SID は、期限が来ると削除されます。
+- plugin の SR Policy candidate は復元されません。graceful restart が有効な場合は graceful restart の完了が決まった時点から、無効な場合は起動直後から、経路の転送に使われなくなります。
+- behavior の予約と MUP や EVPN の委譲も残るため、組み込みの applier も該当する経路を設定しません。
+- `decap_vrf` を指定した local SID では、新しいプログラムが動き始めると、組み込みの decap に渡したパケットが破棄されます。VRF の grant は pin されず、plugin が SID を宣言し直すまで戻らないためです。
+- plugin の経路は広告されません。neighbor は、セッションが切れた時点でこれらの経路を消します。graceful restart が有効な場合は、再起動が完了した時点で消します。
+
+未復元の plugin を登録し直すと、local SID は引き継がれます。input policy のない plugin では、scope 内の headend も最初の全量宣言まで残ります。input policy を持つ plugin の headend は、key 付きの group を宣言していた場合だけ残ります。EVPN entry がそのまま残るのは、graceful restart が有効で、その完了がまだ決まっていない場合だけです。残らない headend と EVPN entry は登録時に削除され、replay で書き直されます。
+
+それ以外の WASM plugin は、以前の module のまま起動します。`BGPPath` を読む plugin では、ビルドし直した module を登録するまで、すべての path で `gobgppath.Decode` が `ErrCodec` を返し、`Route.BGPKey` も key を返しません。plugin は動作しているため、これらの path を除いて宣言すると、宣言に含まれない entry は削除されます。`gobgppath` で符号化した広告は host が拒否します。input policy も `BGPPath` も使わない plugin は、ビルドし直す必要がありません。
+
+以前の codec を使う版へ戻すときも、その版向けにビルドした plugin を用意し、同じ順序で進めます。
 
 ## plugin を書く
 
@@ -1196,10 +1219,10 @@ Go 向けの [cplane SDK](../../../sdk/go/cplane/README.ja.md) は、WASM の入
 
 例は `sdk/examples/cplane-custom-behavior` にあります。登録内容は `guest.Grants()` で読み、設定は `jsonconfig` で厳密に decode します。`jsonconfig` は `schema_version` を必須とし、未知の key、大文字と小文字の不一致、重複 key、`null`、複数の JSON 値、固定長配列を超える要素を全階層で拒否します。daemon なしでテストできる harness が `sdk/go/cplaneharness` にあり、replay、restart、commit 拒否などの流れを再現できます。
 
-標準 Go の WASI reactor (Go 1.24 以降) を既定とし、`make cplane-example` で `go.mod` の Go version (現在は 1.25.5) を使ってビルドできます。通常の daemon ビルドやテストでは mise の Go 1.27.3 を使います。
+標準 Go の WASI reactor (Go 1.24 以降) を既定とし、`make cplane-example` で `go.mod` の Go version (現在は 1.26.0) を使ってビルドできます。通常の daemon ビルドやテストでは mise の Go 1.27.3 を使います。
 
 ```sh
-GOTOOLCHAIN=go1.25.5 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
+GOTOOLCHAIN=go1.26.0 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
     -buildvcs=false -ldflags="-s -w" -o plugin.wasm .
 ```
 

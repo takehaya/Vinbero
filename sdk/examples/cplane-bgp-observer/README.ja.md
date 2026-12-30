@@ -5,7 +5,7 @@
 転送の宣言も BGP の広告も行わず、書き込みの capability も不要です。
 共有の [`bgpobserver`](../../go/cplane/bgpobserver) パッケージが、WASM と native のどちらで実行するときも共通の controller を実装しています。
 
-リポジトリのルートで、Go 1.25.5 を使って次のようにビルドします。
+リポジトリのルートで、Go 1.26.0 を使って次のようにビルドします。
 
 ```sh
 make cplane-bgp-observer

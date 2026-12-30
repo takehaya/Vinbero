@@ -112,7 +112,7 @@ type SIDStructure struct {
 func (s SIDStructure) IsZero() bool { return s == (SIDStructure{}) }
 
 // BGPPathCodec names the pinned GoBGP packet format, including its MUP fork.
-const BGPPathCodec = "gobgp-v4.11.0-mup-draft01/binary-v1"
+const BGPPathCodec = "gobgp-463bc5ff-mup-draft01/binary-v1"
 
 // FeatureBGPPath says that received BGP events carry the full packet model.
 const FeatureBGPPath uint64 = 1

@@ -340,7 +340,7 @@ func TestPrepareBootBGPPolicies_KeepsUnmatchableExtCommunity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewResourceManager: %v", err)
 	}
-	saved := []string{"rt:70000:100", "rt:70000:70000", "rt:065000:1"}
+	saved := []string{"rt:70000:100", "rt:70000:70000", "rt:065000:1", "soo:1.2.3:100", "rt:2001:db8::1:70000"}
 	if err := resMgr.SaveRuntimeBgpDefinedSets([]netresource.ManagedBgpDefinedSet{
 		{Type: "ext_community", Name: "rt-ec", List: saved},
 	}); err != nil {
@@ -359,7 +359,7 @@ func TestPrepareBootBGPPolicies_KeepsUnmatchableExtCommunity(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("SaveRuntimeBgpPolicies: %v", err)
 	}
-	cfgList := []string{"rt:65000:1", "rt:4294967296", "rt:65000:01"}
+	cfgList := []string{"rt:65000:1", "rt:4294967296", "rt:65000:01", "rt:192.0.2.1:70000", "soo:2001:db8::1:70000"}
 	cfg := &config.Config{BGP: config.BGPConfig{
 		DefinedSets: []config.BGPDefinedSetConfig{{Type: "ext_community", Name: "cfg-ec", List: cfgList}},
 		Policies: []config.BGPRoutePolicyConfig{{
@@ -390,6 +390,18 @@ func TestPrepareBootBGPPolicies_KeepsUnmatchableExtCommunity(t *testing.T) {
 	}
 	if len(plan.configPolicies) != 1 || len(plan.runtimePolicies) != 1 {
 		t.Fatalf("policies = %+v and %+v, want cfg-pol and rt-pol", plan.configPolicies, plan.runtimePolicies)
+	}
+	sess := gobgp.NewSession(zap.NewNop())
+	ctx := t.Context()
+	if err := sess.Start(ctx, bgp.GlobalConfig{LocalASN: 65001, RouterID: "192.0.2.1", ListenPort: -1, DeferListen: true}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Stop(ctx) }()
+	if err := applyBootBGPPolicies(ctx, sess, plan); err != nil {
+		t.Fatalf("install saved policies: %v", err)
+	}
+	if err := sess.StartListening(ctx); err != nil {
+		t.Fatal(err)
 	}
 	warned := logs.FilterMessageSnippet("matches no route").All()
 	var names []string

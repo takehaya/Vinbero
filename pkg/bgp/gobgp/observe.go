@@ -2,7 +2,6 @@ package gobgp
 
 import (
 	"context"
-	"net/netip"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -61,14 +60,6 @@ func listObservedPeers(ctx context.Context, peers map[string]*bgp.PeerStatus, li
 		req := &gobgpapi.ListPeerRequest{Address: addr}
 		if err := list(ctx, req, visit); err != nil {
 			return err
-		}
-		// GoBGP compares the original spelling. A mapped IPv4 peer
-		// has a different filter even though it shares the grant.
-		if ip, err := netip.ParseAddr(addr); err == nil && ip.Is4() && peers[addr] == nil {
-			req.Address = netip.AddrFrom16(ip.As16()).String()
-			if err := list(ctx, req, visit); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

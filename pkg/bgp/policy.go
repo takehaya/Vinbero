@@ -944,19 +944,26 @@ func validateStandardCommunityValue(s string) error {
 	return fmt.Errorf("invalid community %q (want ASN:local, uint32, or well-known name)", s)
 }
 
+// CommunityPattern preserves the matching rules used by saved policies.
+// GoBGP v4.11 anchored digit groups separated by any one character and
+// left dots as wildcards. This also applies to extended community bodies
+// that do not name an exact value.
+func CommunityPattern(s string) string {
+	if reCommunityRegexp.MatchString(s) {
+		return "^" + s + "$"
+	}
+	return s
+}
+
 func validateCommunityRegexp(s string) error {
 	if _, err := strconv.ParseUint(s, 10, 32); err == nil {
 		return nil
-	}
-	if reCommunityRegexp.MatchString(s) {
-		_, err := regexp.Compile("^" + s + "$")
-		return err
 	}
 	norm := strings.ReplaceAll(strings.ToLower(s), "_", "-")
 	if _, ok := wellKnownCommunities[norm]; ok {
 		return nil
 	}
-	if _, err := regexp.Compile(s); err != nil {
+	if _, err := regexp.Compile(CommunityPattern(s)); err != nil {
 		return fmt.Errorf("invalid community regexp %q: %w", s, err)
 	}
 	return nil
@@ -1056,9 +1063,8 @@ var (
 // GoBGP reads a defined set entry or a removal value as a regular expression
 // of the text it prints, which spells a 4-octet AS in the dotted form
 // (1.4464:100) and has no 70000:100. The GoBGP adapter therefore sends such a
-// value as the anchored, escaped text of that one value; anything else (a
-// regular expression, an IPv6 address, an lb: or encap: value) goes to GoBGP
-// as written.
+// value as the anchored, escaped text of that one value. Other patterns
+// retain their regular expression semantics.
 func ExactExtCommunityValue(s string) (subtype string, id vpnid.ID, ok bool) {
 	return parseExtCommunityID(s, true)
 }
@@ -1097,7 +1103,7 @@ func parseExtCommunityID(s string, strict bool) (string, vpnid.ID, bool) {
 // target (rt:70000:70000, rt:065000:1) matches no text GoBGP prints. A bare
 // number is the 32-bit form GoBGP splits into a 2-octet AS and a value (70000
 // is 1:4464); one that does not fit 32 bits matches nothing. Any other
-// pattern, also one with a dot, goes to GoBGP as written.
+// pattern, including one with a dot, can still match as a regexp.
 func checkExtCommunityPatternMatchable(s string) error {
 	sub, val, found := strings.Cut(s, ":")
 	if !found {

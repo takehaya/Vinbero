@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Linux kernel 6.6 or later; Vinbero uses XDP, and TCX to attach its TC program. On older kernels without the full LPM trie in-place update fix (6.6 before 6.6.66, 6.7 through 6.11, and 6.12 before 6.12.5), map updates fall back to a delete-and-reinsert path; see [vrf.md](vrf.md#connected-prefixes-and-own-addresses) for details.
-- Building from source requires `git`, `make` and Go 1.25.5 or later.
+- Building from source requires `git`, `make` and Go 1.26.0 or later.
   The steps below use [`mise`](https://mise.jdx.dev/) to install the pinned Go toolchain.
   Install `mise` and activate it in the shell you use for the build (in Bash, run `eval "$(mise activate bash)"`) so the shell can find `go`.
 - Docker, required only when regenerating the committed BPF objects with `make bpf-gen` after editing `src/`.

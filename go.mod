@@ -1,6 +1,6 @@
 module github.com/takehaya/vinbero
 
-go 1.25.5
+go 1.26.0
 
 require (
 	connectrpc.com/connect v1.18.1
@@ -10,7 +10,7 @@ require (
 	github.com/google/gopacket v1.1.19
 	github.com/google/uuid v1.6.0
 	github.com/mcuadros/go-defaults v1.2.0
-	github.com/osrg/gobgp/v4 v4.11.0
+	github.com/osrg/gobgp/v4 v4.12.0
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2
@@ -19,8 +19,8 @@ require (
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
 	go.uber.org/zap v1.27.1
-	golang.org/x/net v0.58.0
-	golang.org/x/sys v0.47.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/yaml.v3 v3.0.1
@@ -38,7 +38,6 @@ require (
 	github.com/k-sone/critbitgo v1.4.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/orcaman/concurrent-map/v2 v2.0.1 // indirect
 	github.com/pelletier/go-toml/v2 v2.2.3 // indirect
 	github.com/prometheus/common v0.66.1 // indirect
 	github.com/prometheus/procfs v0.16.1 // indirect
@@ -54,37 +53,37 @@ require (
 	github.com/xrash/smetrics v0.0.0-20240521201337-686a1a2994c1 // indirect
 	go.uber.org/multierr v1.10.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.2 // indirect
-	golang.org/x/text v0.41.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 )
 
-// gobgp fork carries, on top of the upstream v4.11.0 release:
-//   - the draft-mpmz-bess-mup-safi-01 T1ST framing patch. Some peers only
-//     accept draft-01 framing (source-less T1ST routes must omit the
-//     trailing SourceAddressLength octet; -03 framing is still accepted on
-//     decode, and a received -03 route is sent on unchanged);
-//   - FSM fixes taken from upstream master and the OpenConfirm hold timer
-//     fix;
-//   - the plugin-defined opaque family and route-key framing hook;
+// The gobgp fork, tag v4.12.1-mup-draft01.1.g463bc5ff, is osrg/gobgp at 463bc5ff
+// (v4.12.0 plus 78 commits) plus:
+//   - draft-mpmz-bess-mup-safi-01 T1ST framing (a source-less T1ST route has
+//     no source length octet; -03 framing is still accepted and sent on
+//     unchanged), and ISD routes with a padded prefix;
+//   - plugin-defined opaque families with a route-key framing hook;
 //   - BgpServer.StartListening, which opens the BGP listeners after the
-//     neighbors are configured, so vinberod can refuse connections until
-//     its neighbors are added;
-//   - a connection collision no longer counts as a restart of the peer, which
-//     made the graceful-restart helper drop the peer's stale routes;
-//   - a neighbor of a dynamic range takes part in our own graceful restart
-//     when its peer group does; a peer takes part only within its restart
-//     window after the start (Hold Time, Restart Time and Long-Lived Stale
-//     Time) and in families whose routes have not gone to a session yet; a
-//     peer that is shut down is not waited for;
-//   - canonical MUP ISD encoding, preservation of non-transitive extended
-//     communities on removal of a route target, literal MRT directories
-//     and opaque SR Policy lists for unsupported segment types;
-//   - OPEN connection cleanup, locking during collision resolution and
-//     Cease on peer removal before Established;
-//   - withdrawal of stale routes after a Router ID change, EVPN MAC index
-//     cleanup and single-active decoding, and race-free tunnel sub-TLV encoding;
-//   - a peer's withdrawals still reach the RIB when the same UPDATE hits the
-//     prefix limit, and a deleted RPKI server stops reconnecting at once;
-//   - readers keep a consistent peer configuration while a session goes down.
-// If these land in upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.5
+//     neighbors are configured;
+//   - graceful restart: a connection collision is not a restart of the peer,
+//     neighbors of a dynamic range and of a peer group take part in our own
+//     restart, and each peer only within its restart window;
+//   - session handling: OpenConfirm timers from the current OPEN, socket and
+//     OPEN kept together through a collision, Cease on removal before
+//     Established;
+//   - withdrawals: those in an UPDATE that hits the prefix limit reach the
+//     RIB, skipped ones do not become an End-of-RIB, queued path IDs
+//     survive an inbound soft reset, and best path changes are matched by
+//     the installed ID;
+//   - BGP-LS NLRI kept as received, one TLV per SRv6 End.X SID, SR Policy
+//     segment lists with unsupported types kept opaque, and tunnel sub-TLV
+//     lengths encoded without shared writes;
+//   - EVPN MAC paths listed by route target and MAC, and MAC mobility that
+//     compares the ESI as RFC 7432 defines it and rechecks the owner before
+//     it restores or withdraws a local MAC (two MAC routes with ESI 0 from
+//     different PEs both stay, as in upstream);
+//   - policies match and remove only transitive extended communities;
+//   - literal MRT directories, and RPKI clients that stop when deleted.
+// Go does not apply these replacements to the guest modules, which carry their
+// own. If these land in upstream gobgp the replace directive can be dropped.
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.12.1-mup-draft01.1.g463bc5ff

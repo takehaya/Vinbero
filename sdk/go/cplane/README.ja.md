@@ -145,7 +145,7 @@ operator の設定と回復の意味は [経路の更新をまとめる](../../c
 
 ## ビルド
 
-WASI reactor には Go 1.24 以降が対応しています。commit 済みの WASM の成果物は、`GOTOOLCHAIN` で `go.mod` の版（現在は 1.25.5）を指定してビルドします。`mise.toml` が固定する Go 1.27.3 は daemon の build と test に使います。
+WASI reactor には Go 1.24 以降が対応しています。commit 済みの WASM の成果物は、`GOTOOLCHAIN` で `go.mod` の版（現在は 1.26.0）を指定してビルドします。`mise.toml` が固定する Go 1.27.3 は daemon の build と test に使います。
 標準の Go で次のようにビルドします。
 
 ```sh
@@ -537,10 +537,13 @@ GoBGP の native なパケットの型を使うには、任意の `cplane/gobgpp
 この adapter は GoBGP の server の呼び出しを提供せず、書き込みの権限も変えません。
 codec は host の MUP fork に固定されています。
 この package を使う module は、[observer の例](../../examples/cplane-bgp-observer/go.mod) にある GoBGP の replace を同じように書かなければなりません。
-`cplane.BGPPathCodec` はこの codec を `gobgp-v4.11.0-mup-draft01/binary-v1` と定義しています。host は自身の値を configure の envelope とすべての `BGPPath` に載せて送ります。
+`cplane.BGPPathCodec` はこの codec を `gobgp-463bc5ff-mup-draft01/binary-v1` と定義しています。host は自身の値を configure の envelope とすべての `BGPPath` に載せて送ります。
+Go は依存先の `replace` を無視します。`gobgppath` は初期化時に、リンクした codec が Color と EVPN のフラグや送信元アドレスのない draft-01 の MUP T1ST 経路を正しく再符号化できなければ plugin を停止し、host は登録を拒否します。
+旧 codec では再符号化時に Color と EVPN の一部のフラグが失われます。
 `DecodeInputConfig` は別の codec の envelope を拒否します。
-そのため、異なる版の Vinbero SDK でビルドした guest は `Configure` で失敗します。host と同じ版の SDK と GoBGP の replace でビルドし直してください。
+そのため、codec が異なる SDK でビルドした guest は `Configure` で失敗します。
 そのような path には、`gobgppath.Decode` が `ErrCodec` を返します。
+codec が変わるときは、[codec が異なる版への更新](../../../docs/design/ja/cplane-plugin.md#codec-が異なる版への更新) の手順に従ってください。
 base SDK は GoBGP に依存しないままです。
 
 保持した入力の識別には `Route.BGPKey()` を使います。
