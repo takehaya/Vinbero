@@ -2,7 +2,7 @@
 
 ## 前提条件
 
-- Linux カーネル 6.6 以上が必要です。Vinbero は XDP と、TC プログラムを取り付ける TCX を使います。なお、満杯の LPM trie の上書き修正が入っていない古いカーネル（6.6.66 未満、6.7〜6.11、6.12.5 未満）でのマップ更新の挙動については [vrf.md](vrf.md#connected-prefix-と自分のアドレス) を参照してください。
+- Linux カーネル 6.6 以上が必要です。Vinbero は XDP と、TC プログラムを取り付ける TCX を使います。なお、満杯の LPM trie の上書き修正が入っていない古いカーネル（6.6 系の 6.6.66 未満、6.7〜6.11、6.12 系の 6.12.5 未満）では、満杯の trie で既存 key の更新が `ENOSPC` になると、その key を削除して入れ直します。詳しくは [vrf.md](vrf.md#connected-prefix-と自分のアドレス) を参照してください。
 - ソースからビルドするには `git`、`make`、Go 1.26.0 以上が必要です。
   以下の手順では [`mise`](https://mise.jdx.dev/) で指定のバージョンの Go を導入します。
   ビルドに使うシェルで `go` コマンドを実行できるように、先に `mise` を導入して有効にします（Bash では `eval "$(mise activate bash)"`）。
@@ -110,7 +110,7 @@ export VINBERO_SERVER=http://localhost:8080
 | `completion` | bash / zsh 向けシェル補完スクリプトの出力 |
 
 各サブコマンドの詳細なオプションは `vinbero <コマンド> --help` で確認できます。
-一覧系コマンドではグローバルフラグ `--json` を付けると JSON 形式で出力します。
+一覧系コマンドではグローバルフラグ `--json` を付けると JSON 形式で出力します。ただし `plugin aux list` は現在 `--json` を付けても表を出力します。
 制御プレーンプラグインの稼働状態の読み方は [plugin の稼働状態を読む](plugin_status.md) を参照してください。
 
 ## L2VPN (P2MP) のセットアップ例
@@ -438,14 +438,16 @@ vinbero hv4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
-JSON の項目名は `.proto` のフィールド名と一致し、一覧が空の場合は `[]` が返ります。
+JSON の項目名は `.proto` のフィールド名と一致し、一覧が空の場合は通常 `[]` が返ります。`vinbero --json device list` の場合は `{"devices": []}` です。
 たとえば障害中のパスを抽出する場合は、`vinbero --json prober status | jq '.paths[] | select(.up == false)'` のように絞り込めます。
 
 ## 一括削除 (flush)
 
 `flush` サブコマンドは、次の7つのコマンドで利用でき、エントリをまとめて削除します。
 `vrf` など、ほかのリソースコマンドにはありません。
-`hl2` と `vt` 以外の `flush` は、運用者が登録したエントリだけを削除し、BGP やプラグインが書き込んだエントリを残します。
+`hl2`、`vt`、`fdb`、`peer` 以外の `flush` は運用者が登録したエントリだけを削除します。
+`peer flush` は運用者が登録した peer と、その peer の先に動的に学習した remote MAC を削除します。
+`fdb flush` は BGP や plugin が所有するエントリを残し、動的に学習した MAC を削除します。`--keep-static` を省くと静的なエントリも削除します。
 誤操作を防ぐため `--yes` の指定が必須です。真偽値フラグに値を明示する場合は、`--yes=false` のように等号でつないで指定します。
 
 ```bash

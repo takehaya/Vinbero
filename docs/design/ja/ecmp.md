@@ -39,11 +39,11 @@ group の解決は `ecmp_resolve_headend` に集約しています。`group_id` 
 
 同じ PE ペア間の encap トラフィックは外側の `{src, dst}` が全フローで同一になるため、underlay の中継ノードの ECMP が 1 本の経路に偏ります。これを防ぐため、dispatcher が計算した inner flow hash を RFC 6437 に従い外側 IPv6 の flow label（20 bit）へ書き込みます。Linux の IPv6 multipath hash は既定で flow label を含むため、中継ノードは追加設定なしで分散できます。
 
-flow hash は group の有無にかかわらず headend を通る全パケットで計算します。H.Encaps 系と GTP 系の headend が `headend_ctx_flow_label` 経由で flow label に反映します。GTP 系では TEID もハッシュへ混ぜます。GTP-U ポートが固定の運用では外側 5-tuple が eNB と UPF のペアごとに定数となり、セッション単位の entropy が失われるためです。tc の BUM 複製は hash を計算しないため label 0 のままになります。hash が非ゼロなら label も必ず非ゼロになるよう畳み込むため、中継ノードがラベル付きフローと未ラベルフローを混同することはありません。
+flow hash は group の有無にかかわらず headend を通る全パケットで計算します。H.Encaps 系と GTP 系の headend が `headend_ctx_flow_label` 経由で flow label に反映します。GTP 系では TEID もハッシュへ混ぜます。GTP-U ポートが固定の運用では外側 5-tuple が eNB と UPF のペアごとに定数となり、セッション単位の entropy が失われるためです。tc と XDP のどちらも BUM 複製の flow label は 0 のままです。hash が非ゼロなら label も必ず非ゼロになるよう畳み込むため、中継ノードがラベル付きフローと未ラベルフローを混同することはありません。
 
 service programming の復路も同じ理由で flow label を設定します。End.AS と End.AD の復路は proxy 回線の外側 `{src, dst}` が固定のため、`ecmp_flow_hash_l3` で inner flow から hash を再導出して label に載せます。End.AM の復路はパケット自身の外側ヘッダをそのまま転送するため再導出しません。Ethernet 回線は inner が L2 フレームであり hash を計算しないため label 0 のままです。詳細は [service programming](service_programming.md) を参照してください。
 
-これはアップグレード時の wire 挙動の変更を伴います。従来は外側 flow label が常に 0 でしたが、L3 と GTP の encap および End.AS と End.AD の復路は非ゼロの label を持つようになります。label のバイト一致を前提にした外部検査やテストは更新が必要です。
+これはアップグレード時の wire 挙動の変更を伴います。従来は外側 flow label が常に 0 でしたが、L2（リモート宛ての既知 unicast と `bd_id=0` の回線）、L3、GTP の encap および End.AS と End.AD の復路は非ゼロの label を持つようになります。label のバイト一致を前提にした外部検査やテストは更新が必要です。
 
 データプレーンが転送のために実行する IPv6 FIB lookup では、パケットの flow label を `flowinfo` として `bpf_fib_lookup` に渡します。これにより、カーネル自身の転送と同じく複数 next hop の経路でフローが分散します。対象は中継の lookup（End、End.X、End.T、uN、uA、uT）、encap 外側の lookup、および decap した IPv6 パケットの lookup です。encap 外側では上記の計算済み label を使いますが、H.Insert はパケット自身の label を使い、End.B6.Encaps は label 0 を設定します。アップグレード時は既存フローが multipath 経路の別メンバーへ 1 回だけ移ることがあります。
 
@@ -80,6 +80,7 @@ vinberod は最初の path を書く前に、group_id ごとに owner を記録�
 ## 容量設定
 
 設定の `settings.entries.ecmp_group.capacity` が `ecmp_group_map`、`ecmp_group_owner_map`、`ecmp_live_map` の容量になり、`ecmp_path_map` はその 8 倍（path slot 分）になります。既定値はそれぞれ 1024 と 8192 です。
+control plane plugin には別に、全 plugin 合計で node あたり 1,024 group の上限があります。plugin ごとの上限（`settings.cplane_plugins.quotas.max_ecmp_groups`）は既定で 256 group です。
 
 ## plugin との共有
 
@@ -105,11 +106,12 @@ trigger の owner も RD に依存せず、`OwnerBGPVPN` に空の RD を記録�
 
 group は `{VRF, family, prefix}` ごとに独立して作成します。受信経路を import する VRF が複数ある場合、同じ path 集合であっても VRF ごとに別の group と trigger を持ち共有しません。別 VRF に入る PE の path が 1 つの group に混ざることはありません。group ID はノード全体で一意に採番し、追跡する宛先の上限（4096）も全 VRF の合計です。
 
-path の識別子は `{rd, PathSource}` です。RD が PE を、`PathSource` が peer 内の path を区別するため、複数 PE からの広告も ADD-PATH で 1 peer から届く複数 path も別々に保持できます。
+path の識別子は `{origin, rd, etag, mac, PathSource}` です。`origin` で L3VPN、EVPN RT5、symmetric IRB の dual-TLV EVPN RT2 host 経路を区別します。`PathSource` で peer と ADD-PATH ID を区別します。
 
-登録する member は SID で重複排除し、SID の文字列昇順に並べて先頭 8 本を採用します。並び順を固定するのは、データプレーンが member 数の剰余で path を選ぶためです。Go の map 反復順に依存すると、同じ path 集合でも reconcile のたびに分散先が変わってしまいます。同一 SID に解決する path は転送結果が同じであり、重複登録すると特定 PE の重みだけが倍になるため重複排除します。
+`LLGR_STALE` のない path が 1 本でもあれば、古い path をすべて group から除きます。残りの member は SID で重複排除し、SID の文字列昇順に並べて先頭 8 本を採用します。並び順を固定するのは、データプレーンが member 数の剰余で path を選ぶためです。Go の map 反復順に依存すると、同じ path 集合でも reconcile のたびに分散先が変わってしまいます。
+同じ SID の広告が複数あってもその SID への配分が増えないよう、member は SID ごとに 1 つにします。同じ SID の path でも Color や SID Structure が異なる場合があります。後述の順序で先頭に来る path の policy と encap mode を使います。
 
-import され有効な service SID を持つ path はすべて同一 weight の member になります。優先順位として考慮するのは、fresh な path が 1 本でもある間は LLGR で stale になった path を外す点だけです。`LOCAL_PREF`、`AS_PATH` 長、MED など BGP の best path 選択基準は参照しません。これは [srv6_bgp.md](srv6_bgp.md) のほかの経路と同じ仕様です。
+取り込んだ path のうち、有効な service SID を持つものが選択対象です。選んだ member の weight はすべて同じです。`LOCAL_PREF`、`AS_PATH` 長、MED など BGP の best path 選択基準は参照しません。これは [srv6_bgp.md](srv6_bgp.md) のほかの経路と同じ仕様です。
 
 そのため、PE1（`LOCAL_PREF` 200）と PE2（`LOCAL_PREF` 50）が同じ prefix を別 RD で広告し両方の path が届くと、フローの約半分が PE2 へ流れます。また SID が 8 個を超えると文字列昇順の先頭 8 個を残すため、優先したい PE が外れることがあります。数値順と異なり文字列順で並べるため、`fc00:0:10::` は `fc00:0:9::` より前になります。主系 PE のみを使い、障害時だけ予備系 PE へ切り替える構成を取るには、主系 PE が生きている間に予備系の path がこのノードへ届かないようにする必要があります。
 
@@ -118,19 +120,19 @@ import され有効な service SID を持つ path はすべて同一 weight の 
 
 特定 PE を一切使わない場合は、import policy（`vinbero bgp policy`）でその PE の経路を reject してください。community で照合できるほか、直接 peer している PE なら neighbor アドレスでも照合できます。reject した経路は withdraw と同じ扱いになるため、ほかの PE がすべて withdraw しても使われません。受信済み経路を再評価するには `vinbero bgp policy assign set --soft-reset` を実行します。なお、BGP 属性の優先度で member を絞る機能はありません。
 
-追跡上限は、宛先（`{VRF, family, prefix}`）がノード全体で 4096 個、1 宛先あたりの path が 32 本です。大量の path を送る peer から保護するための上限です。path 上限を超えた場合は、member 選択と同じ決定的な順序で先頭 32 本を残し、残りを捨てます。比較キーの優先順は SID、由来（L3VPN / EVPN RT5）、RD、Ethernet Tag、peer、ADD-PATH ID です。
+追跡上限は、宛先（`{VRF, family, prefix}`）がノード全体で 4096 個、1 宛先あたりの path が 32 本です。大量の path を送る peer から保護するための上限です。path 上限を超えた場合は、member 選択と同じ決定的な順序で先頭 32 本を残し、残りを捨てます。`LLGR_STALE` のない path を優先し、次に SID、origin、RD、Ethernet Tag、MAC、peer、ADD-PATH ID の順で比較します。
 
-宛先上限を超えた prefix は保持せず破棄します。後から withdraw で枠が空いたときに、該当 family（L3VPN は `vpnv4` / `vpnv6`、EVPN RT5 は `evpn`）の loc-rib を受け取り直して再取り込みします。詳しくは [書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) を参照してください。受け取り直しをまとめるため、破棄した宛先を重複なしで最大 64 個まで記録します。withdraw で記録数分の空きができれば即座に loc-rib を受け取り直します。また、記録した宛先を UPDATE で取り込めた場合は記録から外しますが、withdraw では外しません。
+宛先上限を超えた prefix は保持せず破棄します。後から withdraw で枠が空いたときに、該当 family（L3VPN は `vpnv4` / `vpnv6`、EVPN RT5 と RT2 host 経路は `evpn`）の loc-rib を受け取り直して再取り込みします。詳しくは [書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) を参照してください。受け取り直しをまとめるため、破棄した宛先を重複なしで最大 64 個まで記録します。withdraw で記録数分の空きができれば即座に loc-rib を受け取り直します。また、記録した宛先を UPDATE で取り込めた場合は記録から外しますが、withdraw では外しません。
 
 記録が 64 個に達した後に破棄した別宛先は数えないため、破棄した全宛先が入る空きがなくても受け取り直す場合があります。なお、prefix の withdraw からの待機は最大 10 秒とし、10 秒経過時は表が再び埋まっていても loc-rib を受け取り直します。すでに登録済みの prefix に対して破棄していた path は枠を消費せず入るためです。この待機は次回の withdraw で再び開始されます。それまでは空きができても破棄済み prefix の自動再取り込みは行わず、新しい prefix が空き枠を取る場合があります。破棄ログは最初の 1 件だけを prefix 付きで出し、残りは loc-rib 受け取り直し時に件数だけを 1 行で記録します。
 
-trigger エントリには `group_id` に加えて先頭 member の segments も書き込みます。データプレーンが group を解決できない場合、trigger 自身の segments へ fallback します。これにより reconcile 途中の隙間でも破棄にならず、単一 path 転送へ縮退します。前回起動時の trigger が pin 済み map に残っている場合は起動時に削除します。詳しくは [vrf.md](vrf.md#起動時の-bgp-の-entry-の削除) を参照してください。
+trigger エントリには `group_id` に加えて先頭 member の segments も書き込みます。データプレーンが group を解決できない場合、trigger 自身の segments へ fallback します。これにより reconcile 途中の隙間でも破棄にならず、単一 path 転送へ縮退します。起動時に前回の BGP trigger と BGP が所有する VPN group を削除します。ただし BGP と graceful restart がともに有効なら、同じ local ASN が所有するものを更新または掃除まで残します。詳しくは [vrf.md](vrf.md#起動時の-bgp-の-entry-の削除) を参照してください。
 
-VPN の group ID は再起動時に割り当て直します。owner tag は 64 バイト上限のため IPv6 prefix を収められず、どの group がどの prefix に対応していたかを復元できないためです。起動時に自分が所有する group を sweep して旧世代の孤立エントリを防ぎ、他 owner の group と衝突しないよう残存 ID の上から採番を再開します。削除に失敗した自 group の ID と、やり直し前に他 owner が引き継いだ ID は、その ID だけをスキップして範囲の枯渇を防ぎます。map に残る任意の trigger が指す ID も避け、EVPN の segment group 範囲（`0x80000000` 以上）であれば segment group 採番をその上から開始します。graceful restart の掃除などで group が先に消えて trigger だけが残った場合に、別 prefix へ ID を再利用して誤配送するのを防ぐためです。
+VPN の group ID は再起動時に割り当て直します。owner tag は 64 バイト上限のため IPv6 prefix を収められず、どの group がどの prefix に対応していたかを復元できないためです。起動時または graceful restart の掃除で自分が所有する group を削除して旧世代の孤立エントリを防ぎ、他 owner の group と衝突しないよう残存 ID の上から採番を再開します。削除に失敗した自 group の ID と、やり直し前に他 owner が引き継いだ ID は、その ID だけをスキップして範囲の枯渇を防ぎます。owner を問わず map に残る trigger が指す ID のうち、`0x40000000` 未満の ID より上から VPN group の採番を再開します。EVPN の segment group 範囲（`0x80000000` 以上）であれば segment group 採番をその上から開始します。graceful restart の掃除などで group が先に消えて trigger だけが残った場合に、別 prefix へ ID を再利用して誤配送するのを防ぐためです。
 
 ## kernel FIB の multipath
 
-BGP で学習した IPv6 unicast 経路は `pkg/fib` からカーネル FIB に注入します。`Route` は複数の next hop を持て、2 本以上ある場合は netlink の `MultiPath` として渡します。なお、複数 peer が同じ prefix を広告しても BGP applier が書き込むのは 1 本です。詳しくは [srv6_bgp.md](srv6_bgp.md#ipv6-unicast-の経路を複数の-peer-から受けた場合) を参照してください。
+BGP で学習した IPv4 と IPv6 unicast 経路は `pkg/fib` からカーネル FIB に注入します。`Route` は複数の next hop を持て、2 本以上ある場合は netlink の `MultiPath` として渡します。なお、複数 peer が同じ prefix を広告しても BGP applier が書き込むのは 1 本です。詳しくは [srv6_bgp.md](srv6_bgp.md#ipv4-と-ipv6-unicast-の経路を複数の-peer-から受けた場合) を参照してください。
 
 next hop が 1 本のときは multipath を使わず、通常の gateway 経路として書き込みます。カーネルは要素 1 つの multipath を通常経路に正規化して返すため、multipath で書くと round trip 後に同一経路と一致しなくなるためです。
 
@@ -144,9 +146,9 @@ weight は 1 始まりの自然な値で扱い、netlink の境界で変換し�
 
 ## 観測 API
 
-`HeadendGroupService` で group の状態を参照できます。`vinbero headend-group list` が一覧を、`vinbero headend-group get <group-id>` が member の segment list、weight、policy、生死状態を返します。group は BGP 経路の到着に応じて自動作成されるため、書き込み API はありません。
+`HeadendGroupService` で group の状態を参照できます。`vinbero headend-group list` が一覧を、`vinbero headend-group get <group-id>` が member の segment list、weight、policy、生死状態を返します。BGP と control plane plugin が作った group が対象です。この service に書き込み API はありません。
 
-prefix は group 側に記録されていないため、headend map を全 VRF にわたって走査し、`group_id` が一致する trigger エントリから逆引きします。applier のメモリ状態に依存しないため、書き手や再起動の有無にかかわらず同じ結果が得られます。逆に trigger 未登録の group では prefix が空になり得ます。表示形式は global VRF が prefix のみ、他 VRF が `10.2.0.0/24 vrf tenant-a` のように VRF 名付きです。該当 VRF が存在しない場合は `vrf_id=N` と表示します。
+prefix は group 側に記録されていないため、`headend_v4_map` と `headend_v6_map` を全 VRF にわたって走査し、`group_id` が一致する trigger エントリから逆引きします。applier のメモリ状態に依存しないため、書き手や再起動の有無にかかわらず同じ結果が得られます。`bd_peer_map` だけが参照する EVPN aliasing group の prefix は空です。表示形式は global VRF が prefix のみ、他 VRF が `10.2.0.0/24 vrf tenant-a` のように VRF 名付きです。該当 VRF が存在しない場合は `vrf_id=N` と表示します。
 
 liveness は、prober の報告がまだ無い状態と、実際に全 path が生存している状態を区別して出力します。データプレーン上はどちらも全 path を使うため挙動は同じですが、トラフィック転送の根拠を切り分ける際に意味が異なるためです。
 
@@ -181,7 +183,10 @@ transposition の取り出し元も 2 形式で異なります。per-EVI は RT2
 
 ### advertise
 
-手動で広告するには `vinbero bgp advertise-evpn-ad` を使います。Ethernet Tag が形式を選び、MAX-ET なら per-ES として ESI Label extended community (Single-Active bit は `--single-active`) を付け、それ以外なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。受信側が aliasing を組むには同一 PE から両形式が要るので、all-active の PE は 2 本を対で広告します。transposition は使わず label 0 + フル 128bit SID で出します。SID を払い出した locator (記録が無ければ SID を含む最も長い登録済みの locator) の SID Structure を付けます。払い出した locator がまだ登録されていなければ付けません。
+手動で広告するには `vinbero bgp advertise-evpn-ad` を使います。Ethernet Tag が形式を選び、`MAX-ET` なら per-ES として ESI Label extended community（Single-Active bit は `--single-active`）を付けます。それ以外の tag なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。
+CLI では `--per-es` で MAX-ET を指定します。per-EVI には `--sid` が必要で、`--ethernet-tag` に数値を指定できます（既定は 0）。1 回の実行でどちらか一方を広告します。
+
+受信側が aliasing を組むには同一 PE から両形式が必要なため、All-Active の PE は 2 本を対で広告します。per-EVI では transposition を使わず、label 0 とフル 128 bit SID で送出します。SID Structure には、SID を払い出した locator（記録がなければ最長一致の登録済み locator）の値を付けます。該当 locator が未登録なら付けません。全 argument を覆う End.DT2 の service prefix がその SID に完全一致で登録済みの場合だけ、Argument 長を残します。それ以外は 0 にします。
 
 `es create --auto-esi-routes` で自動広告する per-ES RT1 には MAX-ET、NLRI の label 0、label が `0x000030` の all-active の ESI Label community、SID が `::` の End.DT2M L2 Service TLV を載せます。
 各 domain の EVPN export RT を重複を除いて 256 個までまとめます。
@@ -196,11 +201,12 @@ per-EVI A-D が運ぶ SID を使い、multi-homed segment の転送先を PE 群
 
 group の配置には既存の `bd_peer` 機構を再利用します。`{bridge domain, ESI}` ごとに合成の ES peer を 1 つ作り、その `headend_entry` に `group_id` を持たせます。segment 上で学習した MAC の FDB エントリは、広告元 PE の `bd_peer` に代えてこの ES peer を指します。`l2_headend.c` の FDB hit 側は `ecmp_resolve_headend` を通してから tail call するだけなので、補助テーブルや新規 map は増えません。ES peer は flood slot（`0..MAX_BUM_NEXTHOPS-1`）の外である index 32〜63 に配置し、あわせて flood-exclude を立てるため BUM 複製からは構造的に見えません。index 範囲の詳細は [bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数) を参照してください。MAC 学習もこの範囲を指す FDB エントリは上書きしません。
 
-aliasing できる segment の上限は bridge domain ごとに 32 個、ノード全体で 1024 個です。入りきらない segment は PE ごとの転送のまま残り、待機を始めた時点で 1 回だけ記録します。同じ BD の別 segment が最後の member を失って index が空くと、待機中の segment を ESI 順に試します。空きを取らなかった最初の segment で走査を止めます。全体上限で断られた segment は、いずれかの segment が最後の member を失うか再試行待ちの枠を手放したときに、BD と ESI の順で試します。
+aliasing できる segment の上限は bridge domain ごとに 32 個、ノード全体で 1024 個です。入りきらない segment は PE ごとの転送のまま残り、待機を始めた時点で 1 回だけ記録します。同じ BD の別 segment が最後の member を失って index が空くと、待機中の segment を ESI 順に試します。空きを取らなかった最初の segment で走査を止めます。全体上限で断られた segment は、いずれかの segment が最後の member を失うか再試行待ちの枠を手放したときに、BD と ESI の順で試します。全体上限による待機分の走査では、BD ごとの範囲がすでに埋まった segment を飛ばして次に進みます。
+RT1 の追跡には node 全体で per-EVI が 4,096 NLRI、per-ES が 8,192 NLRI という別の上限があります。同じ NLRI の path が増えても枠は増えません。
 
 書き込み失敗や source locator 不在で一時的に group を外した segment は、その場で枠を譲らず自分の再試行で組み直します。ただし再試行より先に別 segment が抜けて試し直しが走った場合や、再試行前に最後の member を失った場合は、待機中の segment が空きを取ることがあります。待機中の segment が枠を取ったときも、空きが複数ある可能性があるため次の待機 segment を試します。
 
-待機中は再試行待ち（pending）の場合を除き、経路が届いても `bd_peer_map` を読み直しません。ただし daemon が RPC の外で行う EVPN 経路 replay では探し直します。binding や bridge の変更後、source locator 登録後、再起動 sweep での旧 peer 削除後、他テーブルに空きができた後が契機です。運用者が置いたこの範囲の peer を手動削除しても replay は走らないため、次の replay まで待機します。`bd_peer_map` 読み込み失敗や group ID 取得失敗時は書き込み失敗と同様に再試行します。
+待機中は再試行待ち（pending）の場合を除き、経路が届いても `bd_peer_map` を読み直しません。ただし daemon が RPC の外で行う EVPN 経路 replay では探し直します。binding や bridge の変更後、source locator 登録後、再起動 sweep での旧 peer 削除後、他テーブルに空きができた後が契機です。再起動時の掃除で旧 ES peer が消えると、その後の replay で空いた index に segment を作ります。運用者が置いたこの範囲の peer を手動削除しても replay は走らないため、次の replay まで待機します。`bd_peer_map` 読み込み失敗や group ID 取得失敗時は書き込み失敗と同様に再試行します。
 
 group の member には、per-ES A-D で segment に接続しつつ per-EVI A-D を広告している PE の per-EVI SID を採用します。segment の per-ES A-D のどれか 1 つでも Single-Active が立っていれば member は空になり aliasing しません。同じ per-EVI 経路を複数 neighbor から受けた場合は各 PE をすべて候補にします。member 集合は `eviAD` と `esAD` の台帳から reconcile のたびに導出します。L3VPN の `vpngroup` と同じく、SID 順に並べ、同一 SID を重複排除し、上限 8 本で打ち切ります。`group_id` には `0x80000000` 以上を使い、owner は `OwnerBGPEVPNGroup` として再起動時に旧世代を sweep したあと RIB replay で再構築します。
 
@@ -220,7 +226,7 @@ PE の segment 接続状態は、`{ESI, PE}` を指す per-ES 経路の本数（
 
 single-homed の MAC（ESI 全ゼロ）は segment に属さないため逆引き index に載せません。per-EVI の withdraw は mass withdraw を起こさず、group から member を 1 つ外すだけです。member が尽きたら group と ES peer を畳み、FDB エントリを広告元 PE の `bd_peer` に戻します。
 
-mass withdraw の後も RT2 経路は BGP 側に残り、loc-rib replay で再送されます。そのため withdraw された `{ESI, PE}` に印（`esWithdrawn`）を付け、印がある間は aliasing group が覆う MAC を除き該当 PE・segment の RT2 経路を使いません。per-ES 経路が再広告されると印を外し、保持していた RT2 経路から MAC を即座に復元します。gobgp は変わらない RT2 を再送しないため、RT2 の再広告は待ちません。RT2 経路がいったん無くなっても PE が戻るまで印は残します。plugin が claim していた RT2 を手放すなどして同じ経路が再度届くことがあるためです。印の上限数は per-ES 経路と同じで、超過時は RT2 経路のない印から削除します。
+mass withdraw の後も RT2 経路は BGP 側に残り、loc-rib replay で再送されます。そのため withdraw された `{ESI, PE}` に印（`esWithdrawn`）を付け、印がある間は aliasing group が覆う MAC を除き該当 PE・segment の RT2 経路を使いません。per-ES 経路が再広告されると印を外し、保持していた RT2 経路から MAC を即座に復元します。gobgp は変わらない RT2 を再送しないため、RT2 の再広告は待ちません。RT2 経路がいったん無くなっても PE が戻るまで印は残します。plugin が claim していた RT2 を手放すなどして同じ経路が再度届くことがあるためです。印が 8,192 件に達すると、追加時に RT2 経路が残っていない印だけを削除します。RT2 経路のために残す印があると 8,192 件を超えることがあります。
 
 ## prober
 
@@ -232,11 +238,11 @@ PE のアドレスより前に転送列のエントリが 1 つでもあれば p
 
 送信は `IPPROTO_RAW` ソケットで IPv6、SRH、ICMPv6 を自前で組み立てます。チェックサムは RFC 8200 に従い最終宛先で計算します。受信は ICMPv6 raw ソケットに echo reply のみを通すカーネルフィルタを適用します。応答は送信元アドレスと probe ごとの乱数 cookie（echo payload）で照合します。これにより、無関係な ping や偽装応答が障害 path を up に保つのを防ぎます。判定は次回送信時に前回ラウンドの応答有無を畳み込む方式のため、RTT が 2 interval 未満の遅延応答も生存とみなします。multiplier 回連続の無応答で down、同回数の連続応答で up へ戻るヒステリシスを持ちます。
 
-probe の送信元には `bgp.global.next_hop`（PE の loopback）を優先します。echo reply は SRv6 を通らず通常の IPv6 で戻るため、カーネルが所有してローカル配送できるアドレスが必要だからです。通常どのインターフェースにも付与されない locator base（encap source）は fallback にとどめます。送信元は起動時に 1 回だけ決めるため、fallback 使用中に source locator を別 prefix で登録し直しても送信元は変わりません。link-local の next hop は zone を運べないため測定不能として up に固定します。
+prober は起動時に `bgp.global.next_hop` を送信元に選びます。未指定のときだけ `bgp.global.source_locator` の base を使います。echo reply は通常の IPv6 で戻るため、選んだアドレスがローカルの interface に割り当てられていなければ prober は無効のままです。locator を別の prefix で登録し直しても送信元は変わりません。link-local の next hop は zone を運べないため測定不能として up に固定します。
 
 applier は group 書き込みのたびに `Register(groupID, targets)` で member 集合を差し替え、group 撤去時に `Unregister` します。差し替え時は宛先と transport segments が一致する target の状態を引き継ぐため、メンバー変動で障害 path が誤って復帰することはありません。新規 path は up で登録し、以後は状態変化時だけ bitmap を更新します。L3VPN は `vpnPath` から、EVPN は per-EVI A-D の広告元 PE から next hop を取得します。next hop の変化も fingerprint に含めるため、SID が変わらなくても再登録されます。
 
-設定は `prober: {enable, interval_ms, multiplier}` で行い、BGP applier と encap source が前提です。状態は `ProberService` または `vinbero prober status` で path ごとの up/down、連続失敗回数、RTT を確認できます。
+設定は `prober: {enable, interval_ms, multiplier}` で行い、`--bgp-enabled` とローカルの probe 送信元 が前提です。状態は `ProberService` または `vinbero prober status` で path ごとの up/down、連続失敗回数、RTT を確認できます。
 
 SR Policy の probe が確認するのは広告元 PE の loopback までの経路であり、PE 自身の SID 動作は確認しません。Linux では、PE 上の End や next-csid 付き End で自身の loopback へ転送しようとするとカーネルが echo request を破棄します。FRR が Linux に経路を設定した場合も同じです。そのため、どの SR Policy でも applier は最後の transport SID を除いて中継点を詰めます。SID が 1 つだけなら SRH なしで echo request を送ります。SID が複数ある場合、最後の container の中身は実通信と異なることがあります。たとえば uN が 2 つ並ぶと、probe は最初の uN を経由して PE の loopback へ向かいます。ICMPv6 チェックサムも宛先として PE アドレスを使い、SRH や flow label の違いにより途中 ECMP で実通信と別経路を通る場合があります。
 

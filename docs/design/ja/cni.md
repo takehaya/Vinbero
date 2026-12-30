@@ -87,7 +87,7 @@ ADD は次の順に進みます。
 5. VRF の device が `tableId` の table を持つ VRF として host にあることを確かめ、host veth を enslave します。その後、`VrfAcAdd` と `DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印（`remove_with_interface`）を付けます。
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます。
 
-手順 1・2 で IPAM ADD が失敗したときは、lease 作成後に失敗した可能性があるため IPAM DEL で解放して記録を消し、エラーを返します。ただし IPAM plugin が存在せず起動に失敗した場合は IPAM DEL を省略します。次のいずれかに該当するときは lease が残っている可能性があるため記録を残します。
+手順 1・2 で IPAM ADD が失敗したときは、lease 作成後に失敗した可能性があるため IPAM DEL で解放して記録を消し、エラーを返します。IPAM plugin を起動できなかった場合は IPAM DEL を省き、記録を消します。2 分の期限切れや signal で plugin が応答前に停止した場合は、後続の DEL または掃除で IPAM DEL を実行します。次のいずれかに該当するときは lease が残っている可能性があるため記録を残します。
 
 - 2 分の期限切れや signal で IPAM plugin が応答前に停止した場合
 - 結果を読めず、その後の IPAM DEL も失敗した場合
@@ -139,9 +139,10 @@ CHECK は記録と IPAM CHECK に加え、pod 側のアドレス、host 側の V
 3. vinberod の応答を待って `DeviceDetach` と `VrfAcRemove` をやり直します。待機の上限は、その停止で plugin が最初に vinberod に届かなかった時刻から 10 秒です。vinberod が戻れば通常の DEL と同じく終わります。
 4. 応答が無いまま締切を過ぎても記録を消して成功を返します。stderr に warning を出し、op log の `daemonUnreachable` を立てます。
 
-停止状態は `dataDir` ごとに管理します。L3 mode の片付け処理が vinberod に届かないまま進むと、`dataDir/.daemon-unreachable` に停止開始時刻と最終失敗時刻を記録します。この対象には DEL、ADD の巻き戻し、前 attachment の片付け、L2 command からの掃除が含まれます。成功した ADD と、vinberod から応答を得た L3 mode の片付けおよび L3 mode の CHECK はこの file を消します。ただし応答を得た呼び出しの開始後に別の command が到達不能を記録していれば、そちらが新しいため消しません。CHECK は記録を書かず、L2 mode の片付けと CHECK は読み書きどちらも行いません。
+停止状態は `dataDir` ごとに管理します。L3 mode の片付け処理が vinberod に届かないまま進むと、`dataDir/.daemon-unreachable` に停止開始時刻と最終失敗時刻を記録します。この対象には DEL、ADD の巻き戻し、前 attachment の片付け、L2 command からの掃除が含まれます。成功した ADD と、vinberod から応答を得た L3 mode の片付けおよび L3 mode の CHECK はこの file を消します。ただし応答を得た呼び出しの開始後に別の command が到達不能を記録していれば、そちらが新しいため消しません。CHECK は記録を書かず、L2 mode の CHECK は読み取りもしません。L2 mode の片付けは記録を更新せず、host veth がなく未配線の attachment を外すときだけ読み取ります。
 
-最後に届かなかった時刻から 2 秒以内に attachment の [lock](#lock) を取った command は同じ停止の一部とみなします。2 秒より後に lock を取った command が届かなければ新しい停止として数えます。同じ停止の中の command は、ADD の配線と L3 mode の片付け初回を締切で打ち切ります。この対象には L2 mode の ADD と netlink 手順も含まれますが、bind 拒否後の VRF 削除だけは RPC timeout まで待ちます。締切まで 1 秒未満のときは 1 秒で打ち切ります。L2 mode の片付けと両 mode の CHECK は RPC を打ち切りません。
+最後に届かなかった時刻から 2 秒以内に attachment の [lock](#lock) を取った command は同じ停止の一部とみなします。2 秒より後に lock を取った command が届かなければ新しい停止として数えます。この締切は、ADD 中の `.node.lock` の待ち時間と、L2・L3 mode の ADD および L3 mode の初回の片付けで vinberod に送る RPC に適用します。
+netlink の操作にはこの締切を適用しません。bind 拒否後の VRF 削除は RPC timeout まで待ちます。締切まで 1 秒未満のときは 1 秒で打ち切ります。L2 mode の片付けでは、host veth がなく、host ifindex も両端の MAC も記録されていない場合（記録自体がない場合を含む）だけこの締切を使います。どちらの mode でも CHECK は通常の RPC timeout を使います。
 
 この仕組みにより、接続を拒否して停止している vinberod に対し、L3 mode の DEL が同時または連続で届いても 1 件ずつ 10 秒は待ちません。すべて同じ締切まで待つだけで済み、待機中も別 pod の command は進みます。同じ停止の中で締切後に lock を取った DEL は待たずに進み、DEL の間隔が 2 秒より空けば新しい停止として再び最大 10 秒待ちます。vinberod が一度復旧して再度停止した場合は別の停止になりますが、1 つの command の実行中に復旧と再停止が起きた場合は同じ停止として扱います。lock 取得から到達不能が判明するまでの時間（遅い IPAM ADD など）では停止は区切れません。
 
@@ -309,6 +310,7 @@ IPv4 と IPv6 の両方を masquerade する dual-stack の cluster では、`ip
 
 同じ node の pod 間で kernel が転送する packet は、node の netfilter を通ります。
 host veth に転送する packet は NAT の対象から外します。
+`vb` で始まる interface がすべて Vinbero の host veth なら `vb+` を使えます。ほかにもあれば、host veth の名前を個別に指定してください。
 host veth には IPv4 アドレスがないため、masquerade しようとすると packet が捨てられ、`dmesg` に `vbXXXXXXXXXXX ate my IP address` と出ます。
 
 ```bash
@@ -325,13 +327,16 @@ iptables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
 ip6tables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
 ```
 
-CNI が node 自身からの IPv6 通信も masquerade する場合は、BGP 用 loopback からの通信も対象から外します。
-送信元には各 node の BGP 用 loopback に割り当てた prefix（この例では `2001:db8::/64`）を指定します。
-この規則がないと、経路に `src` を指定しても、接続先からは送信元が `eth0` のアドレスに見え、設定した BGP neighbor と一致しません。
+CNI が node 自身の IPv6 通信も masquerade すると、接続先からは TCP の送信元が `eth0` のアドレスに見え、設定した BGP neighbor と一致しません。
+node 1 では、ローカルの socket から `2001:db8::1/128` を送信元として各 node の loopback 宛てに送る packet だけを除外します。
+送信元は node ごとに自分のアドレスに置き換えてください。
+送信元の範囲だけで除外すると、転送する packet やほかの宛先への通信も `KUBE-POSTROUTING` を通らなくなります。
 
 ```bash
-ip6tables -t nat -I POSTROUTING 1 -s 2001:db8::/64 -j RETURN
+ip6tables -t nat -I POSTROUTING 1 -m owner --socket-exists -s 2001:db8::1/128 -d 2001:db8::/64 -j RETURN
 ```
+
+[prober](ecmp.md#prober) が同じ loopback から SR Policy 経由で probe を送る場合は、必要に応じて先頭 SID の locator 宛てのローカル probe も除外します。
 
 ## 導入
 
@@ -433,7 +438,7 @@ pod netns                               node (host netns)
 
 - pod 側には IPAM の prefix をそのまま on-link で付けます。疑似 gateway も permanent neighbour も使いません。L2 は直結 subnet だけを運ぶため、IPAM が外部経路や default route を返すと ADD は失敗します。IPv6 IPAM は範囲外で、IPAM が IPv6 を返すと失敗しますが、Ethernet としての IPv6/ND は運べます。
 - host 側 veth は bridge の member にし（`VrfBridgeMemberAdd`）、tenant の AC（`{veth, VLAN 0}`）に追加し（`VrfAcAdd`）、`bd_id` 付きの `headend_l2` 回線を作成したうえで（`HeadendL2Create`）、`DeviceAttach` で XDP に載せます。
-- tc BUM mode では、ADD で pod の MAC を bridge の static FDB に登録します。pod がまだ 1 フレームも送っていなくても RT2 を広告でき、無言の pod にも別 node から届きます。
+- どちらの BUM mode でも、ADD で pod の MAC を bridge の static FDB に登録します。tc BUM mode では、pod がまだ 1 フレームも送っていなくても RT2 を広告でき、無言の pod にも別 node から届きます。
 - この static FDB は sticky にします。別の port が同じ MAC を送信元にしてフレームを送っても kernel は entry を移しません。移ってしまうと、DEL が pod の port で entry を見つけられず entry と RT2 の広告が残るためです。
 
 pod が net1 に送ったフレームは host veth の XDP で処理します。宛先 MAC が RT2 で学習済みなら End.DT2U で SRv6 encap して相手 node へ送ります。未知 unicast や broadcast/multicast は BUM として RT3 の相手へ flood します。相手 node では End.DT2U/DT2M が decap し、bridge domain の FDB で local の pod へ届けます。
@@ -478,7 +483,7 @@ ADD は次の順で進みます。VRF 0 への露出を避けるため、pod 側
 5. veth を作り、`txChecksumOffload: true` でなければ pod 側を down のまま TX checksum offload を切ります。
 6. host veth を bridge の member にし、予約 group address を転送するよう port に `group_fwd_mask` を設定してから up にします。
 7. `VrfAcAdd`、`HeadendL2Create`（`bd_id`）、`DeviceAttach` で front door を用意します。
-8. tc BUM では pod MAC を bridge の static FDB に登録します。
+8. pod MAC を bridge の static FDB に登録します。
 9. 最後に pod 側に on-link アドレスを付けて up にします。
 
 `headend_l2_map`、`dx2v_map`、`esi_map` の各 entry は API で最後に書き込んだ側の所有となり、CNI が扱うのは自分で作った host veth の VLAN 0 回線だけです。

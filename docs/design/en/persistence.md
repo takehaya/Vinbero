@@ -134,7 +134,7 @@ Bindings created or changed with `vinbero vrf-bgp bind`, `vrf-bgp update`, `vrf-
 
 What is saved is the in-memory binding itself. The RTs in `families` keep registration order, and each direction is `import`, `export`, or `both`. `import_rts` and `export_rts` are derived from `families`, yet saved directly so their order comes back unchanged. Families without RTs are kept as well. Startup restores bindings without re-normalizing them, so `vinbero vrf-bgp list` produces the same output before and after a restart.
 
-If an earlier version saved an RD or RT in another notation, such as a dotted AS number, startup converts it to the [decimal form](srv6_bgp.md#writing-rd-and-rt) on restore. RTs in a notation that is no longer accepted, such as `65000:01`, are restored as saved; startup continues, though they match no route. `max_prefixes`, `mup_gtp4_source_prefix`, and `endpoint_behavior` are also saved when set. A record whose `endpoint_behavior` is neither 0 nor in the range 0x8000 to 0xFFFE stops startup, like any other broken record.
+If an earlier version saved an RD or RT in another notation, such as a dotted AS number, startup converts it to the [decimal form](srv6_bgp.md#writing-rd-and-rt) on restore. RTs in a notation that is no longer accepted, such as `65000:01`, are restored as saved; startup continues, though they match no route. `max_prefixes`, `mup_gtp4_source_prefix`, `endpoint_behavior` and `evpn_rt5` are also saved when set. A record whose `endpoint_behavior` is neither 0 nor in the range 0x8000 to 0xFFFE stops startup, like any other broken record.
 
 At startup:
 
@@ -230,7 +230,7 @@ Locators registered with `vinbero locator create` (`LocatorCreate`) are saved in
 ]
 ```
 
-`prefix` is stored with its host bits cleared, and `behavior` is `classic` or `usid`.
+`prefix` is stored with its host bits cleared, and `behavior` is `classic`, `usid` or `replace_csid`.
 
 At startup:
 
@@ -442,11 +442,11 @@ The pin directory is created and locked with or without `pin_maps`, because even
 
 Startup still continues if the state file's directory is not writable due to a read-only filesystem, lack of space, or missing permissions. If the lock file already exists, `vinberod` locks it and stops if it cannot acquire the lock. If no lock file exists, it logs a warning and locks only the pin directory; in that case the state file remains unlocked until `vinberod` restarts, even if the directory later becomes writable.
 
-Do not run another `vinberod` with BGP enabled in the netns of a `vinberod` receiving BGP `ipv6_unicast`. Kernel routes cannot be distinguished by `vinberod` instance, so starting or stopping one deletes the other's routes; see [IPv6 unicast routes](srv6_bgp.md#ipv6-unicast-routes).
+Do not run another `vinberod` with BGP enabled in the netns of a `vinberod` receiving BGP `ipv4_unicast` or `ipv6_unicast`. Kernel routes cannot be distinguished by `vinberod` instance, so starting or stopping one deletes the other's routes; see [IPv4 and IPv6 unicast routes](srv6_bgp.md#ipv4-and-ipv6-unicast-routes).
 
 ## BPF maps: in-memory vs pinned
 
-The SRv6 control state (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `dx2v_map`, `sr_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_group_owner_map`) lives in eBPF maps that the daemon owns. `settings.pin_maps.enabled` switches the behavior.
+The SRv6 control state (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `dx2v_map`, `sr_policy_map`, `sr_policy_lists_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_group_owner_map`) lives in eBPF maps that the daemon owns. `settings.pin_maps.enabled` switches the behavior.
 
 ### `pin_maps.enabled: false` (default)
 
@@ -762,17 +762,17 @@ On a downgrade to a build without the flag, the older build refuses pins carryin
 With `settings.graceful_restart.enabled` (which requires `pin_maps.enabled: true`), forwarding of BGP-learned routes continues across a restart. The model matches the restarting speaker of BGP Graceful Restart (RFC 4724). For the BGP protocol side, see [srv6_bgp.md](srv6_bgp.md#graceful-restart).
 
 - Data plane: when `vinberod` pins the XDP and TC links, the previous programs stay attached and keep forwarding with the previous maps across a stop or crash. The next daemon takes over the links and replaces their programs with its own once startup finishes; see [Attaching the XDP program](#attaching-the-xdp-program).
-- Shutdown: auto-advertised routes and EVPN RT2, RT3, and Ethernet Segment routes are not withdrawn, and End.DT4 / DT6 / DT2 / DT2M SIDs and BGP kernel routes (`ipv6_unicast`) are not deleted. Sessions close without sending NOTIFICATION so peers retain routes as stale, just as on a crash such as SIGKILL. Peers that did not negotiate GR may still drop routes on disconnect.
+- Shutdown: auto-advertised routes and EVPN RT2, RT3, and Ethernet Segment routes are not withdrawn, and End.DT4 / DT6 / DT2 / DT2M SIDs and BGP kernel routes (`ipv4_unicast` and `ipv6_unicast`) are not deleted. Sessions close without sending NOTIFICATION so peers retain routes as stale, just as on a crash such as SIGKILL. Peers that did not negotiate GR may still drop routes on disconnect.
   If the session comes back and drops again during ordinary graceful restart, a helper removes routes still stale from the first disconnect, even without a connection collision.
   Forwarding can stop before the Restart Time expires, even with pinned links.
   Before restarting again, check that each peer has received the expected routes again.
   On each Vinbero peer, run `vinbero --json bgp peer get --neighbor <address>` with the restarting node's address and [check each family after stale paths have cleared](srv6_bgp.md#graceful-restart).
 - Startup: with `--bgp-enabled`, VPN triggers, ECMP groups, BGP kernel routes, and EVPN FDB entries, bridge domain peers, and segment ECMP groups written by the previous BGP applier are retained as the previous state rather than deleted. If `bgp.global.local_asn` changed from the previous run, entries of the previous ASN are deleted instead; see [vrf.md](vrf.md#removing-bgp-entries-at-startup). Auto-advertise takes over earlier End.DT4 / DT6 SIDs matching recorded VRF name, device, and behavior, and EVPN auto-advertise takes over earlier End.DT2 / DT2M SIDs matching bridge domain and bridge device; see [Auto-advertise service SIDs](#auto-advertise-service-sids). Functions of earlier SIDs are reserved right after locators register so they are never handed to plugins or new VRFs. A SID whose locator is gone is not reserved or taken over and is removed by the sweep. An early deletion caused by a device mismatch is not undone if startup later fails, and the next start handles remaining SIDs.
 - Sweep of previous state: once End-of-RIB arrives for every configured GR family from every configured or restored static neighbor (excluding `admin_down: true` and dynamic neighbors), or once `restart_time_sec` elapses after startup finishes (counted after neighbors are added and auto-advertise takes over SIDs), startup removes previous state whose routes were not received again. An unresolved peer can delay the sweep until the timeout.
-  - Deletion proceeds in order: triggers first, then ECMP groups, then unclaimed SIDs, including after disabling `auto_advertise`. For `ipv6_unicast` routes received again whose kernel write failed, the previous routes are kept instead of deleted.
+  - Deletion proceeds in order: triggers first, then ECMP groups, then unclaimed SIDs, including after disabling `auto_advertise`. If writing a re-received `ipv4_unicast` or `ipv6_unicast` route to the kernel fails, the previous route stays in place.
   - Because another process modifying the routing table can cause startup listing to miss a route, the sweep lists the main table again to find stale BGP routes. It skips prefixes with a live path, an installed route, a pending write or removal, or a deletion already attempted during the sweep, deletes the rest, and repeats until none remain. It runs up to 5 listing attempts, each with up to 5 dumps if the kernel reports interruptions, for at most 25 dumps.
   - Re-writing received routes and deleting kernel routes, VPN triggers, or ECMP groups that failed during the sweep retry through [Retrying failed writes](srv6_bgp.md#retrying-failed-writes). While any trigger cannot be deleted, all previous ECMP groups stay until the trigger is removed, because its target group is unknown. A new group for a re-received prefix that does not fit alongside the previous group is not a reason to keep the previous group, whereas a withdrawn prefix whose trigger is still pending deletion keeps it. Entries claimed by another owner such as an RPC are left untouched and dropped from retries.
-  - Completion logs `graceful restart: removed the forwarding state of the earlier run`, with `after` recording elapsed time since BGP started. For the EVPN sweep, see [EVPN entries under graceful restart](#evpn-entries-under-graceful-restart).
+  - Completion logs `graceful restart: removed the forwarding state of the earlier run that BGP did not deliver again`, with `after` recording elapsed time since BGP started. For the EVPN sweep, see [EVPN entries under graceful restart](#evpn-entries-under-graceful-restart).
 - SIDs that fail to delete: any previous SID the sweep could not remove remains installed and keeps decapsulating into its previous device, even if another VRF now owns that device. `service_sids_pending` in the sweep log reports the count. Retries start after 1 second and double up to 1 minute, logging `earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying` with `pending` and `retry_in`. Once all are removed, `vinberod` logs `removed the earlier-run SIDs left by the sweep` and stops. Any SID modified in the meantime is dropped from retries untouched, and stopping the daemon leaves remaining SIDs in pinned maps for the next startup.
 - Forwarding-state signaling: `vinberod` advertises the Restart State and Forwarding State capability bits to peers only when previous maps remained in the pin directory, not when the pin directory was empty, such as after a host reboot.
 
@@ -781,7 +781,7 @@ What survives a restart under `graceful_restart`, by creator:
 | Creator | What survives | After the restart |
 |---|---|---|
 | Data plane programs (XDP / TC) | If links were pinned, previous programs keep forwarding with previous maps | Taken over and replaced with the new daemon's programs at the end of startup |
-| Routes received over BGP (VPNv4 / VPNv6 / IPv6 unicast) | Headend triggers, ECMP groups, and kernel routes | Re-received routes are rewritten; missing routes are deleted by the sweep |
+| Routes received over BGP (VPNv4 / VPNv6 / IPv4 unicast / IPv6 unicast) | Headend triggers, ECMP groups, and kernel routes | Re-received routes are rewritten; missing routes are deleted by the sweep |
 | Routes received over BGP (EVPN) | FDB entries, bridge domain peers, and segment ECMP groups | Re-received routes overwrite in place and keep peer indexes; missing routes are deleted by the sweep. See [EVPN entries under graceful restart](#evpn-entries-under-graceful-restart) |
 | Routes received over BGP (MUP / SR Policy) | MUP downlinks and uplinks, SR Policy entries | The sweep verifies MUP sessions and SR Policy transport and references (below). It keeps a MUP entry if a session with the same key and owner still targets its VRF and resolves its SID, even after a failed write, gate update, move back, or missing source locator, retrying handover and keeping the uplink gate until the session holds its own reference. Entries are deleted on withdrawal, SID loss, VRF change, or LLGR replacement. If map listing fails, each retry lists again and applies the same rules |
 | auto-advertise | Peers' stale routes, End.DT4 / DT6 SIDs | VRF table prefixes re-advertise with the same SIDs before neighbors are added, waiting up to 5 seconds so updates normally precede this node's End-of-RIB. Vanished prefixes are purged by peers on End-of-RIB |
@@ -876,7 +876,7 @@ The cplane store writes the highest manifest version required by each registrati
 
 A daemon that does not recognize the saved version leaves the registration unrestored. Check `vinbero plugin cplane stats` and register a compatible plugin on the target version if needed.
 
-Check each record in `state.json`. Strict readers reject unknown fields at startup: check `bd_id` in `service_sids`, `passive_set`, `ebgp_multihop_set`, and `add_paths_receive_set` in `runtime_bgp_peers`, and `route_targets_from` in MUP records. Unknown fields in `vrf_objects` can disappear silently on the next save.
+Check each record in `state.json`. Strict readers reject unknown fields at startup: check `bd_id` in `service_sids`, `passive_set`, `ebgp_multihop_set`, and `add_paths_receive_set` in `runtime_bgp_peers`, `evpn_rt5` in `runtime_vrf_bindings`, and `route_targets_from` in MUP records. Unknown fields in `vrf_objects` can disappear silently on the next save.
 
 ### Going back to an older version
 

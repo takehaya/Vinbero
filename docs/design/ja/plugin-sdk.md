@@ -26,8 +26,9 @@ L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 または H.Enc
 | `<vinbero/types.h>`  | `sid_function_entry`、`headend_entry`、`sid_aux_entry`、`headend_v4_key` / `headend_v6_key` の公開型 |
 | `<vinbero/csid.h>` | NEXT の function SID の argument が 0 かどうかの判定と shift |
 | `<vinbero/helpers.h>` | verifier 対策マクロ（`TAILCALL_BOUND_L3OFF`、`CALL_WITH_CONST_L3`、`TAILCALL_PARSE_SRH`、`TAILCALL_AUX_LOOKUP`） |
+| `<vinbero/headend_l2_helpers.h>` | L2 回線と FDB の検索、split horizon と DF の判定 |
 
-`<vinbero/plugin.h>` は他の必要ヘッダを間接 include するため、通常は `<vinbero/plugin.h>` と `<vinbero/maps.h>` だけで十分です。
+`<vinbero/plugin.h>` は共有 map の宣言を読み込みます。aux に SDK の BTF 型を使う場合は `<vinbero/types.h>`、C-SID の helper を使う場合は `<vinbero/csid.h>` も include します。
 
 ## plugin を書く
 
@@ -68,7 +69,7 @@ VINBERO_PLUGIN(packet_counter)
 char _license[] SEC("license") = "GPL";
 ```
 
-この counter は、数えたパケットに `XDP_PASS` を返しません。`XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡ります。ローカルにその SID を持たないカーネルでは、パケットはそのまま破棄されます。代わりに built-in の End へ tail call すると、End が segment list を進めて転送します。これにより、SID はパケットを数える End として動作します。その後の `return XDP_DROP;` は、End の slot が空のときだけ実行されます。`sdk/examples/plugin-counter/` は、この plugin に aux で増分を設定できるように拡張した例です。
+この counter は、数えたパケットに `XDP_PASS` を返しません。`XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡ります。kernel がその SID をローカルに持たず、IPv6 forwarding が有効なら、SID を含む経路に従ってそのまま転送されることがあります。代わりに built-in の End へ tail call すると、End が segment list を進めて転送します。これにより、SID はパケットを数える End として動作します。その後の `return XDP_DROP;` は、End の slot が空のときだけ実行されます。`sdk/examples/plugin-counter/` は、この plugin に aux で増分を設定できるように拡張した例です。
 
 `tctx` はディスパッチャが渡すコンテキスト、`ctx` は `struct xdp_md *` です。どちらも本体引数として受け取れます。
 
@@ -80,8 +81,11 @@ struct tailcall_ctx {
     __u8  dispatch_type;    // DISPATCH_LOCALSID / DISPATCH_NOSRH / DISPATCH_HEADEND_V4/V6 / DISPATCH_HEADEND_L2 など
     __u8  inner_proto;      // DISPATCH_NOSRH時: nexthdr (IPIP/IPV6/ETHERNET)
     __u8  slot;             // tail call 先の slot (tailcall_epilogue が統計に使う)
-    __u8  _pad;
-    __u16 svc_vlan_id;      // DISPATCH_SERVICE_RETURN 時のみ
+    __u8  irb_routed;       // Symmetric IRB からの引き渡し
+    union {
+        __u16 svc_vlan_id;  // DISPATCH_SERVICE_RETURN 時のみ
+        __u8  csid_end_seen;
+    };
     __u32 vrf_id;           // 入口の VRF
     __u32 flow_hash;        // 内側の 5-tuple の hash (headend の dispatch 時)
     union {                 // 先頭から 16 byte の位置
@@ -91,13 +95,13 @@ struct tailcall_ctx {
 };
 ```
 
-定義は `src/core/xdp_tailcall.h` にあります。union は先頭から 16 byte の位置にあり、どちらの型として書かれたかは `dispatch_type` で判別できます。
+定義は `src/core/xdp_tailcall.h` にあります。SID と headend の union は先頭から 16 byte の位置にあり、どちらの型として書かれたかは `dispatch_type` で判別できます。
 
 各フィールドの主な用途は次のとおりです。
 
 - `l3_offset` は verifier 対策として範囲をバウンドします。`VINBERO_PLUGIN` の本体では `if (l3_off > 22) return XDP_DROP;` と書きます。素の `SEC("xdp")` の entry では `TAILCALL_BOUND_L3OFF(tctx, l3_off)` がこのチェックを行い、自分で `tailcall_epilogue` を通して return します。`VINBERO_PLUGIN` の本体でこのマクロを使うと、ラッパーの epilogue が drop したパケットを二重に数えてしまいます。
 - `sid_entry.aux_index != 0` の場合は `aux_index` で `sid_aux_map` を再 lookup します。0 は aux が未設定であることを示す sentinel 値です。
-- Headend 系の場合は `headend` に segments や flavor などが入ります。
+- headend 側では `headend` に `mode`、`num_segments`、`segments`、`src_addr`、`policy_id`、`group_id` などが入ります。
 
 ### NEXT-C-SID の宛先を shift する
 
@@ -138,7 +142,9 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 `endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は `tctx->sid_entry`（`action` は plugin 範囲の `32..63`）に対して動き、plugin の SID の `sid_aux_entry` は読みません。
 
-- 固有の aux を要する組み込み behavior は aux が `NULL` になります。`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS` はパケットを drop します。`End.B6` と `End.B6.Encaps` は SRH があるときだけパケットを drop し、SRH が無ければ kernel に渡します。ただし kernel が転送する tunnel の payload は `DECAP_PROTO_DROP` として drop します。`End.M.GTP6.D` は SRH があれば `args_offset` 0 で動き、SRH が無ければ `End.B6` と同じ扱いになります。
+- 固有の aux を要する組み込み behavior は aux が `NULL` になります。`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS` はパケットを drop します。`End.B6` と `End.B6.Encaps` は SRH があるときだけパケットを drop し、SRH が無ければ kernel に渡します。ただし kernel が転送する tunnel の payload は `DECAP_PROTO_DROP` として drop します。
+- 有効な SRH があり `Segments Left > 0` なら、`End.M.GTP6.D` は `args_offset` 0 で GTP-U を変換します。`End.M.GTP6.D.Di`（slot 19）は packet をそのまま Linux に渡します。
+  `Segments Left = 0` または SRH がない場合、どちらも Linux が転送する IPv4、IPv6、Ethernet の tunnel payload を `DECAP_PROTO_DROP` で破棄し、ほかは Linux に渡します。aux がないとき、SRH のない UDP は Linux に渡ります。
 - 組み込みの L3 decapsulation（`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`、SRH の有無を問わない）は、decapsulation 先の VRF を `plugin_endt_vrf_map[sid_entry.aux_index]` だけから読みます。この grant を書けるのは `decap_vrf` 付きで local SID を確保した control plane plugin だけです。grant が無ければ `vinbero sid create` で作った plugin の SID も含め、入口の table へフォールバックせず drop します。
 - SRH が正しく `Segments Left > 0` のとき、組み込みの `End`、`End.AN`、`End.T` は Hop Limit が 1 以下ならパケットを drop し、2 以上なら segment list を進めます。`USD` flavor の plugin SID で segment list の終端に達したとき、SRH 無し（reduced encap）では IPv4 / IPv6 payload に `plugin_endt_vrf_map` の VRF grant が必要で、無ければ drop します。Ethernet payload は変えずに kernel へ渡しますが、kernel が転送するときは `DECAP_PROTO_DROP` として drop します。SRH あり（`Segments Left == 0`）では VRF grant 無しに入口 interface の table で IPv4 / IPv6 payload を decapsulate します。なお、`USD` flavor と grant を同時に設定する API はなく、`vinbero sid create` は flavor だけを、control plane plugin の `LocalSID` は grant だけを設定できます。
 
@@ -157,7 +163,11 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 プログラムは `SEC("xdp")` でなければなりません。型を示さない section 名（`SEC("plugin")` など）の program は XDP として検査し load します。cilium/ebpf は section 名を前方一致で型に結び付けるため、`SEC("tc_acl")` や `SEC("socket_filter")` のように別タイプの名前で始まる section はその型とみなされ拒否されます。`SEC("tc")` などのほかの型に加え、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` も拒否します。
 
-ELF が宣言できる map の型は、XDP program が利用できるものに限られます。具体的には `HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` とそれらの per-CPU 版・LRU 版・map-in-map、および生成だけ可能な `STACK_TRACE` です。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは未使用であっても拒否します。map-in-map の内側の map にも同じ制限が適用されます。
+ELF の検査で宣言を許可する map の型は次のとおりです。map-in-map の内側も同じです。
+
+`HASH`、`PERCPU_HASH`、`LRU_HASH`、`LRU_PERCPU_HASH`、`ARRAY`、`PERCPU_ARRAY`、`LPM_TRIE`、`BLOOM_FILTER`、`QUEUE`、`STACK`、`RINGBUF`、`USER_RINGBUF`、`PERF_EVENT_ARRAY`、`STACK_TRACE`、`PROG_ARRAY`、`ARRAY_OF_MAPS`、`HASH_OF_MAPS`、`DEVMAP`、`DEVMAP_HASH`、`CPUMAP`、`XSKMAP`、`SOCKMAP`、`SOCKHASH`、`TASK_STORAGE`、`CGROUP_STORAGE`、`ARENA`。
+
+`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` など、この一覧にない型は未使用でも拒否します。実際の利用には kernel の制限もあります。たとえば `STACK_TRACE` は宣言できますが、XDP program からは使えません。
 
 確実に統計を数えるには `VINBERO_PLUGIN` を使ってください。`tailcall_epilogue` を通らない return の静的検査は、entry 関数の各 exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかだけを命令の並び順で見ています。
 
@@ -318,7 +328,7 @@ __builtin_memcpy(key.addr, &iph->daddr, sizeof(key.addr));
 struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 ```
 
-`bpftool map dump` で見える raw key もこの形です。little-endian のホストで vrf_id 0 の `10.1.2.0/24` は `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56)、`2001:db8::/64` は prefixlen 96 です。`vinbero headend-v4 list` などの API は prefix 長をそのまま (`/24`、`/64`) 表示し、VRF は別の列 (`vrf_name` と `vrf_id`) に出します。
+`bpftool map dump` で見える raw key もこの形です。little-endian のホストで vrf_id 0 の `10.1.2.0/24` は `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56)、`2001:db8::/64` は prefixlen 96 です。CLI は元の prefix 長を表示し、`vinbero headend-v4 list` は VRF を 1 列の `VRF` にまとめます。JSON と RPC では `vrf_name` と `vrf_id` が別の field です。
 
 この key は `VINBERO_SDK_VERSION` 5 以降の header で定義されています。登録時の検証は、plugin が宣言した `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。`<vinbero/maps.h>` は共有 map をすべて宣言するので、これを include する plugin は v5 以降の header でビルドし直してください。
 
@@ -341,6 +351,7 @@ BGP 経路から ID を写すだけでは参照数は増えません。
 ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、controller に割り当てたものを除き、登録時に ELF が宣言する初期値で新規作成されます。例として `sdk/examples/simple-acl/` の `acl_deny_map` を参照してください。登録時の分類結果（owned / shared RO / shared RW）は `vinbero plugin list -v` で確認できます。
 
 [controller](cplane-plugin.md) に割り当てられるのは、ELF で初期値を指定していない `HASH`、`ARRAY`、`PERCPU_HASH`、`PERCPU_ARRAY`、`LPM_TRIE` です。
+controller に紐付けられる slot は `endpoint`、`headend_v4`、`headend_v6` に限ります。map 名は `[A-Za-z_][A-Za-z0-9_]{0,63}` に一致する必要があります。
 user space から読み書きできる設定にします。
 LRU は宣言した key を追い出すことがあるため対象外です。
 選択した program が直接参照する map であれば、別の map の内側でも使えます。
@@ -385,11 +396,12 @@ VINBERO_PLUGIN(my_plugin)
 }
 ```
 
-CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりでどれか 1 つだけ指定できます。2 つ以上指定すると CLI は送信前に拒否し、RPC の `SidFunctionCreate` はその SID を応答の `errors` (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) に入れて同じリクエストのほかの SID の処理を続けます。リクエスト全体に関わるエラー (locator service が設定されていない `locator_ref` など) は、その SID 以降を処理せずに RPC を終わらせます。
+CLI で aux を指定するフラグは 4 つあり、SID 1 件あたりでどれか 1 つだけ指定できます。2 つ以上指定すると CLI は送信前に拒否し、RPC の `SidFunctionCreate` はその SID を応答の `errors` (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) に入れて同じリクエストのほかの SID の処理を続けます。リクエスト全体に関わるエラー (locator service が設定されていない `locator_ref` など) は、その SID 以降を処理せずに RPC を終わらせます。
 
 | フラグ | 挙動 | 用途 |
 |---|---|---|
 | `--plugin-aux-json '<json>'` | サーバが BTF レイアウトに encode して SID の aux index を自動払い出し。SID 削除で aux も解放 | 一番シンプル。SID と aux を 1:1 で扱う場合 |
+| `--plugin-aux-json-file <path>` | ファイルから JSON を読み込み、上と同様に index を自動で払い出す | JSON をファイルで管理する場合 |
 | `--plugin-aux-hex <hex>` | 作者自身が encode した 256 バイト以下の byte 列を直接渡す | BTF に `*_aux` 型が無い plugin、テスト用途 |
 | `--plugin-aux-index <idx>` | 事前に `vinbero plugin aux alloc` で払い出した index を参照。SID 削除で aux は消えない | 複数の SID で同じ aux を共有する / aux を長寿命にしたい |
 
@@ -467,6 +479,10 @@ vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 
 独立 aux は、`settings.pin_maps.enabled: false` (既定) では daemon の再起動で消えます。`settings.pin_maps.enabled: true` では `aux_owner_map` が pin されるので、`RecoverAuxIndices` が owner と index の使用状況を復元し、独立 aux も再起動を跨いで残ります。不要になった index は `vinbero plugin aux free` か、slot の登録を解除した後の `vinbero plugin aux purge` で解放します。詳しくは [`persistence.md`](persistence.md) を参照してください。
+
+独立 aux、組み込み SID、control-plane plugin の SID は `sid_aux_map` を共有します。
+`settings.entries.sid_function.capacity` は既定で 1,024 枠です。index 0 は予約済みなので使えるのは既定で 1,023 枠、map を大きくしても最大 65,535 枠です。
+使用中の index と owner は `vinbero plugin aux list` で確認できます。
 
 ### Go SDK (`sdk/go/plugin`)
 
@@ -583,22 +599,22 @@ vinbero plugin list --type endpoint       # endpoint PROG_ARRAY のみ
 vinbero plugin list -v                    # owned / shared RO / shared RW map を展開表示
 ```
 
-verbose モードの出力例は次のとおりです。
+map の一覧を省略した verbose モードの出力例です。
 
 ```
 MAP_TYPE  SLOT  PROGRAM         AUX_TYPE            REGISTERED
 endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
   endpoint/32:
-    shared_ro: [sid_aux_map, tailcall_ctx_map]
-    shared_rw: [stats_map, slot_stats_endpoint, scratch_map]
-    owned:     [plugin_counter_map]
+    shared_ro: [bd_irb_gw_map, ..., sid_aux_map, ..., tailcall_ctx_map]
+    shared_rw: [ad_cache_map, ..., scratch_map, ..., slot_stats_endpoint, ..., stats_map]
+    owned:     [.rodata, aux_owner_map, ..., plugin_counter_map, sid_function_owner_map]
 ```
 
-`shared_ro` / `shared_rw` / `owned` は plugin ELF が参照した map の分類です。[plugin 固有 map](#plugin-固有-map) のとおり、`owned` には controller が管理する map も含まれます。
+`shared_ro` / `shared_rw` / `owned` は plugin ELF が宣言した全 map の分類で、未使用の宣言も含みます。SDK のヘッダでビルドした counter の例では、共有の読み取り専用 map が 28 個、読み書き可能な map が 13 個です。`owned` には `.rodata`、`plugin_counter_map` と、差し替えずに残った 9 個の `*_owner_map` が入ります。[plugin 固有 map](#plugin-固有-map) のとおり、`owned` には controller が管理する map も含まれます。
 
 ## 観測
 
-パケットキャプチャやデバッグには外部ツール [xdp-ninja](https://github.com/takehaya/xdp-ninja) を推奨します。
+パケットキャプチャやデバッグには外部ツール [bpf-ninja](https://github.com/takehaya/bpf-ninja) を推奨します。
 
 ### `stats_map` (vinbero 全体のカウンタ)
 
@@ -632,11 +648,10 @@ vinbero stats slot reset                    # 全リセット
 vinbero stats slot reset --type endpoint    # 指定 map のみリセット
 ```
 
-たとえば `ping -c 3` で plugin slot 32 に到達した場合、次のように出力されます。
+ping が 3 回 plugin slot 32 に届いた例です。packet 数が 0 の行も表示するには `--all` を付けます。
 
 ```
 MAP       SLOT  NAME                   PACKETS  BYTES
-endpoint  1     End                    0        0
 endpoint  32    plugin:plugin_counter  3        594
 ```
 
@@ -651,7 +666,8 @@ MAP_ID=$(sudo bpftool map show | awk '/name plugin_counter/ { sub(":","",$1); pr
 sudo bpftool map dump id "$MAP_ID"
 ```
 
-`PluginList` RPC は plugin ELF 内で宣言された owned map 名を返すため、`vinbero plugin list -v` で名前を確認し、`bpftool map show name <owned>` で直接読み取れます。Go SDK から owned map の FD を取得する経路（`Map[K,V]` generic wrapper）は今後の課題です。
+`vinbero plugin list -v` は `PluginList` RPC が返した ELF の map 名をそのまま表示します。Linux が保持するのは先頭 15 byte までです。
+`plugin_counter_map` なら `bpftool map show name plugin_counter_` を実行し、同名の map が複数あれば ID を確認してください。Go SDK から owned map の FD を取得する経路（`Map[K,V]` generic wrapper）は今後の課題です。
 
 ## サンプル plugin
 
@@ -660,6 +676,7 @@ sudo bpftool map dump id "$MAP_ID"
 - `sdk/examples/simple-acl/` は hash map による IPv6 ソースアドレス deny-list であり、`CALL_WITH_CONST_L3` マクロの使用例です。通過パケットを built-in の End に渡す挙動を `pkg/bpf/plugin_slot_forward_test.go` が検証します。
 - `sdk/examples/plugin-end/` は SRv6 End を endpoint plugin として実装し、パケット書き換えを subprogram に置いた例です。`pkg/bpf/plugin_slot_bench_test.go` が built-in の End と出力・性能を比較し、FIB 解決時にカーネルへ渡すパケットを `pkg/bpf/plugin_slot_forward_test.go` が検証します。
 - `sdk/examples/plugin-h-encaps/` は IPv4 の H.Encaps を `headend_v4` plugin として実装した例です。同じ 2 つのテストが組み込みの H.Encaps と比較します。
+- `sdk/examples/plugin-l4lb/` は controller が管理する Maglev table を使い、`headend_v4` slot で IPv4 の負荷を分散します。
 - `sdk/examples/plugin-counter-l2/` は `headend_l2` の slot で BD ごとにフレームを数え、組み込みの H.Encaps.L2 に渡す例です。
 - `sdk/examples/plugin-custom-sh/` は `<vinbero/headend_l2_helpers.h>` を使い、`headend_l2` の slot で送信側の EVPN split horizon を行う例です。
 - `sdk/examples/plugin-custom-behavior/` は `sdk/examples/cplane-custom-behavior/` と対になる独自 SRv6 endpoint behavior の data plane 側です。NEXT の container を shift するか、VRF grant を通じて組み込みの End.DT4 に渡します。

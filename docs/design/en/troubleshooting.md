@@ -43,7 +43,7 @@ vinbero stats reset
 vinbero stats slot reset
 ```
 
-If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters below to identify which path fired. The HTTP server also exposes global and per-slot counters in Prometheus format at `GET /metrics` as `vinbero_xdp_packets_total`, `vinbero_xdp_bytes_total`, and `vinbero_xdp_slot_packets_total`; see [configuration.md](configuration.md).
+If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters below to identify which path fired. The HTTP server also exposes global and per-slot counters in Prometheus format at `GET /metrics` as `vinbero_xdp_packets_total`, `vinbero_xdp_bytes_total`, `vinbero_xdp_slot_packets_total` and `vinbero_xdp_slot_bytes_total`. See [configuration.md](configuration.md).
 
 See [C-SID packet counters](usid.md#c-sid-packet-counters) for zero NEXT arguments and service SID folding.
 
@@ -65,21 +65,25 @@ See [C-SID packet counters](usid.md#c-sid-packet-counters) for zero NEXT argumen
 |---|---|---|
 | `VRF_DENY_DROP` | Under `vrfs.default_deny: true`, a packet arrived on a port or VLAN that belongs to no VRF AC and was discarded | Check AC assignments with `vinbero vrf show`, and register underlay ports as ACs of the `global` VRF |
 | `VLAN_UNMAPPED_DROP` | An unregistered VLAN tag arrived on a port belonging to a tenant VRF, or `End.DX2V` received an untagged or unmapped VLAN frame | Register the required VLANs with `vinbero vrf ac-add`, `vinbero hl2 create`, or `vinbero vt create` |
-| `PKT_PARSE_DROP` | Discarded due to a short packet (including a truncated SRH or inner header at decap), a segment list that exceeds Hdr Ext Len at IP decap, missing required aux, failed `bpf_xdp_adjust_head`, invalid segment count, or missing headend slot for EVPN IRB in XDP | Check the MTU and VLAN tag length of incoming frames, and verify the aux and slot configuration of the SID or headend entry |
+| `PKT_PARSE_DROP` | Discarded due to a short packet (including a truncated SRH or inner header at decap), a segment list that exceeds Hdr Ext Len at L3 or L2 decap, missing required aux, failed `bpf_xdp_adjust_head`, invalid segment count, or an empty `headend_l2` or EVPN IRB headend slot | Check the MTU and VLAN tag length of incoming frames, and verify the aux and slot configuration of the SID or headend entry |
 | `SRH_INVALID_DROP` | SRH `Segments Left` out of range, insufficient `Hdr Ext Len`, an SRH extending beyond the frame or the IPv6 Payload Length in transit, failed PSP/USP SRH removal, or a `Segments Left` value rejected by `End.M.GTP6.E` / `End.M.GTP4.E` | Check `Hdr Ext Len`, `Last Entry`, and `Segments Left` in the SRH built by the sender |
-| `HOP_LIMIT_PASS` | XDP passed an expired packet to Linux for ICMPv6 Time Exceeded after a [NEXT-C-SID shift or REPLACE-C-SID advance](usid.md) | Check IPv6 forwarding and the route to the updated destination. If traceroute still shows `*`, check ICMPv6 filters and rate limits. Classic SIDs and `uB6` drop expired packets silently |
+| `HOP_LIMIT_PASS` | XDP passed an expired packet to Linux for ICMPv6 Time Exceeded after a [NEXT-C-SID shift or REPLACE-C-SID advance](usid.md). This requires untagged ingress, no VRF binding, a nonlocal next SID, a FIB result of success or `NO_NEIGH` and an available token (50 packets/s per CPU, burst 8). Otherwise XDP counts `HOP_LIMIT_DROP` | Check IPv6 forwarding and the route to the updated destination. If traceroute still shows `*`, check ICMPv6 filters and rate limits. Classic SIDs and `uB6` drop expired packets silently |
 | `HOP_LIMIT_DROP` | Hop Limit or TTL was 1 or less on a forwarded packet, including transit SIDs, decapsulated inner packets, Service Proxy return paths, EVPN IRB, and L3 headend packets matching `blackhole`, `unreachable`, `prohibit`, or `encap` routes in the ingress kernel table | Check for routing loops and verify the sender's initial Hop Limit or TTL. See [forwarding_model.md](forwarding_model.md) for full conditions |
-| `SLOT_EMPTY_DROP` | A SID or L3 headend entry references an unregistered plugin slot (or one that failed to reload at startup) and was dropped to prevent unencapsulated or unprocessed kernel forwarding | Check slot state with `vinbero plugin list`, inspect the startup log for load failures, and register the plugin again with `vinbero plugin register` |
+| `SLOT_EMPTY_DROP` | A SID or global VRF L3 headend entry references an unregistered plugin slot (or one that failed to reload at startup) and was dropped to prevent unencapsulated or unprocessed kernel forwarding. A tenant VRF L3 headend outside IRB returns `XDP_PASS` | Check slot state with `vinbero plugin list`, inspect the startup log for load failures, and register the plugin again with `vinbero plugin register` |
 | `SEGMENTS_LEFT_DROP` | A terminating SID (`End.DX4` / `DX6` / `DT4` / `DT6` / `DT46` / `DX2` / `DX2V` / `DT2` / `DT2M`) received an SRH with `Segments Left > 0` and dropped it per RFC 8986 | Check the segment list at the sending headend; the service SID must be the final segment |
+
+When `Last Entry` puts the segment list past `Hdr Ext Len`, the counter depends on the decapsulation path.
+Check `PKT_PARSE_DROP` for End.DT4/DT6/DT46, End.DX4/DX6 and End.DX2/DX2V/DT2/DT2M.
+End.X with USD and End.DX6 with an adjacency count `SRH_INVALID_DROP`, End.M.GTP4.E and End.M.GTP6.E count `GTP_DROP`, and End.AD and End.AM count `SERVICE_PROXY_DROP`.
 
 ### Headend outer encapsulation / ECMP
 
 | Counter | Cause | What to check or do |
 |---|---|---|
 | `HOP_LIMIT_KERNEL` | An L3 headend (`H.Encaps` / `H.Insert` variants) handed a VLAN-tagged packet with TTL or Hop Limit of 1 or less to the kernel unchanged | Check for routing loops and verify the sender's initial TTL or Hop Limit. Create the AC's Linux VLAN device if the sender needs ICMP Time Exceeded replies |
-| `ENCAP_FIB_DROP` | `bpf_fib_lookup` for the headend's outer IPv6 returned `blackhole`, `unreachable`, or `prohibit` (for the L2 headend and `End.AS` / `End.AD` return paths, unresolved neighbors also count here) | Check the underlay route with `ip -6 route get <SID>` |
+| `ENCAP_FIB_DROP` | `bpf_fib_lookup` for the headend's outer IPv6 returned `blackhole`, `unreachable`, or `prohibit` (for the L2 headend and `End.AS` / `End.AD` return paths, all non-redirect FIB results count here, including missing routes and unresolved neighbours) | Check the underlay route with `ip -6 route get <SID>` |
 | `ENCAP_NO_NEIGH_PASS` | For an L3 headend or `End.AM` return path, the outer IPv6 route exists but NDP is unresolved so the packet went to the kernel with `XDP_PASS`, or `End.M.GTP4.E` / `End.M.GTP6.E` handed gNB neighbor resolution to TC via `bpf_redirect_neigh` | Check next-hop neighbor state with `ip -6 neigh show`, or `ip neigh show` for an IPv4 gNB. If the counter keeps rising, verify L2 reachability |
-| `ECMP_DEAD_DROP` | An entry referencing only an ECMP group could not resolve the group or path slot (when 0 paths are live, the group fails open across all paths instead of dropping) | Check `vinbero prober status` and BGP route reception |
+| `ECMP_DEAD_DROP` | An entry referencing only an ECMP group could not resolve the group or path slot or all paths in a `fail_closed` plugin group were down. Other groups fall back to all paths when none are live | Check `vinbero prober status` and BGP route reception |
 
 ### Decap / adjacency / per-feature drops
 
@@ -124,5 +128,5 @@ To keep hot-path latency and instruction counts as low as possible, Vinbero's da
 The statistics counters narrow the problem down to the drop reason that is going up. To follow the actual packet headers and the return value of each XDP / TC program and kernel function (`XDP_DROP` / `XDP_PASS` / `XDP_REDIRECT`) in real time, run [bpf-ninja](https://github.com/takehaya/bpf-ninja), a dedicated eBPF packet tracer, alongside them.
 
 1. Use `vinbero stats show` and `vinbero stats slot show` to find which drop reason counter is rising and which slot ran.
-2. Run `bpf-ninja` on the node and watch live the headers of the packets passing through the interface or the XDP / TC programs in question (`vinbero_main`, `tailcall_endpoint_*`, `tailcall_headend_*`, `vinbero_tc_ingress`), along with the verdict of each hook.
+2. Run `bpf-ninja` on the node and watch live the headers of the packets passing through the interface or the XDP / TC programs in question (`vinbero_main`, `tailcall_endpoint_*`, `tailcall_headend_*`, `tailcall_service_return_*`, `bum_remote_egress`, `vinbero_tc_ingress`), along with the verdict of each hook.
 3. If needed, run `vinbero stats reset`, send a minimal packet that reproduces the problem, and match the counter increments against the `bpf-ninja` trace.

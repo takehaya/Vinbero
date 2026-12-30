@@ -1009,7 +1009,13 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	oif := w.bridgeDeletePort(bdID, neigh)
+	if !w.bridgeRegistered(neigh.MasterIndex, bdID) {
+		return
+	}
+	oif, ok := w.bridgeDeletePort(bdID, neigh)
+	if !ok {
+		return
+	}
 	err := w.mapOps.DeleteLearnedFdb(bdID, mac, oif)
 	if err != nil {
 		w.logger.Debug("Failed to delete FDB entry from BPF map",
@@ -1028,23 +1034,40 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 // still exist. Check its own address to spare MACs XDP learned on an
 // L2 circuit outside the bridge. DeleteLearnedFdb rechecks ownership
 // and the port before deleting.
-func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) uint32 {
+func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) (uint32, bool) {
 	reported := uint32(n.LinkIndex)
-	if n.LinkIndex != n.MasterIndex || n.State&netlink.NUD_PERMANENT == 0 {
-		return reported
+	if n.State&netlink.NUD_PERMANENT == 0 {
+		return reported, true
 	}
-	entry, err := w.mapOps.GetFdb(bdID, n.HardwareAddr)
-	if err != nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == reported {
-		return reported
+	candidate := reported
+	if n.LinkIndex == n.MasterIndex {
+		entry, err := w.mapOps.GetFdb(bdID, n.HardwareAddr)
+		if err != nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == reported {
+			return reported, true
+		}
+		candidate = entry.Oif
 	}
-	port, err := w.lookupDeviceAttrs(int(entry.Oif))
+	port, err := w.lookupDeviceAttrs(int(candidate))
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
-		return entry.Oif
+		return candidate, true
 	}
-	if err == nil && port.MasterIndex != n.MasterIndex && bytes.Equal(port.HardwareAddr, n.HardwareAddr) {
-		return entry.Oif
+	if err != nil || port.MasterIndex == n.MasterIndex || !bytes.Equal(port.HardwareAddr, n.HardwareAddr) {
+		return reported, true
 	}
-	return reported
+	// Registration can replay the same port on a replacement bridge
+	// before the old bridge is unregistered. Ignore the delayed delete
+	// whether Linux reported it on the bridge or on the port itself.
+	if port.MasterIndex != 0 && w.bridgeRegistered(port.MasterIndex, bdID) {
+		return 0, false
+	}
+	return candidate, true
+}
+
+func (w *FDBWatcher) bridgeRegistered(ifindex int, bdID uint16) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	registered, ok := w.allowed[ifindex]
+	return ok && registered == bdID
 }
 
 // learnFromBridge applies one bridge FDB entry. The address of a bridge port
@@ -1062,10 +1085,7 @@ func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) uint32 {
 func (w *FDBWatcher) learnFromBridge(sinks []MACSink, bdID uint16, n *netlink.Neigh, claim bool) {
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	w.mu.RLock()
-	registered, ok := w.allowed[n.MasterIndex]
-	w.mu.RUnlock()
-	if !ok || registered != bdID {
+	if !w.bridgeRegistered(n.MasterIndex, bdID) {
 		return
 	}
 	if w.isDeviceAddress(n) {

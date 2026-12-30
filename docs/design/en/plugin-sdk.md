@@ -26,8 +26,9 @@ The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encap
 | `<vinbero/types.h>`  | Public types `sid_function_entry`, `headend_entry`, `sid_aux_entry`, `headend_v4_key` / `headend_v6_key` |
 | `<vinbero/csid.h>` | Zero-argument tests and shifts for NEXT function SIDs |
 | `<vinbero/helpers.h>` | Macros that satisfy the verifier (`TAILCALL_BOUND_L3OFF`, `CALL_WITH_CONST_L3`, `TAILCALL_PARSE_SRH`, `TAILCALL_AUX_LOOKUP`) |
+| `<vinbero/headend_l2_helpers.h>` | L2 circuit and FDB lookups, split horizon and DF checks |
 
-`<vinbero/plugin.h>` includes the other headers it needs, so `<vinbero/plugin.h>` and `<vinbero/maps.h>` are usually enough.
+`<vinbero/plugin.h>` already includes the shared map declarations. Include `<vinbero/types.h>` for the SDK's BTF aux types and `<vinbero/csid.h>` for C-SID helpers.
 
 ## Writing a plugin
 
@@ -68,7 +69,7 @@ VINBERO_PLUGIN(packet_counter)
 char _license[] SEC("license") = "GPL";
 ```
 
-The counter does not return `XDP_PASS` for the packets it counts. `XDP_PASS` hands the packet to the kernel with the SID still its destination, and the kernel, which does not own the SID, does not process it. The counter tail-calls the built-in End instead, which advances the segment list and forwards the packet, so the SID acts as an End that counts. The `return XDP_DROP;` after it runs only when End's slot is empty. `sdk/examples/plugin-counter/` is this plugin with an increment set in the aux.
+The counter does not return `XDP_PASS` for the packets it counts. `XDP_PASS` hands the packet to the kernel with the SID still its destination. If Linux does not own that SID, it can forward the packet along a covering route when IPv6 forwarding is enabled. The counter tail-calls the built-in End instead, which advances the segment list and forwards the packet, so the SID acts as an End that counts. The `return XDP_DROP;` after it runs only when End's slot is empty. `sdk/examples/plugin-counter/` is this plugin with an increment set in the aux.
 
 `tctx` is the context the dispatcher passes in, and `ctx` is the `struct xdp_md *`. The body receives both as arguments.
 
@@ -80,8 +81,11 @@ struct tailcall_ctx {
     __u8  dispatch_type;    // DISPATCH_LOCALSID / DISPATCH_NOSRH / DISPATCH_HEADEND_V4/V6 / DISPATCH_HEADEND_L2, etc.
     __u8  inner_proto;      // for DISPATCH_NOSRH: nexthdr (IPIP/IPV6/ETHERNET)
     __u8  slot;             // slot of the tail call target (tailcall_epilogue uses it for stats)
-    __u8  _pad;
-    __u16 svc_vlan_id;      // DISPATCH_SERVICE_RETURN only
+    __u8  irb_routed;       // Symmetric IRB handoff
+    union {
+        __u16 svc_vlan_id;  // DISPATCH_SERVICE_RETURN only
+        __u8  csid_end_seen;
+    };
     __u32 vrf_id;           // ingress VRF
     __u32 flow_hash;        // hash of the inner 5-tuple (on headend dispatch)
     union {                 // at byte offset 16
@@ -91,13 +95,13 @@ struct tailcall_ctx {
 };
 ```
 
-The definition is in `src/core/xdp_tailcall.h`. The union sits at byte offset 16, and `dispatch_type` tells which of the two types was written into it.
+The definition is in `src/core/xdp_tailcall.h`. The SID/headend union sits at byte offset 16, and `dispatch_type` tells which of the two types was written into it.
 
 Typical uses:
 
 - `l3_offset`: bound it for the verifier. In a `VINBERO_PLUGIN` body, write `if (l3_off > 22) return XDP_DROP;`. In a raw `SEC("xdp")` entry, `TAILCALL_BOUND_L3OFF(tctx, l3_off)` performs this check and returns through `tailcall_epilogue` itself; using that macro inside a `VINBERO_PLUGIN` body makes the wrapper's epilogue count the dropped packet a second time.
 - If `sid_entry.aux_index != 0`, look up `sid_aux_map` again with `aux_index`. Zero is the sentinel value indicating no aux is set.
-- On the headend side, `headend` holds the segments, flavor, and related fields.
+- On the headend side, `headend` holds `mode`, `num_segments`, `segments`, `src_addr`, `policy_id` and `group_id`, among other fields.
 
 ### Shifting a NEXT-C-SID destination
 
@@ -139,7 +143,9 @@ The built-in endpoints (the built-in slots of `sid_endpoint_progs`) drop a packe
 
 When an `endpoint` plugin hands a packet to a built-in slot of `sid_endpoint_progs`, the built-in runs against `tctx->sid_entry` (whose `action` is in the plugin range `32..63`) and ignores the plugin SID's own `sid_aux_entry`:
 
-- Built-ins that require their own aux get `NULL`. These drop the packet: `End.X`, `End.DX2`, `End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, `End.AS`, `End.AD`, `End.AM`, `uN`, `uA`, `uT`, `REPLACE-CSID` and `End.LBS` / `End.XLBS`. `End.B6` and `End.B6.Encaps` drop the packet only when an SRH is present; without one, they hand it to the kernel, unless it carries a tunnel payload the kernel would forward, which they drop as `DECAP_PROTO_DROP`. `End.M.GTP6.D` runs with `args_offset` 0 when an SRH is present, and without one does the same as `End.B6`.
+- Built-ins that require their own aux get `NULL`. These drop the packet: `End.X`, `End.DX2`, `End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, `End.AS`, `End.AD`, `End.AM`, `uN`, `uA`, `uT`, `REPLACE-CSID` and `End.LBS` / `End.XLBS`. `End.B6` and `End.B6.Encaps` drop the packet only when an SRH is present; without one, they hand it to the kernel, unless it carries a tunnel payload the kernel would forward, which they drop as `DECAP_PROTO_DROP`.
+- With a valid SRH and `Segments Left > 0`, `End.M.GTP6.D` uses `args_offset` 0 for GTP-U conversion. `End.M.GTP6.D.Di` (slot 19) leaves the packet unchanged and passes it to Linux.
+  With `Segments Left = 0` or no SRH, both pass the packet to Linux unless it carries an IPv4, IPv6 or Ethernet tunnel payload that Linux would forward (`DECAP_PROTO_DROP`). With no aux and no SRH, UDP goes directly to Linux.
 - Built-in L3 decapsulation (`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4` and `End.DX6`, with or without an SRH) reads the decapsulation VRF only from `plugin_endt_vrf_map[sid_entry.aux_index]`. Only a control-plane plugin allocating a local SID with `decap_vrf` writes that grant; without a grant, including for a plugin SID created with `vinbero sid create`, the built-in drops the packet rather than falling back to the ingress table.
 - With a valid SRH and `Segments Left > 0`, built-in `End`, `End.AN` and `End.T` drop the packet if the Hop Limit is 1 or less and advance the segment list otherwise. For a plugin SID with the `USD` flavor at the end of the segment list, the no-SRH (reduced encap) path requires the same VRF grant in `plugin_endt_vrf_map` for an IPv4 or IPv6 payload and drops without it. An Ethernet payload goes to the kernel unchanged unless the kernel would forward it, which drops it as `DECAP_PROTO_DROP`. With an SRH (`Segments Left == 0`), they decapsulate an IPv4 or IPv6 payload into the table of the ingress interface without a VRF grant. No API sets the `USD` flavor and a grant together: `vinbero sid create` sets only the flavor, and a control-plane plugin's `LocalSID` sets only the grant.
 
@@ -158,7 +164,11 @@ The static check rejects no other helper, `bpf_probe_read_kernel`, `bpf_probe_re
 
 The program must be `SEC("xdp")`. A program whose section name does not name a type, such as `SEC("plugin")`, is validated and loaded as XDP. cilium/ebpf maps a section name to a program type by prefix, so a section whose name starts with another type's name, such as `SEC("tc_acl")` or `SEC("socket_filter")`, gets that type and is rejected. Other types such as `SEC("tc")` are rejected, and so are `SEC("xdp/devmap")`, `SEC("xdp/cpumap")` and `SEC("xdp.frags")`.
 
-The map types an ELF declares are limited to those an XDP program can use: `HASH`, `ARRAY`, `LPM_TRIE`, `RINGBUF`, their per-CPU and LRU variants, map-in-map, plus `STACK_TRACE`, which can be created but not used from an XDP program. `STRUCT_OPS`, `SK_STORAGE`, `CGROUP_ARRAY` and others are rejected even when unused. The same restriction applies to the inner maps of a map-in-map.
+The ELF validator accepts these map types, including for inner maps.
+
+`HASH`, `PERCPU_HASH`, `LRU_HASH`, `LRU_PERCPU_HASH`, `ARRAY`, `PERCPU_ARRAY`, `LPM_TRIE`, `BLOOM_FILTER`, `QUEUE`, `STACK`, `RINGBUF`, `USER_RINGBUF`, `PERF_EVENT_ARRAY`, `STACK_TRACE`, `PROG_ARRAY`, `ARRAY_OF_MAPS`, `HASH_OF_MAPS`, `DEVMAP`, `DEVMAP_HASH`, `CPUMAP`, `XSKMAP`, `SOCKMAP`, `SOCKHASH`, `TASK_STORAGE`, `CGROUP_STORAGE`, `ARENA`.
+
+Other types such as `STRUCT_OPS`, `SK_STORAGE` and `CGROUP_ARRAY` are rejected even when unused. The kernel can impose further restrictions. For example, an XDP program cannot use a `STACK_TRACE` map even though the ELF can declare it.
 
 Use `VINBERO_PLUGIN` so every return goes through `tailcall_epilogue`. The static epilogue check only looks, in instruction order, for a call to `tailcall_epilogue` or `bpf_tail_call` within the 64 instructions before each exit of the entry function:
 
@@ -319,7 +329,7 @@ __builtin_memcpy(key.addr, &iph->daddr, sizeof(key.addr));
 struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 ```
 
-The raw keys shown by `bpftool map dump` have the same form. On a little-endian host, `10.1.2.0/24` in `vrf_id` 0 is `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56), and `2001:db8::/64` has prefixlen 96. APIs such as `vinbero headend-v4 list` display the prefix length as `/24` or `/64` and show the VRF in the separate `vrf_name` and `vrf_id` columns.
+The raw keys shown by `bpftool map dump` have the same form. On a little-endian host, `10.1.2.0/24` in `vrf_id` 0 is `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56), and `2001:db8::/64` has prefixlen 96. The CLI shows the original prefix length. `vinbero headend-v4 list` prints one `VRF` column. JSON and the RPC expose `vrf_name` and `vrf_id` separately.
 
 This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 or later headers.
 
@@ -341,6 +351,7 @@ The BGP applier can reuse that ID after it withdraws the last candidate and rele
 Maps declared privately in an ELF, such as `BPF_MAP_TYPE_HASH` or `PERCPU_ARRAY`, are created fresh at registration with their ELF-declared initial contents unless bound to a controller. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vinbero plugin list -v` shows whether each map was classified as owned, shared RO, or shared RW at registration.
 
 Give a [controller](cplane-plugin.md) a private `HASH`, `ARRAY`, `PERCPU_HASH`, `PERCPU_ARRAY` or `LPM_TRIE` with no ELF initializers.
+Controller bindings accept only `endpoint`, `headend_v4` and `headend_v6` slots. Map names must match `[A-Za-z_][A-Za-z0-9_]{0,63}`.
 Keep the map readable and writable from user space.
 LRU maps can evict declared keys and are ineligible.
 The selected program must reference the map directly. It can also use it as an inner map.
@@ -381,11 +392,12 @@ VINBERO_PLUGIN(my_plugin)
 }
 ```
 
-The CLI has three ways to supply aux, and only one of them can be given per SID. The CLI refuses two or more before it sends the request; over RPC, `SidFunctionCreate` reports a SID with two or more in the response's `errors` list (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) and continues with the other SIDs of the request. An error that concerns the request rather than one SID, such as a `locator_ref` with no locator service wired up, ends the RPC without processing the SIDs after it:
+The CLI has four flags to supply aux, and only one of them can be given per SID. The CLI refuses two or more before it sends the request; over RPC, `SidFunctionCreate` reports a SID with two or more in the response's `errors` list (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) and continues with the other SIDs of the request. An error that concerns the request rather than one SID, such as a `locator_ref` with no locator service wired up, ends the RPC without processing the SIDs after it:
 
 | Flag | Behavior | Use |
 |---|---|---|
 | `--plugin-aux-json '<json>'` | The server encodes the JSON into the BTF layout and allocates the SID's aux index automatically. Deleting the SID frees the aux as well | The simplest. When aux and SID are 1:1 |
+| `--plugin-aux-json-file <path>` | Read the same JSON from a file and allocate the index as above | JSON kept in a file |
 | `--plugin-aux-hex <hex>` | Pass a byte string of up to 256 bytes that the author encoded | Plugins without a `*_aux` type in BTF, and testing |
 | `--plugin-aux-index <idx>` | Refer to an index allocated beforehand with `vinbero plugin aux alloc`. Deleting the SID does not delete the aux | Sharing one aux among several SIDs, or keeping the aux long-lived |
 
@@ -463,6 +475,10 @@ vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 
 With `settings.pin_maps.enabled: false` (the default), standalone aux is lost when the daemon restarts. With `settings.pin_maps.enabled: true`, `aux_owner_map` is pinned, so `RecoverAuxIndices` restores the owners and which indices are in use, and standalone aux survives the restart. Free indices you no longer need with `vinbero plugin aux free` or, after unregistering the slot, `vinbero plugin aux purge`. See [`persistence.md`](persistence.md) for details.
+
+Standalone aux, built-in SIDs and control-plane plugin SIDs share `sid_aux_map`.
+`settings.entries.sid_function.capacity` defaults to 1,024 slots. Index zero is reserved, leaving 1,023 usable indices by default and at most 65,535 even with a larger map.
+`vinbero plugin aux list` shows allocated indices and their owners.
 
 ### Typed access from the Go SDK (`sdk/go/plugin`)
 
@@ -579,22 +595,22 @@ vinbero plugin list --type endpoint       # endpoint PROG_ARRAY only
 vinbero plugin list -v                    # expand owned / shared RO / shared RW maps
 ```
 
-Example verbose output:
+The verbose output below abbreviates the map lists.
 
 ```
 MAP_TYPE  SLOT  PROGRAM         AUX_TYPE            REGISTERED
 endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
   endpoint/32:
-    shared_ro: [sid_aux_map, tailcall_ctx_map]
-    shared_rw: [stats_map, slot_stats_endpoint, scratch_map]
-    owned:     [plugin_counter_map]
+    shared_ro: [bd_irb_gw_map, ..., sid_aux_map, ..., tailcall_ctx_map]
+    shared_rw: [ad_cache_map, ..., scratch_map, ..., slot_stats_endpoint, ..., stats_map]
+    owned:     [.rodata, aux_owner_map, ..., plugin_counter_map, sid_function_owner_map]
 ```
 
-`shared_ro` / `shared_rw` / `owned` classify the maps the plugin ELF refers to. As described in [Plugin-owned maps](#plugin-owned-maps), `owned` includes private maps managed by a controller.
+`shared_ro` / `shared_rw` / `owned` classify all maps declared in the ELF, including unused declarations. For the counter built with the SDK headers, the full output has 28 shared read-only maps and 13 shared read-write maps. The owned list includes `.rodata`, `plugin_counter_map` and nine unreplaced `*_owner_map` declarations. As described in [Plugin-owned maps](#plugin-owned-maps), `owned` includes private maps managed by a controller.
 
 ## Observability
 
-For packet capture and debugging, the external tool [xdp-ninja](https://github.com/takehaya/xdp-ninja) is recommended.
+For packet capture and debugging, the external tool [bpf-ninja](https://github.com/takehaya/bpf-ninja) is recommended.
 
 ### `stats_map` (vinbero-wide global counters)
 
@@ -628,11 +644,10 @@ vinbero stats slot reset                    # reset everything
 vinbero stats slot reset --type endpoint    # reset the given map only
 ```
 
-Example output, after `ping -c 3` reached plugin slot 32:
+After three pings reach plugin slot 32, the default output omits zero-packet rows. Use `--all` to include them.
 
 ```
 MAP       SLOT  NAME                   PACKETS  BYTES
-endpoint  1     End                    0        0
 endpoint  32    plugin:plugin_counter  3        594
 ```
 
@@ -647,7 +662,8 @@ MAP_ID=$(sudo bpftool map show | awk '/name plugin_counter/ { sub(":","",$1); pr
 sudo bpftool map dump id "$MAP_ID"
 ```
 
-The `PluginList` RPC returns the names of the owned maps declared in the plugin ELF, so you can check the name with `vinbero plugin list -v` and read the map directly with `bpftool map show name <owned>`. Obtaining an owned map's FD from the Go SDK through a `Map[K,V]` generic wrapper is left for future work.
+`vinbero plugin list -v` shows the full ELF names returned by `PluginList`. Linux keeps only the first 15 bytes of a map name.
+For `plugin_counter_map`, run `bpftool map show name plugin_counter_` and check the ID if several maps share the name. Obtaining an owned map's FD from the Go SDK through a `Map[K,V]` generic wrapper is left for future work.
 
 ## Example plugins
 
@@ -656,6 +672,7 @@ The `PluginList` RPC returns the names of the owned maps declared in the plugin 
 - `sdk/examples/simple-acl/`: an IPv6 source address deny-list backed by a hash map, demonstrating the `CALL_WITH_CONST_L3` helper macro. `pkg/bpf/plugin_slot_forward_test.go` verifies that it hands allowed packets to the built-in End.
 - `sdk/examples/plugin-end/`: SRv6 End written as an endpoint plugin, showing packet rewrites placed in a subprogram. `pkg/bpf/plugin_slot_bench_test.go` compares its output and performance with the built-in End, and `pkg/bpf/plugin_slot_forward_test.go` checks what it hands to the kernel when the FIB resolves.
 - `sdk/examples/plugin-h-encaps/`: IPv4 H.Encaps written as a `headend_v4` plugin. The same two tests compare it with the built-in H.Encaps.
+- `sdk/examples/plugin-l4lb/` implements IPv4 load balancing in a `headend_v4` slot with a controller-managed Maglev table.
 - `sdk/examples/plugin-counter-l2/`: per-BD packet counter in a `headend_l2` slot, handing off to built-in H.Encaps.L2.
 - `sdk/examples/plugin-custom-sh/`: TX-side EVPN split-horizon filter in a `headend_l2` slot using `<vinbero/headend_l2_helpers.h>`.
 - `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, shifting a NEXT container or handing off to built-in End.DT4 through a VRF grant.

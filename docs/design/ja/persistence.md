@@ -134,7 +134,7 @@ Go の JSON decoder はファイルに現れる順に項目を処理します。
 
 保存するのはメモリ上の binding そのものです。`families` の RT は登録順で保持し、方向は `import`、`export`、`both` のいずれかです。`import_rts` と `export_rts` は `families` から導かれますが、順序まで再現するためそのまま保存します。RT を持たない family も残します。復元時に正規化し直さないため、`vinbero vrf-bgp list` の出力は再起動の前後で変わりません。
 
-以前の版がドット区切りの AS 番号など別形式で保存した RD や RT は、復元時に [10 進の形](srv6_bgp.md#rd-と-rt-の書き方) にそろえます。現行版で受け付けない書き方の RT (`65000:01` など) は保存されたまま戻します。起動は止めませんが、どの経路にも一致しません。`max_prefixes`、`mup_gtp4_source_prefix`、`endpoint_behavior` も設定されていれば保存します。`endpoint_behavior` が 0 でも 0x8000〜0xFFFE でもない記録は、破損した記録と同様に起動を止めます。
+以前の版がドット区切りの AS 番号など別形式で保存した RD や RT は、復元時に [10 進の形](srv6_bgp.md#rd-と-rt-の書き方) にそろえます。現行版で受け付けない書き方の RT (`65000:01` など) は保存されたまま戻します。起動は止めませんが、どの経路にも一致しません。`max_prefixes`、`mup_gtp4_source_prefix`、`endpoint_behavior`、`evpn_rt5` も設定されていれば保存します。`endpoint_behavior` が 0 でも 0x8000〜0xFFFE でもない記録は、破損した記録と同様に起動を止めます。
 
 daemon 起動時の扱いは次のとおりです。
 
@@ -230,7 +230,7 @@ binding と同じく、`state.json` の rename 完了後に directory の fsync 
 ]
 ```
 
-`prefix` は host bit を落とした形式で、`behavior` は `classic` または `usid` です。
+`prefix` は host bit を落とした形式で、`behavior` は `classic`、`usid`、`replace_csid` のいずれかです。
 
 daemon 起動時の扱いは次のとおりです。
 
@@ -442,11 +442,11 @@ pin directory は、`pin_maps` の有効・無効にかかわらず前回の残�
 
 state file の directory に書き込めない場合 (read-only、容量不足、権限不足) も起動自体は続行します。lock file がすでに存在すればそれを lock し、取得できなければ起動を止めます。lock file がない場合は warning を出して pin directory のみ lock します。この場合、後で書き込めるようになっても再起動するまで state file は lock されません。
 
-BGP の `ipv6_unicast` を受信する `vinberod` と同じ netns 内では、BGP を有効にした別の `vinberod` を動かさないでください。kernel へ書き込んだ経路の所有者を区別できず、一方の起動・停止で他方の経路が消えてしまいます。詳細は [IPv6 unicast の経路](srv6_bgp.md#ipv6-unicast-の経路) を参照してください。
+BGP の `ipv4_unicast` または `ipv6_unicast` を受信する `vinberod` と同じ netns 内では、BGP を有効にした別の `vinberod` を動かさないでください。kernel へ書き込んだ経路の所有者を区別できず、一方の起動・停止で他方の経路が消えてしまいます。詳細は [IPv4 と IPv6 unicast の経路](srv6_bgp.md#ipv4-と-ipv6-unicast-の経路) を参照してください。
 
 ## BPF map: in-memory vs pinned
 
-SRv6 の制御状態 (`sid_function_map`、`sid_aux_map`、`headend_*_map`、`fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`dx2v_map`、`sr_policy_map`、`ecmp_group_map`、`ecmp_path_map`、`ecmp_group_owner_map`) は daemon が所有する eBPF map に格納します。永続化の挙動は `settings.pin_maps.enabled` で切り替えます。
+SRv6 の制御状態 (`sid_function_map`、`sid_aux_map`、`headend_*_map`、`fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`dx2v_map`、`sr_policy_map`、`sr_policy_lists_map`、`ecmp_group_map`、`ecmp_path_map`、`ecmp_group_owner_map`) は daemon が所有する eBPF map に格納します。永続化の挙動は `settings.pin_maps.enabled` で切り替えます。
 
 ### `pin_maps.enabled: false` (default)
 
@@ -770,17 +770,17 @@ flag のない旧ビルドへ戻すと、旧ビルドはこの flag 付きの pi
 `settings.graceful_restart.enabled` (`pin_maps.enabled: true` が必要) を有効にすると、BGP で学習した経路の転送を再起動中も継続できます。考え方は BGP Graceful Restart (RFC 4724) の restarting speaker と同じです。BGP 側の詳細は [srv6_bgp.md](srv6_bgp.md#graceful-restart) を参照してください。
 
 - data plane: XDP / TC の link を pin できれば、停止や crash の後も旧プログラムが旧 map で転送を続けます。次の daemon が link を引き継ぎ、起動完了後に自プログラムへ差し替えます。詳細は [XDP program の attach](#xdp-program-の-attach) を参照してください。
-- 停止時: auto-advertise 経路と EVPN の RT2 / RT3 / Ethernet Segment 経路を withdraw せず、End.DT4 / DT6 / DT2 / DT2M の SID と BGP 由来の kernel 経路 (`ipv6_unicast`) も削除しません。session は NOTIFICATION を送らず閉じるため、対向は経路を stale として保持します。SIGKILL などの crash でも同様です。ただし GR を合意していない対向は切断時に経路を消すことがあります。
+- 停止時: auto-advertise 経路と EVPN の RT2 / RT3 / Ethernet Segment 経路を withdraw せず、End.DT4 / DT6 / DT2 / DT2M の SID と BGP 由来の kernel 経路 (`ipv4_unicast` と `ipv6_unicast`) も削除しません。session は NOTIFICATION を送らず閉じるため、対向は経路を stale として保持します。SIGKILL などの crash でも同様です。ただし GR を合意していない対向は切断時に経路を消すことがあります。
   通常の graceful restart で復旧した session が再び切れると、接続の衝突がなくても、helper は最初の切断から stale のままの経路を消します。
   link を pin していても、Restart Time が過ぎる前に転送が止まることがあります。
   もう一度再起動する前に、各 peer が必要な経路を受け直したか確認してください。
   対向の Vinbero で、再起動する node のアドレスを指定して `vinbero --json bgp peer get --neighbor <address>` を実行し、[stale な path がなくなってから family ごとに確認します](srv6_bgp.md#graceful-restart)。
 - 起動時: `--bgp-enabled` の起動では、前回の BGP applier が書いた VPN trigger・ECMP group、BGP kernel 経路、EVPN の FDB・peer・segment ECMP group を消さずに前回の状態として記憶します。ただし `bgp.global.local_asn` を変更した場合は前回 ASN の entry を削除します。詳細は [vrf.md](vrf.md#起動時の-bgp-の-entry-の削除) を参照してください。auto-advertise は記録の VRF 名・device・behavior が一致する End.DT4 / DT6 SID を、EVPN auto-advertise は bridge domain と bridge device が一致する End.DT2 / DT2M SID を引き継ぎます。詳細は [auto-advertise の service SID](#auto-advertise-の-service-sid) を参照してください。前回 SID の function は locator 登録直後に予約するため、plugin などへ誤って割り当てられません。locator が消えた SID は予約・引き継ぎせず掃除で消します。device 不一致で削除した SID は起動が途中失敗しても戻らず、残った SID は次回起動で処理します。
 - 前回の状態の掃除: 設定および復元した静的 neighbor (`admin_down: true` と動的 neighbor は対象外) から、その neighbor に設定した GR 対象 family の End-of-RIB がすべて届くか、起動完了 (neighbor 追加と auto-advertise SID 引き継ぎ完了) から `restart_time_sec` が経過すると、再受信しなかった前回の状態を削除します。アドレス解決不能な peer があると期限まで待つことがあります。
-  - 削除順は trigger、ECMP group、未引き継ぎ SID (`auto_advertise` 無効化時を含む) です。再受信したのに kernel へ書き込めなかった `ipv6_unicast` 経路は前回経路を残します。
+  - 削除順は trigger、ECMP group、未引き継ぎ SID (`auto_advertise` 無効化時を含む) です。再受信したのに kernel へ書き込めなかった `ipv4_unicast` または `ipv6_unicast` の経路は前回経路を残します。
   - 起動時の kernel 経路読み込みでは他プロセスによる変更で取りこぼしが起き得るため、掃除では main table の一覧を取り直して前回の BGP 経路を探します。再受信・書き込み済み・書き直し待ち・撤去待ち・試行済みの prefix を除いて削除し、なくなるまで最大 5 回再取得します。kernel が中断印を付けた dump は 1 取得につき最大 5 回、合計最大 25 回やり直します。
   - 再受信経路の書き込みや、掃除で消せなかった kernel 経路・VPN trigger・ECMP group の撤去は [書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) でやり直します。trigger を消せない間は対応する group を特定できないため前回の group をすべて残し、trigger 削除後に消します。ただし再受信済み prefix の新しい group が収まらない場合は前回 group を残す理由にせず、全経路 withdraw 後に trigger 未削除の場合だけ残します。途中で他 owner (RPC など) へ移った entry には触れません。
-  - 掃除完了時に `graceful restart: removed the forwarding state of the earlier run` をログ出力し、`after` に BGP 起動からの経過時間を出します。EVPN 部分は [graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry) を参照してください。
+  - 掃除完了時に `graceful restart: removed the forwarding state of the earlier run that BGP did not deliver again` をログ出力し、`after` に BGP 起動からの経過時間を出します。EVPN 部分は [graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry) を参照してください。
 - 消せなかった SID: 掃除で消せなかった前回 SID は消せるまで残り、前回の device へ decap し続けます。その device が別 VRF のものになっても同じです。掃除ログの `service_sids_pending` に残数が記録され、1 秒から倍増して最大 1 分間隔で再試行しながら `earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying` (`pending`、`retry_in` 付き) を警告出力します。全件削除すると `removed the earlier-run SIDs left by the sweep` を出して終了します。途中で別 entry へ置き換わった SID は対象から外し、daemon 停止時は pin に残して次回起動へ引き継ぎます。
 - 転送状態保持の通知: pin dir に前回の map が残っていた場合だけ、Capability の Restart State bit と Forwarding State bit で転送状態保持を対向へ伝えます。ホスト再起動後など pin dir が空のときは伝えません。
 
@@ -789,7 +789,7 @@ flag のない旧ビルドへ戻すと、旧ビルドはこの flag 付きの pi
 | 作り手 | 残るもの | 再起動の後 |
 |---|---|---|
 | data plane の program (XDP / TC) | link を pin できれば、前回の program が前回の map で転送を続ける | 引き継いで、起動の最後に自分の program に差し替える |
-| BGP で受けた経路 (VPNv4 / VPNv6 / IPv6 unicast) | headend の trigger と ECMP group、kernel の経路 | 受け直したものは書き直し、受け直さなかったものは掃除で消す |
+| BGP で受けた経路 (VPNv4 / VPNv6 / IPv4 unicast / IPv6 unicast) | headend の trigger と ECMP group、kernel の経路 | 受け直したものは書き直し、受け直さなかったものは掃除で消す |
 | BGP で受けた経路 (EVPN) | FDB entry、bridge domain の peer、segment の ECMP group | 受け直したものは同じ場所に書き直し、peer の index も変えない。受け直さなかったものは掃除で消す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
 | BGP で受けた経路 (MUP / SR Policy) | MUP の downlink と uplink、SR Policy の entry | 掃除で MUP セッションと SR Policy の転送先・参照を確認する。同キー・同 owner で同 VRF・SID 解決可のセッションを再受信した場合は entry を残し (書き込みや gate 更新失敗、source locator 不在時も同様)、引継ぎ再試行と uplink gate 保持を行う。withdraw、SID 解決不可、別 VRF 移動、LLGR stale 後の置換時に削除する。map 一覧取得失敗時は再試行のたびに再取得し、後から見つかった entry にも同規則を適用する |
 | auto-advertise | 相手の経路 (stale)、End.DT4 / DT6 の SID | 同じ SID で VRF table の prefix を広告し直す。neighbor 追加前に最大 5 秒待つため通常は自 node の End-of-RIB より先に届く。消えた prefix は End-of-RIB で相手が削除する |
@@ -884,7 +884,7 @@ cplane store は登録内容に応じて必要な manifest version のうち最�
 
 旧版が知らない version の登録は復元されません。`vinbero plugin cplane stats` で確認し、必要であれば旧版で使える plugin を登録し直してください。
 
-`state.json` は記録ごとに互換性を確認します。厳密に読み取る記録に未知の項目があると起動できないため、`service_sids` の `bd_id`、`runtime_bgp_peers` の `passive_set` / `ebgp_multihop_set` / `add_paths_receive_set`、MUP の `route_targets_from` の有無を確認してください。なお、`vrf_objects` の未知項目は次の保存時に警告なく消えることがあります。
+`state.json` は記録ごとに互換性を確認します。厳密に読み取る記録に未知の項目があると起動できないため、`service_sids` の `bd_id`、`runtime_bgp_peers` の `passive_set` / `ebgp_multihop_set` / `add_paths_receive_set`、`runtime_vrf_bindings` の `evpn_rt5`、MUP の `route_targets_from` の有無を確認してください。なお、`vrf_objects` の未知項目は次の保存時に警告なく消えることがあります。
 
 ### 旧版に戻す
 
