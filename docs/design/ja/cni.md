@@ -303,10 +303,34 @@ sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 
 `bpf_fib_lookup` は forwarding が無効な interface では失敗するため、この 2 つは必須です。SRv6 は XDP が処理するので通常は `seg6_enabled` を要りません。ただし、他ノードの prober が SID 2 個以上の SR Policy を通して probe するノードでは必要です。詳細は [ecmp.md](ecmp.md#prober) を参照してください。
 
-同一 node の pod 間通信は kernel の forwarding を通るため、node の netfilter も経由します。cluster CIDR 以外を MASQUERADE する規則（kindnet の kind-masq-agent など）があると、IPv4 アドレスが無い host veth で packet が捨てられます。このとき dmesg に `vbXXXXXXXXXXX ate my IP address` と出ます。host veth を NAT の対象から外してください。この規則も node 起動のたびに必要です。
+kindnet の kind-masq-agent など、primary CNI によっては cluster CIDR 外への通信を masquerade します。
+その場合は node の起動のたびに、次の除外規則を `MASQUERADE` の規則より前に挿入します。
+IPv4 と IPv6 の両方を masquerade する dual-stack の cluster では、`iptables` と `ip6tables` の両方に設定します。
+
+同じ node の pod 間で kernel が転送する packet は、node の netfilter を通ります。
+host veth に転送する packet は NAT の対象から外します。
+host veth には IPv4 アドレスがないため、masquerade しようとすると packet が捨てられ、`dmesg` に `vbXXXXXXXXXXX ate my IP address` と出ます。
 
 ```bash
 iptables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
+ip6tables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
+```
+
+L2 モードで `br_netfilter` が bridge 経由の packet を netfilter に通すと、`POSTROUTING` での出力先は bridge になります。
+この場合、`-o vb+` だけでは除外できず、同じ node の pod 同士が通信できなくなることがあります。
+L2 の bridge ごとに、network 設定の `bridge` の名前 (後の例では `br-l2`) を指定して規則を追加します。
+
+```bash
+iptables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
+ip6tables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
+```
+
+CNI が node 自身からの IPv6 通信も masquerade する場合は、BGP 用 loopback からの通信も対象から外します。
+送信元には各 node の BGP 用 loopback に割り当てた prefix（この例では `2001:db8::/64`）を指定します。
+この規則がないと、経路に `src` を指定しても、接続先からは送信元が `eth0` のアドレスに見え、設定した BGP neighbor と一致しません。
+
+```bash
+ip6tables -t nat -I POSTROUTING 1 -s 2001:db8::/64 -j RETURN
 ```
 
 ## 導入

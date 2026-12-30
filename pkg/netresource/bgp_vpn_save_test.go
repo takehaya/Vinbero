@@ -100,7 +100,7 @@ func TestBgpVpnChangeOwnsTargetsAndClearsLastRoute(t *testing.T) {
 	if _, ok, err := m.SaveBgpVpnChange(base, r, true); err != nil || !ok || m.RuntimeBgpRoutes() != nil {
 		t.Fatalf("remove last: %v, %v", ok, err)
 	}
-	state, err := loadState(m.StatePath())
+	state, err := loadState(m.StatePath(), m.logger)
 	if err != nil || state.RuntimeBgpRoutes != nil {
 		t.Fatalf("file after last removal: %+v, %v", state, err)
 	}
@@ -173,7 +173,7 @@ func TestBgpVpnChangeReinsertFailure(t *testing.T) {
 			if err := m.SaveReinsertedBgpRoutes(live); err != nil {
 				t.Fatalf("reinsert saved by the retry: %v", err)
 			}
-			disk, err := loadState(m.StatePath())
+			disk, err := loadState(m.StatePath(), m.logger)
 			if err != nil {
 				t.Fatal(err)
 			}
