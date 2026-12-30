@@ -33,7 +33,8 @@ sudo ./test.sh     # テスト実行
 sudo ./teardown.sh # クリーンアップ
 ```
 
-各 example は namespace 名の prefix（例として `end-host1` の `end-` や `dx4-router1` の `dx4-`）と state file（`settings.state_path`）を分けているため、異なる example を並列に実行できます。
+`end` と `end-dx4` のように、namespace 名の prefix と state file（`settings.state_path`）が異なる example は並列に実行できます。
+`evpn-bum-scale` と `evpn-bum-scale-33` はどちらも `ebs-` で始まる namespace と同じ state file を使うため、1 つずつ実行してください。
 
 ## 新しい example を追加する
 

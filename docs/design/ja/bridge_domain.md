@@ -264,6 +264,9 @@ JSON のリクエストで `Content-Type` header を省くと、Connect RPC API 
 API=http://127.0.0.1:8080
 ```
 
+どちらの例も VLAN 100 を使います。
+顧客 host が veth 経由で tag 付きフレームを送る場合は、XDP が tag を読み取れるように、[送信側の親の veth で TX VLAN offload を無効にします](getting_started.md#l2vpn-p2mp-のセットアップ例)。
+
 ### P2P 構成（BD なし）
 
 ```bash
@@ -280,7 +283,6 @@ ip -6 route add fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
 ### P2MP 構成（BD あり）
 
 先に[クイックスタートの手順](getting_started.md#l2vpn-p2mp-のセットアップ例)に従い、3 台のルーターすべてで IPv6 転送を有効にしてアンダーレイ経路を設定します。
-顧客 host の veth では TX VLAN offload を無効にします。
 
 ```bash
 # === router1（headend側） ===

@@ -36,7 +36,8 @@ sudo ./test.sh     # Run the tests
 sudo ./teardown.sh # Clean up
 ```
 
-Different examples can run in parallel because they use distinct namespace prefixes (as in `end-host1` and `dx4-router1`) and separate state files (`settings.state_path`).
+Examples with separate namespace prefixes and state files (`settings.state_path`), such as `end` and `end-dx4`, can run in parallel.
+Run `evpn-bum-scale` and `evpn-bum-scale-33` one at a time because both use the `ebs-` namespaces and the same state files.
 
 ## Add an example
 

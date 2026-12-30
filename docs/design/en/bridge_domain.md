@@ -267,6 +267,9 @@ The Connect RPC API returns HTTP 415 with an empty body if the JSON request omit
 API=http://127.0.0.1:8080
 ```
 
+Both examples use VLAN 100.
+If a customer host sends tagged frames over a veth pair, [disable TX VLAN offload on its parent veth](getting_started.md#l2vpn-p2mp-setup-example) so XDP can read the tag.
+
 ### Minimal P2P setup without a BD
 
 ```bash
@@ -282,7 +285,7 @@ ip -6 route add fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
 
 ### P2MP setup with a BD
 
-Follow the [P2MP setup instructions](getting_started.md#l2vpn-p2mp-setup-example) to enable IPv6 forwarding and configure the underlay on all three routers, and to disable TX VLAN offload on customer veths.
+Follow the [P2MP setup instructions](getting_started.md#l2vpn-p2mp-setup-example) to enable IPv6 forwarding and configure the underlay on all three routers.
 
 ```bash
 # === router1 (headend side) ===
