@@ -444,7 +444,7 @@ static __always_inline int process_end_replace_core(
     // below must stay inside the declared SRH, or payload bytes following
     // a short SRH could be read as C-SIDs through an inflated Last Entry
     // (Hdr Ext Len is in 8-octet units; each entry is 16 bytes).
-    if (last >= MAX_SEGMENTS || srh->hdrlen < 2 * (last + 1))
+    if (last >= MAX_SEGMENTS || !srh_list_fits(srh) || !srh_fits_packet(ip6h, srh, data_end))
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (sl == 0) {

@@ -442,6 +442,14 @@ func TestDropReasonStatsDecapHeaders(t *testing.T) {
 				check(c.name+form.name+" short inner", pkt[:innerOffset(t, pkt)+12], "PKT_PARSE_DROP")
 				if !form.noSRH {
 					check(c.name+" short SRH", pkt[:innerOffset(t, pkt)-1], "PKT_PARSE_DROP")
+					// Keep a valid inner packet at the declared offset, but
+					// claim a second segment that would overlap it.
+					pkt[ethHeaderLen+ipv6HeaderLen+4] = 1
+					reason := "PKT_PARSE_DROP"
+					if c.aux != nil {
+						reason = "SRH_INVALID_DROP" // checked before adjacency resolution
+					}
+					check(c.name+" Last Entry past SRH", pkt, reason)
 				}
 			}
 		}
@@ -459,6 +467,7 @@ func TestDropReasonStatsDecapHeaders(t *testing.T) {
 		install func()
 	}{
 		{"DX2", func() { h.createSidFunctionWithOIF(prefix, actionEndDX2, 1) }},
+		{"DX2V", func() { h.createSidFunctionWithTableID(prefix, actionEndDX2V, 10) }},
 		{"DT2", func() { h.createSidFunctionWithBD(prefix, actionEndDT2, 100) }},
 		{"DT2M", func() { h.createSidFunctionWithBD(prefix, actionEndDT2M, 100) }},
 	} {
@@ -466,6 +475,9 @@ func TestDropReasonStatsDecapHeaders(t *testing.T) {
 		check(c.name+" short SRH", frame[:innerOffset(t, frame)-1], "PKT_PARSE_DROP")
 		check(c.name+" short Ethernet", frame[:innerOffset(t, frame)+12], "PKT_PARSE_DROP")
 		check(c.name+" reduced short Ethernet", reduced[:innerOffset(t, reduced)+12], "PKT_PARSE_DROP")
+		bad := append([]byte(nil), frame...)
+		bad[ethHeaderLen+ipv6HeaderLen+4] = 1
+		check(c.name+" Last Entry past SRH", bad, "PKT_PARSE_DROP")
 		must(t, "delete "+c.name, h.mapOps.DeleteSidFunction(prefix, OwnerRPC))
 	}
 }

@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"testing"
 )
@@ -118,7 +119,7 @@ func TestXDPProgL2SIDTakesNoL3PayloadWithoutSRH(t *testing.T) {
 }
 
 // An incoming SRH can carry more entries than a locally configured policy.
-// The next segment must still fit both Last Entry and the received frame.
+// The received SRH must still contain the next segment.
 func TestXDPProgTransitLongSRH(t *testing.T) {
 	port := slotEmptyEnv(t)
 	neighAdd(t, int(port), "fd00:5e::2")
@@ -157,5 +158,63 @@ func TestXDPProgTransitLongSRH(t *testing.T) {
 				t.Errorf("%s SL=%d: incomplete next segment, want SRH_INVALID_DROP", sid, sl)
 			}
 		}
+	}
+}
+
+// Segment[1] is readable even when the rest of the declared SRH is missing.
+// Neither the inner payload nor Ethernet padding can supply the missing bytes.
+func TestXDPProgTransitSRHBounds(t *testing.T) {
+	port := slotEmptyEnv(t)
+	neighAdd(t, int(port), "fd00:5e::2")
+	h := newXDPTestHelperWithStats(t)
+	sid := net.ParseIP("fd00:1::1")
+	h.createSidFunction(sid.String()+"/128", actionEnd)
+	segs := []net.IP{net.ParseIP("fd00:5e:5e::1"), net.ParseIP("fd00:5e:5e::2"), sid}
+	frame, err := buildSRv6Packet(net.ParseIP("2001:db8::1"), sid, segs, 2)
+	must(t, "build SRH", err)
+	const off = ethHeaderLen + ipv6HeaderLen
+	check := func(name string, pkt []byte) {
+		t.Helper()
+		delta := statDelta(t, h)
+		ret, out := h.runOnIfindex(pkt, port)
+		if got := delta("SRH_INVALID_DROP"); ret != XDP_DROP || got != 1 || !bytes.Equal(out, pkt) {
+			t.Errorf("%s: action %d, SRH_INVALID_DROP +%d, want one drop before advancing the SRH", name, ret, got)
+		}
+	}
+	for _, c := range []struct {
+		name             string
+		hdrLen, last, sl byte
+	}{
+		{"declared list past frame", 32, 15, 2},
+		{"list past Hdr Ext Len", 4, 2, 2},
+		{"next index past Last Entry", 4, 1, 3},
+		{"list needs 256 units", 255, 127, 2},
+	} {
+		pkt := bytes.Clone(frame)
+		pkt[off+1], pkt[off+4], pkt[off+3] = c.hdrLen, c.last, c.sl
+		check(c.name, pkt)
+	}
+
+	// Include eight bytes of Pad1 TLVs after the list. Test each bound
+	// independently, then admit the exact fit.
+	const size = srhBaseLen + 3*ipv6AddrLen + 8
+	pkt := frame[:off+size]
+	pkt[off], pkt[off+1] = 59, 7 // No Next Header
+	clear(pkt[off+size-8:])
+	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], size-1)
+	check("SRH past IPv6 payload", pkt)
+	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], size)
+	check("SRH past frame", pkt[:len(pkt)-1])
+	if ret, out := h.runOnIfindex(pkt, port); ret != XDP_REDIRECT || out[off+3] != 1 || !bytes.Equal(out[off-16:off], segs[1]) {
+		t.Errorf("exact fit: action %d, want redirect to %s with SL 1", ret, segs[1])
+	}
+
+	// REPLACE-C-SID can still advance within a container at SL=0.
+	h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, 0, [16]byte{}, 4)
+	installBinding(t, h, "fd00:1:a:b::/64", B6CSID{B6Replace, 4, 4}, bindingRed, 2)
+	for _, dst := range []string{replDA(0x11112222, 2).String(), "fd00:1:a:b::82"} {
+		pkt := bindingPacket(t, dst, 0, "0:0:aa:bb::cc:dd")
+		binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], srhBaseLen+ipv6AddrLen-1)
+		check(dst+" container past IPv6 payload", pkt)
 	}
 }

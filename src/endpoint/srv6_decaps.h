@@ -9,13 +9,17 @@
 
 #include "core/srv6.h"
 
-// Calculate total headers to strip for decapsulation (L2 + IPv6 + SRH)
-// l3_offset: distance from packet start to IPv6 header (14, 18, or 22 for VLAN)
-// Returns: number of bytes to strip from front
-static __always_inline int calc_decap_strip_len(struct ipv6_sr_hdr *srh, __u16 l3_offset)
+// Strip the outer Ethernet (including tags), IPv6 and SRH headers.
+// At SL=0 no segment was read. Check Last Entry before using Hdr Ext
+// Len as the payload offset, or the inner packet could start in the list.
+static __always_inline int srv6_strip_outer(struct xdp_md *ctx,
+                                            const struct ipv6_sr_hdr *srh,
+                                            __u16 l3_offset)
 {
-    // L2 header (14/18/22 bytes) + IPv6 header (40 bytes) + SRH header (8 + hdrlen*8 bytes)
-    return l3_offset + sizeof(struct ipv6hdr) + 8 + (srh->hdrlen * 8);
+    if (!srh_list_fits(srh))
+        return 1;
+    int len = l3_offset + sizeof(struct ipv6hdr) + sizeof(*srh) + (srh->hdrlen * 8);
+    return bpf_xdp_adjust_head(ctx, len) ? 1 : 0;
 }
 
 // The EtherType of the exposed inner packet. The restored Ethernet header
@@ -69,8 +73,7 @@ static __always_inline int srv6_decap(
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));
 
     // Strip (L2 + Outer IPv6 + SRH) — includes VLAN tag if present
-    int strip_len = calc_decap_strip_len(srh, l3_offset);
-    if (bpf_xdp_adjust_head(ctx, strip_len))
+    if (srv6_strip_outer(ctx, srh, l3_offset))
         return -1;
 
     // Re-expand by ETH_HLEN (always 14 — output is untagged Ethernet)

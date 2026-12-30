@@ -73,8 +73,7 @@ static __always_inline int process_end_as(
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         if (aux->service.iface_out == 0)
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
-        int strip_len = calc_decap_strip_len(srh, l3_offset);
-        if (bpf_xdp_adjust_head(ctx, strip_len))
+        if (srv6_strip_outer(ctx, srh, l3_offset))
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;

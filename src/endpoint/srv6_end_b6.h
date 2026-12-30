@@ -186,7 +186,7 @@ static __always_inline int b6_replace_step(struct xdp_md *ctx, struct ipv6hdr *i
     __u8 sl = srh->segments_left, last = srh->first_segment;
     if (block < 1 || block > 15 - len)
         return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
-    if (last >= MAX_SEGMENTS || srh->hdrlen < 2 * (last + 1))
+    if (last >= MAX_SEGMENTS || !srh_list_fits(srh) || !srh_fits_packet(ip6h, srh, end))
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (!sl) {

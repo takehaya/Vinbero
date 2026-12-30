@@ -324,9 +324,8 @@ static __always_inline int end_dt2_srh(
     __builtin_memcpy(&outer_src, &ip6h->saddr, sizeof(struct in6_addr));
 
     // 4. Strip outer headers (Eth + IPv6 + SRH)
-    int strip_len = calc_decap_strip_len(srh, l3_offset);
-    if (bpf_xdp_adjust_head(ctx, strip_len)) {
-        DEBUG_PRINT("End.DT2: bpf_xdp_adjust_head failed\n");
+    if (srv6_strip_outer(ctx, srh, l3_offset)) {
+        DEBUG_PRINT("End.DT2: failed to strip outer headers\n");
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
