@@ -178,6 +178,9 @@ static __always_inline int process_end_m_gtp6_d(
 {
     void *data_end = (void *)(long)ctx->data_end;
 
+    if (!srh_packet_fits(ip6h, srh, data_end))
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
+
     // The tail-call target handled SL=0 before splitting by VLAN depth.
     if (srh->nexthdr != IPPROTO_UDP)
         return XDP_PASS;
@@ -371,6 +374,9 @@ static __always_inline int process_end_m_gtp6_d_di(
     __u16 l3_offset)
 {
     void *data_end = (void *)(long)ctx->data_end;
+
+    if (!srh_packet_fits(ip6h, srh, data_end))
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (srh->segments_left == 0)
         return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
