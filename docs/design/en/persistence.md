@@ -600,7 +600,10 @@ Pins from the older layout (where flood slots and RT2 peers shared 0–7 and Eth
 1. First, startup deletes EVPN FDB entries and peers written by the BGP applier based on owner. With BGP enabled, this includes entries owned by a previous `bgp.global.local_asn`; with BGP disabled, any remaining BGP applier entries are deleted regardless of ASN.
    - Ownerless peers in the Ethernet Segment peer range (32–63) and FDB entries pointing to them are deleted as well. In 8–31, only peers carrying an ECMP group (the old layout's Ethernet Segment peers) are deleted under this rule, while other peers stay as flood slot peers.
    - Dynamically learned MACs pointing to deleted peers (ownerless non-static remote FDB entries) are deleted on every start, even with BGP disabled, so known unicast traffic is not misforwarded to another peer that later reuses the index.
-   - With `graceful_restart` and BGP both enabled, startup keeps same-ASN applier entries until the sweep; see [EVPN entries under graceful restart](#evpn-entries-under-graceful-restart). Old-layout Ethernet Segment peers in 8–31 owned by the same-ASN applier or without an owner are still deleted at startup along with their FDB entries. Learned MACs behind kept peers stay, while those pointing to missing peers are removed.
+   - With `graceful_restart` and BGP both enabled, startup keeps same-ASN applier entries until the sweep (see [EVPN entries under graceful restart](#evpn-entries-under-graceful-restart)).
+     Startup still removes unowned Ethernet Segment peers in either layout and same-ASN Ethernet Segment peers in flood slots (8–31).
+     It removes their FDB entries first.
+     Learned MACs behind kept peers stay, while those pointing to missing peers are removed.
 2. Next, with or without BGP, if any peer with an ECMP group remains in a flood slot (0–31), startup is refused. Such entries have a non-applier owner, or are ownerless peers left during a BGP-disabled start with no other applier entries, and are never deleted by guessing. The error lists the BD, index, group, and owner.
 
 ```
@@ -802,7 +805,7 @@ Entries written by the BGP applier:
 - After deleting previous FDB entries (during the sweep, a sweep retry, pre-sweep segment dissolution, plugin previous-entry deletion, or learned-MAC cleanup), each bridge with EVPN auto-advertise replays local MACs from the Linux bridge FDB in TC mode or from `fdb_map` in XDP mode. A MAC that moved behind a local port while the daemon was down and whose old PE no longer advertises RT2 is installed and advertised if present there; XDP relearns missing MACs from traffic. If reading a bridge FDB fails, `vinberod` retries the failed bridges after 1, 2, 4, 8, and 16 seconds before logging warnings and stopping; `fdb_map` write failures log at debug level without retrying.
 - After the sweep deletes any bridge domain peer, EVPN routes replay so routes or segments previously blocked by peer-index exhaustion install.
 - An FDB entry whose RT2 arrived again but could not yet be written stays with its peer until [Retrying failed writes](srv6_bgp.md#retrying-failed-writes) succeeds, provided the entry already points to the route's peer. If the MAC moved to another peer that could not be written by the sweep, the sweep deletes the old entry and frees its peer index until the retry writes the new entry. Undeleted sweep entries retry through the same mechanism, while entries that moved to another owner are untouched.
-- Old-layout Ethernet Segment peers in 8–31 are deleted at startup with their referencing FDB entries ([BD peer indexes](#bd-peer-indexes)), logging `removed earlier-layout Ethernet Segment peers in the flood range before graceful restart`.
+- If startup removes unowned or old-layout Ethernet Segment peers and their FDB entries, it logs `removed obsolete Ethernet Segment peers and FDB entries before graceful restart` (see [BD peer indexes](#bd-peer-indexes)).
 
 Entries written by a cplane plugin (`PluginEvpnForward`):
 

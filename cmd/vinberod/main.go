@@ -2114,7 +2114,7 @@ func finalizeRestoredVRFs(declared, held []string, mgr *vrf.Manager, prog vrf.Pr
 // (purgeBGPHeadends, purgeBGPEVPN); with graceful restart on, localASN's
 // current-layout entries stay for the restarted applier to adopt and sweep
 // after End-of-RIB, while earlier-layout flood-range ES peers of localASN
-// or with no owner (and FDB pointers to them) are still purged before
+// and unowned ES peers of either layout (and their FDB pointers) go before
 // CheckBdPeerLayout; with BGP disabled, the learned MACs that point at a
 // removed peer (purgeDanglingLearnedFDB).
 func purgeEarlierBGPState(ops apply.PurgeOps, bgpEnabled bool, localASN uint32, gracefulRestart bool, lg *zap.Logger) error {
@@ -2125,7 +2125,7 @@ func purgeEarlierBGPState(ops apply.PurgeOps, bgpEnabled bool, localASN uint32, 
 		return purgeDanglingLearnedFDB(ops, lg)
 	}
 	if gracefulRestart {
-		return purgeLegacyFloodRangeESPeers(ops, localASN, lg)
+		return purgeESPeersBeforeRestart(ops, localASN, lg)
 	}
 	if err := purgeBGPHeadends(ops, localASN, false, lg); err != nil {
 		return err
@@ -2167,13 +2167,13 @@ func earlierRunSVIs(vrfs []vrf.VRF, keepIRB bool) []int {
 	return out
 }
 
-func purgeLegacyFloodRangeESPeers(ops apply.EVPNPurgeOps, localASN uint32, lg *zap.Logger) error {
+func purgeESPeersBeforeRestart(ops apply.EVPNPurgeOps, localASN uint32, lg *zap.Logger) error {
 	n, err := apply.PurgeLegacyFloodRangeESPeers(ops, localASN, lg)
 	if err != nil {
 		return err
 	}
 	if n > 0 {
-		lg.Info("removed earlier-layout Ethernet Segment peers in the flood range before graceful restart",
+		lg.Info("removed obsolete Ethernet Segment peers and FDB entries before graceful restart",
 			zap.Int("entries", n))
 	}
 	return nil

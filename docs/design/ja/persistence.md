@@ -605,7 +605,12 @@ key と value の構造は同一のため [互換条件](#pin-の互換条件) �
 1. まず、BGP applier が書いた EVPN の FDB と peer を owner に基づいて削除します。BGP 有効起動では前回の `bgp.global.local_asn` が現在と異なる分も含めて消し、BGP 無効起動でも残存する BGP applier 所有の entry は ASN を問わず削除します。
    - 併せて、Ethernet Segment peer 範囲 (32〜63) から owner のない peer とそれを指す FDB を削除します。8〜31 では ECMP group を持つ peer だけを同じ規則で消し、ほかは flood slot の peer として残します。
    - 削除した peer を指していた学習済み MAC (owner がなく static でない remote FDB) も、後続の別 peer への誤転送を防ぐため BGP 無効起動を含め毎回削除します。
-   - `graceful_restart` と BGP がともに有効な起動では、同一 ASN の applier entry を掃除まで残します。詳細は [graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry) を参照してください。ただし 8〜31 にある旧配置の Ethernet Segment peer (同一 ASN の applier 所有または owner なし) とそれを指す FDB は起動時に削除します。残した peer を指す学習済み MAC は残し、存在しない peer を指すものだけを削除します。
+   - `graceful_restart` と BGP がともに有効な起動では、同一 ASN の applier entry を掃除まで残します。
+     詳細は [graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry) を参照してください。
+     ただし、owner のない Ethernet Segment peer は新旧どちらの配置でも起動時に削除します。
+     旧配置の flood slot（8〜31）にある Ethernet Segment peer は、同一 ASN の applier のものも削除します。
+     いずれも peer を指す FDB entry を先に削除します。
+     残した peer を指す学習済み MAC は残し、存在しない peer を指すものだけを削除します。
 2. 続いて、BGP の有無にかかわらず flood slot (0〜31) に ECMP group を持つ peer が残っていれば起動を拒否します。BGP applier 以外の owner を持つ peer や、BGP 無効起動でほかに BGP applier entry がない状態で残った owner なし peer は推測で削除しません。エラーには BD、index、group、owner が列挙されます。
 
 ```
@@ -808,7 +813,7 @@ BGP applier が書いた entry は次のように扱います。
 - 前回の FDB entry を削除した後は、EVPN auto-advertise が有効な bridge ごとに TC では bridge の FDB、XDP では `fdb_map` からローカル MAC を読み直します。掃除、掃除再試行、segment 解消、plugin 前回 entry 削除、学習済み MAC 削除のいずれの後でも実行します。停止中にローカルポートへ移った MAC は一覧にあれば local entry として再広告し、XDP で消えた MAC は通信から再学習します。bridge FDB の読み込み失敗時は対象 bridge 全体を 1、2、4、8、16 秒後に再試行し、それでも失敗すれば warning を出して終了します。`fdb_map` 書き込み失敗は debug ログのみで再試行しません。
 - 掃除で bridge domain peer を削除した後は EVPN 経路を replay し、index 不足で書けなかった経路や segment を反映します。
 - RT2 を再受信したがまだ書き込めていない FDB entry は、すでに同じ peer を指していれば peer ごと残し ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) を参照)、MAC 移動で別 peer を指していて新 peer を掃除までに書けなかった場合は旧 entry を掃除で削除します。掃除で消せなかった entry も再試行で消し直し、他 owner へ移った entry には触れません。
-- 旧版が 8〜31 に書いた Ethernet Segment peer は、参照する FDB とともに起動時に削除し ([BD peer の index](#bd-peer-の-index) を参照)、`removed earlier-layout Ethernet Segment peers in the flood range before graceful restart` をログに出します。
+- 起動時に owner のない Ethernet Segment peer や旧配置の Ethernet Segment peer を参照元の FDB entry とともに削除すると、`removed obsolete Ethernet Segment peers and FDB entries before graceful restart` を log に出します（[BD peer の index](#bd-peer-の-index) を参照）。
 
 cplane plugin が書いた entry (`PluginEvpnForward`) の扱いは次のとおりです。
 

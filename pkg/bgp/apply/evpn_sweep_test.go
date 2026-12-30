@@ -274,6 +274,33 @@ func TestPurgeBuiltinEVPN_DanglingLearnedFDB(t *testing.T) {
 	}
 }
 
+// Losing the owner pin leaves ES peers that the graceful restart
+// inventory cannot adopt. Only the tagged peer can wait for replay.
+func TestGracefulRestartPurgesUnownedESPeer(t *testing.T) {
+	const asn = 65000
+	m := newESSweepDP()
+	lost := bpf.BdPeerKey{BdId: 100, Index: bpf.EsPeerRange.Base}
+	kept := bpf.BdPeerKey{BdId: 100, Index: lost.Index + 1}
+	m.peers[lost] = &bpf.HeadendEntry{GroupId: esGroupIDBase + 1}
+	m.peers[kept] = &bpf.HeadendEntry{GroupId: esGroupIDBase + 2}
+	m.peerOwners[kept] = bpf.OwnerBGPEVPN(asn)
+	m.peers[bpf.BdPeerKey{BdId: 101, Index: lost.Index}] = &bpf.HeadendEntry{GroupId: esGroupIDBase + 3}
+	mac := fdbKeyOf(100, "00:11:22:33:44:55")
+	m.fdb[mac] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: lost.Index, BdId: 100}
+
+	m.deleteFdbErr = errors.New("delete failed")
+	if _, err := PurgeLegacyFloodRangeESPeers(m, asn, zap.NewNop()); err == nil || m.peers[lost] == nil {
+		t.Errorf("failed FDB removal must keep its peer and stop startup: peers %v, %v", m.peers, err)
+	}
+	m.deleteFdbErr = nil
+	if _, err := PurgeLegacyFloodRangeESPeers(m, asn, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.fdb) != 0 || len(m.peers) != 1 || m.peers[kept] == nil {
+		t.Errorf("expected only the tagged ES peer to survive: fdb %v, peers %v", m.fdb, m.peers)
+	}
+}
+
 // The earlier ES layout put the synthetic peers inside the flood slots, where
 // a flood peer also lives; only the entry's group id tells them apart. An
 // index there must be swept when it is an ES peer and kept when it is not.
