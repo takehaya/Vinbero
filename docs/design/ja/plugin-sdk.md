@@ -359,7 +359,7 @@ key と value のサイズや BTF の型名も同じにしてください。
 
 ### plugin aux (SID 単位の設定値)
 
-SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw`（256 バイト）に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。aux の index を持つのは `endpoint` の SID（`sid_function_entry.aux_index`）だけです。CLI の `vinbero plugin aux` は `--map-type headend_v4|headend_v6|headend_l2` も受け付けますが、`headend_entry` には `aux_index` が無いため headend plugin へは index が渡りません。headend entry や BD peer から aux を参照することもできません。headend plugin から `sid_aux_map` を宣言して任意の index を参照すること自体は可能です。しかし、どの index がどの entry のものかを判別できないため、headend の設定は plugin 固有の map に置いてください。
+SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw` (256 バイト) に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。aux の index を持つのは `endpoint` の SID（`sid_function_entry.aux_index`）だけです。CLI の `vinbero plugin aux` は `--map-type headend_v4|headend_v6|headend_l2` も受け付けますが、`headend_entry` には `aux_index` が無いため headend plugin へは index が渡りません。headend entry や BD peer から aux を参照することもできません。headend plugin から `sid_aux_map` を宣言して任意の index を参照すること自体は可能です。しかし、どの index がどの entry のものかを判別できないため、headend の設定は plugin 固有の map に置いてください。
 
 plugin 作者は `struct <program>_aux` という名前で構造体を宣言し、`VINBERO_PLUGIN_AUX_TYPE` マクロで BTF に残します。
 

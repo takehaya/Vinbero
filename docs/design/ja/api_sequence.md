@@ -327,7 +327,7 @@ plugin 作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLU
 | RPC のフィールド | 型と値 | `vinbero sid create` のオプション |
 |---|---|---|
 | `plugin_aux_json` | string（JSON をサーバーが BTF に従って変換） | `--plugin-aux-json` または `--plugin-aux-json-file` |
-| `plugin_aux_raw` | bytes（256B 以内） | `--plugin-aux-hex` |
+| `plugin_aux_raw` | bytes (256B 以内) | `--plugin-aux-hex` |
 | `plugin_aux_index` | uint32（`PluginAuxAlloc` が返した独立 aux の index） | `--plugin-aux-index` |
 
 `--plugin-aux-hex` を使うと、CLI が 16 進文字列をバイト列に変換してから RPC を呼びます。上限は変換後の長さに適用されます。
