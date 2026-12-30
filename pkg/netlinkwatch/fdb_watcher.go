@@ -63,6 +63,7 @@ type macSinkEntry struct {
 type fdbMapOps interface {
 	GetHeadendL2(ifindex uint32, vlanID uint16) (*bpf.HeadendEntry, error)
 	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
+	GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
 	AgeFdbEntries(maxAgeNs uint64, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
 	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
@@ -998,7 +999,8 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	err := w.mapOps.DeleteLearnedFdb(bdID, net.HardwareAddr(mac), uint32(neigh.LinkIndex))
+	oif := w.bridgeDeletePort(bdID, neigh)
+	err := w.mapOps.DeleteLearnedFdb(bdID, mac, oif)
 	if err != nil {
 		w.logger.Debug("Failed to delete FDB entry from BPF map",
 			zap.String("mac", mac.String()),
@@ -1009,6 +1011,24 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 		w.notifyMAC(sinks, bdID, mac, false)
 	}
 	w.releaseLocal(bdID, mac)
+}
+
+// When a bridge takes a port's MAC, Linux can report its removal only
+// on the bridge. Use the recorded port only if it has disappeared.
+// DeleteLearnedFdb rechecks the port and ownership before deleting.
+func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) uint32 {
+	reported := uint32(n.LinkIndex)
+	if n.LinkIndex != n.MasterIndex || n.State&netlink.NUD_PERMANENT == 0 {
+		return reported
+	}
+	entry, err := w.mapOps.GetFdb(bdID, n.HardwareAddr)
+	if err != nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == reported {
+		return reported
+	}
+	if _, err := w.lookupDeviceAddr(int(entry.Oif)); errors.As(err, &netlink.LinkNotFoundError{}) {
+		return entry.Oif
+	}
+	return reported
 }
 
 // learnFromBridge applies one bridge FDB entry. The address of a bridge port

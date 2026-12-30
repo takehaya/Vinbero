@@ -1,6 +1,7 @@
 package netlinkwatch
 
 import (
+	"errors"
 	"net"
 	"testing"
 
@@ -132,6 +133,53 @@ func TestFDBWatcherHandleNeighUpdate(t *testing.T) {
 			t.Logf("SUCCESS: multicast MAC → skipped")
 		}
 	})
+}
+
+// When the bridge takes a port's MAC, the kernel can report its deletion
+// only on the bridge. The next ageing pass must not advertise the gone port.
+func TestFDBWatcherBridgeMACRemoval(t *testing.T) {
+	w, maps := newTestFDBWatcher(t)
+	w.neighList = func(int, int) ([]netlink.Neigh, error) { return nil, nil }
+	for _, tt := range []struct {
+		name    string
+		state   int
+		portErr error
+		keep    bool
+	}{
+		{"gone port", netlink.NUD_PERMANENT, netlink.LinkNotFoundError{}, false},
+		{"live port", netlink.NUD_PERMANENT, nil, true},
+		{"lookup failed", netlink.NUD_PERMANENT, errors.New("busy"), true},
+		{"learned MAC", netlink.NUD_REACHABLE, netlink.LinkNotFoundError{}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sink := &fakeMACSink{}
+			w.SetMACSink(sink)
+			w.deviceAddr = func(int) (net.HardwareAddr, error) { return ownMAC, nil }
+			w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, ownMAC, tt.state))
+			if entry, err := maps.GetFdb(100, ownMAC); err != nil || entry.Oif != 3 {
+				t.Fatalf("initial port entry = %+v, %v", entry, err)
+			}
+
+			w.deviceAddr = func(index int) (net.HardwareAddr, error) {
+				if index != 3 {
+					t.Fatalf("looked up ifindex %d, want port 3", index)
+				}
+				return ownMAC, tt.portErr
+			}
+			del := bridgeUpdate(unix.RTM_DELNEIGH, ownMAC, tt.state)
+			del.LinkIndex = del.MasterIndex
+			w.handleNeighUpdate(del)
+			if got := maps.LocalFdbSeen(100, ownMAC, 0); got != tt.keep {
+				t.Errorf("port entry present = %v, want %v", got, tt.keep)
+			}
+			if !tt.keep {
+				w.ageAndWithdraw(300e9)
+				if got := addsOf(sink); len(got) != 0 {
+					t.Errorf("advertised deleted port MACs %v", got)
+				}
+			}
+		})
+	}
 }
 
 // The real watcher must not reserve rpc:v1 for kernel learning. BGP must
