@@ -1183,14 +1183,15 @@ The codec `gobgp-463bc5ff-mup-draft01/binary-v1` replaces `gobgp-v4.11.0-mup-dra
 
 Until step 3, native plugins and WASM plugins that refuse the new codec in `Configure` stay unrestored. A plugin with an input policy refuses it if it reads its configuration with `DecodeInputConfig`. For an unrestored plugin:
 
-- Entries in pinned maps stay as the old daemon left them. No BGP update changes them.
-- The plugin's SR Policy candidates are not put back, so they steer no route once the restart has settled.
+- Entries in pinned maps stay as the old daemon left them. No BGP update changes them. A local SID that was already draining still ends at its deadline.
+- The plugin's SR Policy candidates are not put back. With graceful restart they stop steering routes when the restart settles, without it at the start.
 - Behavior claims and MUP or EVPN delegations stay reserved, so the built-in applier does not install those routes either.
-- A local SID with `decap_vrf` drops the packets it passes to built-in decapsulation once the new programs take over, because its VRF grant is not pinned and returns only when the plugin declares the SID again.
-- The plugin's routes are not advertised, so neighbors remove them when the restart completes.
-- With graceful restart, the plugin's EVPN entries survive its registration only while the restart has not settled. A later registration deletes them and writes them again.
+- A local SID with `decap_vrf` drops the packets it passes to built-in decapsulation once the new programs run, because its VRF grant is not pinned and returns only when the plugin declares the SID again.
+- The plugin's routes are not advertised. Neighbors remove them when the session goes down or, with graceful restart, when the restart completes.
 
-Any other WASM plugin starts with its old module. If it reads `BGPPath`, `gobgppath.Decode` returns `ErrCodec` and `Route.BGPKey` finds no key for every path until you register the rebuilt module. Such a plugin is running, so a declaration it makes without those paths removes the entries it leaves out. A plugin that uses neither an input policy nor `BGPPath` needs no rebuild.
+Registering such a plugin again takes over its local SIDs. Its EVPN entries stay in place only if graceful restart is enabled and has not settled yet, and the headends of a plugin with an input policy only if it declared keyed groups. Otherwise the registration deletes them and the replay writes them again.
+
+Any other WASM plugin starts with its old module. If it reads `BGPPath`, `gobgppath.Decode` returns `ErrCodec` and `Route.BGPKey` finds no key for every path until you register the rebuilt module. Such a plugin is running, so a declaration it makes without those paths removes the entries it leaves out. The host refuses the advertisements it encodes with `gobgppath`. A plugin that uses neither an input policy nor `BGPPath` needs no rebuild.
 
 To go back to a version with the previous codec, use the same order with plugins built for that version.
 
