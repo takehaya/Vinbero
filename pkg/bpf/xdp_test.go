@@ -3132,15 +3132,19 @@ func TestXDPProgEndMGtp6DPayloadLengthInsideHeaders(t *testing.T) {
 			if c.frame > 0 {
 				pkt = pkt[:innerOff+c.frame]
 			}
-			before := readStatPackets(t, h)["GTP_DROP"]
+			before := readStatPackets(t, h)
 			ret, out := h.run(pkt)
 			if !c.accept {
 				if ret != XDP_DROP {
 					t.Errorf("got action %d, want XDP_DROP; Payload Length out %d",
 						ret, binary.BigEndian.Uint16(out[ethHeaderLen+4:]))
 				}
-				if d := readStatPackets(t, h)["GTP_DROP"] - before; d != 1 {
-					t.Errorf("GTP_DROP rose by %d, want 1", d)
+				counter := "GTP_DROP"
+				if c.payloadLen < srhLen {
+					counter = "SRH_INVALID_DROP"
+				}
+				if d := readStatPackets(t, h)[counter] - before[counter]; d != 1 {
+					t.Errorf("%s rose by %d, want 1", counter, d)
 				}
 				return
 			}
@@ -4572,6 +4576,31 @@ func TestXDPProgEndAMNegative(t *testing.T) {
 		ret, _ := h.runOnIfindex(back, 1)
 		if ret != XDP_DROP {
 			t.Fatalf("expected XDP_DROP for a non-masqueraded DA, got %d", ret)
+		}
+	})
+
+	t.Run("return with SRH past IPv6 payload drops", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		if _, err := h.mapOps.CreateServiceIngress(1, 7, &ServiceIngressEntry{
+			Behavior: SvcRetAM, InnerTypeMask: SvcInnerIPv6,
+		}); err != nil {
+			t.Fatalf("create service ingress: %v", err)
+		}
+		segments := []net.IP{net.ParseIP("fc00:3::3"), net.ParseIP("fc00:4::4")}
+		pkt, err := buildSRv6PacketWithInnerIPv4(net.ParseIP("fc00::1"), segments[0], segments, 1,
+			innerSrc, innerDst)
+		if err != nil {
+			t.Fatalf("build packet: %v", err)
+		}
+		back := make([]byte, 0, len(pkt)+4)
+		back = append(back, pkt[0:12]...)
+		back = append(back, 0x81, 0x00, 0x00, 0x07)
+		back = append(back, 0x86, 0xDD)
+		back = append(back, pkt[14:]...)
+		binary.BigEndian.PutUint16(back[18+4:], srhBaseLen+ipv6AddrLen*uint16(len(segments))-1)
+		ret, out := h.runOnIfindex(back, 1)
+		if ret != XDP_DROP || !bytes.Equal(out, back) {
+			t.Fatalf("action %d, want an unchanged dropped packet", ret)
 		}
 	})
 }

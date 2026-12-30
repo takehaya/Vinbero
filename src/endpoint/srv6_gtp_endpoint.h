@@ -14,7 +14,7 @@
 #include "core/srv6_gtp.h"
 #include "headend/srv6_headend_utils.h"
 #include "core/srv6_fib.h"
-#include "endpoint/srv6_endpoint_core.h" // endpoint_nosrh_not_decapsulated
+#include "endpoint/srv6_endpoint_core.h" // endpoint_not_decapsulated
 #include "endpoint/srv6_gtp_encap.h" // gtp_e_save_macs, gtp_e_fib_action
 #include "headend/srv6_gtp6_headend.h" // gtp6_d_parse, gtp6_d_build_srv6_policy
 
@@ -34,6 +34,17 @@ enum {
     // IPv6 + SRH chunks that fit scratch_buf behind the longest head.
     GTP6D_MAX_CHUNKS = (SCRATCH_BUF_SIZE - GTP6D_HEAD_LEN) / GTP6D_CHUNK,
 };
+
+// Keep the SRH bounds check out of the large GTP conversion frame. The
+// endpoint also re-dispatches to a local next SID, whose spent-SRH helper is
+// noinline; inlining this check there would put that call chain over the
+// 480-byte stack budget on the verifier's 512-byte limit.
+static __noinline int gtp6d_srh_fits_packet(const struct ipv6hdr *ip6h,
+                                            const struct ipv6_sr_hdr *srh,
+                                            const void *data_end)
+{
+    return srh_packet_fits(ip6h, srh, data_end);
+}
 
 // Copy the nchunks * 8 bytes of IPv6 + SRH at l3_offset, and the head before
 // them, from data to scratch. Returns 0, or -1 when the packet is shorter.
@@ -178,8 +189,8 @@ static __always_inline int process_end_m_gtp6_d(
 {
     void *data_end = (void *)(long)ctx->data_end;
 
-    // SRH nexthdr must indicate UDP (GTP-U payload) and SL must be > 0.
-    if (srh->nexthdr != IPPROTO_UDP || srh->segments_left == 0)
+    // The tail-call target handled SL=0 before splitting by VLAN depth.
+    if (srh->nexthdr != IPPROTO_UDP)
         return XDP_PASS;
 
     // Parse GTP-U from the payload after SRH
@@ -304,7 +315,7 @@ static __always_inline int process_end_m_gtp6_d(
 // source S, with Args.Mob.Session in SRH[0], as H.M.GTP6.D does for a
 // headend entry. A packet that is not GTP-U (S10-S11) goes to the kernel,
 // and so does any packet to a SID with no policy bound, unless it carries a
-// tunnel payload the kernel would forward (endpoint_nosrh_not_decapsulated).
+// tunnel payload the kernel would forward (endpoint_not_decapsulated).
 //
 // Receives: [Eth][tags?][IPv6(DA=SID)][UDP:2152][GTP-U(+ext)][Inner IP]
 // Produces: [Eth][IPv6(DA=first SID of B)][SRH(B, Args.Mob.Session in SRH[0])][Inner IP]
@@ -317,7 +328,7 @@ static __always_inline int process_end_m_gtp6_d_nosrh(
     __u16 l3_offset)
 {
     if (ip6h->nexthdr != IPPROTO_UDP)
-        return endpoint_nosrh_not_decapsulated(ctx, ip6h->nexthdr, l3_offset);
+        return endpoint_not_decapsulated(ctx, ip6h->nexthdr, l3_offset);
     if (!aux || aux->gtp6d.num_segments == 0)
         return XDP_PASS;
 
@@ -372,7 +383,11 @@ static __always_inline int process_end_m_gtp6_d_di(
 {
     void *data_end = (void *)(long)ctx->data_end;
 
-    // SRH nexthdr must indicate UDP (GTP-U payload)
+    if (!gtp6d_srh_fits_packet(ip6h, srh, data_end))
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
+
+    if (srh->segments_left == 0)
+        return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
     if (srh->nexthdr != IPPROTO_UDP)
         return XDP_PASS;
 

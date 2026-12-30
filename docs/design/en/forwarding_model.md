@@ -32,6 +32,10 @@ Next come two per-circuit lookups keyed by `{ifindex, vlan}`:
 - Second, `try_l2_headend` checks `headend_l2_map`. A circuit with `bd_id` 0 encapsulates every frame directly, while a bridge-domain circuit learns the source MAC up to the BD's learning cap and looks up `fdb_map`.
 - When a unicast frame in a bridge domain is addressed to that BD's EVPN IRB anycast gateway MAC, handling depends on the IRB mode. Symmetric IRB switches `vrf_id` to the IRB L3 VRF and goes straight to the L3 headend stage. Asymmetric IRB resolves the packet in the VRF FIB and forwards it through the egress SVI; however, on an UNREACHABLE, BLACKHOLE, or PROHIBIT result, or an egress with no SVI mapping, it also switches to the IRB L3 VRF and enters the L3 headend stage so a matching RT5 can encapsulate it. A blackhole route in the IRB VRF therefore does not stop a packet that an RT5 matches.
 
+When End, End.X, End.T, End.AN or End.B6 advances an incoming SRH, the next segment can lie beyond the first ten entries.
+The SID checks the index against Last Entry, the list against Hdr Ext Len and the entire SRH against both the received frame and the IPv6 Payload Length ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1)).
+The limits on locally configured policies, REPLACE-C-SID containers and service proxies still apply.
+
 Only non-IRB IPv6 packets with `vrf_id` 0 look up `sid_function_map`. An IPv6 packet from an access circuit of a tenant VRF, or one routed by symmetric IRB, skips the SID table and goes directly to the headend lookup even if its destination is a local SID of this node. See [vrf.md](vrf.md#local-sids-and-acs) for how ACs interact with local SIDs.
 
 Deleting a SID of `/48` or longer keeps a held entry in `sid_function_map` for `settings.sid_hold_time_sec`. The default `0` disables holds. A packet matching a held entry is dropped before any SID behavior or covering headend runs. Inspect or end holds with `vinbero sid hold list` and `vinbero sid hold release`; see [troubleshooting.md](troubleshooting.md) for operational procedures.
@@ -153,6 +157,11 @@ After decap, Vinbero looks up the inner packet's destination with `bpf_fib_looku
 | Neighbour unresolved | Hand to the kernel | Hand to tc with the lookup answer attached |
 | Destination not forwarded (local address, no route, broadcast, and so on), IP forwarding disabled, or LWT route | Hand to the kernel | Drop |
 | Lookup error, such as a missing VRF device | Drop | Same |
+
+A unicast lookup can return a default gateway for a multicast destination, the IPv4 limited broadcast address (`255.255.255.255`), a loopback address (`127.0.0.0/8`, `::1`) or an unspecified address (`0.0.0.0`, `::`).
+Vinbero treats a resolved or unresolved next hop for any of these destinations as `NOT_FWDED`.
+It leaves the TTL or Hop Limit intact and hands the packet to the kernel on ingress (`DECAP_KERNEL`), or drops it for a lookup on a VRF device or a service proxy in FIB mode (`DECAP_NOT_HANDED`).
+This check applies to lookups of the inner destination. A configured adjacency still selects the next hop directly.
 
 A lookup on the ingress interface matches the lookup the kernel performs on receiving the packet. Results that XDP does not handle are therefore handed to the kernel with `XDP_PASS`, letting the kernel redo the route lookup and resolve the neighbour or return ICMP.
 

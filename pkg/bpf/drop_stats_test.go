@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 
@@ -394,4 +395,97 @@ func TestCircuitActionCountedOnce(t *testing.T) {
 	}
 	must(t, "empty service slot", h.objs.ServiceReturnProgs.Delete(uint32(SvcRetAS)))
 	check(100, MapTypeServiceReturn, SvcRetAS, "SERVICE_PROXY_DROP")
+}
+
+// The tail-call epilogue counts DROP once. The decapsulator also records
+// why it refused the packet, with or without an SRH.
+func TestDropReasonStatsDecapHeaders(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	sid := vrfSelSID(1)
+	prefix := sid.String() + "/128"
+	check := func(name string, pkt []byte, reason string) {
+		t.Helper()
+		delta := statDelta(t, h)
+		ret, _ := h.run(pkt)
+		if ret != XDP_DROP || delta("DROP") != 1 || delta(reason) != 1 {
+			t.Errorf("%s: action %d, DROP +%d, %s +%d, want drop and +1 each", name, ret, delta("DROP"), reason, delta(reason))
+		}
+	}
+	adj, _ := ParseIPv6("fd00:5e::2")
+	for _, c := range []struct {
+		name           string
+		action, flavor uint8
+		aux            *SidAuxEntry
+		wantProto      byte // 0 accepts both families
+	}{
+		{"DT4", actionEndDT4, 0, nil, 4},
+		{"DT6", actionEndDT6, 0, nil, 41},
+		{"DT46", actionEndDT46, 0, nil, 0},
+		{"DX4", actionEndDX4, 0, nil, 4},
+		{"DX6", actionEndDX6, 0, nil, 41},
+		{"DX4 adjacency", actionEndDX4, 0, NewSidAuxDx4Nexthop([4]byte{10, 9, 0, 2}), 4},
+		{"DX6 adjacency", actionEndDX6, 0, NewSidAuxNexthop(adj), 41},
+		{"End USD", actionEnd, flavorUSD, nil, 0},
+		{"End.X USD", actionEndX, flavorUSD, NewSidAuxNexthop(adj), 0},
+	} {
+		entry := &SidFunctionEntry{Action: c.action, Flavor: c.flavor}
+		must(t, c.name, h.mapOps.CreateSidFunction(prefix, entry, c.aux, OwnerRPC))
+		for _, form := range []struct {
+			name  string
+			noSRH bool
+		}{{" SRH", false}, {" reduced", true}} {
+			for _, proto := range []byte{4, 41} {
+				pkt, _, _ := decapPacket(t, sid, proto == 4, form.noSRH)
+				if c.wantProto != 0 && c.wantProto != proto {
+					check(c.name+form.name+" wrong IP version", pkt, "DECAP_PROTO_DROP")
+					continue
+				}
+				check(c.name+form.name+" short inner", pkt[:innerOffset(t, pkt)+12], "PKT_PARSE_DROP")
+				if !form.noSRH {
+					shortReason := "PKT_PARSE_DROP"
+					if c.aux != nil || (c.action == actionEnd && c.flavor == flavorUSD) {
+						shortReason = "SRH_INVALID_DROP"
+					}
+					check(c.name+" short SRH", pkt[:innerOffset(t, pkt)-1], shortReason)
+					// Keep a valid inner packet at the declared offset, but
+					// claim a second segment that would overlap it.
+					pkt[ethHeaderLen+ipv6HeaderLen+4] = 1
+					reason := "PKT_PARSE_DROP"
+					if c.aux != nil || (c.action == actionEnd && c.flavor == flavorUSD) {
+						reason = "SRH_INVALID_DROP" // checked before adjacency resolution
+					}
+					check(c.name+" Last Entry past SRH", pkt, reason)
+					badPayload := append([]byte(nil), pkt...)
+					binary.BigEndian.PutUint16(badPayload[ethHeaderLen+4:], srhBaseLen+ipv6AddrLen-1)
+					check(c.name+" SRH past IPv6 Payload Length", badPayload, reason)
+				}
+			}
+		}
+		must(t, "delete "+c.name, h.mapOps.DeleteSidFunction(prefix, OwnerRPC))
+	}
+
+	frame, err := buildL2EncapsulatedPacket(net.ParseIP("fd00:1::1"), sid, []net.IP{sid}, 0, 100,
+		net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), true)
+	must(t, "build L2 packet", err)
+	reduced, err := buildL2EncapsulatedPacketNoSRH(net.ParseIP("fd00:1::1"), sid, 100,
+		net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), true)
+	must(t, "build reduced L2 packet", err)
+	for _, c := range []struct {
+		name    string
+		install func()
+	}{
+		{"DX2", func() { h.createSidFunctionWithOIF(prefix, actionEndDX2, 1) }},
+		{"DX2V", func() { h.createSidFunctionWithTableID(prefix, actionEndDX2V, 10) }},
+		{"DT2", func() { h.createSidFunctionWithBD(prefix, actionEndDT2, 100) }},
+		{"DT2M", func() { h.createSidFunctionWithBD(prefix, actionEndDT2M, 100) }},
+	} {
+		c.install()
+		check(c.name+" short SRH", frame[:innerOffset(t, frame)-1], "PKT_PARSE_DROP")
+		check(c.name+" short Ethernet", frame[:innerOffset(t, frame)+12], "PKT_PARSE_DROP")
+		check(c.name+" reduced short Ethernet", reduced[:innerOffset(t, reduced)+12], "PKT_PARSE_DROP")
+		bad := append([]byte(nil), frame...)
+		bad[ethHeaderLen+ipv6HeaderLen+4] = 1
+		check(c.name+" Last Entry past SRH", bad, "PKT_PARSE_DROP")
+		must(t, "delete "+c.name, h.mapOps.DeleteSidFunction(prefix, OwnerRPC))
+	}
 }

@@ -283,7 +283,7 @@ func TestXDPProgPluginEndTNoSRHUSD(t *testing.T) {
 	})
 }
 
-// A tunnel payload without an SRH that an End, End.X, End.T or End.B6
+// A tunnel payload without an SRH or with a spent SRH that an End, End.X, End.T or End.B6
 // family SID, End.M.GTP6.D or End.M.GTP6.D.Di does not decapsulate (no USD,
 // or an Ethernet frame) goes to the kernel only when the kernel would not
 // forward it: as it arrived, it would go back towards the route covering the
@@ -324,6 +324,22 @@ func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 		must(t, "create "+s, h.mapOps.CreateSidFunction(s, &SidFunctionEntry{Action: actionEndMGTP6D}, NewSidAuxGtp6d(8), OwnerRPC))
 	}
 	const ipip, ipv6, ethernet = 4, 41, 143
+	check := func(name string, pkt []byte, want uint32) {
+		t.Helper()
+		delta := statDelta(t, h)
+		ret, out := h.runOnIfindex(pkt, port)
+		var drops uint64
+		if want == XDP_DROP {
+			drops = 1
+		}
+		if ret != want || delta("DECAP_PROTO_DROP") != drops || delta("DROP") != drops {
+			t.Errorf("%s: action %d, DECAP_PROTO_DROP +%d, DROP +%d, want %d, +%d, +%d",
+				name, ret, delta("DECAP_PROTO_DROP"), delta("DROP"), want, drops, drops)
+		}
+		if !bytes.Equal(out, pkt) {
+			t.Errorf("%s: the packet was modified", name)
+		}
+	}
 	for _, c := range []struct {
 		name   string
 		sid    string
@@ -378,23 +394,30 @@ func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 	} {
 		// Not a subtest: the namespace belongs to this goroutine's thread.
 		c.create(c.sid)
-		before := readStatPackets(t, h)["DECAP_PROTO_DROP"]
-		ret, out := h.runOnIfindex(c.pkt, port)
+		check(c.name, c.pkt, c.want)
+
+		// With the last segment consumed, an IP tunnel at a non-USD
+		// SID has the same verdict for all three tunnel protocols.
+		dst := net.IP(c.pkt[ethHeaderLen+24 : ethHeaderLen+ipv6HeaderLen])
+		src := net.ParseIP("2001:db8:1::1")
+		switch c.pkt[ethHeaderLen+6] {
+		case ipip:
+			v4, _, _ := decapPacket(t, dst, true, false)
+			v6, _, _ := decapPacket(t, dst, false, false)
+			check(c.name+" SL=0 IPv4", v4, c.want)
+			check(c.name+" SL=0 IPv6", v6, c.want)
+			fallthrough
+		case ethernet:
+			frame, err := buildL2EncapsulatedPacket(src, dst, []net.IP{dst}, 0, 100,
+				net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), true)
+			must(t, "build inner Ethernet", err)
+			check(c.name+" SL=0 Ethernet", frame, c.want)
+		case 58:
+			echo, err := buildSRv6Packet(src, dst, []net.IP{dst}, 0)
+			must(t, "build ICMPv6", err)
+			check(c.name+" SL=0 ICMPv6", echo, c.want)
+		}
 		must(t, "delete "+c.sid, h.mapOps.DeleteSidFunction(c.sid, OwnerRPC))
-		if ret != c.want {
-			t.Errorf("%s: action = %d, want %d", c.name, ret, c.want)
-			continue
-		}
-		if c.want == XDP_PASS && !bytes.Equal(out[:len(c.pkt)], c.pkt) {
-			t.Errorf("%s: the packet was modified", c.name)
-		}
-		want := before
-		if c.want == XDP_DROP {
-			want++
-		}
-		if got := readStatPackets(t, h)["DECAP_PROTO_DROP"]; got != want {
-			t.Errorf("%s: DECAP_PROTO_DROP = %d, want %d", c.name, got, want)
-		}
 	}
 
 	// Valid GTP-U without an SRH to the same bound End.M.GTP6.D SID is still translated.

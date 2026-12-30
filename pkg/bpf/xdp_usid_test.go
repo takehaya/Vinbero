@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"net"
 	"os"
 	"strings"
@@ -211,6 +212,22 @@ func TestXDPProgEndUn(t *testing.T) {
 		ret, _ := h.run(pkt)
 		if ret != XDP_DROP {
 			t.Errorf("expected XDP_DROP, got %d", ret)
+		}
+	})
+
+	t.Run("malformed SRH is rejected before shifting", func(t *testing.T) {
+		segs := []net.IP{net.ParseIP("fd00:9:9::1"), net.ParseIP("fd00:aaaa:bbbb::")}
+		pkt, err := buildSRv6Packet(src, segs[1], segs, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const srhOffset = ethHeaderLen + ipv6HeaderLen
+		pkt[srhOffset+1] = 32 // the declared SRH extends past the frame
+		pkt[srhOffset+4] = 1  // keep Last Entry within that declaration
+		want := append([]byte(nil), pkt...)
+		ret, out := h.run(pkt)
+		if ret != XDP_DROP || !bytes.Equal(out, want) {
+			t.Fatalf("action %d, want an unchanged dropped packet", ret)
 		}
 	})
 }

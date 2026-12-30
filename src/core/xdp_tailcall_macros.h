@@ -140,7 +140,7 @@
 // SRH. It does not parse one then and returns nosrh_action, an expression
 // that may use ctx, tctx and l3_off: the built-in End and End.AN decapsulate
 // there for the USD flavor, and every built-in target hands what it does not
-// decapsulate to endpoint_nosrh_not_decapsulated, so that a tunnel payload
+// decapsulate to endpoint_not_decapsulated, so that a tunnel payload
 // the kernel would only forward unchanged is dropped.
 #define DEFINE_ENDPOINT_LOCALSID_OR(prog_name, fn, nosrh_action)              \
 SEC("xdp")                                                                    \
@@ -207,11 +207,11 @@ int prog_name(struct xdp_md *ctx)                                             \
 //
 // Use this macro for any End.* function that decapsulates the SR packet — the
 // reduced-encap form lacks an SRH so callers cannot rely on a Routing header
-// being present. Current users: End.DT2, End.DT2M, End.M.GTP4.E, End.M.GTP6.E,
-// and End.M.GTP6.D, whose no-SRH path takes raw GTP-U/IPv6 to the SID into
-// its bound policy (RFC 9433 §6.3). Other transit/forwarding End.* stay on
-// Pattern A (DEFINE_ENDPOINT_LOCALSID_AUX).
+// being present. Current users: End.DT2, End.DT2M, End.M.GTP4.E and End.M.GTP6.E.
 #define DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(prog_name, srh_fn, nosrh_fn)        \
+    DEFINE_ENDPOINT_DUAL_WITH(prog_name, srh_fn, nosrh_fn, CALL_WITH_CONST_L3)
+
+#define DEFINE_ENDPOINT_DUAL_WITH(prog_name, srh_fn, nosrh_fn, call_l3)       \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \
 {                                                                             \
@@ -228,7 +228,7 @@ int prog_name(struct xdp_md *ctx)                                             \
         if ((void *)(ip6h + 1) > _data_end)                                   \
             TAILCALL_RETURN(ctx, XDP_DROP);                                   \
                                                                               \
-        int action = CALL_WITH_CONST_L3(l3_off, nosrh_fn, ctx, ip6h,          \
+        int action = call_l3(l3_off, nosrh_fn, ctx, ip6h,                     \
                                         tctx->inner_proto,                    \
                                         &tctx->sid_entry, aux);               \
         TAILCALL_RETURN(ctx, action);                                         \
@@ -239,7 +239,7 @@ int prog_name(struct xdp_md *ctx)                                             \
     struct ipv6_sr_hdr *srh;                                                  \
     TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);                          \
                                                                               \
-    int action = CALL_WITH_CONST_L3(l3_off, srh_fn, ctx, ip6h, srh,           \
+    int action = call_l3(l3_off, srh_fn, ctx, ip6h, srh,                      \
                                     &tctx->sid_entry, aux);                   \
     TAILCALL_RETURN(ctx, action);                                             \
 }

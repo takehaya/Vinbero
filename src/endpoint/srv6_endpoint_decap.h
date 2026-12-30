@@ -65,6 +65,8 @@ static __always_inline int decap_and_fib_v4(
     if (srh->segments_left != 0)
         return xdp_drop_ctx(ctx, STATS_SEGMENTS_LEFT_DROP);
 
+    if (srh->nexthdr != IPPROTO_IPIP)
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     if (srv6_decap(ctx, srh, IPPROTO_IPIP, l3_offset) != 0)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -90,6 +92,8 @@ static __always_inline int decap_and_fib_v6(
     if (srh->segments_left != 0)
         return xdp_drop_ctx(ctx, STATS_SEGMENTS_LEFT_DROP);
 
+    if (srh->nexthdr != IPPROTO_IPV6)
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     if (srv6_decap(ctx, srh, IPPROTO_IPV6, l3_offset) != 0)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -181,17 +185,16 @@ static __always_inline int process_end_dx2(
         return XDP_DROP;
     }
 
-    int strip_len = calc_decap_strip_len(srh, l3_offset);
-    if (bpf_xdp_adjust_head(ctx, strip_len)) {
-        DEBUG_PRINT("End.DX2: bpf_xdp_adjust_head failed\n");
-        return XDP_DROP;
+    if (srv6_strip_outer(ctx, srh, l3_offset)) {
+        DEBUG_PRINT("End.DX2: failed to strip outer headers\n");
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *inner_eth = data;
     if ((void *)(inner_eth + 1) > data_end) {
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     DEBUG_PRINT("End.DX2: Decapsulated, redirect to ifindex %d\n", oif);

@@ -192,3 +192,83 @@ func TestXDPProgDecapUnresolvedNeighbourInnerHop(t *testing.T) {
 		})
 	}
 }
+
+// Even with a resolved default gateway, a multicast or limited broadcast
+// destination must not leave as unicast. Keep the hop for the kernel on
+// ingress and never pass a VRF's packet into the ingress table.
+func TestXDPProgDecapSpecialDestinations(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		table uint32
+		want  uint32
+		stat  string
+	}{
+		{"ingress", 0, XDP_PASS, "DECAP_KERNEL"},
+		{"VRF", 121, XDP_DROP, "DECAP_NOT_HANDED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inNewNetns(t)
+			enableIPForwarding(t)
+			mac, _ := net.ParseMAC("02:5e:00:00:00:21")
+			vrf, err := vrfSelectTable(t, "special", tc.table, 0x21, mac)
+			must(t, "create table", err)
+			table := "main"
+			if vrf != 0 {
+				table = "121"
+			}
+			ipCmd(t, "-4", "route", "add", "default", "via", "10.250.33.2", "dev", "special-p", "table", table)
+			ipCmd(t, "-6", "route", "add", "default", "via", "fd00:5e:21::2", "dev", "special-p", "table", table)
+			h := newXDPTestHelperWithStats(t)
+			sid := vrfSelSID(1)
+			h.createSidFunctionWithVRF(sid.String()+"/128", actionEndDT46, vrf)
+			for _, address := range []string{"224.0.0.5", "239.1.2.3", "255.255.255.255", "0.0.0.0", "127.0.0.1",
+				"::", "::1", "ff02::1", "192.0.2.1", "2001:db8:77::1"} {
+				dst := net.ParseIP(address)
+				src, kind := net.ParseIP("2001:db8::1"), innerTypeIPv6
+				if dst.To4() != nil {
+					src, kind = net.ParseIP("10.0.0.1"), innerTypeIPv4
+				}
+				want, stat, hop := tc.want, tc.stat, uint8(64)
+				if dst.IsGlobalUnicast() {
+					want, stat, hop = XDP_REDIRECT, "DECAP_REDIRECT", 63
+				}
+				for _, noSRH := range []bool{true, false} {
+					outer := net.ParseIP("fd00:1::1")
+					var pkt []byte
+					if noSRH {
+						pkt, err = buildEncapsulatedPacketNoSRH(outer, sid, src, dst, kind)
+					} else {
+						pkt, err = buildEncapsulatedPacket(outer, sid, []net.IP{sid}, 0, src, dst, kind)
+					}
+					must(t, "build "+address, err)
+					delta := statDelta(t, h)
+					ret, out := h.run(pkt)
+					if ret != want || delta(stat) != 1 || ipLifetime(out, ethHeaderLen) != hop {
+						t.Errorf("%s noSRH=%v: action %d, %s +%d, hop %d, want %d, +1, %d",
+							address, noSRH, ret, stat, delta(stat), ipLifetime(out, ethHeaderLen), want, hop)
+					}
+				}
+			}
+
+			// With no neighbour entry, a VRF would normally hand the
+			// packet to tc. A multicast packet must not take that path.
+			ipCmd(t, "neigh", "del", "10.250.33.2", "dev", "special-p")
+			usd := vrfSelSID(2)
+			if vrf == 0 {
+				h.createSidFunctionWithFlavor(usd.String()+"/128", actionEnd, flavorUSD)
+			} else {
+				entry := &SidFunctionEntry{Action: actionEndT, Flavor: flavorUSD}
+				aux := SidAuxMarkVrfDevice(NewSidAuxL3Vrf(vrf))
+				must(t, "install End.T USD", h.mapOps.CreateSidFunction(usd.String()+"/128", entry, aux, OwnerRPC))
+			}
+			pkt, err := buildEncapsulatedPacketNoSRH(net.ParseIP("fd00:1::1"), usd,
+				net.ParseIP("10.0.0.1"), net.ParseIP("239.1.2.3"), innerTypeIPv4)
+			must(t, "build multicast USD", err)
+			delta := statDelta(t, h)
+			ret, out := h.run(pkt)
+			if ret != tc.want || delta(tc.stat) != 1 || ipLifetime(out, ethHeaderLen) != 64 {
+				t.Errorf("USD with unresolved gateway: action %d, want %d and %s without spending a hop", ret, tc.want, tc.stat)
+			}
+		})
+	}
+}

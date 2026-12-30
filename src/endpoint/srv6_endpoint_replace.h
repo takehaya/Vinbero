@@ -215,7 +215,7 @@ static __always_inline int replace_handle_terminal(
         *out_action = endpoint_handle_usp(ctx, ip6h, srh, entry, l3_offset);
         return 1;
     }
-    *out_action = XDP_PASS;
+    *out_action = endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
     return 1;
 }
 
@@ -430,7 +430,7 @@ static __always_inline int process_end_replace_core(
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
+        return endpoint_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);
@@ -444,7 +444,7 @@ static __always_inline int process_end_replace_core(
     // below must stay inside the declared SRH, or payload bytes following
     // a short SRH could be read as C-SIDs through an inflated Last Entry
     // (Hdr Ext Len is in 8-octet units; each entry is 16 bytes).
-    if (last >= MAX_SEGMENTS || srh->hdrlen < 2 * (last + 1))
+    if (last >= MAX_SEGMENTS || !srh_list_fits(srh) || !srh_fits_packet(ip6h, srh, data_end))
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (sl == 0) {

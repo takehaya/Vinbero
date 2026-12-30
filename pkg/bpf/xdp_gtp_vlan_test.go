@@ -447,3 +447,58 @@ func TestXDPProgEndMGtp6DTaggedFrameShorterThanPayloadLength(t *testing.T) {
 		})
 	}
 }
+
+// SRH-present GTP endpoints validate the complete SRH before deriving the
+// UDP offset. Both a short frame and a too-small IPv6 Payload Length are
+// malformed even when the first eight SRH bytes are readable.
+func TestXDPProgEndMGtp6DRejectsMalformedSRH(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		install func(*xdpTestHelper)
+	}{
+		{"End.M.GTP6.D", func(h *xdpTestHelper) { h.createSidFunctionGTP6D("fc00:1::1/128", 8) }},
+		{"End.M.GTP6.D.Di", func(h *xdpTestHelper) {
+			entry := &SidFunctionEntry{Action: actionEndMGTP6DDI}
+			if err := h.mapOps.CreateSidFunction("fc00:1::1/128", entry, nil, OwnerRPC); err != nil {
+				h.t.Fatalf("create End.M.GTP6.D.Di: %v", err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newXDPTestHelperWithStats(t)
+			c.install(h)
+			sid := net.ParseIP("fc00:1::1")
+			pkt, err := buildSRv6WithGTPUPayloadSegs(net.ParseIP("fc00::1"), sid,
+				[]net.IP{net.ParseIP("fd00:1:300::1"), net.ParseIP("fc00:3::3")},
+				0xAABBCCDD, 9, net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name string
+				pkt  []byte
+			}{
+				{"frame shorter than declared SRH", func() []byte {
+					bad := append([]byte(nil), pkt[:len(pkt)-1]...)
+					const srhOffset = ethHeaderLen + ipv6HeaderLen
+					bad[srhOffset+1] = 32
+					bad[srhOffset+4] = 1
+					return bad
+				}()},
+				{"IPv6 Payload Length shorter than SRH", func() []byte {
+					bad := append([]byte(nil), pkt...)
+					binary.BigEndian.PutUint16(bad[ethHeaderLen+4:], srhBaseLen+2*ipv6AddrLen-1)
+					return bad
+				}()},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					delta := statDelta(t, h)
+					ret, out := h.run(tc.pkt)
+					if ret != XDP_DROP || delta("SRH_INVALID_DROP") != 1 || !bytes.Equal(out, tc.pkt) {
+						t.Fatalf("action %d, SRH_INVALID_DROP +%d, want unchanged drop", ret, delta("SRH_INVALID_DROP"))
+					}
+				})
+			}
+		})
+	}
+}
