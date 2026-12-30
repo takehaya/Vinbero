@@ -26,10 +26,12 @@ type sharedPort struct {
 	lists       []memberList
 }
 
-// settleSharedMembersLocked leaves every port in the records of one device. A
-// state file written before a move dropped the port from its old record
-// (dropFromOthersLocked) can list it twice, and restoring both would give it
-// to whichever comes last. The device that has the port now keeps it.
+// settleMembersLocked drops every recorded port from the records of devices it
+// does not belong to any more (leaveForeignLocked), and leaves it in the
+// records of one device. A state file written before a move dropped the port
+// from its old record (dropFromOthersLocked) can list it twice, and restoring
+// both would give it to whichever comes last. The device that has the port now
+// keeps it.
 //
 // When none of them has it, as after a reboot of the host, nothing says which
 // record is the newer one: the port goes where restoring both would put it,
@@ -43,13 +45,14 @@ type sharedPort struct {
 // successful lookup identifies it via linkNames as the same port, it is
 // grouped as a shared port and stops the boot. Called by Reconcile with m.mu
 // held.
-func (m *ResourceManager) settleSharedMembersLocked() error {
+func (m *ResourceManager) settleMembersLocked() error {
+	owners, devices := m.portOwnersLocked(), deviceIndexes{}
 	for _, p := range m.recordedPortsLocked() {
-		shared := slices.ContainsFunc(p.lists, func(l memberList) bool { return l.device != p.lists[0].device })
-		if p.err != nil && (shared || p.declaredErr) {
+		if p.err != nil && (p.shared() || p.declaredErr) {
 			return fmt.Errorf("member %s of %s lookup: %w", p.errName, p.errDevice, p.err)
 		}
-		if !shared {
+		m.leaveForeignLocked(p, owners, devices)
+		if !p.shared() {
 			continue
 		}
 		keep, hasIt, err := p.holder()
@@ -161,6 +164,11 @@ func lookupPortGroup(link netlink.Link, name string, byIndex map[int]*sharedPort
 		return byIndex[link.Attrs().Index]
 	}
 	return byName[name]
+}
+
+// shared reports whether more than one device records the port.
+func (p *sharedPort) shared() bool {
+	return slices.ContainsFunc(p.lists, func(l memberList) bool { return l.device != p.lists[0].device })
 }
 
 // holder returns the device that keeps the port, and whether it has it now.

@@ -324,7 +324,7 @@ func (m *Manager) WarnMasterless(port LinkInfo) {
 	warn := func(vrf, master, join string) {
 		m.logger.Warn("Attached a port that has no master, but is recorded as a member of a bridge or VRF device. "+
 			"XDP classifies it by its ACs only, and packets it passes to the kernel stay outside that device. "+
-			"If the port still belongs there, join it again; the next start of vinberod does so too",
+			"If the port still belongs there, join it again; the next start of vinberod does so too, unless the port's AC is in another VRF",
 			zap.String("interface", port.Name), zap.String("vrf", vrf), zap.String("recorded_master", master), zap.String("join", join))
 	}
 	m.mu.RLock()

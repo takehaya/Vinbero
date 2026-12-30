@@ -69,6 +69,22 @@ func TestDaemonWatchersTieTheACsToTheDevices(t *testing.T) {
 	}
 }
 
+// The members the start dropped leave the state file only when nothing can
+// fail the start any more.
+func TestStartIsCompleteAfterTheListener(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, ok := strings.Cut(string(body), "srv.StartAsync(); err != nil {")
+	if !ok {
+		t.Fatal("main.go does not start the RPC server")
+	}
+	if _, run, _ := strings.Cut(after, "\n\t}\n"); !strings.HasPrefix(run, "\tvin.GetResourceManager().StartComplete()\n") {
+		t.Error("vin.GetResourceManager().StartComplete() does not follow srv.StartAsync()")
+	}
+}
+
 // The daemon keeps the closed VRF tables' unreachable defaults: without the
 // check a route flushed by hand would leave the table open until the next
 // start.

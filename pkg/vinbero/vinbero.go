@@ -673,6 +673,27 @@ func configVrfDevices(cfg *config.Config) []netresource.ConfigVrfDevice {
 	return out
 }
 
+// configPorts returns the config's members, ACs and IRBs, which tell the start
+// where a recorded port belongs.
+func configPorts(cfg *config.Config) netresource.ConfigPorts {
+	out := netresource.ConfigPorts{Members: map[string][]string{}}
+	for _, e := range cfg.VRFs.Entries {
+		if e.TableID != 0 {
+			out.Members[e.Name] = e.Members
+		}
+		if e.Bridge != nil {
+			out.Members[e.Bridge.Name] = e.Bridge.Members
+		}
+		if e.Bridge != nil && e.IRB != nil {
+			out.IRBs = append(out.IRBs, netresource.ConfigIRB{Bridge: e.Bridge.Name, Owner: e.Name, L3VRF: e.IRB.L3VRF})
+		}
+		for _, ac := range e.ACs {
+			out.ACs = append(out.ACs, netresource.ConfigAC{VRF: e.Name, Interface: ac.Interface, VLAN: ac.VLAN})
+		}
+	}
+	return out
+}
+
 // InitResourceManager initializes the resource manager and reconciles state.
 func (v *Vinbero) InitResourceManager() error {
 	resMgr, err := netresource.NewResourceManager(StatePath(v.cfg), v.logger)
@@ -691,6 +712,7 @@ func (v *Vinbero) InitResourceManager() error {
 	// such a table open, and after it the create is refused.
 	resMgr.SetTableCloseGuard(v.tableCloseGuard)
 	resMgr.SetConfigVrfDevices(configVrfDevices(v.cfg))
+	resMgr.SetConfigPorts(configPorts(v.cfg))
 
 	// The L2 headend circuits saved from the API go back into headend_l2
 	// before the reconcile: the table-close guard reads the map, so a table

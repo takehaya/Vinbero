@@ -61,10 +61,10 @@ Network Resource の復元は `pkg/netresource/manager.go` の ResourceManager �
 
 1. 起動時に `state.json` を読み込み、記録されていた Bridge と VRF デバイスを netlink で確認します。
    - table が 253〜255 の VRF 記録がある場合は、重複 port の解決や member の変更を行わず最初に起動を止めます。詳細は [vrf.md](vrf.md#kernel-device-facet) を参照してください。
-   - 2 つの device 記録が同じ port を持つ場合 (port 移動時に元の記録を更新しなかった旧版の state など) は、1 つに決めて warning を出します。現時点でその port を持つ device に残し、ほかの記録から外します。ホスト再起動後のようにどの device も持っていない場合は、port を member として宣言する最後の記録 (bridge、VRF の順) に残します。宣言がなく `runtime_members` だけにある場合は最初の記録に残します。warning には残した側と外した側が出るため、意図と逆であれば正しい device に port を指定して作成または attach をやり直してください。
+   - 2 つの device 記録が同じ port を持つ場合 (port 移動時に元の記録を更新しなかった旧版の state など) は、1 つに決めて warning を出します。現時点でその port を持つ device に残し、ほかの記録から外します。ホスト再起動後のようにどの device も持っていない場合は、その port の AC がある VRF の記録に残します。そのような AC もなければ、port を member として宣言する最後の記録 (bridge、VRF の順) に残します。宣言がなく `runtime_members` だけにある場合は最初の記録に残します。warning には残した側と外した側が出るため、意図と逆であれば正しい device に port を指定して作成または attach をやり直してください。
 2. 欠けているデバイスは `ip link add` 相当の処理で再作成します。
 3. 既に存在するデバイスは Create と同じ検証と収束処理で adopt します。link 種別の確認、up、不足 member の enslave、VRF table の unreachable default の設定、ifindex の更新を行います。
-   - 起動時は、記録が宣言する member を別の master からも取り戻し、ホストに存在しなければ起動を拒否します。稼働中の Create は要求にない member を別の master から奪わず、ホストに存在しなくても失敗しません。詳細は [vrf.md](vrf.md#kernel-device-facet) を参照してください。
+   - 起動時は、記録された member を[起動時の member](#起動時の-member) のとおりに戻します。作成時または attach 時に宣言した member がホストに存在しなければ起動を拒否します。稼働中の Create は要求にない member を別の master から奪わず、ホストに存在しなくても失敗しません。詳細は [vrf.md](vrf.md#kernel-device-facet) を参照してください。
    - VRF の record は unreachable default の設定 (`no_unreachable_default`) と、Vinbero が追加した経路の family (`unreachable_default_added`) を持ちます。設定のない古い record は未決定として扱い、起動時に config の値 (宣言がなければ既定値) で決定して書き戻します。
    - 作成、adopt、起動時の reconcile では、unreachable default を追加する前に、table にその経路がまだなければ保留 (`unreachable_default_pending`: VRF 名、table、family) として保存します。起動時は全 VRF の保留を経路追加の前に 1 回で保存します。VRF の record 保存前に `vinberod` が終了した場合は、次の起動で保留の family をその table の VRF record へ引き継ぎます。
    - 作成時に record を保存できなかった場合、同名の VRF device が table に残っている間はその port の lookup が経路で止まるため、保留を残します。同じ table を使い opt-out していない別の追跡中 VRF があれば、その VRF が引き取ります。後でその VRF を作成すれば自分のものとして引き取り、device が消えた後の最初の起動で VRF 削除と同じ規則により経路を外します。失敗した作成で外せなかった経路も同様に保留に残します。詳細は [vrf.md](vrf.md#kernel-device-facet) を参照してください。
@@ -113,6 +113,32 @@ Go の JSON decoder はファイルに現れる順に項目を処理します。
 - 後から同じ項目に `null` を指定すると、その項目全体が空になります。
 
 `state.json` のフォーマットは内部実装扱いのため、手編集は推奨しません。上記の修復手順や bridge record の owning VRF 付け替えといった例外を除き、`vinbero` CLI 経由で操作してください。
+
+### 起動時の member
+
+host を再起動した後は、どの port にも master がありません。
+起動時に、記録された member をすべて元の bridge または VRF device に戻します。
+ただし、state file は member を名前だけで記録するため、別の tenant 用に作り直した port が記録と同じ名前になることがあります。
+そのため次の場合、vinberod は port をそのままにして記録から外し、warning を 1 回出します。
+
+- **port に別の master がある場合。** warning にその master を示します。
+- **port に master がなく、AC が別の VRF にある場合。** warning にその VRF を示します。対象は、port の名前か altname に付けた untagged の AC です。VLAN device では、親の interface に付けた同じ VLAN の AC も対象です。`global` の AC と、port 自身に付けた tagged の AC は対象にしません。
+
+warning には、port を記録どおりの device に戻すコマンドも示します。AC が別の VRF にある場合は、先に AC を移してください。
+
+次の場合は、AC が別の VRF にあるとはみなしません。
+
+- AC の VRF と、記録された device の VRF が同じ routing table を使う。
+- 一方が IRB を持つ bridge の L3 VRF で、もう一方がその bridge の所有者である。
+- port を記録している bridge が、AC の VRF の member である。
+- bridge の記録が以前の版のもので、所有者が分からない。
+
+config は起動のたびに適用します。
+config が宣言する member は、別の master があっても config の device に入れ、ほかの device の記録からは warning を出して外します。
+起動のたびに port を別の master から取り戻したい場合は、config で宣言してください。
+
+外した member は、ほかの device がその port を記録していなければ、起動が完了するまで state file に残します。起動が途中で失敗しても、この member の記録は失われません。
+`runtime_members` にある port がホストに存在しない場合は、記録から外します。
 
 ### VRF の BGP binding
 

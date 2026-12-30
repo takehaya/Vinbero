@@ -8,6 +8,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -177,6 +178,63 @@ func testAttachKeepsMaster(t *testing.T, kind, now string) {
 	attachKeepingMasters(t, v, "tap0")
 	if warned := logs.FilterField(zap.String("recorded_master", master)); warned.Len() != 1 {
 		t.Fatalf("a repeated attach warned again: %v", warned.All())
+	}
+}
+
+// A start reads the same records. It joins the port to its former tenant only
+// if the config does not say that it is another one's.
+func TestStartKeepsPortInItsTenant(t *testing.T) {
+	const tap = "tap0"
+	for _, kind := range []string{"vrf", "bridge"} {
+		for name, tc := range map[string]struct {
+			tenantB config.VRFConfig
+			joined  bool
+		}{
+			"another tenant's AC":   {tenantB: config.VRFConfig{Name: "tenant-b", ACs: []config.VRFACConfig{{Interface: tap}}}},
+			"another tenant's VLAN": {tenantB: config.VRFConfig{Name: "tenant-b", ACs: []config.VRFACConfig{{Interface: tap, VLAN: 7}}}, joined: true},
+			"no AC":                 {joined: true},
+		} {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				withKernelNetns(t)
+				addTap(t, tap)
+				v, m := newKernelIngress(t)
+				master := kernelLink(t, joinTenantA(t, v, m, kind)).Attrs().Index
+				if err := netlink.LinkDel(kernelLink(t, tap)); err != nil {
+					t.Fatal(err)
+				}
+				addTap(t, tap)
+				v.cfg.VRFs.Entries = []config.VRFConfig{tc.tenantB}
+				if err := v.InitResourceManager(); err != nil {
+					t.Fatal(err)
+				}
+				if got := kernelLink(t, tap).Attrs().MasterIndex; (got == master) != tc.joined || !tc.joined && got != 0 {
+					t.Errorf("tap0 has master %d after the start; tenant-a's is %d", got, master)
+				}
+			})
+		}
+	}
+}
+
+// A bridge member the config names is moved into its bridge at every start.
+func TestStartMovesConfigBridgeMember(t *testing.T) {
+	withKernelNetns(t)
+	addTap(t, "tap0")
+	v, m := newKernelIngress(t)
+	master := kernelLink(t, joinTenantA(t, v, m, "bridge"))
+	other := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-op"}}
+	if err := netlink.LinkAdd(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetMaster(kernelLink(t, "tap0"), other); err != nil {
+		t.Fatal(err)
+	}
+	v.cfg.VRFs.Entries = []config.VRFConfig{{Name: "tenant-a",
+		Bridge: &config.VRFBridgeConfig{Name: "br-a", BdID: 100, Members: []string{"tap0"}}}}
+	if err := v.InitResourceManager(); err != nil {
+		t.Fatal(err)
+	}
+	if got := kernelLink(t, "tap0").Attrs().MasterIndex; got != master.Attrs().Index {
+		t.Errorf("tap0 has master %d, want br-a (%d)", got, master.Attrs().Index)
 	}
 }
 

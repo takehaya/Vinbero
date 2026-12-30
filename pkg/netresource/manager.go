@@ -41,6 +41,11 @@ type ResourceManager struct {
 	closeGuard TableCloseGuard
 	// configDevices are the config's VRF devices (SetConfigVrfDevices).
 	configDevices []ConfigVrfDevice
+	// configPorts is what the config says about ports (SetConfigPorts).
+	configPorts ConfigPorts
+	// leftMembers are the members the start dropped from the records, until it
+	// is complete (withLeftMembersLocked).
+	leftMembers []leftMember
 	// memberByName looks up the port RemoveBridgeMember releases; nil is
 	// netlink.LinkByName. Tests use it to remove the port right after the
 	// lookup.
@@ -98,8 +103,9 @@ func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager,
 // enable/replay machinery, and the SID-reference delete guards all key on,
 // so they would silently operate on a dead (or kernel-reused) index.
 // A VRF recorded on a table the kernel reserves fails the boot before any
-// device or route is added. A port two records list is settled on one of
-// them next (settleSharedMembersLocked).
+// device or route is added. Next every recorded port is settled on one
+// record, or none when it belongs elsewhere now (settleMembersLocked), and a
+// port with another master is left there (planStart).
 //
 // The unreachable defaults the VRFs are to get are saved as pending before
 // the VRF pass (PendingUnreachable, markBootPendingLocked). A start that fails
@@ -159,7 +165,7 @@ func (m *ResourceManager) reconcilePrepare() (empty bool, err error) {
 		len(m.state.UnreachablePending) == 0
 	// First, so that what is pending is never dropped unsettled below.
 	m.resolvePendingLocked()
-	if err := m.settleSharedMembersLocked(); err != nil {
+	if err := m.settleMembersLocked(); err != nil {
 		return empty, fmt.Errorf("reconcile the members recorded in state %s: %w", m.statePath, err)
 	}
 
@@ -243,12 +249,13 @@ func (m *ResourceManager) dropRecordedPendingLocked() {
 // reconcileBridgeLocked recreates or adopts the device of one bridge record,
 // with its members. Callers hold m.mu.
 func (m *ResourceManager) reconcileBridgeLocked(b *ManagedBridge) error {
-	plan, err := planMembers(b.Members)
+	link, lerr := netlink.LinkByName(b.Name)
+	plan, err := m.planStart(memberList{device: b.Name, vrf: b.VRF, bridge: true, names: &b.Members}, link)
 	if err != nil {
 		return err
 	}
 	var ifindex uint32
-	if link, lerr := netlink.LinkByName(b.Name); lerr == nil {
+	if lerr == nil {
 		ifindex, err = m.adoptBridgeDevice(link, b.Name, &plan)
 	} else {
 		m.logger.Info("Reconcile: recreating bridge",
@@ -259,20 +266,21 @@ func (m *ResourceManager) reconcileBridgeLocked(b *ManagedBridge) error {
 		return err
 	}
 	b.Ifindex = ifindex
-	b.RuntimeMembers = m.enslaveRuntimeMembers(b.Name, ifindex, b.RuntimeMembers)
+	m.enslaveRuntimeMembers(b)
 	return nil
 }
 
 // reconcileVrfLocked is reconcileBridgeLocked for a VRF record. It leaves the
 // l3mdev rule alone (see reconcileVrfsAndIRBs). Callers hold m.mu.
 func (m *ResourceManager) reconcileVrfLocked(v *ManagedVrf) error {
-	plan, err := planMembers(v.Members)
+	link, lerr := netlink.LinkByName(v.Name)
+	plan, err := m.planStart(memberList{device: v.Name, vrf: v.Name, names: &v.Members}, link)
 	if err != nil {
 		return err
 	}
 	var ifindex uint32
 	var added []string
-	if link, lerr := netlink.LinkByName(v.Name); lerr == nil {
+	if lerr == nil {
 		ifindex, added, err = m.adoptVrfDevice(m.state.VRFs, link, v.Name, v.TableID, &plan, false, v.OptedOut())
 	} else {
 		m.logger.Info("Reconcile: recreating VRF",

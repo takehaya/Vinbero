@@ -55,7 +55,7 @@ It logs one warning with the port, the bridge or VRF device recorded for it, and
 Until the port joins, XDP still classifies it by its ACs, but the packets XDP passes to the kernel, such as ARP, ND and ICMP, stay outside the bridge or VRF device.
 
 The record does not show whose port it is now, so check that before you join it.
-The next start of vinberod joins every recorded member that has no master.
+The next start of vinberod joins a recorded member that has no master, unless its AC is in another VRF or the config makes it a member of another device; see [persistence.md](persistence.md#members-at-a-start).
 If the port no longer belongs to the bridge, remove it from the record with `vinbero vrf bridge-member-remove`.
 If the port has an L2 headend circuit, read [the outer route of an encap](vrf.md#outer-route-of-an-encap) before joining a VRF device.
 

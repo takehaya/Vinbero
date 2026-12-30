@@ -62,7 +62,7 @@ attach は interface の master を変更しません。
 
 記録だけでは、その port が今どの tenant のものかは分かりません。
 元に戻す前に確認してください。
-vinberod は次の起動時に、記録にあって master のない member をすべて元に戻します。
+vinberod は次の起動時に、記録にあって master のない member を元に戻します。ただし、AC が別の VRF にある port と、config が別の device の member とする port は戻しません。詳しくは [persistence.md](persistence.md#起動時の-member) を参照してください。
 port がもう bridge の member でなければ、`vinbero vrf bridge-member-remove` で記録から外してください。
 L2 headend の回線がある port を VRF device に戻す場合は、先に [encap の外側の経路](vrf.md#encap-の外側の経路)を参照してください。
 
