@@ -781,15 +781,16 @@ func (a *indexAllocator) verifyOwnerLocked(idx uint32, owner string) error {
 	return nil
 }
 
-// freeOwnerLocked is the lockless core of FreeOwner. Callers must have
-// already verified ownership and hold a.mu. BPF map clear failures are
-// best-effort: in-memory state advances regardless because blocking the
-// allocator on a transient kernel error would create an ABA hazard for
-// PluginAuxFree -> PluginAuxAlloc retries.
-func (a *indexAllocator) freeOwnerLocked(idx uint32) {
+// freeOwnerLocked releases a verified index while holding a.mu. Keep it
+// allocated on failure so a retry cannot free a later allocation and the
+// next start sees the same ownership as the running daemon.
+func (a *indexAllocator) freeOwnerLocked(idx uint32) error {
+	if err := a.ownerMap.Delete(idx); err != nil {
+		return fmt.Errorf("clear aux owner %d: %w", idx, err)
+	}
 	delete(a.owners, idx)
-	_ = a.ownerMap.Delete(idx)
 	a.freeList = append(a.freeList, idx)
+	return nil
 }
 
 // FreeOwner releases idx only if owner matches the tag recorded at Alloc
@@ -801,8 +802,7 @@ func (a *indexAllocator) FreeOwner(idx uint32, owner string) error {
 	if err := a.verifyOwnerLocked(idx, owner); err != nil {
 		return err
 	}
-	a.freeOwnerLocked(idx)
-	return nil
+	return a.freeOwnerLocked(idx)
 }
 
 // WithOwnerLocked verifies idx is owned by owner and runs fn while holding
@@ -1013,10 +1013,13 @@ func (a *indexAllocator) FreeAllByOwner(ownerTag string) int {
 			idxs = append(idxs, idx)
 		}
 	}
+	freed := 0
 	for _, idx := range idxs {
-		a.freeOwnerLocked(idx)
+		if a.freeOwnerLocked(idx) == nil {
+			freed++
+		}
 	}
-	return len(idxs)
+	return freed
 }
 
 // AuxIndexInfo is one entry returned by ListAuxByOwner. Owner uses the
@@ -1672,7 +1675,9 @@ func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionE
 	// value.
 	release := func() {
 		if !m.auxReferencedAt(key, idx) {
-			_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+			if err := m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin); err != nil {
+				m.releaseAuxAt(key, idx, m.sidNow())
+			}
 		}
 	}
 	if idx > math.MaxUint16 {
@@ -1739,10 +1744,10 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 	}
 	if err := m.writeSidInstall(plan, entry); err != nil {
-		// H15: the live entry decides, not the path. A failed put-back
-		// leaves the new entry, and its aux index, live.
-		if aux != nil && !m.auxReferencedAt(key, uint32(entry.AuxIndex)) {
-			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
+		// The aux write succeeded. Clear it before releasing the owner,
+		// unless the live entry now refers to the index.
+		if aux != nil {
+			m.releaseAux(key, uint32(entry.AuxIndex))
 		}
 		return err
 	}
@@ -2042,8 +2047,7 @@ func (m *MapOperations) freePluginAuxLocked(idx uint32, owner string) error {
 		if err := m.objs.SidAuxMap.Put(idx, &zero); err != nil {
 			return fmt.Errorf("failed to zero plugin aux entry %d: %w", idx, err)
 		}
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
+		return m.auxAlloc.freeOwnerLocked(idx)
 	})
 }
 
@@ -2170,7 +2174,9 @@ func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix str
 	// succeeded is the read of the entry H15 asks for: the key no longer
 	// refers to idx.
 	if existed && auxIndex != 0 {
-		m.freeBuiltinAux(uint32(auxIndex))
+		if err := m.freeBuiltinAux(uint32(auxIndex)); err != nil {
+			m.releaseAuxAt(key, uint32(auxIndex), m.sidNow())
+		}
 	}
 	// Cleanup follows the successful main-map deletion even if removing its
 	// owner row fails. A retry can no longer recover the removed aux index.

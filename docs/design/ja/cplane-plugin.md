@@ -852,11 +852,17 @@ SID の広告には `0x8001` など plugin 自身が claim した codepoint を�
 
 plugin が保有する SID の aux bytes か slot だけを変更して再宣言すると、host は dispatch entry を消さずに置き換えます。名前や locator、argument 長、CSID flavor と decap VRF を変えない場合が対象です。新しい aux を別の aux index に書き、decap SID なら grant も書き込みます。そのうえで同じ key の entry を新しい slot と aux index に書き換えます。LPM trie の 1 key 更新は原子的に見えるため、packet 処理中に SID が欠落することはありません。
 
-ただし、満杯の LPM trie の書き換えを拒む kernel ([前提条件](getting_started.md#前提条件)) で `sid_function_map` が満杯の場合は、削除後に再作成し、失敗時は旧 entry を書き戻します。書き戻しにも失敗した場合は entry なしとなりエラーを返します。address は変わらないため、その SID を使う経路は withdraw しません。古い aux index は処理中 packet を考慮して 1 秒待ってから grant を消して解放します。解放に失敗した場合は 0.1 秒ごとに再試行し、その間は VRF 削除を拒否します。daemon 停止時は graceful restart のため解放せず次回起動時に回収します。
+ただし、満杯の LPM trie の書き換えを拒む kernel ([前提条件](getting_started.md#前提条件)) で `sid_function_map` が満杯の場合は、削除後に再作成し、失敗時は旧 entry を書き戻します。書き戻しにも失敗した場合は entry なしとなりエラーを返します。address は変わらないため、その SID を使う経路は withdraw しません。処理中の packet が古い aux を使い終わるように 1 秒待ち、grant を削除してから aux のデータをゼロで消去し、index を解放します。
+途中で失敗すると、host はその index と SID の prefix を log に出し、解放を再試行します。
+aux のデータか owner の map への書き込みに失敗した場合は、1 秒待ってから再試行します。
+grant が残っている間は、その VRF を削除できません。
+daemon 停止時は graceful restart のため解放せず次回起動時に回収します。
 
 inventory 記録は entry より先に更新し、途中失敗時は書き戻します。書き戻しに失敗しても次回起動時に不整合を検出して再作成します。aux や decap VRF を持つ宣言への置き換えは、毎回新しい aux index を 1 つ消費して 1 秒後に解放します。1 秒間の置き換え回数が空き index 数を超えると失敗し、旧組が残ります。
 
-再起動直後の未再宣言 SID は従来どおり作り直します。locator や argument 長、CSID flavor のいずれかを変える宣言は store の有無で扱いが変わります。store 有効時は [data plane 境界と aux](#data-plane-境界と-aux) と同様に handover し、store 無効時は entry を作り直します。entry や owner 記録が欠けている場合は参照広告を withdraw せずに作り直し、失敗しても address を保持して次の宣言で withdraw 後に再作成します。再登録で古い slot を scope から外すと範囲外 SID として先に削除されるため、slot を移すときは新旧両方の slot を scope に含めて再登録してください。
+再起動直後の未再宣言 SID は従来どおり作り直します。locator や argument 長、CSID flavor のいずれかを変える宣言は store の有無で扱いが変わります。store 有効時は [data plane 境界と aux](#data-plane-境界と-aux) と同様に handover し、store 無効時は entry を作り直します。稼働中の更新で entry か owner の記録が見つからなければ、host は参照広告を withdraw せずに entry を作り直します。
+作り直しに失敗しても address を保持し、次の宣言で参照広告を withdraw してから entry を再作成します。
+再登録で古い slot を scope から外すと範囲外 SID として先に削除されるため、slot を移すときは新旧両方の slot を scope に含めて再登録してください。
 
 ## lifecycle
 
@@ -1008,7 +1014,11 @@ input policy 付き plugin でも、store の group 印の有無によらず復�
 
 daemon は BGP neighbor 追加前に plugin を restore し、初回宣言の反映を全体で最大 5 秒待ってから End-of-RIB を出します。restore 失敗や時間切れ時も起動は継続し、未登録の locator や VRF に依存する宣言は後の tick や宣言で再試行します。
 
-pin 有効時は `sid_function_owner_map` も保存します。owner 記録のない残存 entry は、復元済み inventory の exact /128 と slot・flavor が一致した場合だけ再作成します。記録済み address に別 owner の entry がある場合は新しい generation へ移し、既存 entry には触れません。新規割り当てが既存 entry と衝突した場合は inventory 作成前に拒否します。
+pin が有効なとき、vinberod は dispatch と一緒に `sid_function_owner_map` も保存します。
+再起動時に owner の記録がない dispatch が残っていれば、host は永続化した台帳と prefix が完全に一致する場合に限り、その dispatch を撤去できます。
+このとき、aux index を除くと、entry の action は台帳に記録した slot と一致し、ほかの field はすべてゼロである必要があります。
+内容が異なる entry や別の owner の entry は残します。
+記録済み address に別 owner の entry がある場合は新しい generation へ移し、既存 entry には触れません。新規割り当てが既存 entry と衝突した場合は inventory 作成前に拒否します。
 
 割り当ては inventory の atomic write と fsync 後に map と grant を作成してから guest に address を返します。適用確認済み SID の aux か slot だけの変更は [動いている SID の aux と slot の変更](#動いている-sid-の-aux-と-slot-の変更) のとおりその場で書き換えます。その他の変更は、store 有効なら [data plane 境界と aux](#data-plane-境界と-aux) のとおり handover、store 無効なら withdraw 後に再作成します。ただし store 無効時の `decap_vrf` 変更は拒否します。削除は参照広告の withdraw、dispatch と grant の撤去、inventory 更新・同期、予約解放の順に進めます。
 
