@@ -43,9 +43,8 @@ sudo ./teardown.sh
    `nexthdr` unchanged.
 4. The kernel SRv6 stack handles the rest of the processing. It does so only
    because `fc00:1::1` is an address of router1 and `seg6_enabled` is set.
-   If the kernel would instead forward the packet towards another node,
-   Vinbero drops it as `SEGMENTS_LEFT_DROP`, because the packet would come
-   back with the same destination.
+   Otherwise the kernel forwards the packet as plain IPv6, with the same
+   destination.
 
 Because nothing is converted, `test.sh` checks the per-slot invocation counter
 (`vinbero stats slot show`) to confirm that the Di program actually ran for

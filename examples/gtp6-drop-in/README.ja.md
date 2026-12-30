@@ -34,6 +34,6 @@ sudo ./teardown.sh
 1. `[IPv6][SRH(nexthdr=UDP)][UDP:2152][GTP-U][Inner IP]` の形式でパケットを受信します。
 2. Vinbero XDP が、SRH がパケットに収まり、SL が 1 以上であることを検証します。
 3. SL、DA、`nexthdr` を変更せずに、`XDP_PASS` でカーネルへ委譲します。
-4. カーネルの SRv6 スタックがそのまま後続処理を行います。`fc00:1::1` が router1 のアドレスで、`seg6_enabled` が有効になっているためです。カーネルがパケットを別のノードへ転送する構成では、同じ宛先のまま戻ってくるため、Vinbero が `SEGMENTS_LEFT_DROP` として破棄します。
+4. カーネルの SRv6 スタックがそのまま後続処理を行います。`fc00:1::1` が router1 のアドレスで、`seg6_enabled` が有効になっているためです。そうでない構成では、カーネルは宛先を変えずに通常の IPv6 として転送します。
 
 変換を行わないため、`test.sh` は per-slot 呼び出しカウンタ (`vinbero stats slot show`) を見て、Di プログラムが対象パケットに対して実行されたことを確認します。netns example のクライアントバイナリは `vinbero` です。`out/bin/vbctl` は存在せず、`vbctl` は interop-clab の Docker イメージ内にあるシンボリックリンクです。

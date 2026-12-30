@@ -306,7 +306,7 @@ Earlier SIDs ahead of `SRH[0]` are sent as configured and still match a `/128` S
 
 End.M.GTP6.D accepts two forms of input. The first is GTP-U/IPv6 without an SRH sent by a legacy gNB to the SID under RFC 9433 §6.3. In this case, as H.M.GTP6.D does for a headend entry, it encapsulates into the SR policy given by `segments` from source `src_addr`, with the first SID as the destination and the arguments written into the last SID. A SID created without `segments` leaves such packets to the kernel or to an H.M.GTP6.D headend whose prefix covers the SID.
 
-The second is Vinbero's own form, carrying GTP-U behind an SRH with Segments Left 1 or more. With or without `segments`, the SID removes the UDP and GTP-U headers and forwards the packet to the next SID of that SRH. Any other payload behind such an SRH is dropped when the kernel would forward it (`SEGMENTS_LEFT_DROP`). A GTP-U packet behind an SRH with Segments Left 0 is not converted. End.M.GTP6.D.Di has no SR policy: it accepts `segments` and `src_addr` without using them, and `SidFunctionCreate` logs a warning.
+The second is Vinbero's own form, carrying GTP-U behind an SRH with Segments Left 1 or more. With or without `segments`, the SID removes the UDP and GTP-U headers and forwards the packet to the next SID of that SRH. A packet behind such an SRH that it does not convert (another payload, or an SRH over 160 bytes) goes to the kernel, or is dropped when the kernel would send it back where it came from (`SEGMENTS_LEFT_DROP`). A GTP-U packet behind an SRH with Segments Left 0 is not converted. End.M.GTP6.D.Di has no SR policy: it accepts `segments` and `src_addr` without using them, and `SidFunctionCreate` logs a warning.
 
 ## FDB dynamic learning flow
 

@@ -267,7 +267,7 @@ End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くた�
 
 End.M.GTP6.D が受け取る入力には 2 つの形式があります。1 つ目は従来の gNB が SID 宛てに送る SRH の無い GTP-U/IPv6（RFC 9433 §6.3）です。この場合、H.M.GTP6.D と同じく `src_addr` を送信元として `segments` の SR policy に encap します。宛先は最初の SID になり、引数は最後の SID に入ります。`segments` 未指定の SID では従来どおりパケットを kernel へ渡すか、SID を含む prefix の H.M.GTP6.D headend に任せます。
 
-2 つ目は Segments Left が 1 以上の SRH の後ろに GTP-U を運ぶ Vinbero 独自の形式です。`segments` の有無によらず、UDP と GTP-U のヘッダを取り除いて次の SID へ送ります。この SRH の後ろにあるほかの payload は、kernel が転送するときに破棄します (`SEGMENTS_LEFT_DROP`)。Segments Left が 0 の SRH の後ろの GTP-U は変換しません。End.M.GTP6.D.Di は SR policy を持たないため、`segments` と `src_addr` が指定されても使わず、`SidFunctionCreate` で警告を記録します。
+2 つ目は Segments Left が 1 以上の SRH の後ろに GTP-U を運ぶ Vinbero 独自の形式です。`segments` の有無によらず、UDP と GTP-U のヘッダを取り除いて次の SID へ送ります。この形式で変換しないパケット (ほかの payload や、160 byte を超える SRH) は kernel へ渡し、kernel が送信元へ送り返す場合は破棄します (`SEGMENTS_LEFT_DROP`)。Segments Left が 0 の SRH の後ろの GTP-U は変換しません。End.M.GTP6.D.Di は SR policy を持たないため、`segments` と `src_addr` が指定されても使わず、`SidFunctionCreate` で警告を記録します。
 
 ## FDB 動的学習フロー
 

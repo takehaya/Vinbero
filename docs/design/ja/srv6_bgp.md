@@ -1042,7 +1042,7 @@ ingress 側の H.M.GTP4.D と H.M.GTP4.D_TEID が変換するのは、分割さ�
 - H.M.GTP4.D は GTP-U パケットの IPv4 source (gNB アドレス) を outer IPv6 source へ埋め込まず、headend entry の `src_addr` をそのまま使います。outer source から IPv4 source を読む End.M.GTP4.E (`gtp_v4_src_position`) は `src_addr` の該当バイトを受け取ってしまうため、静的な `gtp_v4_src_addr` を指定してください。
 - PDU Session Container の後ろに 2 つ目の extension header が続くパケット (handover forwarding が PDCP PDU number を付ける場合など) は先頭の extension header しか読めないため、`GTP_DROP` に計上して破棄します。
 - End.M.GTP4.E と End.M.GTP6.E は T-PDU 長をフレーム長から算出するため、Ethernet の padding が outer IPv4 total length / IPv6 payload length、UDP 長、GTP-U 長に含まれます。
-- End.M.GTP6.D が変換できる SRH は 160 byte まで (9 segment と最大 8 byte の TLV) です。10 segment すべてを使う場合など 160 byte を超える SRH は per-CPU の `scratch_map` に収まらないため、GTP-U のまま kernel へ渡します。
+- End.M.GTP6.D が変換できる SRH は 160 byte まで (9 segment と最大 8 byte の TLV) です。10 segment すべてを使う場合など 160 byte を超える SRH は per-CPU の `scratch_map` に収まりません。そのパケットは GTP-U のまま kernel へ渡し、kernel が送信元へ送り返す場合は破棄します (`SEGMENTS_LEFT_DROP`)。
 
 interop の検証構成は `examples/interop-clab/scenarios/mup-2site` を参照してください。MUP-C・MUP-GW・MUP-PE・gNB・DN を模した環境で、controller が SID なしの T1ST/T2ST を、各 gateway/PE が SID 付きの ISD/DSD を広報します。これにより、解決だけで双方向の GTP-U ⇄ SRv6 が通ることを検証します。また downlink の outer 送信元が per-VRF prefix で UPF anchor を埋め込んでいることも検証します。gNB に届く downlink GTP-U の TEID と QFI が T1ST の値と一致することも assert します。
 
