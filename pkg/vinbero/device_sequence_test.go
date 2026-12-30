@@ -103,7 +103,19 @@ func runIngressSequence(t *testing.T, rng *rand.Rand, mode string) {
 	v.devOps = o
 	names := []string{"a", "b", "c", "d"}
 	tenants := []string{"blue", "red"}
-	reconcile := func() error { return m.Reconcile(o.resolve, o) }
+	// The watcher follows renames late, sometimes only while a reconcile
+	// that already resolved the names is writing the map.
+	watch := func() {
+		o.onWrite = nil
+		present, _ := o.links()
+		v.pruneDevices(present, o)
+	}
+	reconcile := func() error {
+		if mode != "reuse" && rng.Intn(3) == 0 {
+			o.onWrite = watch
+		}
+		return m.Reconcile(o.resolve, o)
+	}
 	for step := range 40 {
 		name := names[rng.Intn(len(names))]
 		idx := o.ifindexes[name]

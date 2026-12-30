@@ -179,3 +179,51 @@ func testAttachKeepsMaster(t *testing.T, kind, now string) {
 		t.Fatalf("a repeated attach warned again: %v", warned.All())
 	}
 }
+
+type hookedProgrammer struct {
+	vrf.Programmer
+	afterMap func()
+}
+
+func (p *hookedProgrammer) SetIngressVrf(mapping map[bpf.IngressACKey]uint32) error {
+	err := p.Programmer.SetIngressVrf(mapping)
+	if f := p.afterMap; f != nil {
+		p.afterMap = nil
+		f()
+	}
+	return err
+}
+
+// The names move from one attached port to another before the watcher
+// follows them. A reconcile then resolves the AC to the second port, and the
+// watcher moves it back to the first one while the map is being written.
+func TestReconcileClearsPortWhoseACFollowedRename(t *testing.T) {
+	withKernelNetns(t)
+	for _, name := range []string{"kp4", "ku0", "kq"} {
+		addTap(t, name)
+	}
+	v, m := newKernelIngress(t)
+	tenant := addKernelAC(t, v, m, "tenant", "kp4")
+	first, second := attachIngress(t, v, "kp4"), attachIngress(t, v, "ku0")
+	for _, r := range [][2]string{{"kp4", "kold4"}, {"ku0", "kp4"}} {
+		if err := netlink.LinkSetName(kernelLink(t, r[0]), r[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.AddAC("other", vrf.AC{Interface: "kq"}); err != nil {
+		t.Fatal(err)
+	}
+	prog := &hookedProgrammer{Programmer: v.mapOps, afterMap: func() {
+		present, _ := v.linkOps().links()
+		v.pruneDevices(present, v.linkOps())
+	}}
+	if err := m.Reconcile(vrf.ResolveByName, prog); err != nil {
+		t.Fatal(err)
+	}
+	if got, mapped := ingressOf(t, v, second.Ifindex); mapped {
+		t.Errorf("kp4 (%d) has no AC but is in VRF %d: %+v", second.Ifindex, got, m.List())
+	}
+	if got, _ := ingressOf(t, v, first.Ifindex); got != tenant {
+		t.Errorf("kold4 (%d) is in VRF %d, want %d", first.Ifindex, got, tenant)
+	}
+}

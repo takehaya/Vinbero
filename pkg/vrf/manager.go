@@ -148,7 +148,7 @@ type Manager struct {
 	changing          map[uint32]bool        // ifindexes under review for removal or affected by the write
 	ingressRevision   uint64                 // last full resolution of AC names
 	bindings          *deviceBindings        // invalidated under mu on AC or ingress changes
-	ingressIncomplete bool                   // map and policy have not both been written
+	ingressIncomplete bool                   // map or policy not written, or the map has an entry no AC claims
 	mu                sync.RWMutex
 	l3mdevKeeper      L3mdevRuleKeeper
 	// mapping is the content of ingress_vrf_map, nil before the first
@@ -1677,14 +1677,28 @@ func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programme
 // holds the removal too.
 func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Programmer) (saved func() error, err error) {
 	done := func() error { return nil }
-	gone, err := m.reconcileIngress(resolve, prog, nil)
-	if err != nil {
-		return done, err
+	// An AC can follow its renamed port while the map is being written, after
+	// its old name resolved to another attached port. That port then has an
+	// entry without an AC, which only another run removes.
+	for range resolveTries {
+		gone, err := m.reconcileIngress(resolve, prog, nil)
+		switch {
+		case err != nil:
+			return done, err
+		case m.needsReconcile():
+			continue
+		case len(gone) > 0 && m.dropGoneACs(gone):
+			return m.SaveLater(), nil
+		}
+		return done, nil
 	}
-	if len(gone) > 0 && m.dropGoneACs(gone) {
-		return m.SaveLater(), nil
-	}
-	return done, nil
+	return done, errKeepChanging
+}
+
+func (m *Manager) needsReconcile() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ingressIncomplete
 }
 
 // ReconcileDevice resolves only this port. Resolving an unrelated port
@@ -1917,6 +1931,8 @@ func (r resolvedACs) equal(o resolvedACs) bool {
 // need.
 const resolveTries = 10
 
+var errKeepChanging = errors.New("vrf: the interfaces of the ACs keep changing")
+
 // resolveACs maps every AC of the snapshot to its {ifindex, vlan} key. An AC
 // whose interface is gone is left out of the mapping (mayBeGone) or fails the
 // whole reconcile. The names are looked up one after another, so while
@@ -1946,7 +1962,7 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 		}
 		last = &res
 	}
-	return resolvedACs{}, errors.New("vrf: the interfaces of the ACs keep changing")
+	return resolvedACs{}, errKeepChanging
 }
 
 func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs, error) {
@@ -2286,8 +2302,8 @@ func (m *Manager) setIngressMapping(res resolvedACs, snaps []acSnapshot, target 
 	m.mapping = res.mapping
 	m.bindings = nil
 	programmed := res.programmed
-	m.mergeLinkChangesLocked(res, snaps, target)
-	m.ingressIncomplete = !success
+	unclaimed := m.mergeLinkChangesLocked(res, snaps, target)
+	m.ingressIncomplete = !success || unclaimed
 	if !success && target == nil {
 		m.recordMovesLocked(programmed)
 		return
@@ -2328,13 +2344,17 @@ func (m *Manager) retiredACLocked(key runtimeACKey, old uint32, res resolvedACs,
 
 // A watcher may have deleted or renamed ports while the map was being
 // written. Discard obsolete names so a new AC cannot inherit their
-// ifindexes, and keep the new names on ports still in the map.
-func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, target *deviceTarget) {
+// ifindexes, and keep the new names on ports still in the map. It reports
+// whether an AC went with its former port after its old name had resolved to
+// another one, whose entry no AC claims now.
+func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, target *deviceTarget) (unclaimed bool) {
 	programmed := res.programmed
 	for _, s := range snaps {
 		for ac := range s.runtime {
 			key := runtimeACKey{s.name, ac}
 			if _, current := m.runtimeACs[key]; !current {
+				idx := programmed[key]
+				unclaimed = unclaimed || idx != 0 && idx != s.programmed[ac]
 				delete(programmed, key)
 			}
 		}
@@ -2360,6 +2380,7 @@ func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, ta
 			}
 		}
 	}
+	return unclaimed
 }
 
 // dropGoneACs removes the ACs that went with their interface and reports

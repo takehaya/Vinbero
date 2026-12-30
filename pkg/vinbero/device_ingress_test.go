@@ -782,6 +782,45 @@ func TestDeviceIngressReplacesVanishedMarkedAC(t *testing.T) {
 	}
 }
 
+// Two attached ports are renamed before the watcher follows, and a reconcile
+// for another port resolves the old name to the second one. The watcher then
+// moves the AC back to the first port while the map is being written.
+func TestReconcileWhileACFollowsRename(t *testing.T) {
+	for _, owner := range []string{"", "other"} {
+		t.Run("second port in VRF "+owner, func(t *testing.T) {
+			v, m, ops := newIngressDevice(t)
+			ops.ifindexes["u0"], ops.ifindexes["q"] = 99, 30
+			var want uint32
+			if owner != "" {
+				if _, err := m.AddAC(owner, vrf.AC{Interface: "u0"}); err != nil {
+					t.Fatal(err)
+				}
+				m.MarkRuntimeAC(owner, vrf.AC{Interface: "u0"}, true)
+				want, _ = m.IDForName(owner)
+			}
+			tenant := addIngressAC(t, m, ops, "p4", 0, true)
+			attachIngress(t, v, "p4")
+			attachIngress(t, v, "u0")
+			renameIface(ops.fakeLinkOps, "p4", "old4")
+			renameIface(ops.fakeLinkOps, "u0", "p4")
+			ops.onWrite = func() {
+				ops.onWrite = nil
+				v.pruneDevices(map[string]int{"old4": 10, "p4": 99, "q": 30}, ops)
+			}
+			addIngressAC(t, m, ops, "q", 0, true)
+			if got := ops.mapping[bpf.IngressACKey{Ifindex: 99}]; got != want {
+				t.Errorf("p4 is in VRF %d, want %d: %+v", got, want, m.List())
+			}
+			if got := ops.mapping[bpf.IngressACKey{Ifindex: 10}]; got != tenant {
+				t.Errorf("old4 is in VRF %d, want %d: %+v", got, tenant, m.List())
+			}
+			if stale, err := m.CheckDevice(99, vrf.LinkInfo{Name: "p4"}); stale || err != nil {
+				t.Errorf("p4 still needs a repair: %t, %v", stale, err)
+			}
+		})
+	}
+}
+
 func TestDeviceIngressNameRotation(t *testing.T) {
 	v, m, ops := newIngressDevice(t)
 	ops.ifindexes["p5"], ops.ifindexes["p6"] = 11, 12
