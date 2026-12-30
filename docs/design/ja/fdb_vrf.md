@@ -37,7 +37,7 @@ H.Encaps.L2 送信側（customer port）
     ① headend_l2_map[(ifindex, vlan_id)] → headend_entry（bd_id含む）
     ② src MAC学習: fdb_map[(bd_id, src_MAC)] = {oif=ingress_ifindex}
        read-before-writeにより既存エントリと同じなら書き込みをスキップする
-       リモートエントリ（is_remote=1）は上書きしない
+       リモートエントリと静的エントリは上書きしない
     ③ dst MACチェック
        ├─ broadcast/multicast → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
        ├─ IRB gateway MAC → L3 VRF でルーティング
@@ -55,7 +55,7 @@ End.DT2 受信側
     ② デカプセル → inner L2フレーム
     ③ inner src MACをリモートエントリとして学習する
        bd_peer_reverse_map で outer src → peer_index を O(1) 解決
-       Ethernet Segment の peer（index 32〜63）を指すエントリは書き換えない
+       plugin peer からは学習せず、静的エントリと ES peer（32〜63）を指すエントリは保持する
     ④ fdb_map[(bd_id, dst_MAC)] lookup
        ├─ hit, local → oif へ redirect（fast-path）
        ├─ hit, remote → flood: devmap（xdp mode）または bridge_ifindex（どちらも無ければ drop）
@@ -131,11 +131,11 @@ tc モードでは、ホストが元の port に戻って bridge が通知を出
 | `sid_function_map` | IPv6 prefix（LPM） | action, flavor, aux_index | SID → Endpoint function |
 | `sid_aux_map` | aux_index | vrf_ifindex, bd_id, bridge_ifindex | SID の behavior ごとのパラメータ |
 | `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap設定 |
-| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index (local では回線の VLAN), bd_id | BD内のMAC → 出力先判定 |
+| `fdb_map` | (bd_id, MAC) | oif, is_remote, is_static, peer_index (local では回線の VLAN), bd_id (legacy), last_seen, esi | BD内のMAC → 出力先判定 |
 | `bd_peer_map` | (bd_id, index) | headend_entry | BD内のリモートPE。index 0〜31 が flood slot、32〜63 が Ethernet Segment の peer、64〜127 が RT2 などの unicast だけの peer |
-| `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | outer src → peer_indexの逆引き |
+| `bd_peer_reverse_map` | (bd_id, src_addr) | index (peer_index), esi | outer src → peer_indexの逆引き |
 
-`bd_peer_map` の index 範囲と 1 BD の上限 (リモート PE 32 台、計 33 node) は、[flood slot と BD の node 数](bum_mode.md#flood-slot-と-bd-の-node-数) を参照してください。MAC 学習は、学習先の peer が flood slot でも unicast 範囲でも同じように FDB エントリを書き換えます。書き換えないのは、制御プレーンが Ethernet Segment の peer を指したエントリだけです。
+`bd_peer_map` の index 範囲と 1 BD の上限 (リモート PE 32 台、計 33 node) は、[flood slot と BD の node 数](bum_mode.md#flood-slot-と-bd-の-node-数) を参照してください。リモート MAC の学習は flood slot と unicast 範囲の動的エントリを同じように更新します。control plane plugin が所有する peer からは学習しません。ローカルとリモートのどちらの XDP 学習も、静的エントリ（`FdbCreate`、BGP RT2、control plane plugin が登録）と Ethernet Segment の peer を指すエントリは上書きしません。転送時は key の BD ID を使い、値に残る旧形式のコピーは参照しません。
 
 ## IRB の転送
 
@@ -155,13 +155,16 @@ PE 1 でルーティングして PE 2 で bridge するには、PE 1 の入口�
 
 PE 1 は `blue` の kernel FIB から出口の SVI と宛先 MAC を求めます。取り込んだ MAC と IP の組を SVI の neighbour table に登録するには、BD 200 にも `--mode asymmetric` を指定するか、対称 IRB のまま `--arp-nd-suppression` を指定します。
 
-BD 200 の FDB がリモートの PE を指して BD peer も存在すれば、XDP は送信元と宛先の MAC を書き換えて L2 で encap します。次のいずれかに当てはまるときは、フレームをそのまま kernel に渡します。
+asymmetric IRB では、IP 以外のフレーム、優先度だけを示す tag（VLAN ID 0）が付いたフレーム、VLAN tag が複数あるフレームをそのまま kernel に渡します。
+XDP が扱うのは tag なし、または 0 以外の VLAN ID を持つ tag が 1 個付いた IP フレームです。BD 200 の FDB がリモート PE を指し、BD peer が存在すれば、XDP は受信時の VLAN tag があれば外し、送信元と宛先の MAC を書き換えて L2 で encap します。
+ECMP group または選んだ path を解決できない場合、XDP は peer 自身の segment を使います。この場合に備えて BGP は先頭 member の SID を ES peer に記録します。
+参照先を解決できず、代わりに使う segment もないときだけ `ECMP_DEAD_DROP` で破棄します。L2 headend の slot が空なら `PKT_PARSE_DROP` で破棄します。次の場合はフレームをそのまま kernel に渡します。
 
 - neighbour が未解決のとき
 - FDB に宛先がない、または宛先がローカルのとき
 - BD peer がないとき
 
-[`blue` の table を閉じる unreachable default](vrf.md#kernel-device-facet) に一致すると、XDP は L3 headend 経路を引き、RT5 を使えます。開いた table で経路がなければ kernel に渡します。なお、IRB gateway を持つ BD の [BUM 転送](bum_mode.md) には tc を使います。
+[`blue` の table を閉じる unreachable default](vrf.md#kernel-device-facet) に一致した場合のほか、`blackhole` や `prohibit` が返った場合、または SVI から BD への対応がないインターフェースが選ばれた場合にも、XDP は L3 headend 経路を引き、RT5 を使えます。開いた table で経路がなければ kernel に渡します。なお、IRB gateway を持つ BD の [BUM 転送](bum_mode.md) には tc を使います。
 
 ## リソース管理
 
@@ -180,7 +183,7 @@ L2 回線、Ethernet Segment、EVPN エントリの永続化と削除条件は�
 - `HeadendL2Create` で作った回線 (`headend_l2_map` と ESI) は state ファイルに保存し、再起動時に戻します。復元対象は、保存時と同じ ifindex、名前、MAC を持つ interface だけです。どれかが変わっていればその記録と entry を削除するため、`pin_maps` が有効でも回線を作り直す必要があります。
 - `EsCreate` で作った Ethernet Segment (`esi_map`、operator が決めた DF、RT4 の RD を含む) も state ファイルに保存し、`pin_maps` の有無にかかわらず回線より前に復元します。詳細は [Ethernet Segment](persistence.md#ethernet-segment) を参照してください。
 - 手動で作った BD peer の ESI は `pin_maps` が有効なときだけ残ります。BGP の RT2、RT3、RT4 から作った peer と ES member は経路の再受信で復元します。
-- 前回の BGP applier が書いた EVPN の FDB entry と peer は、BGP の有無にかかわらず XDP attach の前に削除します。ただし BGP が有効で `settings.graceful_restart.enabled` が有効なときは、同じ local ASN の現行形式 entry を restart の掃除まで残します。その前に、旧形式で flood 用 slot にある同じ local ASN または所有者なしの ES peer と、それを指す FDB entry は削除します。詳細は [起動時の BGP の entry の削除](vrf.md#起動時の-bgp-の-entry-の削除) を参照してください。BGP が有効であれば経路の受信で書き直されます。永続化と起動の詳細は [L2 headend の回線](persistence.md#l2-headend-の回線) と [永続化と boot](vrf.md#永続化と-boot) も参照してください。
+- 前回の BGP applier が書いた EVPN の FDB entry と peer は、BGP の有無にかかわらず XDP attach の前に削除します。ただし BGP が有効で `settings.graceful_restart.enabled` が有効なときは、同じ local ASN の現行形式 entry を restart の掃除まで残します。その前に、同じ local ASN の旧形式の ES peer（flood 用 slot）と、どちらの範囲（0〜31、32〜63）でも所有者のない ES peer を、それらを指す FDB entry とともに削除します。詳細は [起動時の BGP の entry の削除](vrf.md#起動時の-bgp-の-entry-の削除) を参照してください。BGP が有効であれば経路の受信で書き直されます。永続化と起動の詳細は [L2 headend の回線](persistence.md#l2-headend-の回線) と [永続化と boot](vrf.md#永続化と-boot) も参照してください。
 - 削除や detach 時は、どちらも SID からの参照がないかを確認し、参照があればエラーを返します。bridge の detach では EVPN exporter 自身の SID を除外します。
 - `VrfBridgeDetach` は、IRB facet が残っている間、exporter 以外の End.DT2/DT2M が bridge の ifindex を参照している間、または実行時に追加した port が enslave されたままの間は拒否します。
 - `VrfDelete` は、ingress AC、`vrf-bgp` binding、attach 済み bridge、この VRF に付いたかこの L3 VRF を参照する IRB facet、その VRF の headend entry (headend の値が無い RPC や plugin の所有者記録を含む)、または plugin の decap-VRF grant が残っている間は拒否します。

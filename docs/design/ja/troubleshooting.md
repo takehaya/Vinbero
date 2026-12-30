@@ -49,7 +49,7 @@ vinbero stats slot reset
 ```
 
 `stats show` で `DROP` や `PASS` が増えている場合は、次章の原因別カウンタを見てどの処理経路で発生したかを特定します。
-これらの統計は HTTP サーバーの `GET /metrics` からも Prometheus 形式（`vinbero_xdp_packets_total`、`vinbero_xdp_bytes_total`、`vinbero_xdp_slot_packets_total`）で取得できます。詳細は [configuration.md](configuration.md) を参照してください。
+これらの統計は HTTP サーバーの `GET /metrics` からも Prometheus 形式（`vinbero_xdp_packets_total`、`vinbero_xdp_bytes_total`、`vinbero_xdp_slot_packets_total`、`vinbero_xdp_slot_bytes_total`）で取得できます。詳細は [configuration.md](configuration.md) を参照してください。
 
 C-SID 固有のパケット数計測については、[C-SID のパケット数](usid.md#c-sid-のパケット数) を参照してください。
 
@@ -71,21 +71,25 @@ C-SID 固有のパケット数計測については、[C-SID のパケット数]
 |---|---|---|
 | `VRF_DENY_DROP` | `vrfs.default_deny: true` の環境で、どの VRF の AC にも属さないポートや VLAN のパケットを破棄した | `vinbero vrf show` で AC 設定を確認します。アンダーレイポートは `global` VRF の AC に登録してください。 |
 | `VLAN_UNMAPPED_DROP` | テナント VRF に属するポートへ未登録の VLAN タグが届いた、または `End.DX2V` で内側フレームが非タグまたは VLAN テーブル未登録だった | 必要な VLAN を `vinbero vrf ac-add`、`vinbero hl2 create`、または `vinbero vt create` で登録します。 |
-| `PKT_PARSE_DROP` | パケット長不足（decap 時に SRH や内側の header が途中で切れた場合を含む）、L3 / L2 decap 時に SRH が IPv6 の Payload Length を超えたか segment list が `Hdr Ext Len` を超えた、必須 aux 欠落、`bpf_xdp_adjust_head` 失敗、セグメント数不正、または EVPN IRB 転送先の headend slot にプログラムが無く破棄した | 入力フレームの MTU と VLAN タグ長、および対象 SID / Headend エントリの aux と slot 設定を確認します。 |
-| `SRH_INVALID_DROP` | SRH の `Segments Left` 範囲超過、`Hdr Ext Len` 不足、SRH がフレームまたは IPv6 の Payload Length を超えた、PSP / USP の SRH 除去失敗、または GTP-U endpoint（`End.M.GTP6.E` / `End.M.GTP4.E`）が受け付けない `Segments Left` だった。長すぎる SRH や segment list は、decap SID では `PKT_PARSE_DROP` に数えます（USD flavor と、nexthop を設定した End.DX4 / End.DX6 ではここに数えます）。`End.M.GTP4.E` / `End.M.GTP6.E` では `GTP_DROP`、End.AS、End.AD、End.AM では `SERVICE_PROXY_DROP` に数えます | 送信元ノードが生成した SRH の `Hdr Ext Len`、`Last Entry`、`Segments Left` を確認します。 |
-| `HOP_LIMIT_PASS` | [NEXT-C-SID の shift または REPLACE-C-SID の更新](usid.md) 後に Hop Limit が切れたパケットを、ICMPv6 Time Exceeded 応答のため Linux へ渡した | IPv6 フォワーディングと更新後の宛先への経路を確認します。`traceroute` に `*` が残る場合は ICMPv6 フィルタやレート制限を確認してください。classic SID と `uB6` は応答せず破棄します。 |
+| `PKT_PARSE_DROP` | パケット長不足（decap 時に SRH や内側の header が途中で切れた場合を含む）、L3 または L2 の decap 時に SRH が IPv6 の Payload Length を超えたか Last Entry が Hdr Ext Len の範囲を超えた、必須 aux 欠落、`bpf_xdp_adjust_head` 失敗、セグメント数不正、または `headend_l2` slot または EVPN IRB 転送先の headend slot にプログラムが無く破棄した | 入力フレームの MTU と VLAN タグ長、および対象 SID / Headend エントリの aux と slot 設定を確認します。 |
+| `SRH_INVALID_DROP` | SRH の `Segments Left` 範囲超過、`Hdr Ext Len` 不足、転送時に SRH がフレームまたは IPv6 の Payload Length を超えた、PSP / USP の SRH 除去失敗、または GTP-U endpoint（`End.M.GTP6.E` / `End.M.GTP4.E`）が受け付けない `Segments Left` だった | 送信元ノードが生成した SRH の `Hdr Ext Len`、`Last Entry`、`Segments Left` を確認します。 |
+| `HOP_LIMIT_PASS` | [NEXT-C-SID の shift または REPLACE-C-SID の更新](usid.md) 後に Hop Limit が切れたパケットを、ICMPv6 Time Exceeded 応答のため Linux へ渡した。対象は VLAN tag も VRF の指定もなく、次の SID がローカルでなく、FIB 検索が成功または `NO_NEIGH` の場合で、CPU ごとに毎秒 50 packet（burst 8）まで。条件外や上限超過は `HOP_LIMIT_DROP` に数える | IPv6 フォワーディングと更新後の宛先への経路を確認します。`traceroute` に `*` が残る場合は ICMPv6 フィルタやレート制限を確認してください。classic SID と `uB6` は応答せず破棄します。 |
 | `HOP_LIMIT_DROP` | 転送対象のパケットで Hop Limit または TTL が 1 以下だった。中継 SID、デカプセル化後の内側パケット、Service Proxy 復路、EVPN IRB、および入口のカーネル経路表で `blackhole` / `unreachable` / `prohibit` / `encap` 経路に一致する L3 Headend パケットなどが該当する | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認します。詳細な判定条件は [forwarding_model.md](forwarding_model.md) を参照してください。 |
-| `SLOT_EMPTY_DROP` | SID または L3 Headend エントリが未登録のプラグイン slot（または起動時の再ロードに失敗した slot）を指しており、そのままカーネルへ渡すとカプセル化や SID 処理なしで転送されてしまうため破棄した | `vinbero plugin list` で slot 状態を確認し、起動ログで失敗理由を調べたうえで `vinbero plugin register` で登録し直します。 |
+| `SLOT_EMPTY_DROP` | SID または global VRF の L3 headend entry が未登録の plugin slot（または起動時の再ロードに失敗した slot）を指しており、そのままカーネルへ渡すとカプセル化や SID 処理なしで転送されてしまうため破棄した。IRB 以外の tenant VRF の L3 headend では `XDP_PASS` を返す | `vinbero plugin list` で slot 状態を確認し、起動ログで失敗理由を調べたうえで `vinbero plugin register` で登録し直します。 |
 | `SEGMENTS_LEFT_DROP` | セグメント列を終端する SID（`End.DX4` / `DX6` / `DT4` / `DT6` / `DT46` / `DX2` / `DX2V` / `DT2` / `DT2M`）に `Segments Left > 0` の SRH が届いたため、RFC 8986 に従って破棄した | 送信側 Headend のセグメントリストを確認します。サービス SID はセグメント列の末尾に配置してください。 |
+
+SRH がフレームや IPv6 の Payload Length より長いとき、または `Last Entry` が示す segment list が `Hdr Ext Len` に収まらないときは、処理経路によって増えるカウンタが異なります。
+End.DT4/DT6/DT46、End.DX4/DX6、End.DX2/DX2V/DT2/DT2M では `PKT_PARSE_DROP` を確認します。
+ただし USD 付きの SID と adjacency を指定した End.DX4/DX6 では `SRH_INVALID_DROP`、End.M.GTP4.E と End.M.GTP6.E では `GTP_DROP`、End.AS、End.AD、End.AM では `SERVICE_PROXY_DROP` が増えます。
 
 ### Headend 外側カプセル化 / ECMP
 
 | カウンタ | 原因 | 確認・対処 |
 |---|---|---|
 | `HOP_LIMIT_KERNEL` | L3 Headend（`H.Encaps` / `H.Insert` 系）が、TTL または Hop Limit が 1 以下の VLAN タグ付きパケットをそのままカーネルへ渡した | ルーティングループと送信側の初期 TTL / Hop Limit を確認します。送信側へ ICMP Time Exceeded を返すには、対象 AC の VLAN デバイスを Linux 側に作成してください。 |
-| `ENCAP_FIB_DROP` | Headend の外側 IPv6 に対する `bpf_fib_lookup` が `blackhole`、`unreachable`、`prohibit` を返した（L2 Headend と `End.AS` / `End.AD` 復路では隣接未解決も含む） | `ip -6 route get <SID>` でアンダーレイ経路を確認します。 |
+| `ENCAP_FIB_DROP` | Headend の外側 IPv6 に対する `bpf_fib_lookup` が `blackhole`、`unreachable`、`prohibit` を返した（L2 Headend と `End.AS` / `End.AD` 復路では経路なしや neighbour 未解決を含め、FIB 検索の結果が redirect 以外ならすべて数える） | `ip -6 route get <SID>` でアンダーレイ経路を確認します。 |
 | `ENCAP_NO_NEIGH_PASS` | L3 Headend や `End.AM` 復路で外側 IPv6 経路はあるが隣接（NDP）が未解決だったためカーネルへ `XDP_PASS` した、または `End.M.GTP4.E` / `End.M.GTP6.E` で gNB の隣接解決を TC（`bpf_redirect_neigh`）へ引き継いだ | `ip -6 neigh show`（IPv4 の gNB は `ip neigh show`）で次ホップの隣接状態を確認します。定常的に増える場合は L2 到達性を調べます。 |
-| `ECMP_DEAD_DROP` | 自身のセグメント列を持たず ECMP グループだけを参照するエントリで、グループまたはパス slot を解決できなかった（生存パスが 0 本の場合は破棄せず全パスへ fail-open する） | `vinbero prober status` と BGP 経路の受信状態を確認します。 |
+| `ECMP_DEAD_DROP` | 自身のセグメント列を持たず ECMP グループだけを参照するエントリで、グループまたはパス slot を解決できなかった。`fail_closed` の plugin group で全 path が停止した場合も該当する。ほかの group は生存する path が 0 本なら全 path を候補に戻す | `vinbero prober status` と BGP 経路の受信状態を確認します。 |
 
 ### Decap / Adjacency / 機能別ドロップ
 
@@ -131,5 +135,5 @@ Vinbero のデータプレーンは高速パスの遅延と命令数を最小限
 そのような場合は、専用の eBPF パケットトレーサーである [bpf-ninja](https://github.com/takehaya/bpf-ninja) を併用してください。
 
 1. `vinbero stats show` と `vinbero stats slot show` で、増えているドロップ理由カウンタと実行 slot を特定します。
-2. 対象ノードで `bpf-ninja` を実行し、該当インターフェースや XDP / TC プログラム（`vinbero_main`、`tailcall_endpoint_*`、`tailcall_headend_*`、`vinbero_tc_ingress`）を通過するパケットのヘッダーと判定結果を観測します。
+2. 対象ノードで `bpf-ninja` を実行し、該当インターフェースや XDP / TC プログラム（`vinbero_main`、`tailcall_endpoint_*`、`tailcall_headend_*`、`tailcall_service_return_*`、`bum_remote_egress`、`vinbero_tc_ingress`）を通過するパケットのヘッダーと判定結果を観測します。
 3. 必要に応じて `vinbero stats reset` のあとに最小限の再現パケットを流し、カウンタ増分と `bpf-ninja` のトレースを突き合わせます。

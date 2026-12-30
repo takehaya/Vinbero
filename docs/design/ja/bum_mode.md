@@ -46,7 +46,7 @@ xdp モードで 1 つの BD に収容できるローカル AC デバイスや f
 4. `bpf_redirect_map(BPF_F_BROADCAST)` は `BPF_F_EXCLUDE_INGRESS` を付けずに実行し、入力ポートへ戻った 1 コピーを egress プログラムが破棄します。このフラグは入力ポートの上位デバイス（そのポート上の VLAN デバイスである別 AC や uplink）も除外対象としますが、上位デバイスが 8 個を超えるとカーネルが broadcast 全体を拒否（`get_upper_ifindexes`）し、コピーがすべて失われます。テナントごとに VLAN デバイスを作る trunk では 9 個の VLAN でこの上限に達します。フラグを外す代償として、AC から入る BUM フレームごとに自ポートへのコピーが 1 つ増えます。また generic XDP ではローカルコピーも egress プログラムを通るため、カーネルは clone ではなく専用バッファを用意します。なお、plan 作成時に引いた devmap をそのまま使うため、devmap 差し替え中でも plan と broadcast が別々の版を参照することはありません。
 5. egress プログラムはコピーごとに plan から自分の uplink 項目を探し、次の slot を 1 つ取り出します。続いて `bd_peer_map[{bd_id, slot}]` の peer へ H.Encaps.L2 または H.Encaps.L2.Red で encap し、FIB の結果に従って MAC を書き換えます。
 
-ローカルの既知 unicast は bridge を通さず FDB の出力ポートへ `bpf_redirect` し、入力ポートと同じなら破棄します。devmap のない BD では従来どおり bridge に渡します。
+ローカルの既知 unicast は bridge を通さず、`xdp_redirect_dev_as_arrived` で FDB の出力ポートへ送ります。tc への引き継ぎが必要なポートでは、先に引き継ぎを試みます。それ以外の native XDP では `bum_tx_map` を使い、見つからなければ `bpf_redirect` を使います。出力ポートが入力ポートと同じなら破棄します。devmap のない BD ではローカルの既知 unicast を bridge に渡します。
 
 受信側（End.DT2 や End.DT2M の decap 後）は、FDB miss 時に bridge への redirect に代えて `bum_local_map[bd_id]` へ broadcast します。この map はローカル AC のみを含み、各エントリに付いた egress プログラムがコピーをそのまま送出します。native XDP ではコピーに BUM metadata がありません。generic XDP では ingress プログラムが decap 後の flood を示す plan（`decap`）を書き込みます。DF と RX split horizon の判定はその前に通常どおり行います。segment の有無が混ざる BD や複数 segment を持つ BD で一部ポートを外す flood は、tc モードと同じく tc へ渡して残りのポートへ送ります。詳しくは [srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) を参照してください。
 
@@ -54,7 +54,7 @@ devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD モードか�
 
 組み立てのたびに番号を振り、slot のキーにその番号を埋め込みます。差し替え前に、今回 devmap に入れた slot 集合と番号を `bum_slots_map[bd_id]` へ書き込みます。差し替えの最中に処理されたフレームが番号と集合を別々の版から読んでも、誤った宛先へ送ることはありません。devmap に含まれない番号はキー不一致で tc モード経路へ回り、集合から漏れた slot コピーは plan に項目がないため egress プログラムが破棄します。
 
-ingress プログラムは、この集合の slot だけを該当番号のキーで devmap から検索します。1 つでも見つからなければ、差し替え中かデバイス登録解除でエントリが消えた別版の devmap です。plan にない slot のコピーを出さないよう、このフレームは tc モード経路へ回して `BUM_XDP_FALLBACK` を数えます。集合が空の BD は slot エントリを持たない `bum_local_map[bd_id]` で broadcast します。作成前やローカル AC 不在などで devmap がない BD も tc モード経路にフォールバックし、`BUM_XDP_FALLBACK` を数えます。消えたデバイスの AC や slot は警告を出して外し残りで組み立てますが、存在するデバイスを追加できない場合は後述の組み立て失敗として扱います。
+ingress プログラムは、この集合の slot だけを該当番号のキーで devmap から検索します。1 つでも見つからなければ、差し替え中かデバイス登録解除でエントリが消えた別版の devmap です。plan にない slot のコピーを出さないよう、このフレームは tc モード経路へ回して `BUM_XDP_FALLBACK` を数えます。集合が空の BD は slot エントリを持たない `bum_local_map[bd_id]` で broadcast します。作成前やローカル AC 不在などで devmap がない BD も tc モード経路にフォールバックし、`BUM_XDP_FALLBACK` を数えます。組み立て時にすでにデバイスが消えている AC は警告なしで外します。AC や uplink slot の追加中にデバイスが消えた場合は警告を出し、そのエントリを外して処理を続けます。存在するデバイスを追加できない場合は後述の組み立て失敗として扱います。
 
 xdp モードで正しく扱えない次の 5 種類の BD には、control plane は devmap を作りません。
 
@@ -66,7 +66,7 @@ xdp モードで正しく扱えない次の 5 種類の BD には、control plan
 
 該当する BD は BUM も既知 unicast も tc モードと同じ経路（tc 複製と bridge）を通り、BUM は `BUM_XDP_FALLBACK` に数えます。状態が変わった際に 1 回だけ理由を警告ログへ出します。構成が解消されれば次の組み立てで xdp モードへ戻ります。なお、その間も MAC 学習の通知は XDP の学習から発行されます。
 
-xdp モードの BD ではカーネルの bridge が MAC を学習しません。そのため XDP の学習イベントと、リモートエントリを持つ MAC のローカル受信イベントを ring buffer（`fdb_event_rb`）で通知し、EVPN RT2 自動広告に使います。ring buffer 枯渇を防ぐため、2 ポート間を往復する移動通知は CPU ごとに毎秒 64 回までに制限します。リモートエントリのローカル受信通知も MAC ごとに毎秒 1 回までです。詳細は [srv6_bgp.md](srv6_bgp.md) を参照してください。xdp モード BD では bridge の FDB 通知を無視し、新規学習や移動の通知漏れは FDB エージング周期で `fdb_map` から補います。
+xdp モードの BD ではカーネルの bridge が MAC を学習しません。そのため XDP の学習イベントと、リモートエントリを持つ MAC のローカル受信イベントを ring buffer（`fdb_event_rb`）で通知し、EVPN RT2 自動広告に使います。ring buffer 枯渇を防ぐため、2 ポート間を往復する移動通知は CPU ごとに毎秒 64 回までに制限します。リモートエントリのローカル受信通知は MAC ごとに毎秒 1 回、かつ CPU ごとに毎秒 64 回までです。詳細は [srv6_bgp.md](srv6_bgp.md) を参照してください。xdp モード BD では bridge の FDB 通知を無視し、新規学習や移動の通知漏れは FDB エージング周期で `fdb_map` から補います。
 
 tc モードでも watcher は `fdb_event_rb` を読み、RT2 が持つ送信元 MAC が元のポートに戻っても bridge が通知を出さない場合に備えます。この動作には AC のポート自体がその BD の bridge に属している必要があります。自 PE の Ethernet Segment では bridge の学習通知のみでホスト復帰を検出します。リモートエントリの通知を取りこぼした場合は、新たなフレームか bridge の学習通知が必要です。
 
@@ -83,7 +83,7 @@ tc モードでも watcher は `fdb_event_rb` を読み、RT2 が持つ送信元
 
 plan の中身は次のとおりです。
 
-- 照合用の `seq`、送信元 AC の ifindex、`bd_id`、フレーム長
+- 照合用の `seq`、送信元 AC の ifindex と `vrf_id`、`bd_id`、フレーム長
 - uplink ごと（最大 8 個）の項目として、uplink の ifindex、送信対象 slot の 32 ビット集合（ビット i が slot i で小さい順に割り当て）、個数 `n`、割り当て済み数 `next_idx`、そのデバイスがこの BD のローカル AC を兼ねるかを示す `local`（送信元 AC 自身なら 0）を保持します。devmap に slot エントリがある全 uplink について、送る slot が 0 個でも項目を作ります。
 - 共有バッファ検出用として、ingress 時点の `ctx->data` を記録します。
 
@@ -147,15 +147,15 @@ egress プログラム側でも念のため共有を検出します。コピー�
 - native XDP では 2 つの条件が必要です。1 つ目は AC ドライバが XDP metadata を扱えること（tc モードの VNBU マーカーと同じ条件）です。非対応ドライバでは BUM フレームが tc モード経路へ回り、`BUM_XDP_META_FAIL` を数え、tc モードと同様にリモートコピーは作られず bridge のローカル flood のみとなります。2 つ目は redirect 先の全デバイスが XDP redirect を受けられること（ドライバが `ndo_xdp_xmit` を持ち、veth は対向側に XDP プログラムがあるか GRO が有効であること）です。BD の devmap は XDP のみで送出し、非対応デバイスを tc へ渡す仕組み（[forwarding_model.md](forwarding_model.md#xdp-の-redirect-を受けない-device-への転送)）は使いません。また、BD の devmap が送るデバイス（AC と uplink）への unicast redirect もすべて egress プログラムを 1 回通るため、その分わずかに遅くなります。
 - native XDP では、同一ホスト上の vinbero 以外の XDP プログラムから、BD の devmap が送るデバイスへ `bpf_redirect` しないでください。`bum_tx_map` を通らない redirect は前述の bulk queue の前提を破ります。vinbero の plugin は読み込み時検査で `bpf_redirect` を拒否するため、この心配はありません。
 - flood の対象は BD の HeadendL2 で登録した AC のみです。bridge のほかのポートや bridge 自身には届きません。
-- AC の VLAN tag はローカルコピー、既知 unicast、リモートコピーのいずれでもそのまま運びます。BD の全 AC が同じ VLAN ID なら、ポートそのものをメンバーにした bridge と同じ結果になります。リモート PE からのフレームは AC の tag を持ったままのため、AC の VLAN デバイスを bridge メンバーにすると送出時に 2 つ目の tag が付いてしまいます。詳しくは [bridge_domain.md](bridge_domain.md#data-plane-が扱えない構成) を参照してください。この問題は xdp モードでは bridge へ fallback したフレーム（`BUM_XDP_FALLBACK`）のみ、tc モードでは bridge が flood する全 BUM と VLAN デバイスを指す FDB の既知 unicast で発生します。VLAN ID が混在する BD は bridge 構成に依存するため、前述のとおり tc モードで動かします。
+- AC の VLAN tag はローカルコピー、既知 unicast、リモートコピーのいずれでもそのまま運びます。BD の全 AC が同じ VLAN ID なら、ポートそのものをメンバーにした bridge と同じ結果になります。リモート PE からのフレームは AC の tag を持ったままのため、AC の VLAN デバイスを bridge メンバーにすると送出時に 2 つ目の tag が付いてしまいます。詳しくは [bridge_domain.md](bridge_domain.md#data-plane-が扱えない構成) を参照してください。この問題は xdp モードでは bridge へ fallback したフレーム（`BUM_XDP_FALLBACK`）のみ、tc モードでは bridge が flood する全 BUM と VLAN デバイスを指す FDB の既知 unicast で発生します。VLAN ID が混在する BD では、別の AC での tag の扱いが bridge 構成に依存します。同じポートの異なる VLAN 間も bridge を通って初めて通信できます。このため、その BD は tc モードで動かします。
 - 上限は、devmap が 1 BD あたり 256 エントリ（ローカル AC デバイスとリモート slot 最大 32 個の合計）、flood slot の uplink が 1 BD あたり 8 個、xdp モードの BD が 4096 個までです。上限を超える BD は tc モードで動かします。
 - メモリ使用量は `bum_plan_ring` が CPU ごとに 128 KiB（128 バイト × 1024）、CPU 数に依存しない `bum_slots_map` が 512 KiB、`bd_flood_slots_map` が 256 KiB です。
 - egress プログラムは出力デバイスを変更できません。FIB の結果が devmap の uplink と異なるコピーは破棄して `BUM_UPLINK_MISMATCH` を数えます。uplink の決定方法と経路変化への追従は [ECMP の underlay](#ecmp-の-underlay) を参照してください。
-- egress プログラムは、next hop の neighbour エントリが未解決のコピーをカーネルへ渡して解決させることができません。そこで control plane は devmap 組み立てのたびに、各 slot の uplink の next hop（経路の gateway、on-link なら peer 自身）を managed neighbour エントリ（`NTF_EXT_MANAGED`、`ip neigh` の `managed extern_learn`）として登録します。カーネルは通信がなくても解決を維持し、無応答時も定期的に解決を試みます。`extern_learn` は失敗中のエントリが GC で消えないようにするためのフラグです。permanent や noarp の静的エントリは変更しません。managed エントリは protocol 241 を持ち（`ip neigh show proto 241`）、slot 未使用化や vinberod 停止後も残ります。未解決のコピーは破棄して `BUM_EGRESS_NO_NEIGH` を数えます。
+- egress プログラムは、next hop の neighbour エントリが未解決のコピーをカーネルへ渡して解決させることができません。そこで control plane は devmap 組み立てのたびに、各 slot の uplink の next hop（経路の gateway、on-link なら peer 自身）を managed neighbour エントリ（`NTF_EXT_MANAGED`、`ip neigh` の `managed extern_learn`）として登録します。カーネルは通信がなくても解決を維持し、無応答時も定期的に解決を試みます。`extern_learn` は失敗中のエントリが GC で消えないようにするためのフラグです。permanent や noarp の静的エントリと、すでに `NTF_EXT_MANAGED` が付いたエントリは変更しません。BUM の処理で managed にしたエントリは protocol 241 を持ち（`ip neigh show proto 241`）、slot 未使用化や vinberod 停止後も残ります。未解決のコピーは破棄して `BUM_EGRESS_NO_NEIGH` を数えます。
 - devmap の MTU 確認は encap 前の長さで行われるため、uplink の MTU は内側フレーム、外側 IPv6、SRH の合計以上にしてください。
 - generic XDP の devmap broadcast は、カーネルが受け付けない最初のメンバー（`IFF_UP` のない down デバイス、またはフレームより MTU が小さいデバイス）で停止します。後続メンバーにはコピーが届かず、`BUM_XDP_FLOOD` だけは加算されたままになります。そこで generic XDP では、control plane が down した AC と slot の uplink を devmap から外し、device watch で up に戻った際に戻します。外した slot は uplink 解決不可時と同様にログへ出します。`graceful_restart` で vinberod 停止中は devmap を再構築しないため、停止中に up になったメンバーへの配送は次回起動後から、停止中に down になったメンバーは次回起動まで後続への broadcast を止めます。なお carrier 喪失だけでは停止しません。MTU はこの方法で扱えないため、BD の全 AC を同じ MTU にし、uplink はそれに encap 分を足した値以上にしてください。AC より MTU が小さいメンバーがあれば、両方を挙げた警告を 1 回ログに出します。native XDP は受け付けないメンバーを飛ばすため、影響はそのメンバーのみとなり、down したメンバーも devmap から外しません。
 - native XDP では、1 BUM フレームのリモート向けコピー（slot 数分）が uplink の XDP 送信キューにまとめて入ります。カーネルは NAPI poll 末尾の flush で受信側を起こすため、1 poll で多数の BUM フレームを受けると送信先キューから溢れることがあります。veth の受信リングは 256 フレームで、slot 32 個の BD では BUM フレーム 8 つ分です。溢れたコピーはカーネルが破棄して送り側 veth の `ethtool -S` の `tx_queue_<n>_xdp_xmit_errors` に数えますが、vinbero の統計では encap 時点で `BUM_EGRESS_TX` に数えたままになります。
-- BD の flood devmap はリモート slot に egress プログラムを持ち、egress プログラムは `bum_flood_map` を参照するため循環参照になります。devmap と map of maps には `PROG_ARRAY` のように最後のユーザ参照終了時に中身を空にする仕組みがないため、そのままでは vinberod 終了後も map とプログラム（CPU ごとの `bum_plan_ring` を含み 1 回あたり約 2 MB）が残ります。vinberod は停止時に `bum_flood_map` を空にして循環を切ります。`pin_maps` 有効時は flood devmap 作成前に load ごとの `bum_flood_map` を `<pin_maps.path>/links/progs/<id>/` に pin し、クラッシュした分も次回起動で空にして外します。pin に失敗した load は flood devmap を作らず tc 経路で複製し、`BUM_XDP_FALLBACK` に数えます。`pin_maps` 無効でクラッシュした場合はホスト再起動まで残ります。`graceful_restart` 時は停止中も attach したまま flood を続けるため空にせず、次回起動時にどのデバイスでも使われなくなった時点で空にします。空にできなかった pin は残し次回再試行します。詳しくは [persistence.md](persistence.md#xdp-program-の-attach) を参照してください。
+- BD の flood devmap はリモート slot に egress プログラムを持ち、egress プログラムは `bum_flood_map` を参照するため循環参照になります。devmap と map of maps には `PROG_ARRAY` のように最後のユーザ参照終了時に中身を空にする仕組みがないため、そのままでは vinberod 終了後も map とプログラム（CPU ごとの `bum_plan_ring` を含み 1 回あたり約 2 MB）が残ります。vinberod は停止時に `bum_flood_map` を空にして循環を切ります。`pin_maps` 有効時は flood devmap 作成前に load ごとの `bum_flood_map` を `<pin_maps.path>/links/progs/<id>/` に pin し、クラッシュした分も次回起動で空にして外します。pin に失敗した load は flood devmap を作らず tc 経路で複製し、`BUM_XDP_FALLBACK` に数えます。`pin_maps` 無効でクラッシュした場合はホスト再起動まで残ります。`graceful_restart` 時は停止中も attach したまま flood を続けるため空にせず、次回起動時にどのデバイスでもその load の program が動作しなくなった時点で空にします。program の差し替え後、`graceful_restart` を無効にした起動時、その load を使う pin 済み link がない起動時（前回の起動が途中で失敗した場合など）が該当します。空にできなかった pin は残し次回再試行します。詳しくは [persistence.md](persistence.md#xdp-program-の-attach) を参照してください。
 
 ## ECMP の underlay
 
@@ -167,18 +167,22 @@ peer への経路が複数 uplink に分かれる ECMP 環境でも、xdp モー
 - 出力の `fib_params.ifindex` が uplink、`ipv6_dst` が next hop（経路に gateway がなければ宛先のまま）です。`BPF_FIB_LKUP_RET_NO_NEIGH` でも両値が取れるためそのまま使い、この next hop に対して managed neighbour エントリを作成します。同じ ECMP で別の next hop を選んだ peer が増えれば、その分のエントリも増えます。
 - 同一 BD に複数 AC がある場合は AC ごとに実行します。ハッシュ自体は入力デバイスを使いませんが、table 選択（iif の ip rule や VRF）は AC に依存します。テナント VRF の AC は main table を直接引くため ip rule に左右されません。一部 AC のみ経路なしの場合を含め AC ごとに答えが割れる BD は 1 つの devmap で表せないため、devmap を作らず警告を出して tc モード経路で動かし、`BUM_XDP_FALLBACK` に数えます。tc モード経路ではフレームごとに該当 AC で FIB を引くため AC ごとの table どおりに送れ、未解決コピー破棄を防ぐため全 AC の next hop について neighbour エントリを管理します。組み立て直しで AC の答えが揃えば xdp モードへ戻ります。消えた AC デバイスは無視し、同一 uplink 上で AC ごとに別 next hop を選ぶ場合はそれぞれの neighbour エントリを管理します。
 
-経路が変わったときは、200 ms の debounce を挟んで次の契機で全 BD の devmap を組み立て直します。
+経路の watcher は次の契機で 200 ms の debounce を挟み、全 BD の devmap を組み立て直します。
 
 - route 通知、nexthop object（`RTNLGRP_NEXTHOP`）通知、IPv6 ip rule（`RTNLGRP_IPV6_RULE`）通知を受けたときです。group メンバー削除や `nexthop_compat_mode=0` など route 通知が出ない変更を拾うためです。
 - HMAC TLV 付き seg6 encap など netlink ライブラリが読めなかった route 通知を検出したときです。購読はその通知を飛ばして報告します。別プロセスが route group へ送ったメッセージは経路が変わらないため再構築しません。
-- 起動時にこれら通知の購読を開始したときです。起動時組み立てから購読開始までの間の変化を取りこぼさないためです。
-- front door の分類（`ingress_vrf_map` と `ingress_policy_map`）が変わったときです。AC の `vrf_id` が変わるとコピーの引き方が変わるためです。
 - 1 秒ごとの確認で、egress プログラムが `BUM_UPLINK_MISMATCH`、`BUM_EGRESS_NO_NEIGH`、または FIB lookup 失敗による `BUM_EGRESS_DROP` を数えたときです。通知なしで next hop が変わる場合（`fib_multipath_hash_policy` 3 の hash field や seed 変更、hash-threshold nexthop group での gateway neighbour の FAILED/INCOMPLETE 遷移、carrier 変化、device down による nexthop 削除など）に備え、uplink・next hop・neighbour エントリを作り直します。carrier 変化などで neighbour が flush された場合も回復します。BD peer は encap next hop keeper の宛先でもあるため、同じ next hop のエントリは keeper も flush の約 200 ms 後に再作成し、carrier 復帰後すぐ解決し直します。詳しくは [vrf.md](vrf.md#encap-の-next-hop-の-neighbour) を参照してください。この監視（`bum_uplink_resync`）は `enable_stats` の設定に関係なく動作します。
 - 30 秒ごとの再試行です。対象は uplink 未解決で外れた slot、AC の答えが割れて tc モード動作中の BD、組み立て失敗の BD、消えた AC や uplink、および managed 化に失敗した slot の next hop（成功するか 10 回連続の再構築で試行対象から外れるまで）のいずれかがあるときに限ります。これらはコピーを出さずカウンタで検知できないことが多く、AC の forwarding sysctl など通知の出ない原因解消を拾うためです。外れた slot のログは初回と原因変化時のみ警告とし、再試行中は debug レベルにします。
 
+次の場合は 200 ms 待たずに組み立て直します。
+
+- 起動時にこれら通知の購読を開始したときです。起動時組み立てから購読開始までの間の変化を取りこぼさないためです。
+- front door の分類（`ingress_vrf_map` と `ingress_policy_map`）が変わったときです。AC の `vrf_id` が変わるとコピーの引き方が変わるためです。
+- IRB gateway や policy の変更時にも全 BD が対象です。member の link 状態や MTU が変わったときは、影響を受ける BD だけが対象です。
+
 BD の devmap 組み立てに失敗したときは、その BD の devmap を外して tc モード経路へ切り替えます。map 作成、メンバー追加、元 map や VRF map の読み込み、uplink probe、差し替えのいずれの失敗もこれに該当します。古い devmap には外れた AC や旧 peer 構成が残っている一方、tc モード経路はフレームごとに map を読むためです。失敗前に引けた slot の next hop はその場合も managed にし、外した BD は 30 秒ごとの再試行で再構築します。消えたデバイスは devmap から外すだけとし、復帰時に再試行で戻します。全 BD の再構築で `headend_l2_map`、IRB map、または devmap 外側 map を読めなかったときは、全 BD の devmap を外して同様に再試行します。
 
-再構築しても devmap 内容が変わらず実エントリも残っている BD では、map 差し替えを行わず neighbour エントリの維持だけを行います。デバイス登録解除時にカーネルが devmap からエントリを消すため、存在確認は毎回行います。これにより、無応答 gateway などで破棄が続いても毎秒の再構築負荷は低く抑えられます。なお、組み立て直し前に落ちたコピーは戻らないため、経路変更直後は少数のフレームがカウンタに計上されて破棄されることがあります。
+再構築しても devmap 内容が変わらず実エントリも残っている BD では、map 差し替えを行わず neighbour エントリの維持だけを行います。デバイス登録解除時にカーネルが devmap からエントリを消すため、存在確認は毎回行います。これにより、無応答 gateway などで破棄が続いても毎秒の再構築負荷は低く抑えられます。外した slot の再試行も同じ仕組みです。なお、組み立て直し前に落ちたコピーは戻らないため、経路変更直後は少数のフレームがカウンタに計上されて破棄されることがあります。
 
 ## xdp モードで失う bridge の機能
 

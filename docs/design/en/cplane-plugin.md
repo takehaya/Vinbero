@@ -83,7 +83,7 @@ Registration specifies capabilities, scope, behavior claims, and other grants to
 | behavior claim | `--behavior` | receive the routes that carry that codepoint, and advertise with it | `cplane-custom-behavior` | [Behavior claims](#behavior-claims) |
 | input policy | `--input-policy` | choose, per context, which routes arrive; required for groups and composition | `cplane-custom-behavior` | [Limits of the input policy](#limits-of-the-input-policy) |
 | `ls` input | `--family ls` and a grant naming peers | read the BGP-LS topology | `cplane-srpce` | [BGP-LS topology input](#bgp-ls-topology-input) |
-| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach a sub-sub-TLV or a large community, originate an opaque family, receive ticks | `custom-bgp-opaque`, `cplane-anycast` | none |
+| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach a sub-sub-TLV or a large community, originate an opaque family, receive ticks (nonzero intervals below 100 ms round up to 100 ms) | `custom-bgp-opaque`, `cplane-anycast` | none |
 
 ## Operation
 
@@ -112,7 +112,7 @@ Examples are not auto-started, and registration checks capabilities, scope, and 
 
 For both backends, `--input-policy` points to a JSON file on the CLI host. If `read input policy` appears, check the file path and read permissions; the CLI has not sent the registration RPC yet.
 
-A WASM-only plugin is registered with `--wasm`:
+The `--wasm` flag selects the WASM backend for `custom-behavior`, which is also available as a native plugin.
 
 ```sh
 vinbero plugin cplane register --name custom-behavior --wasm plugin.wasm \
@@ -132,7 +132,12 @@ Older API clients that omit the backend and send a module are treated as WASM.
 Stored registrations in the old format with an empty backend also restore as WASM; broken or unreadable modules never fall back to native.
 New registrations record the chosen backend and, for native, the resolved ID, version, and identity.
 
-Both capabilities and scope may be omitted, though omitting either prevents the plugin from declaring state. That is expected for an observer; give both to a writing plugin. `stats` shows both running plugins and plugins that failed to restore and hold only claims, printing scope in a block separate from the main table. Drop an unrestored plugin with `vinbero plugin cplane forget --name <plugin>`. `forget` refuses plugins that still hold an inventory of local SIDs or forwarding state; use `unregister` instead.
+A read-only plugin can omit capabilities. A WASM module importing `apply_*` or a native writer needs a write capability.
+`stats` shows scope for registered plugins in a separate block. It lists plugins that failed to restore separately, with their claims and pinned state still held.
+
+Use `vinbero plugin cplane forget --name <plugin>` to discard an unrestored registration.
+`forget` refuses a plugin with bound private XDP maps, installed SR Policies, MUP or EVPN forwarding inventory, plugin ECMP groups, or live or draining local SIDs.
+Single-path headends can remain in the maps after `forget`. Use `unregister` to clean up forwarding state.
 
 `MEM_PAGES` in `stats` reports a WASM plugin's linear memory as `current/peak/limit` in 64 KiB pages, matching RPC fields `memory_pages`, `memory_peak_pages`, and `memory_max_pages`.
 After each guest call returns, including traps and timeouts, the host records the memory size. Because linear memory never shrinks, the current value is the running instance's high-water mark. The peak spans restarted instances within the same registration, preserving the footprint of an instance that crashed out of memory; re-registering under the same name resets it to 0. The limit is the smaller of the host's `max_memory_pages` and the module's declared maximum. Allocations past the limit fail, causing a standard Go guest to trap with out of memory. Native plugins have no limit and display `-`.
@@ -152,6 +157,7 @@ A plugin declares its claimed codepoints at registration. Routes carrying a clai
 - Codepoint 0 means no behavior and cannot be claimed.
 - Standardized codepoints cannot be claimed. The receiver builds entries from the service SID without inspecting the codepoint, so behaviors Vinbero does not originate such as End.DT46 and End.DX4 work today; allowing claims on standard codepoints would divert ordinary L3VPN routes away from the built-in applier. Standard codepoints belong to Vinbero, and plugins use unassigned codepoints.
 - Choose plugin codepoints from the IANA Private Use range `0x8000` to `0x87FF`; this document and the examples use `0x8001`. Ranges `0x8800` to `0xFFFE` (IANA Reserved) and `0xFFFF` (Opaque) are outside Private Use, though registration accepts them because the claim check uses a deny list rejecting 0, standard codepoints, and codepoints held by other plugins.
+  A VRF binding accepts only `0x8000` through `0xFFFE` for a plugin's `endpoint_behavior`, even if `--behavior` accepted the claim. Zero selects the built-in behavior.
 
 Claims also constrain advertisements. A plugin's SID TLV endpoint behavior must be either a claimed codepoint or the family default. The default is 0 or its explicit codepoint (End.DT4 for vpnv4, End.DT6 for vpnv6), matching Vinbero's wire encoding. Composition declarations cannot write 0, so an explicit default is treated identically to 0. Because the receiver routes deliveries by codepoint, permitting unclaimed codepoints would let a plugin steer routes to another plugin or attach a behavior absent from the data plane.
 
@@ -179,7 +185,7 @@ Withdraws carry no path attributes because BGP sends only the disappearing NLRI.
 
 A plugin declares allowed operations at registration, and the host links only the matching host functions. Each capability is listed in [Grants at a glance](#grants-at-a-glance); `mup` also requires `headend`. Linking is the coarser of two gates: a read-only plugin never has apply functions linked at all. For writing plugins, apply functions are shared across declaration kinds, so per-kind permission checks run when opening a transaction.
 
-`log` and `now_monotonic` are always linked because they do not mutate state and are needed for diagnostics. `input_features` and `grants` are read-only and grant no privileges, so they are always linked too.
+`log` and `now_monotonic` are always linked because they do not mutate state and are needed for diagnostics. `input_features`, `grants` and `query` are read-only and grant no privileges, so they are always linked too.
 
 A plugin with no capabilities can still register. This serves observe-and-log plugins and provides a safe default when no capabilities are specified.
 
@@ -274,7 +280,7 @@ Declarations from plugins with an input policy (composition) and staged pre-publ
 
 Declaring the same prefix in both global and another VRF creates two entries. Because the data plane looks up packets in the ingress AC's VRF, entries encapsulating tenant traffic belong in that tenant's VRF; see [VRFs of headend entries](vrf.md#vrfs-of-headend-entries). MUP composition uplink gates also sit in the uplink instance's VRF, whereas MUP composition downlinks are ordinary headend entries placed in the entry's declared VRF. The shared MUP controller uses its `downlink_vrf` setting and defaults to the global VRF, whereas the built-in applier places ST1 downlinks in the importing VRF; see the [route composition example](../../../sdk/examples/cplane-route-composition/README.md#enable-forwarding).
 
-The host advertises headend VRF support via `FeatureHeadendVRF` (bit 4) in `input_features`. Older hosts ignore the VRF field and write to the global VRF, so the SDK refuses to send VRF-bearing declarations without that bit and returns `ErrNoHeadendVRF` at declaration time. Plugins that omit VRF work regardless of the bit; plugins building wire messages without the SDK must check the bit themselves.
+The host advertises headend VRF support via `FeatureHeadendVRF` (mask 4, bit 2) in `input_features`. Older hosts ignore the VRF field and write to the global VRF, so the SDK refuses to send VRF-bearing declarations without that bit and returns `ErrNoHeadendVRF` at declaration time. Plugins that omit VRF work regardless of the bit; plugins building wire messages without the SDK must check the bit themselves.
 
 Because prefixes have no bindable name and locators are not part of the key, operators list trigger prefixes explicitly. Prefix checks apply across all VRFs. If omitted, headend declarations are refused, preventing a `::/0` catch-all.
 
@@ -341,7 +347,7 @@ Without explicit limits, the SDK's `routes.View` sizes its path cap and byte cap
 
 The WASM memory cap (`settings.cplane_plugins.limits.max_memory_pages`) and state quotas (`settings.cplane_plugins.quotas.max_headend_entries` and others) are independent. MUP controllers handling more than 4096 sessions must raise quotas too. Entries per declaration (transaction) track the matching quota with a floor of 4096 and ceiling of 131072, even under unlimited quotas. Publications are further capped at 65536 keys per topic. Local SID declarations allow up to the currently held SID count so held SIDs can be re-declared after a quota reduction.
 
-Declaration size is measured by decoded host memory rather than wire bytes, because even an empty entry exceeds 100 bytes once decoded. The decoded ceiling is twice the earlier wire limit (512 bytes per allowed entry, floor 16 MiB) plus 6144 bytes per entry, yielding 56 MiB at default quotas and 80 MiB for compositions. Any normal protobuf-encoded declaration that fit under the prior wire limit still fits; abnormal inputs such as padded unknown fields are rejected before decoding.
+Declaration size is measured by decoded host memory rather than wire bytes, because even an empty entry exceeds 100 bytes once decoded. The decoded ceiling is twice the earlier wire limit (512 bytes per allowed entry, floor 16 MiB) plus 6144 bytes per entry, yielding 56 MiB for kinds limited to 4,096 entries, 80 MiB for compositions and 896 MiB for `MAP` at default quotas. Any normal protobuf-encoded declaration that fit under the prior wire limit still fits; abnormal inputs such as padded unknown fields are rejected before decoding.
 
 Old hosts that omit `max_paths`, or guests built with older SDKs, stay at 4096 paths. Handling more than 4096 routes requires updated host and guest versions.
 
@@ -356,7 +362,8 @@ Modules are validated against an allowlist:
 - The ABI version must match.
 - Automatic `_start` execution is disabled; the host invokes only the reactor initializer explicitly.
 
-Capability-scope mismatches are rejected at registration too. Declaring partial scope while omitting a target required by a granted capability (such as listing only locators with `headend` granted) is refused up front. Omitting scope altogether is accepted as a safe read-only default for shared tables; a plugin with `publish` can still publish under its own name.
+Capability-scope mismatches are rejected at registration too. Declaring partial scope while omitting a target required by a granted capability (such as listing only locators with `headend` granted) is refused up front. Grant `--capability map` and named maps (`--map`) together.
+With no scope, a plugin can still publish under its own name with `publish` and write EVPN forwarding state for bridge domains delegated by `--input-policy` with `evpn`. Other shared-table writes are denied.
 
 Registrations specifying `ipv4_unicast` in subscribed families or an input policy grant are refused because routes cannot arrive and subscription snapshots fail every time. This check runs before claiming behaviors or building the plugin, so a refused upgrade leaves the running version, claims, advertisements, and store untouched.
 
@@ -385,7 +392,7 @@ Recovery depends on the cause. If a removed opaque family caused the failure, re
 
 Native registrations store the accepting daemon's identity: the hash tracked by `identity.go` over Go version, `go.mod`, `go.sum`, and non-test production sources of `sdk/go/cplane` and `pkg/cplane/native`. Rebuilding after changing any of those causes restore to fail with `native implementation identity changed`, or `native implementation ... unavailable` if the implementation version disappeared. WASM plugins are unaffected. Re-register under the same name with the original flags to record the running daemon's identity.
 
-To discard a plugin permanently, run `unregister` or `forget`. Both delete the store entry, release claims and delegations, and hand delegated routes back to the built-in applier. If a claimed-behavior path still shares an NLRI with a delegated route, that NLRI will not reach the built-in applier until the next update, RIB replay, or another Refresh. Because `forget` leaves map state intact, it is refused when a forwarding-state inventory exists.
+To discard a plugin permanently, run `unregister` or `forget`. Both delete the store entry, release claims and delegations, and hand delegated routes back to the built-in applier. If a claimed-behavior path still shares an NLRI with a delegated route, that NLRI will not reach the built-in applier until the next update, RIB replay, or another Refresh. Only `unregister` removes single-path headends.
 
 ## Claims and built-in state
 
@@ -596,6 +603,8 @@ Inspect both lists with `vinbero plugin cplane stats`.
 
 A controller can read counters on a tick without subscribing to updates.
 The optional ABI 1 import `vinbero.query` takes a `PluginQuery` and writes a `PluginQueryResult`.
+In the Go WASM SDK, use `Host` from `sdk/go/cplane/guest/query` for `cplane.Client` queries. The plain `guest.Host` returns `ErrQueryAbsent` through the client.
+For read-only registration, check that the compiled module imports no `apply_*` functions. The host checks imports even for functions the plugin never calls.
 If the result exceeds `cap`, it returns the required length and leaves the output untouched.
 Older hosts reject the unknown import at registration.
 Existing guests need no changes.
@@ -644,6 +653,7 @@ Negative return values have the following meanings; start a fresh walk if the ma
 ## Reading values published by a plugin
 
 Use `vinbero plugin cplane publications --name edge` to read the last complete set from `edge`.
+A `PUBLISH` set must have unique keys of 1 to 256 bytes. A value can be at most 4,096 bytes, and all values together at most 4 MiB. Exceeding any limit rejects the whole set.
 For example, with native controllers enabled, register the custom behavior example to count the paths in its route view.
 
 ```sh
@@ -715,6 +725,7 @@ An apply is not atomic. Because BPF maps have no multi-entry atomic transaction,
 
 ### Populate a private XDP map
 
+Install `clang`, put `out/bin` on `PATH` after `make build`, and start `vinberod` with `--bgp-enabled`.
 Run `make l4lb` from the repository root to register both halves of the [IPv4 load balancer](../../../sdk/examples/cplane-l4lb/README.md).
 The controller builds a Maglev table from IPv6 `/128` routes received over BGP.
 The program in `headend_v4` slot 16 hashes inner packet flows against this table to select the backend MAC address.
@@ -751,10 +762,11 @@ Pending changes, including failed withdrawals, are reported on `self` under keys
 ### Failover for a headend
 
 Declaring 1 to 8 paths per prefix lets the host switch paths before calling the plugin again. The [service chain example](../../../sdk/examples/cplane-service-chain/README.md) routes through a backup while the primary is down. Standard headend capability, trigger prefix, and VRF grants apply. Specify segments, built-in mode, and source on each path and leave those three fields empty on the parent. Hosts supporting paths in sets, groups, and compositions advertise `FeatureHeadendPaths`, bit value 4096.
+Plugin slots 16–31 are invalid in `paths`. In `COMPOSITION` and `GROUPS`, specify `src_addr` explicitly on each path or, for a single headend without `paths`, on the entry.
 
 Within the first tier containing live paths, traffic splits by weight from 1 to 65535 with 0 treated as 1; tier 0 takes priority over tier 1. Enable `fail_closed` to drop packets when all paths are down; by default all paths remain active. See [ECMP selection](ecmp.md) for effects on existing flows.
 
-For monitored paths, grant each echo target IPv6 address with `--probe-dst` and set `probe.dst`. Probes traverse the data path segments in order excluding the last SID, unless `probe.transit` specifies 1 to 9 explicit segments. Unprobed paths are always treated as up. When the [prober](configuration.md#prober) is disabled, the host installs paths as up and reports `UNPROBED` for that family on `self`.
+For monitored paths, set `probe.dst` to the IPv6 echo target and grant a covering IPv6 CIDR prefix with `--probe-dst` (use `/128` for one target). Probes traverse the data path segments in order excluding the last SID, unless `probe.transit` specifies 1 to 9 explicit segments. Unprobed paths are always treated as up. When the [prober](configuration.md#prober) is disabled, the host installs paths as up and reports `UNPROBED` for that family on `self`.
 
 Identical path sets (matching weights, tiers, probes, and `fail_closed`) are shared across prefixes and address families for one owner. The host installs the new group before switching the headend and keeps the old group until its last reference disappears.
 
@@ -811,7 +823,9 @@ If an apply fails after starting map changes, the host checks each deleted entry
 
 Total unapplied declarations are capped at one `GROUPS` transaction's entry and byte limits, with keys up to 512 bytes and up to 1,024 sources per group. Split applies run in ascending order of net entry growth (excluding handoffs from restored groups) so deletions and shrinks free quota before additions are checked.
 
-Committing an accepted declaration returns 0 even if some groups remain pending; pending groups appear in output status (`output failure`) and need not be resent. Commit fails only if nothing was accepted (pending cap breach, put failure, open-transaction cap, or host error), in which case the host replays input with backoff doubling from 1 second so re-declarations recover. Five consecutive replay failures stop replaying, log an error, and show in output status until a replay for another reason succeeds. Plugin-initiated aborts do not trigger replay.
+Committing an accepted declaration returns 0 even if some groups remain pending; pending groups appear in output status (`output failure`) and need not be resent.
+An instance can have four transactions open at once. A fifth `apply_begin` returns generation 0 without opening a transaction.
+If the host refuses a `GROUPS` begin at that limit, a put fails or the commit fails (for example, by exceeding the pending cap), the host replays input so the plugin can declare the groups again. The retry delay doubles from 1 second. Five consecutive replay failures stop replaying, log an error, and show in output status until a replay for another reason succeeds. Plugin-initiated aborts do not trigger replay.
 
 If a single group exceeds transaction entry or byte limits, the host skips decoding its headends. Invalid-source groups are ignored; valid or source-less groups report the breach in output status while preserving prior entries and applying other groups normally, with per-transaction and per-plugin caps on diagnostic records.
 
@@ -827,13 +841,16 @@ Therefore, built-in aux lookup returns NULL whenever the active action is in the
 
 With the plugin store enabled (`settings.cplane_plugins.enabled`, the default), re-declaring an existing SID with changed `decap_vrf`, locator, argument length, or CSID flavor performs a handover. The host allocates a new-generation address and notifies the plugin, while the old SID drains with its old VRF grant and referring routes intact. Draining SIDs are deleted 30 seconds after referring routes cease and the change hook runs, or after 10 minutes after withdrawing remaining referring routes.
 
-Re-registering an input-policy plugin also hands over in-scope local SIDs; SIDs not re-declared within the hold (`max(5s, T_stale)`) are deleted, as described in [Registering a running plugin again](#registering-a-running-plugin-again). Draining SIDs whose locator, slot, or VRF leave scope are removed immediately, and both active and draining SIDs count against `max_local_sids`. With the store disabled, changing `decap_vrf` on an existing name is refused as a whole set; declare under a new name and remove the old name once routes move.
+Re-registering an input-policy plugin also hands over in-scope local SIDs; SIDs not re-declared within the hold (`max(5s, T_stale)`) are deleted, as described in [Registering a running plugin again](#registering-a-running-plugin-again). Draining SIDs whose locator, slot, or VRF leave scope are removed immediately, and both active and draining SIDs count against `max_local_sids`. With the store disabled, changing `decap_vrf` on an existing name is refused as a whole set; declare under a new name and remove the old name once routes move. A new instance may change `decap_vrf` the first time it declares a SID retained across re-registration. In that case the host withdraws the old routes and allocates a new address.
 
 Removing a SID returns its address to the locator. Because the address can be reused for another VRF after wrap-around or daemon restart, configure `settings.sid_hold_time_sec` to delay reuse; preserving holds across restarts requires `settings.pin_maps`.
 
 Local SID install and `VrfDelete` share a grant lock so grants never reference a VRF being deleted, and install also verifies the kernel VRF device exists. Because the grant map is not pinned, it starts empty after a graceful restart switchover, dropping decap packets until the plugin re-declares its SIDs and restores grants.
 
-Kernel `BPF_F_RDONLY_PROG` blocks plugin writes to `sid_function_map` and `sid_aux_map`; see [RO maps enforced by the kernel](plugin-sdk.md#ro-maps-enforced-by-the-kernel). Because Vinbero writes `tailcall_ctx_map` per packet, it cannot be read-only; instead, static ELF data-flow inspection (`checkROWrites`) catches writes to integrity maps (`tailcall_ctx_map`, `sid_aux_map`, `sid_function_map`, and dispatch PROG_ARRAYs) and stays fatal even under `ro_enforce=warn`.
+The kernel blocks plugin writes to `sid_function_map` and `sid_aux_map` with `BPF_F_RDONLY_PROG`. See [RO maps enforced by the kernel](plugin-sdk.md#ro-maps-enforced-by-the-kernel).
+Vinbero writes `tailcall_ctx_map` for each packet, so it cannot set this flag on that map.
+Even with `ro_enforce=warn`, the server rejects a plugin if `checkROWrites` detects a write to any of ten shared read-only maps (`tailcall_ctx_map`, `sid_aux_map`, `sid_function_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_peer_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map` and `sr_policy_map`).
+The four plugin dispatch `PROG_ARRAY` maps are shared read-write. The validator checks tail-call targets separately.
 
 Plugin ELFs follow a semi-trusted operator-reviewed trust model. `checkROWrites` is a best-effort misuse detector rather than a hostile-ELF sandbox: it tracks registers, stack slots, and helper arguments across the entry body and reachable subprograms, but cannot resolve kfunc or dynptr pointers or unresolved writes inside subprograms. Allowing third-party ELFs would require structural isolation.
 
@@ -845,7 +862,7 @@ Remaining bits carry subsequent C-SIDs, so `ArgumentLen` must be 0.
 If the endpoint expects a specific layout, set `LocalSID.ExpectedCSIDFormat` to `F3216`, `F4816`, or `F3232` so mismatched declarations fail before installation.
 The [XDP plugin](plugin-sdk.md) pops the node and function.
 Omitting the field (`CSIDFlavorNone`) keeps `/128` matching for argument-less SIDs.
-Without `FeatureLocalSIDCSID` (bit 64 in `input_features`), the Go SDK returns `ErrNoLocalSIDCSID` before opening a transaction.
+Without `FeatureLocalSIDCSID` (mask 64, bit 6 in `input_features`), the Go SDK returns `ErrNoLocalSIDCSID` before opening a transaction.
 
 Advertise the SID using a claimed codepoint such as `0x8001`. For `ADVERTISE`, the host attaches the locator's SID Structure with AL=0; raw Prefix-SIDs in compositions must specify that structure explicitly. Installed NEXT SIDs reject family defaults, standard NEXT-C-SID codepoints, and unclaimed behaviors, rechecking routes waiting on SID allocation before advertising. Peers implementing [RFC 9800 §6.2, S12](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.2) can append the SID at the end of a container when the block matches and space allows; placing it mid-container requires explicit operator construction.
 
@@ -870,9 +887,12 @@ If the rebuild fails, the host keeps the address and the next declaration withdr
 - Re-registering a WASM plugin under the same name with identical module bytes, input policy, families, behaviors, capabilities, scope, and limits reuses the compiled module, including config-only updates. The guest instance, linear memory, and host ops are still rebuilt, and admission, ABI, and `configure` checks still run. The cache is shared only across generations using the current module and is dropped on module change, switch to native, or `unregister`.
 - Declarations made inside `configure` are staged until registration succeeds, preventing orphaned state on instantiate failure or pruning a live predecessor's entries on upgrade failure.
 - `unregister` is deliberate teardown: stop delivery, close the instance, and flush owner state. Claims and store entries are released only after flush succeeds; on flush failure, the plugin returns to the registry for retry.
-- Traps and call-budget overruns keep state intact, recreate the instance, and replay a RIB snapshot to converge. Exceeding the consecutive-failure limit stops the plugin; the counter resets upon a successful post-replay delivery or tick. Periodic tick failures are tracked separately, and `restarts` in `stats` reports the larger of the two counts.
+- After a trap or call-budget overrun, the host recreates the instance and replays a RIB snapshot. The host allows five consecutive restarts.
+  `restarts` in `stats` reports the maximum of the overall failure count and the separate counts for ticks, observations and publications.
+  Each failed call increments the overall count. Only a successful event batch or tick after replay and publication resets it. Only a successful tick at that point also resets the tick count.
+  The observation count resets on successful delivery of the `self` end-of-replay marker. The publication count resets when the feed finishes delivering its pending set. See the table below for the state that survives a trap.
 - A plugin without an input policy stays fail-static after stopping and refuses further calls; operators run `unregister` to withdraw stale routes.
-- When a plugin with an input policy stops, the host deletes all advertisements, service entries, headends including groups, local SIDs, and leases, releasing local SIDs only after all other deletions succeed. Failed deletions retry on the worker's 15-second timer with `cleanup_pending` set to true until completion. Post-stop input loss or invalid input leaves the recorded `input_fault` unchanged. If the daemon stops mid-cleanup, the next startup flushes before replay; see [Daemon restart and restored groups](#daemon-restart-and-restored-groups) for plugins that declared groups in the previous run.
+- When a plugin with an input policy stops, the host clears publications, withdraws advertisements and removes SR Policies, service entries, headends and groups. Once these steps succeed it releases local SIDs, clears private XDP maps and releases leases. Failed deletions retry on the worker's 15-second timer with `cleanup_pending` set to true until completion. Post-stop input loss or invalid input leaves the recorded `input_fault` unchanged. If the daemon stops mid-cleanup, the next startup flushes before replay; see [Daemon restart and restored groups](#daemon-restart-and-restored-groups) for plugins that declared groups in the previous run.
 - On a registration update, the new instance becomes current before the old instance stops, and may write only after the old instance stops and takeover (or out-of-scope pruning) finishes. If the new instance stops before takeover, an input-policy plugin deletes all outputs (retaining old claims and unrestored status on failure), while a plugin without an input policy prunes out-of-grant outputs and leaves the rest stopped. Both return an error while persisting the new registration; prune failures follow [Removing capabilities and narrowing scope](#removing-capabilities-and-narrowing-scope). VRF binding changes during takeover apply once takeover finishes, or after the new instance's replay publication for composition routes.
 - Daemon shutdown does not flush state. Upgrades complete subscription before touching the old instance. Swapping instances rebuilds instance-local state such as notified-SID tracking and publication staging so a failed instantiate never applies an empty declaration.
 - For complete sets, a newer commit of the same kind discards older pending retries; `GROUPS` replaces pending declarations per group key.
@@ -901,21 +921,24 @@ Partial failures leave the following state:
 
 - Failures before instantiate (claim conflict, validation, admission) roll back claims and leave nothing. A persist failure after publish returns an error while keeping the running instance and new claims: failure before manifest rename reverts to the old version on restart, while directory-sync failure after rename usually restores the new version without crash durability. Scope-prune failures drop the plugin to unrestored with new claims kept, as in [Removing capabilities and narrowing scope](#removing-capabilities-and-narrowing-scope). A post-publish persist failure during restore lists the plugin in both running and unrestored, though `forget` refuses running plugins so state stays intact.
 - Restore and re-registration prunes run per surface and per entry without rolling back completed deletions.
-- `unregister` flushes in order: withdraw advertisements, MUP and EVPN forwarding state, headends (both IPv4 and IPv6 are attempted even if one fails), then local SIDs. On failure it stops without rollback, leaving a running plugin as dead or keeping an unrestored record for retry. Store-deletion failure after flush behaves similarly: failures before manifest unlink retry restore on next boot, whereas failures after unlink vanish on next boot.
+- `unregister` clears publications, synchronizes SID inventory, withdraws advertisements and removes SR Policies. A failure here stops cleanup.
+  Next it removes MUP and EVPN forwarding state. Even if that fails, it attempts both IPv4 and IPv6 headends and ECMP groups.
+  Only after these steps succeed does it release local SIDs, flush private XDP maps and release leases, in order.
+  Completed deletions stand. A failure leaves a running plugin dead or an unrestored record available for retry. Store-deletion failure after flush behaves similarly: failures before manifest unlink retry restore on next boot, whereas failures after unlink vanish on next boot.
 - `forget` releases claims and delegations only after store deletion succeeds; failures leave everything intact for retry.
 
 ### What happens to each output
 
-Summary across the five operator-facing events. Plugins without an input policy keep outputs across recoverable traps and converge via replay. Plugins with an input policy keep map declarations, SR Policies, and groups across recoverable traps while deleting other source-less outputs.
+Summary across the five operator-facing events. Plugins without an input policy keep outputs across recoverable traps and converge via replay. Plugins with an input policy keep map declarations and SR Policies across recoverable traps while deleting other source-less outputs.
 
 | output | trap | input loss | re-registration | unregister | daemon restart |
 |---|---|---|---|---|---|
 | headend entry of a full set | kept; the new instance declares it again | none: a plugin without an input policy has no input loss, and a queue overflow is repaired by a snapshot replay | kept until the new instance's first full declaration leaves it out; there is no timer | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold after settlement is 5 seconds, or ends at the first complete declaration |
 | group with a key | kept; a group the replay has not reached goes after T_stale under `KEEP`, at once under `REMOVE` and `STRICT` | `KEEP`: affected groups forward for T_stale, then go; `REMOVE`: affected groups go at once; `STRICT`: every group goes at once | inherited with its sources if the registration is unchanged; otherwise kept until `groups_complete` or the deadline | deleted | kept as a restored group only for a plugin the store marks as having declared keyed groups |
 | composition: headend, MUP uplink, EVPN FDB entry and peer | deleted with the other outputs that name no sources, and declared again in the replay | deleted under all three modes; an EVPN entry kept from before a restart waits for its deadline under `KEEP` | kept until a composition declares it or the deadline | deleted | EVPN entries kept with graceful restart; the headend only as restored groups; MUP uplinks not restored |
-| advertisement | deleted | withdrawn under `KEEP`, deleted at once under `REMOVE` and `STRICT` | kept until a set or a composition declares it or the deadline; withdrawn at registration if the new scope or claim does not allow it | withdrawn first | not restored; the declarations advertise again |
+| advertisement | withdrawn with an input policy, kept without one | withdrawn immediately in all three modes | kept until a set or a composition declares it or the deadline; withdrawn at registration if the new scope or claim does not allow it | withdrawn before forwarding state is removed | not restored; the declarations advertise again |
 | SR Policy candidate | kept until the replacement declares its set or the deadline | removed by the input cleanup | kept until an accepted set or the deadline | removed | not restored on a cold start; with graceful restart the stored candidates are put back before the sweep, all of them or none |
-| local SID | deleted after the groups | released after every other deletion | kept in scope and taken over in place; removed if not declared within the hold | released after the headend, before the map rows | restored from the inventory and taken over in place |
+| local SID | kept without an input policy, otherwise released after dependent groups | released after dependent forwarding state, before private map rows | kept in scope and taken over in place; removed if not declared within the hold | released after the headend, before the map rows | restored from the inventory and taken over in place |
 | private map declaration | kept; a replacement must restate it before the deadline | declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | the pinned rows are adopted: with graceful restart they are held until a complete declaration or 5 seconds after the decision; the declaration is diffed against the map and only the difference is written |
 | published set | `stale` until the next declaration | `pending`: the cleanup clears the set | kept for at most 5 seconds or T_stale, then `pending` | `absent` | `pending`; only the registration survives |
 
@@ -1032,7 +1055,10 @@ Quotas bound state held by one plugin, and limits bound its resources. Both are 
 | `limits.call_timeout_ms` | 2000 | one call into the guest |
 | `limits.max_buffer_bytes` | 4 MiB | one event batch or reply across the boundary |
 
-Fixed limits also apply. One declaration holds 4,096 to 131,072 entries subject to the decoded-memory cap in [The registration as seen by a plugin](#the-registration-as-seen-by-a-plugin). All plugins together share 1,024 node-wide ECMP group slots including pending removals. One publication topic holds at most 65,536 keys, and one SR Policy set holds at most 1,024 candidates including restored ones. Entries kept solely for graceful restart are exempt from `quotas.max_headend_entries`. For input policy bounds, see [Limits of the input policy](#limits-of-the-input-policy).
+Fixed limits also apply. One declaration holds 4,096 to 131,072 entries subject to the decoded-memory cap in [The registration as seen by a plugin](#the-registration-as-seen-by-a-plugin). All plugins together share 1,024 node-wide ECMP group slots including pending removals. One publication topic holds at most 65,536 keys.
+All plugins share `settings.cplane_plugins.sr_policy_pool` distinct `(color, endpoint)` keys (default 256, maximum 1,024).
+A plugin installs at most 1,024 candidates including restored ones. If its quota permits more than the available capacity, excess candidates wait with status `WAITING` and reason `CAPACITY`.
+Entries kept solely for graceful restart are exempt from `quotas.max_headend_entries`. For input policy bounds, see [Limits of the input policy](#limits-of-the-input-policy).
 
 ## Known limitations
 
@@ -1090,12 +1116,12 @@ Host functions, all imported from the `vinbero` module:
 | `input_features() -> i64` | Bitmap of the input formats the host can pass and the features the host supports (such as headend VRF) |
 | `grants(ptr, cap) -> i32` | Writes the registration (`PluginGrants`) into the guest's buffer and returns its length |
 | `query(ptr, len, out, cap) -> i64` | Reads a page of host state and returns its encoded length |
-| `apply_begin(kind) -> i64` | Opens a desired-set transaction (headend v4/v6, advertise, local SID, composition, groups, SR Policy, MAP) |
+| `apply_begin(kind) -> i64` | Opens a desired-set transaction (headend v4/v6, advertise, local SID, composition, groups, SR Policy, MAP, PUBLISH) |
 | `apply_put(gen, ptr, len) -> i32` | Stacks a declaration chunk |
 | `apply_commit(gen) -> i32` | Applies the difference |
 | `apply_abort(gen)` | Discards the transaction |
 
-`apply_commit` returns 0 on success (including pre-publication staging and `GROUPS` commits with pending individual groups), 1 to 3 on refusal (2 for ownership or quota conflict), and 4 when an `ADVERTISE` or `COMPOSITION` declaration is accepted with forwarding writes, advertisements, or withdrawals still pending; see [How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration). SDKs unaware of 4 treat it as failure and re-declare without changing the wire.
+`apply_commit` returns 0 on success (including pre-publication staging and `GROUPS` commits with pending individual groups), 1 to 3 on refusal (2 for ownership or quota conflict), and 4 when an `ADVERTISE`, `COMPOSITION`, `SR_POLICY` or `MAP` declaration is accepted with map or forwarding writes, advertisements, or withdrawals still pending; see [How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration). SDKs unaware of 4 treat it as failure and re-declare without changing the wire.
 
 `log`, `now_monotonic`, and `query` sit outside determinism for diagnostics and liveness. `log` enforces 4096 bytes per line and 64 lines per second, dropping excess lines and logging the drop count next second. Refusal warnings for `apply_begin`, `apply_put`, and `apply_commit` aggregate identical errors (ignoring numeric differences) to once per minute, truncating quoted strings at 512 bytes. In the daemon, `on_tick` and `now_monotonic` share one startup clock whose origin survives instance recreation, and the harness ties both to `Tick(elapsed)`.
 
@@ -1177,13 +1203,16 @@ Without an input policy, custom behavior receives raw JSON config; with an input
 The codec `gobgp-463bc5ff-mup-draft01/binary-v1` replaces `gobgp-v4.11.0-mup-draft01/binary-v1`. Neither side reads the other's paths, so upgrade the daemon and the plugins together, in this order:
 
 1. While the old daemon still runs, build the WASM plugins with the SDK of the new version. This needs Go 1.26.0 or later. Go ignores `replace` directives in dependencies, so copy the GoBGP `replace` from the new version's `go.mod` into the `go.mod` of each plugin that uses `gobgppath`, directly or through SDK packages such as `routes` and `evpn`. With upstream GoBGP or the previous fork, such a plugin stops in `_initialize`, and its registration is refused with `incompatible GoBGP`.
+   Check custom WASI limits before upgrading. The Go 1.26 build of `cplane-custom-behavior` grew about 4% from v0.2.1 (3.89 to 4.05 MB), and initialization can take longer.
+   Test the rebuilt module with extra headroom if `limits.max_module_bytes` is below 4.1 MiB or `limits.call_timeout_ms` is 200 or less. The defaults are 16 MiB and 2 seconds.
 2. Restart `vinberod` with the new binary, following [Upgrading](persistence.md#upgrading).
 3. Register the rebuilt plugins again at once, under the same names and with the same input policy, grants and configuration. Native plugins need no build, but the identity in their registration covers `go.mod` and the SDK, so register each of them again with its original flags as well.
 4. Check that `vinbero plugin cplane stats` lists no unrestored plugin and that `DELIVERY_IDLE` is `true` for each plugin.
 
 Until step 3, native plugins and WASM plugins that refuse the new codec in `Configure` stay unrestored. A plugin with an input policy refuses it if it reads its configuration with `DecodeInputConfig`. For an unrestored plugin:
 
-- Entries in pinned maps stay as the old daemon left them. No BGP update changes them. A local SID that was already draining still ends at its deadline.
+- Entries in pinned maps stay as the old daemon left them. No BGP update changes them. A pinned local SID in phase `draining` retires automatically only after both its deadline and the post-restart wait for peer routes have passed.
+  `vinbero plugin cplane stats` shows the earliest end time. A pinned SID in phase `held` stays held while the plugin remains unrestored.
 - The plugin's SR Policy candidates are not put back. With graceful restart they stop steering routes when the restart settles, without it at the start.
 - Behavior claims and MUP or EVPN delegations stay reserved, so the built-in applier does not install those routes either.
 - A local SID with `decap_vrf` drops the packets it passes to built-in decapsulation once the new programs run, because its VRF grant is not pinned and returns only when the plugin declares the SID again.

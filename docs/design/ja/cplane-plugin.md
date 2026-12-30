@@ -85,7 +85,7 @@ headend の適用は、daemon が 1 つだけ持つ `pkg/headend.Reconciler` を
 | behavior claim | `--behavior` | その codepoint を載せた経路を受け取り、その codepoint で広告する | `cplane-custom-behavior` | [behavior の claim](#behavior-の-claim) |
 | input policy | `--input-policy` | context ごとに届く経路を選ぶ。group と composition には必須 | `cplane-custom-behavior` | [input policy の制限](#input-policy-の制限) |
 | `ls` の入力 | `--family ls` と peer を挙げた grant | BGP-LS の topology を読む | `cplane-srpce` | [BGP-LS の topology を受け取る](#bgp-ls-の-topology-を受け取る) |
-| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV や large community を付け、opaque family を originate し、tick を受ける | `custom-bgp-opaque`、`cplane-anycast` | なし |
+| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV や large community を付け、opaque family を originate し、tick を受ける（0 より大きく 100 ms 未満の間隔は 100 ms に切り上げる） | `custom-bgp-opaque`、`cplane-anycast` | なし |
 
 ## 運用
 
@@ -114,7 +114,7 @@ native backend は daemon で既定で許可されており、`settings.cplane_p
 
 どちらの backend でも、`--input-policy` には CLI を実行するホスト上の JSON ファイルを指定します。`read input policy` と表示されたら、ファイルのパスと読み取り権限を確認してください。この時点では CLI はまだ登録要求を送っていません。
 
-WASM のみの plugin は次のように `--wasm` で明示して追加できます。
+`custom-behavior` には native 版もあります。WASM 版を使う場合は `--wasm` を指定します。
 
 ```sh
 vinbero plugin cplane register --name custom-behavior --wasm plugin.wasm \
@@ -135,7 +135,12 @@ locator、VRF、slot は登録内容から決まります。設定の詳細は [
 旧保存形式で backend が空の登録も WASM として復元し、壊れた module や読み込めない module を native へは切り替えません。
 新しい登録では選択した backend と、native の場合に確定した ID、version、identity を保存します。
 
-capability と scope はどちらも省略できますが、片方でも欠けると plugin は何も宣言できません。観測と log 出力だけの plugin はそれで正しく、宣言する plugin には両方を与えます。`stats` は稼働中の plugin と、restore に失敗して claim だけ残っている plugin の両方を表示し、scope は本体の表とは別の block に出します。後者は `vinbero plugin cplane forget --name <plugin>` で削除できます。local SID や転送 state の inventory が残る plugin は forget を拒否するため、`unregister` を使ってください。
+読み取り専用の plugin は capability を省略できます。`apply_*` を import する WASM module と、書き込みを行う native plugin には書き込み権限が必要です。
+`stats` は登録済み plugin の scope を別の表に出します。restore に失敗した plugin は claim と pin した状態を保持したまま、別の一覧に出ます。
+
+復元できなかった登録を破棄するには `vinbero plugin cplane forget --name <plugin>` を使います。
+ただし、紐付けた private XDP map、install 済みの SR Policy、MUP や EVPN の転送状態、plugin の ECMP group、使用中または drain 中の local SID が残ると `forget` は失敗します。
+単一 path の headend は `forget` 後も map に残ることがあります。転送状態も撤去するには `unregister` を使います。
 
 `stats` の `MEM_PAGES` は WASM plugin の linear memory を `現在/最大/上限` の 64 KiB page 数で表示します。RPC では `memory_pages`、`memory_peak_pages`、`memory_max_pages` に対応します。
 host が guest を呼ぶたびに、trap や timeout を含めて呼び出しが戻った時点の大きさを記録します。linear memory は縮まないため、現在値は稼働中 instance の最高水位です。最大値には同じ登録で再起動により入れ替わった instance も含まれ、memory を使い切って落ちた instance の値が残ります。同名で登録し直すと 0 から数え直します。上限は host の `max_memory_pages` と module が宣言した上限の小さい方です。上限を超える割り当ては失敗し、標準 Go の guest は out of memory で trap します。native plugin に上限はなく `-` を表示します。
@@ -155,6 +160,7 @@ plugin は登録時に claim する codepoint を宣言します。claim 済み�
 - codepoint 0 は behavior なしを意味するため claim できません。
 - 標準化済みの codepoint は claim できません。受信側は codepoint を見ずに service SID から entry を作るため、Vinbero が originate しない End.DT46 や End.DX4 も正しく扱えています。これらを claim 可能にすると通常の L3VPN 経路が built-in から外れてしまいます。標準 codepoint は Vinbero が扱い、plugin には未割り当ての codepoint を使うのが運用上の規則です。
 - plugin 用の codepoint は IANA の Private Use 範囲 (0x8000〜0x87FF) から選びます。本書と example でも 0x8001 を使います。0x8800〜0xFFFE は IANA の Reserved、0xFFFF は Opaque であり、private 用途の範囲外です。ただし claim 検査は 0、標準 codepoint、他 plugin が保持中の codepoint を弾く拒否リスト方式のため、これらの値も登録自体は通ります。
+  `--behavior` で claim できても、VRF binding の `endpoint_behavior` に plugin 用として指定できる値は `0x8000`～`0xFFFE` です。0 は組み込みの動作を選びます。
 
 claim は plugin が広告する側も制限します。plugin の広告が SID TLV に載せられる endpoint behavior は、登録で claim した codepoint か、family の既定値だけです。既定値は 0 か明示コードポイント (vpnv4 は End.DT4、vpnv6 は End.DT6) で、Vinbero 自身の VPN 広告と同じ wire 表現になります。composition の宣言では 0 を書けないため、明示した既定値も 0 と同じく扱います。受信側はこの codepoint で配送先を決めます。claim していない codepoint を許すと、別 plugin へ経路を流したり data plane にない behavior を付けたりできてしまいます。
 
@@ -182,7 +188,7 @@ withdraw には path attribute が一切載らず、BGP は消える NLRI しか
 
 plugin は登録時に許可する操作を宣言し、host は対応する host function だけを link します。capability ごとの内容は [grant の一覧](#grant-の一覧) にあり、`mup` には `headend` も必要です。link は 2 段のうちの粗い制限であり、書き込み権限のない plugin には apply 関数自体を link しません。書き込み権限がある plugin では、複数の宣言種別で apply 関数を共有するため、種別ごとの権限検査を transaction 開始時に行います。
 
-状態を変更せず診断に必要なため、`log` と `now_monotonic` は常に link します。`input_features` と `grants` も読み取り専用で権限を広げないため常に link します。
+状態を変更せず診断に必要なため、`log` と `now_monotonic` は常に link します。`input_features`、`grants`、`query` も読み取り専用で権限を広げないため常に link します。
 
 capability を一切与えない plugin も登録できます。観測と log 出力だけを行う plugin に向いており、capability 未指定時の安全な既定動作です。
 
@@ -277,7 +283,7 @@ input policy を持つ plugin (composition) の宣言と公開前の宣言は、
 
 同じ prefix を global VRF と別 VRF に宣言すると 2 つの entry になります。data plane は入口 AC の VRF でパケットを引くため、tenant 側から来るパケットを encap する entry はその VRF に宣言します。この仕組みは [headend entry の VRF](vrf.md#headend-entry-の-vrf) を参照してください。MUP composition の uplink gate も uplink instance の VRF に置きます。一方、MUP composition の downlink は通常の headend entry として entry が指定する VRF に入ります。共有 MUP controller は `downlink_vrf` 設定の VRF を指定し、未設定なら global VRF を使います。built-in applier が ST1 の downlink を import 先 VRF に置く点については [経路合成の example](../../../sdk/examples/cplane-route-composition/README.ja.md#転送を有効にする) を参照してください。
 
-host は headend の VRF 対応を `input_features` の bit (`FeatureHeadendVRF`、4) で示します。field を知らない古い host は VRF を無視して global VRF に書いてしまいます。SDK はこの bit がない host には VRF 指定の宣言を送らず、宣言時点で `ErrNoHeadendVRF` を返します。VRF を指定しない plugin は bit に関係なく動きます。SDK を使わず wire を組む plugin は自分でこの bit を確かめてください。
+host は headend の VRF 対応を `input_features` の bit 2（`FeatureHeadendVRF`、mask 4） で示します。field を知らない古い host は VRF を無視して global VRF に書いてしまいます。SDK はこの bit がない host には VRF 指定の宣言を送らず、宣言時点で `ErrNoHeadendVRF` を返します。VRF を指定しない plugin は bit に関係なく動きます。SDK を使わず wire を組む plugin は自分でこの bit を確かめてください。
 
 prefix には縛れる名前がなく locator も key に入らないため、operator が prefix を列挙します。prefix 検査はどの VRF の entry にもかかります。未指定なら headend 宣言を拒否するため、`::/0` の catch-all は書けません。
 
@@ -344,7 +350,7 @@ SDK の `routes.View` は、制限を明示しないと envelope の `max_paths`
 
 WASM memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と各状態の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。4096 を超える session を扱う MUP controller では quota も引き上げてください。1 回の宣言 (1 transaction) に入れられる entry 数は対応する quota に合わせ、下限 4096、上限 131072 です。無制限 quota でも 1 回の上限は 131072 に留まります。公開値の宣言にはさらに topic ごとに 65536 件の上限があります。local SID 宣言は quota 引き下げ後も手持ち集合を再宣言できるよう、保有 SID 数まで入れられます。
 
-宣言の大きさは wire の byte 数ではなく、復号時に host が確保するメモリ量で数えます。空の entry でも復号後は 100 byte を超えるためです。従来の wire 上限は許容 entry 1 件あたり 512 byte で、下限は 16 MiB です。復号時の上限はその 2 倍に entry 1 件あたり 6144 byte を足した値です。既定 quota では 56 MiB、composition では 80 MiB になります。通常の protobuf encoder 出力であれば以前の上限に収まった宣言は今も収まり、未知 field の詰め込みなどの異常な入力だけを復号前に拒否します。
+宣言の大きさは wire の byte 数ではなく、復号時に host が確保するメモリ量で数えます。空の entry でも復号後は 100 byte を超えるためです。従来の wire 上限は許容 entry 1 件あたり 512 byte で、下限は 16 MiB です。復号時の上限はその 2 倍に entry 1 件あたり 6144 byte を足した値です。既定の quota では、上限 4,096 件の種別で 56 MiB、composition で 80 MiB、`MAP` で 896 MiB です。通常の protobuf encoder 出力であれば以前の上限に収まった宣言は今も収まり、未知 field の詰め込みなどの異常な入力だけを復号前に拒否します。
 
 `max_paths` を送らない古い host やそれを知らない古い SDK で作った guest は、既定の 4096 path のままになります。4096 を超える経路を扱うには、host と guest の両方を対応版にしてください。
 
@@ -359,7 +365,8 @@ module は allowlist で検証します。
 - ABI version が一致することを確認します。
 - `_start` の自動実行は無効化し、reactor initializer だけを host が明示的に呼びます。
 
-capability と scope の食い違いも登録時に拒否します。scope を一部だけ宣言しながら、granted した capability に必要な書き先指定が欠けている組は登録時点で弾きます。locator だけを指定して `headend` を要求するような運用誤りが該当します。scope を省略した登録は正常な構成とみなし、共有 table への書き込みを禁じた安全な既定として受け付けます。この場合でも `publish` があれば自分の名前の下には公開できます。
+capability と scope の食い違いも登録時に拒否します。scope を一部だけ宣言しながら、granted した capability に必要な書き先指定が欠けている組は登録時点で弾きます。locator だけを指定して `headend` を要求するような運用誤りが該当します。`--capability map` と map 名（`--map`）は必ず一緒に指定します。
+scope を省略しても、`publish` があれば自分の名前で公開でき、`evpn` があれば `--input-policy` で委譲された BD の EVPN 転送状態を書き込めます。それ以外の共有 table への書き込みはできません。
 
 購読 family や input policy の grant に `ipv4_unicast` を書いた登録も拒否します。経路が届かず、購読では snapshot も毎回失敗するためです。検査は claim 取得や plugin build より前に行います。拒否された upgrade は稼働中の版や claim、広告、store のいずれも変更しません。
 
@@ -388,7 +395,7 @@ input policy 全体を解釈できない場合も、host は委譲範囲に関�
 
 native の登録は受け付けた daemon の identity (`identity.go` が管理する Go version、`go.mod`、`go.sum`、`sdk/go/cplane`、`pkg/cplane/native` の本番ソースの hash) を保存します。これらを変えてビルドした daemon は保存済み native plugin の restore を拒否し、`stats` と log に `native implementation identity changed` と表示します。実装 version 自体が消えた場合は `native implementation ... unavailable` になります。WASM plugin には影響しません。登録時と同じ flag で同名再登録すれば、稼働中 daemon の identity で更新されます。
 
-戻さないと決めた plugin は `unregister` または `forget` で取り除きます。どちらも store からの削除後に claim と委譲を解放し、委譲していた経路を built-in に返します。ただし、委譲経路と同じ NLRI に claim していた behavior の path も残っている場合があります。その場合、その NLRI は次の更新か RIB replay、別の Refresh まで built-in に届きません。なお、`forget` は map の状態を残すため、転送状態の inventory を持つ plugin では拒否されます。
+戻さないと決めた plugin は `unregister` または `forget` で取り除きます。どちらも store からの削除後に claim と委譲を解放し、委譲していた経路を built-in に返します。ただし、委譲経路と同じ NLRI に claim していた behavior の path も残っている場合があります。その場合、その NLRI は次の更新か RIB replay、別の Refresh まで built-in に届きません。単一 path の headend も撤去するには `unregister` を使います。
 
 ## claim と built-in state の関係
 
@@ -594,6 +601,8 @@ netlink の再接続時は kernel から link と経路を読み直します。�
 
 controller は更新通知を受け取らずに、tick のたびに counter を読めます。
 ABI 1 の任意の import `vinbero.query` は `PluginQuery` を受け取り、`PluginQueryResult` を書き込みます。
+Go WASM SDK の `cplane.Client` で問い合わせる場合は `sdk/go/cplane/guest/query` の `Host` を使います。通常の `guest.Host` を渡すと client は `ErrQueryAbsent` を返します。
+読み取り専用で登録する場合は、ビルドした module が `apply_*` を import していないことを確認してください。host は呼び出さない関数も import の検査対象にします。
 結果が `cap` を超えると、出力先には何も書かずに必要な長さを返します。
 古い host は登録時に未知の import を拒否します。
 既存の guest はそのまま動きます。
@@ -643,6 +652,7 @@ MAP で書く場合は、互換性のある差し替えでも同じ map を使�
 ## plugin の公開値を読む
 
 `vinbero plugin cplane publications --name edge` で、`edge` が最後に宣言した公開値をまとめて読めます。
+`PUBLISH` の key は 1～256 byte で、集合内で重複できません。値の上限は 1 件 4,096 byte、合計 4 MiB です。違反が 1 件でもあると集合全体を拒否します。
 たとえば native controller が有効なら、独自の behavior の例を登録して、その plugin が経路の view に持つ path の数を調べられます。
 
 ```sh
@@ -716,6 +726,7 @@ apply は atomic な操作とは異なります。BPF map に複数 entry を一
 
 ### XDP program の map に書き込む
 
+`clang` を用意し、`make build` の後で `out/bin` を `PATH` に加え、`--bgp-enabled` 付きで `vinberod` を起動します。
 リポジトリのルートで `make l4lb` を実行すると、[IPv4 の負荷分散の例](../../../sdk/examples/cplane-l4lb/README.ja.md) の controller と XDP program を一緒に登録できます。
 controller は BGP で受け取った IPv6 /128 の経路から Maglev の表を作ります。
 `headend_v4` の slot 16 にある program は、内側の packet の flow hash でこの表を引き、転送先の MAC address を選びます。
@@ -752,10 +763,11 @@ host は撤去失敗を含む未完了の変更を `sr_policy/128/2001:db8:ffff:
 ### headend の経路の切り替え
 
 1 つの prefix に 1〜8 本の path を宣言すると、host は次に plugin を呼ぶ前でも path を切り替えられます。[service chain の例](../../../sdk/examples/cplane-service-chain/README.ja.md) では primary の応答が途絶えた間、backup を経由します。headend の capability、trigger prefix、VRF の許可は従来と同じです。segments、組み込み mode、送信元は path ごとに指定し、親では 3 つとも空にします。set、group、composition でこの宣言を使える host は `FeatureHeadendPaths` (bit 値 4096) を通知します。
+`paths` に plugin slot 16～31 は指定できません。`COMPOSITION` と `GROUPS` では各 path に、`paths` のない headend では entry に `src_addr` を明記します。
 
 生きている path がある最初の tier の中で、weight (1〜65535、0 は 1 扱い) に応じて通信を振り分けます。tier 0 を tier 1 より優先します。全 path 停止時に packet を捨てるには `fail_closed` を有効にしてください。既定では全 path を使います。既存 flow への影響は [ECMP の選択方法](ecmp.md) を参照してください。
 
-監視する path では、echo 宛先の IPv6 address を `--probe-dst` で許可して `probe.dst` に指定します。probe は最後の SID を除いたデータ経路の segment を順に通ります。別経路を通す場合は `probe.transit` に 1〜9 個の segment を指定してください。probe のない path は常に生存扱いとなります。[prober](configuration.md#prober) が無効でも host は path を設定して全生存扱いとし、`self` の該当 family に `UNPROBED` を表示します。
+監視する path では、echo の宛先 IPv6 アドレスを `probe.dst` に指定し、そのアドレスを含む IPv6 prefix を `--probe-dst` に CIDR 形式で渡します。宛先が 1 つなら `/128` です。probe は最後の SID を除いたデータ経路の segment を順に通ります。別経路を通す場合は `probe.transit` に 1〜9 個の segment を指定してください。probe のない path は常に生存扱いとなります。[prober](configuration.md#prober) が無効でも host は path を設定して全生存扱いとし、`self` の該当 family に `UNPROBED` を表示します。
 
 同じ owner の prefix と address family の間で同一の path 集合を共有します。weight と tier、probe、`fail_closed` まで一致する集合が同一とみなされます。host は新しい group を設定してから headend を切り替え、最後の参照がなくなるまで古い group を残します。
 
@@ -812,7 +824,9 @@ map を変え始めた後に apply が失敗した場合は、削除対象だっ
 
 未適用宣言の合計は GROUPS transaction 1 回分と同じ entry 数・byte 数までです。key は 512 byte まで、source は group あたり 1,024 個までです。分割適用時は、保有 entry への増加数が少ない組 (復元 group からの引き継ぎ分を除く) から先に適用し、削除や減少で空きを作ってから増加分を quota と照合します。
 
-host が受け取った宣言の commit は、一部 group が適用待ちになっても 0 を返し、残った group は出力状態 (output failure) に表示します。plugin から再送する必要はありません。何も受け取れなかった場合は commit が失敗します。未適用の上限超過や put 失敗、open transaction 上限や host 障害などが該当します。このとき host は 1 秒から倍増する待ち時間を置いて入力を replay し直し、再宣言で回復させます。連続 5 回失敗すると replay を止めて error を記録し出力状態に表示しますが、別の理由による replay 成功で解除されます。plugin が自分で abort した場合は replay しません。
+host が受け取った宣言の commit は、一部 group が適用待ちになっても 0 を返し、残った group は出力状態 (output failure) に表示します。plugin から再送する必要はありません。
+1 つの instance で同時に開ける transaction は 4 件です。5 件目の `apply_begin` は transaction を開かずに generation 0 を返します。
+この上限で `GROUPS` の begin が拒否された場合、put が失敗した場合、または未適用宣言の上限超過などで commit が失敗した場合は、host が入力を replay して plugin に再宣言させます。待ち時間は 1 秒から倍増します。連続 5 回失敗すると replay を止めて error を記録し出力状態に表示しますが、別の理由による replay 成功で解除されます。plugin が自分で abort した場合は replay しません。
 
 単一 group だけで transaction の entry 数や byte 数の上限を超える場合、host は headend を復号せず読み飛ばします。無効 source なら無視し、有効または source なしなら出力状態に上限超過を表示して既存 entry を維持しつつ他 group を通常適用します。この記録は transaction・plugin ごとに上限を設けています。
 
@@ -836,7 +850,10 @@ SID を外した後の address は locator へ戻ります。auto 範囲が一�
 
 grant が削除中の VRF を指さないよう、local SID install と `VrfDelete` は同じ grant lock で直列化します。あわせて kernel 上の VRF device の実在も確認します。grant map 自体は pin しないため、graceful restart で新 program に切り替わった直後は空になります。plugin が SID を再宣言して grant を書き直すまで decap は drop されます。
 
-`sid_function_map` と `sid_aux_map` への plugin からの書き込みは、`BPF_F_RDONLY_PROG` により kernel が拒否します。詳しくは [kernel が拒否する RO map](plugin-sdk.md#kernel-が拒否する-ro-map) を参照してください。一方、`tailcall_ctx_map` は Vinbero 自身が packet ごとに書くため `BPF_F_RDONLY_PROG` にできません。そのため integrity map への書き込みは ELF の静的データフロー検査 (`checkROWrites`) で検出します。対象は `tailcall_ctx_map` と `sid_aux_map`、`sid_function_map` と dispatch PROG_ARRAY です。`ro_enforce=warn` でも downgrade せず常に fatal にします。
+`sid_function_map` と `sid_aux_map` への plugin からの書き込みは、`BPF_F_RDONLY_PROG` により kernel が拒否します。詳しくは [kernel が拒否する RO map](plugin-sdk.md#kernel-が拒否する-ro-map) を参照してください。
+`tailcall_ctx_map` は Vinbero 自身が packet ごとに書くため、この flag を設定できません。
+`checkROWrites` が 10 個の共有読み取り専用 map (`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`sr_policy_map`) のいずれかへの書き込みを検出すると、`ro_enforce=warn` でも server は登録を拒否します。
+plugin の dispatch に使う 4 個の `PROG_ARRAY` は共有の読み書き可能な map です。tail call の呼び出し先は別に検査します。
 
 plugin ELF の trust model は、operator が review して配置する semi-trusted な artifact です。`checkROWrites` は誤用を検出する best-effort 検査であり、敵対的 ELF に対する sandbox ではありません。entry body と到達可能な subprogram のレジスタ・スタック・helper 引数を追跡します。ただし、kfunc や dynptr 由来の pointer や subprogram 内の解決不能な書き込みは検出できない既知の限界があります。第三者提供の ELF を許す運用には、構造的な隔離が別途必要です。
 
@@ -874,9 +891,12 @@ inventory 記録は entry より先に更新し、途中失敗時は書き戻し
 - 同名の WASM を同一 byte 列の module と同じ入力 policy、family、behavior、capability、scope、制限で再登録すると、設定変更のみの場合を含めてコンパイル結果を再利用します。ただし guest instance、memory、host ops は毎回作り直し、admission、ABI、configure の検査も実行します。cache は現在の module を使う世代間だけで共有し、別 module への変更、native への切替、unregister では保持しません。
 - `configure` 内で宣言された内容は登録成立まで保留します。instantiate 失敗時に消せない state が残ったり、upgrade 失敗時に稼働中の旧 instance の entry を prune したりするのを防ぐためです。
 - unregister は意図的な撤去のため、配送停止、instance close、状態削除の順で owner の状態ごと消します。flush 成功後に claim と store を手放し、flush 失敗時は再試行できるよう registry に戻します。
-- trap や実行予算の超過では状態を消さず、instance を作り直して RIB snapshot を配ってから収束させます。連続失敗が上限を超えると停止します。上限は replay 完了後の配送または tick の成功でリセットします。周期 callback の失敗も別カウントし、stats の `restarts` には大きい方を表示します。
+- trap や実行予算の超過が起きると、host は instance を作り直し、RIB snapshot を replay します。連続して再起動できるのは 5 回までです。
+  `stats` の `restarts` は、呼び出し全体の失敗回数と、tick、観測、公開ごとの失敗回数のうち最大の値です。
+  呼び出しが失敗するたびに全体の回数が増えます。replay と公開が終わった後で event batch の処理か tick が成功すると、全体の回数が 0 に戻ります。tick の回数も 0 に戻るのは、この時点で tick が成功したときだけです。
+  観測の回数は `self` の replay 終了通知の配送が成功したとき、公開の回数は保留中の公開値の配送が終わったときに 0 に戻ります。trap 時に残る状態は後の表を参照してください。
 - input policy を持たない plugin は停止後も状態を fail-static で残し、以後の呼び出しは拒否します。古い経路の広告を止める場合は operator が unregister で撤去してください。
-- input policy を持つ plugin を停止したときは、host が広告、service entry、headend (group を含む)、local SID、lease をすべて消去します。local SID は他の削除がすべて成功してから解放します。削除失敗時は worker の 15 秒 timer で再試行し、完了まで `cleanup_pending` が true になります。停止後に届いた入力喪失や不正入力は記録済みの `input_fault` を変えません。削除途中で daemon が停止しても、次回起動時の restore で replay 前に flush します。前回の run で group を宣言していた場合の扱いは [daemon の再起動と復元した group](#daemon-の再起動と復元した-group) を参照してください。
+- input policy を持つ plugin を停止したときは、host は公開値を消し、広告を取り下げ、SR Policy、service entry、headend、group を撤去します。ここまで成功したら local SID を解放し、private XDP map の行を消して lease を解放します。削除失敗時は worker の 15 秒 timer で再試行し、完了まで `cleanup_pending` が true になります。停止後に届いた入力喪失や不正入力は記録済みの `input_fault` を変えません。削除途中で daemon が停止しても、次回起動時の restore で replay 前に flush します。前回の run で group を宣言していた場合の扱いは [daemon の再起動と復元した group](#daemon-の再起動と復元した-group) を参照してください。
 - 登録の更新では新 instance が旧 instance より先に current になり、旧 instance の停止と状態引き継ぎ (または権限外撤去) の完了後に書き込み可能になります。引き継ぎ前に新 instance が停止した場合、input policy 付きなら全出力を削除し (失敗時は旧 claim と unrestored 記録を保持)、input policy なしなら権限外出力だけを撤去して旧出力を停止状態で残します。どちらも登録はエラーを返しつつ新登録を永続化します。権限外撤去の失敗時は [capability の削除と scope の縮小](#capability-の削除と-scope-の縮小) のとおり prune 失敗扱いになります。引き継ぎ中に VRF binding が変わった場合は、引き継ぎ完了後 (composition 経路は新 instance の replay 公開後) に反映します。
 - daemon の shutdown では状態を flush しません。upgrade は旧 instance に触る前に subscribe まで済ませます。instance 入れ替え時には SID 通知済み記録や publication などの instance 固有状態を作り直し、instantiate 失敗時の空宣言適用を防ぎます。
 - 集合全体の宣言では、同じ kind の新 commit が届くと再試行待ちの旧宣言を捨て、GROUPS では key ごとに置き換えます。
@@ -905,21 +925,24 @@ input API を使う同名置換では、host は設定を bytes として比較�
 
 - instantiate 前の失敗 (claim 衝突、検証、admission) は claim を巻き戻して何も残しません。一方 publish 後の persist 失敗では、稼働中の instance と新 claim を保ったままエラーを返します。manifest の rename 前の失敗なら再起動後は旧版に戻り、rename 後の directory sync 失敗なら通常は新版が restore されますが電源断などでの永続性は未保証です。scope prune の失敗は [capability の削除と scope の縮小](#capability-の削除と-scope-の縮小) のとおり、新 claim を保ったまま unrestored に落とします。restore 中に publish 後の persist 失敗が起きた場合は running と unrestored の両方に表示されますが、`forget` は running plugin を拒否するため状態は壊れません。
 - restore と再登録の prune は面ごと・entry ごとに進み、途中失敗を rollback しません。削除できた分だけ減った状態で残ります。
-- unregister の flush は広告 withdraw、MUP・EVPN 転送状態、headend、local SID の順に進みます。headend の IPv4 と IPv6 は片方が失敗しても両方試行します。失敗した段階で止まり rollback せず、running plugin は dead として、unrestored はそのまま残るため再試行できます。flush 後の store 削除失敗も同様で、manifest unlink 前なら次回起動で restore を再試行し、unlink 後なら次回起動には現れません。
+- `unregister` は公開値を消し、SID 台帳を同期し、広告を取り下げ、SR Policy を撤去します。ここまでは失敗した段階で止まります。
+  次に MUP と EVPN の転送状態を撤去します。ここで失敗しても IPv4 と IPv6 の両方の headend と ECMP group の撤去を試みます。
+  ここまで成功したら local SID の解放、private XDP map の行の削除、lease の解放を順に進めます。
+  完了した削除は取り消しません。失敗すると稼働中の plugin は dead になり、未復元の登録はそのまま残るので再試行できます。flush 後の store 削除失敗も同様で、manifest unlink 前なら次回起動で restore を再試行し、unlink 後なら次回起動には現れません。
 - forget は store 削除後に claim と委譲を解放します。store 削除が失敗した場合はすべて残るため再試行できます。
 
 ### 出力ごとの扱い
 
-operator が出会う 5 つの出来事ごとの挙動を一覧にします。input policy を持たない plugin は復旧可能な trap でも出力を残し、再作成した instance の replay で収束します。input policy を持つ plugin では、復旧可能な trap で map 宣言と SR Policy、group を残します。source を挙げないその他の出力は消します。
+operator が出会う 5 つの出来事ごとの挙動を一覧にします。input policy を持たない plugin は復旧可能な trap でも出力を残し、再作成した instance の replay で収束します。input policy を持つ plugin では、復旧可能な trap で map 宣言と SR Policy を残します。source を挙げないその他の出力は消します。
 
 | 出力 | trap | 入力の喪失 | 再登録 | 登録の解除 | daemon の再起動 |
 |---|---|---|---|---|---|
 | 全量宣言の headend entry | 残る。新しい instance が宣言し直す | 無い。input policy を持たない plugin なので入力の喪失がなく、queue の溢れは snapshot replay で直す | 新しい instance の最初の全量宣言が外すまで残る。期限は無い | 広告の後、local SID の前に消える | `pin_maps` と graceful restart で残る。同期が決まってからの保留は 5 秒で、最初の完全な宣言で終わる |
 | key を持つ group | 残る。replay が届いていない group は `KEEP` なら T_stale の後に、`REMOVE` と `STRICT` ならすぐに消える | `KEEP`: 影響を受けた group は T_stale の間転送し、その後消える。`REMOVE`: すぐ消える。`STRICT`: すべての group がすぐ消える | 登録が変わっていなければ source ごと引き継ぐ。それ以外は `groups_complete` か期限まで残る | 消える | 前回の run で key を持つ group を宣言した印がある plugin だけ、復元した group として残る |
 | composition: headend、MUP の uplink、EVPN の FDB entry と peer | source を挙げないほかの出力と一緒に消え、replay で宣言し直す | 3 つのどれでも消える。再起動の前から残した EVPN の entry は `KEEP` なら期限まで待つ | composition が宣言するか期限が来るまで残る | 消える | EVPN の entry は graceful restart で残る。headend は復元した group としてだけ残る。MUP の uplink は戻らない |
-| 広告 | 消える | `KEEP` なら withdraw、`REMOVE` と `STRICT` ならすぐ消える | 集合か composition が宣言するか期限が来るまで残る。新しい scope か claim が許さない経路は登録時に withdraw する | 最初に withdraw する | 戻らない。宣言で広告し直す |
+| 広告 | input policy があれば取り下げ、なければ残す | どの mode でもすぐに取り下げる | 集合か composition が宣言するか期限が来るまで残る。新しい scope か claim が許さない経路は登録時に withdraw する | 転送状態の撤去前に取り下げる | 戻らない。宣言で広告し直す |
 | SR Policy の candidate | 差し替えの instance が集合を宣言するか期限が来るまで残る | 入力の cleanup で消える | 受け付けた集合か期限まで残る | 消える | 通常の起動では戻らない。graceful restart では保存した candidate を掃除の前に戻す。1 つでも無効なら全部を戻さない |
-| local SID | group の後に消える | ほかのすべてを消した後に解放する | scope の中なら残し、その場で引き継ぐ。保留の間に宣言しなければ消える | headend の後に解放し、map の行はその後に消える | inventory から戻し、その場で引き継ぐ |
+| local SID | input policy がなければ残す。あれば参照元の group の後に解放する | 転送状態の撤去後、private map の行を消す前に解放する | scope の中なら残し、その場で引き継ぐ。保留の間に宣言しなければ消える | headend の後に解放し、map の行はその後に消える | inventory から戻し、その場で引き継ぐ |
 | XDP map の宣言 | 残る。差し替えの controller は期限までに宣言し直す | 入力を失うと、宣言した行と保留した行を dispatch の entry と local SID の後に消す | 差し替えの instance は引き継いだ map を期限までに宣言し直す | dispatch の entry と local SID の後に消える | pin した行を引き継ぐ。graceful restart なら完全な宣言か同期が決まってから 5 秒まで保留し、宣言は map と比べて差分だけを書く |
 | 公開値 | 次の宣言まで `stale` | `pending`。cleanup で集合が消える | 最長 5 秒か T_stale 残り、`pending` になる | `absent` になる | `pending`。残るのは登録だけ |
 
@@ -1048,7 +1071,10 @@ quota は 1 つの plugin が持てる状態を、制限は plugin が使える�
 | `limits.call_timeout_ms` | 2000 | guest への 1 回の呼び出し |
 | `limits.max_buffer_bytes` | 4 MiB | 境界を渡る 1 つの event batch か応答 |
 
-設定ではない上限もあります。1 回の宣言は 4,096 から 131,072 entry までで、decode 後のメモリ量は [plugin から見た登録内容](#plugin-から見た登録内容) の上限に従います。node 全体で plugin が持てる ECMP group は、撤去待ちを含めて 1,024 個までです。1 topic の key は最大 65,536 件、SR Policy 集合は復元分を含めて 1,024 candidate までです。graceful restart のためだけに残す entry は `quotas.max_headend_entries` の対象外です。input policy の制限は [input policy の制限](#input-policy-の制限) を参照してください。
+設定ではない上限もあります。1 回の宣言は 4,096 から 131,072 entry までで、decode 後のメモリ量は [plugin から見た登録内容](#plugin-から見た登録内容) の上限に従います。node 全体で plugin が持てる ECMP group は、撤去待ちを含めて 1,024 個までです。1 topic の key は最大 65,536 件です。
+全 plugin で共有する `(color, endpoint)` の組の上限は `settings.cplane_plugins.sr_policy_pool` で設定します（既定 256、最大 1,024）。
+1 つの plugin が install できる SR Policy の candidate は復元分を含めて 1,024 件までです。quota 内でも空きが足りない分は `WAITING`（理由は `CAPACITY`）になります。
+graceful restart のためだけに残す entry は `quotas.max_headend_entries` の対象外です。input policy の制限は [input policy の制限](#input-policy-の制限) を参照してください。
 
 ## 既知の限界
 
@@ -1106,12 +1132,12 @@ host が提供する関数はすべて `vinbero` module から import します�
 | `input_features() -> i64` | host が渡せる入力形式と、host が対応する機能 (headend の VRF など) の bitmap |
 | `grants(ptr, cap) -> i32` | 登録内容 (`PluginGrants`) を guest の buffer に書き、長さを返す |
 | `query(ptr, len, out, cap) -> i64` | host の状態を 1 ページ読み、符号化した長さを返す |
-| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups、SR Policy、MAP) |
+| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups、SR Policy、MAP、PUBLISH) |
 | `apply_put(gen, ptr, len) -> i32` | 宣言の chunk を積む |
 | `apply_commit(gen) -> i32` | 差分を適用する |
 | `apply_abort(gen)` | transaction を捨てる |
 
-`apply_commit` は成功時 (公開前の保留や GROUPS の一部適用待ちを含む) に 0 を返します。拒否時は 1〜3 を返し、所有権や quota による拒否は 2 です。ADVERTISE または COMPOSITION を受け付けて転送書き込み・広告・withdraw のいずれかが残る場合は 4 を返します。戻り値 4 の条件は [ADVERTISE の宣言を受け付ける単位](#advertise-の宣言を受け付ける単位) を参照してください。4 を知らない SDK は失敗扱いとして再宣言しますが、同一宣言の再適用で wire は変わりません。
+`apply_commit` は成功時 (公開前の保留や GROUPS の一部適用待ちを含む) に 0 を返します。拒否時は 1〜3 を返し、所有権や quota による拒否は 2 です。`ADVERTISE`、`COMPOSITION`、`SR_POLICY`、`MAP` を受け付けた後も map や転送状態の書き込み、広告、withdraw のいずれかが残る場合は 4 を返します。戻り値 4 の条件は [ADVERTISE の宣言を受け付ける単位](#advertise-の宣言を受け付ける単位) を参照してください。4 を知らない SDK は失敗扱いとして再宣言しますが、同一宣言の再適用で wire は変わりません。
 
 `log`、`now_monotonic`、`query` は診断や liveness 処理のために determinism の外に置いています。`log` は 1 行 4096 byte、毎秒 64 行の上限を超えた分を捨て、次秒に件数を出力します。`apply_begin`、`apply_put`、`apply_commit` の拒否 warning は同一エラー (数値の違いを除く) を 1 分に 1 回へ集約し、引用文字列は 512 byte で切ります。daemon では `on_tick` と `now_monotonic` が起動時からの同一 clock を共有し、instance 再作成でも原点を保ちます。harness でも `Tick(elapsed)` と連動します。
 
@@ -1195,13 +1221,16 @@ JSON で設定する専用例は `custom-cdplane-behavior` (version `1`) で、�
 codec は `gobgp-v4.11.0-mup-draft01/binary-v1` から `gobgp-463bc5ff-mup-draft01/binary-v1` に変わります。新旧の daemon と plugin は互いの path を読めないため、次の順序でまとめて更新してください。
 
 1. 旧 daemon を動かしたまま、新しい版の SDK で WASM plugin をビルドします。Go 1.26.0 以上が必要です。Go は依存先の `replace` を無視するため、`gobgppath` を直接、または `routes` や `evpn` などの SDK の package を通して使う plugin の `go.mod` には、新しい版の `go.mod` にある GoBGP の `replace` を書き写します。upstream の GoBGP や以前の fork のままビルドした plugin は `_initialize` で停止し、登録は `incompatible GoBGP` で拒否されます。
+   WASI の上限を変更している場合は更新前に確認してください。Go 1.26 でビルドした `cplane-custom-behavior` は v0.2.1 より約 4% 大きくなり（3.89 MB から 4.05 MB）、初期化にも時間がかかることがあります。
+   `limits.max_module_bytes` が 4.1 MiB 未満、または `limits.call_timeout_ms` が 200 以下なら、余裕を持たせて再ビルド後の module を試してください。既定値は 16 MiB と 2 秒です。
 2. [新しい版に更新する](persistence.md#新しい版に更新する) の手順に従い、新しいバイナリで `vinberod` を再起動します。
 3. すぐに、ビルドし直した plugin を同じ名前、input policy、権限、設定で登録し直します。native plugin のビルドは不要ですが、登録に記録した識別子は `go.mod` と SDK の内容で変わるため、すべて元のフラグで登録し直してください。
 4. `vinbero plugin cplane stats` で、未復元の plugin がなく、各 plugin の `DELIVERY_IDLE` が `true` であることを確認します。
 
 手順 3 を終えるまで、native plugin と、`Configure` で新しい codec を拒否する WASM plugin は未復元のままです。input policy を持つ plugin は、設定を `DecodeInputConfig` で読んでいれば拒否します。未復元の plugin は次の状態になります。
 
-- pin した map の entry は旧 daemon が残した内容のままで、BGP の更新を反映しません。すでに drain 中だった local SID は、期限が来ると削除されます。
+- pin した map の entry は旧 daemon が残した内容のままで、BGP の更新を反映しません。pin された `draining` の local SID は、期限が過ぎ、再起動後に peer の経路を待つ時間も過ぎてから自動で撤去されます。
+  最も早い終了時刻は `vinbero plugin cplane stats` で確認できます。pin された `held` の SID は plugin が未復元の間は保留のままです。
 - plugin の SR Policy candidate は復元されません。graceful restart が有効な場合は graceful restart の完了が決まった時点から、無効な場合は起動直後から、経路の転送に使われなくなります。
 - behavior の予約と MUP や EVPN の委譲も残るため、組み込みの applier も該当する経路を設定しません。
 - `decap_vrf` を指定した local SID では、新しいプログラムが動き始めると、組み込みの decap に渡したパケットが破棄されます。VRF の grant は pin されず、plugin が SID を宣言し直すまで戻らないためです。

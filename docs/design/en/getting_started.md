@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Linux kernel 6.6 or later; Vinbero uses XDP, and TCX to attach its TC program. On older kernels without the full LPM trie in-place update fix (6.6 before 6.6.66, 6.7 through 6.11, and 6.12 before 6.12.5), map updates fall back to a delete-and-reinsert path; see [vrf.md](vrf.md#connected-prefixes-and-own-addresses) for details.
+- Linux kernel 6.6 or later; Vinbero uses XDP, and TCX to attach its TC program. On older kernels without the full LPM trie in-place update fix (6.6 before 6.6.66, 6.7 through 6.11, and 6.12 before 6.12.5), updating an existing key in a full trie falls back to deleting and reinserting it on `ENOSPC`. See [vrf.md](vrf.md#connected-prefixes-and-own-addresses) for details.
 - Building from source requires `git`, `make` and Go 1.26.0 or later.
   The steps below use [`mise`](https://mise.jdx.dev/) to install the pinned Go toolchain.
   Install `mise` and activate it in the shell you use for the build (in Bash, run `eval "$(mise activate bash)"`) so the shell can find `go`.
@@ -103,7 +103,7 @@ Main subcommands:
 | `plugin` | Validate, register, and unregister XDP plugins, and manage control-plane plugins via `plugin cplane` |
 | `completion` | Output shell completion scripts for bash and zsh |
 
-Run `vinbero <command> --help` for detailed options on each subcommand. List commands support the global `--json` flag for JSON output. See the [status exercise](plugin_status.md) for reading control-plane plugin runtime status.
+Run `vinbero <command> --help` for detailed options on each subcommand. Use the global `--json` flag for JSON output on list commands. `plugin aux list` currently prints a table even with this flag. See the [status exercise](plugin_status.md) for reading control-plane plugin runtime status.
 
 ## L2VPN (P2MP) setup example
 
@@ -415,11 +415,13 @@ For scriptable JSON output, pass the global `--json` flag:
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
-JSON field names match the `.proto` definitions, and empty lists print as `[]`. For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects paths that are currently down.
+JSON field names match the `.proto` definitions, and empty lists typically print as `[]`. `vinbero --json device list` returns an object, `{"devices": []}` when empty. For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects paths that are currently down.
 
 ## Bulk deletion (flush)
 
-The `flush` subcommand deletes entries in bulk across the seven commands below; `vrf` and other resource commands do not provide it. Every flush except `hl2` and `vt` removes only operator-created entries and preserves entries written by BGP or plugins. To guard against accidental deletion, `--yes` is required. When specifying a boolean flag value explicitly, join it with `=`, as in `--yes=false`.
+The `flush` subcommand deletes entries in bulk across the seven commands below; `vrf` and other resource commands do not provide it. Except for `hl2`, `vt`, `fdb` and `peer`, flush removes only operator-created entries.
+`peer flush` removes operator-created peers and the dynamic remote MACs learned behind those peers.
+`fdb flush` preserves entries owned by BGP and plugins and deletes dynamically learned MACs. It also deletes static entries unless `--keep-static` is set. To guard against accidental deletion, `--yes` is required. When specifying a boolean flag value explicitly, join it with `=`, as in `--yes=false`.
 
 ```bash
 vinbero sid flush --yes              # SID function

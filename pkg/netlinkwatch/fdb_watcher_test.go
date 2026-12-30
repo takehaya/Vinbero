@@ -142,8 +142,21 @@ func TestFDBWatcherHandleNeighUpdate(t *testing.T) {
 // When the bridge takes a port's MAC, the kernel can report its deletion
 // only on the bridge. Ageing must not advertise a port that has left.
 func TestFDBWatcherBridgeMACRemoval(t *testing.T) {
+	t.Run("bridge unregistered after the first registration check", func(t *testing.T) {
+		w, maps := newTestFDBWatcher(t)
+		del := bridgeUpdate(unix.RTM_DELNEIGH, ownMAC, netlink.NUD_PERMANENT)
+		w.UnregisterBridge(del.MasterIndex)
+		if ok, err := maps.LearnFdb(100, ownMAC, uint32(del.LinkIndex), true); err != nil || !ok {
+			t.Fatalf("learn on replacement: %v, %v", ok, err)
+		}
+		w.forgetFromBridge(nil, 100, &del.Neigh)
+		if !maps.LocalFdbSeen(100, ownMAC, 0) {
+			t.Error("removed entry after unregister")
+		}
+	})
 	w, maps := newTestFDBWatcher(t)
 	w.neighList = func(int, int) ([]netlink.Neigh, error) { return nil, nil }
+	w.RegisterBridge(11, 200)
 	for _, tt := range []struct {
 		name    string
 		state   int
@@ -153,6 +166,7 @@ func TestFDBWatcherBridgeMACRemoval(t *testing.T) {
 	}{
 		{"gone port", netlink.NUD_PERMANENT, 0, netlink.LinkNotFoundError{}, false},
 		{"live port still on bridge", netlink.NUD_PERMANENT, 10, nil, true},
+		{"port moved to another BD", netlink.NUD_PERMANENT, 11, nil, false},
 		{"live port left the bridge", netlink.NUD_PERMANENT, 0, nil, false},
 		{"lookup failed", netlink.NUD_PERMANENT, 0, errors.New("busy"), true},
 		{"learned MAC", netlink.NUD_REACHABLE, 0, netlink.LinkNotFoundError{}, true},
