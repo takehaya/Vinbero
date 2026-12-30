@@ -1189,7 +1189,7 @@ Until step 3, native plugins and WASM plugins that refuse the new codec in `Conf
 - A local SID with `decap_vrf` drops the packets it passes to built-in decapsulation once the new programs run, because its VRF grant is not pinned and returns only when the plugin declares the SID again.
 - The plugin's routes are not advertised. Neighbors remove them when the session goes down or, with graceful restart, when the restart completes.
 
-Registering such a plugin again takes over its local SIDs. Its EVPN entries stay in place only if graceful restart is enabled and has not settled yet, and the headends of a plugin with an input policy only if it declared keyed groups. Otherwise the registration deletes them and the replay writes them again.
+Registering such a plugin again takes over its local SIDs. A plugin without an input policy also keeps the headends in its scope until its first full declaration, and a plugin with one keeps them only if it declared keyed groups. EVPN entries stay in place only if graceful restart is enabled and has not settled yet. Headends and EVPN entries that are not kept are deleted at registration and written again by the replay.
 
 Any other WASM plugin starts with its old module. If it reads `BGPPath`, `gobgppath.Decode` returns `ErrCodec` and `Route.BGPKey` finds no key for every path until you register the rebuilt module. Such a plugin is running, so a declaration it makes without those paths removes the entries it leaves out. The host refuses the advertisements it encodes with `gobgppath`. A plugin that uses neither an input policy nor `BGPPath` needs no rebuild.
 

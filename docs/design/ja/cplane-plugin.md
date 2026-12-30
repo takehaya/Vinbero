@@ -1207,7 +1207,7 @@ codec は `gobgp-v4.11.0-mup-draft01/binary-v1` から `gobgp-463bc5ff-mup-draft
 - `decap_vrf` を指定した local SID では、新しいプログラムが動き始めると、組み込みの decap に渡したパケットが破棄されます。VRF の grant は pin されず、plugin が SID を宣言し直すまで戻らないためです。
 - plugin の経路は広告されません。neighbor は、セッションが切れた時点でこれらの経路を消します。graceful restart が有効な場合は、再起動が完了した時点で消します。
 
-未復元の plugin を登録し直すと、local SID は引き継がれます。EVPN entry がそのまま残るのは、graceful restart が有効で、その完了がまだ決まっていない場合だけです。input policy を持つ plugin の headend は、key 付きの group を宣言していた場合だけ残ります。それ以外の entry は登録時に削除され、replay で書き直されます。
+未復元の plugin を登録し直すと、local SID は引き継がれます。input policy のない plugin では、scope 内の headend も最初の全量宣言まで残ります。input policy を持つ plugin の headend は、key 付きの group を宣言していた場合だけ残ります。EVPN entry がそのまま残るのは、graceful restart が有効で、その完了がまだ決まっていない場合だけです。残らない headend と EVPN entry は登録時に削除され、replay で書き直されます。
 
 それ以外の WASM plugin は、以前の module のまま起動します。`BGPPath` を読む plugin では、ビルドし直した module を登録するまで、すべての path で `gobgppath.Decode` が `ErrCodec` を返し、`Route.BGPKey` も key を返しません。plugin は動作しているため、これらの path を除いて宣言すると、宣言に含まれない entry は削除されます。`gobgppath` で符号化した広告は host が拒否します。input policy も `BGPPath` も使わない plugin は、ビルドし直す必要がありません。
 
