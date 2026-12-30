@@ -485,9 +485,15 @@ If vinberod cannot check the maps or remove a stale entry owner, startup fails.
 
 On a start with `pin_maps.enabled: false`, v0.2.0 and v0.2.1 could stop after removing the BD peer owner pin but before removing the peers.
 Vinberod now removes the peer pins first.
-If you turn pinning back on after such a stop, an unowned flood peer may belong to the operator.
-EVPN cannot take its slot or reverse entry. A synthetic Ethernet Segment peer identified by its ECMP group still follows the EVPN sweep rules.
-To clear obsolete operator peers, check the whole BD first. `vinbero peer delete --bd-id 100` removes all operator and unowned flood peers in BD 100.
+If you turn pinning back on after such a stop, vinberod keeps unowned flood peers because the operator may have installed them.
+The startup warning identifies the BD and slot by `bd_id` and `index`.
+EVPN cannot take the slot or its reverse entry.
+A synthetic Ethernet Segment peer identified by its ECMP group still follows the EVPN sweep rules.
+To clear obsolete operator peers, check the whole BD first.
+`vinbero peer delete --bd-id 100` removes all operator and unowned flood peers in BD 100.
+
+Only EVPN and plugins use the unicast range (64–127).
+At startup vinberod removes unowned peers in this range along with their reverse and ESI entries so the slot and remote source address can be reused.
 
 A headend owner key written during an earlier trigger repair may contain host bits outside the prefix.
 If a replacement changed the host bits, vinberod discards the old unmasked record and keeps the replacement's masked record if present.
@@ -518,7 +524,8 @@ If a plugin tries to move a headend group to a protected prefix, vinberod reject
 If a pinned plugin MUP uplink needs a gate at that prefix, vinberod keeps the reference and warns with the VRF ID and prefix.
 The plugin can install the gate once the prefix is free.
 
-Startup logs each headend kept without an owner, each blocked gate and each reservation, ECMP path and BD peer reverse entry it removes.
+Startup logs the headends and flood peers it keeps without an owner and the gates it cannot install.
+It also logs each reservation, ECMP path, unowned unicast peer, BD peer reverse entry and ESI entry it removes.
 For each kind of event it logs up to 32 keys, then reports how many it omitted.
 
 ### Maps that are not pinned

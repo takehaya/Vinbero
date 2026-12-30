@@ -485,11 +485,18 @@ map を調べられない場合や、残った記録を消せない場合は、�
 - FDB に RPC や経路の設定で入る entry は静的です。登録前や削除直後に同じ MAC を学習すると、学習した entry に以前の owner の記録が残ることがあります。起動時には、owner が RPC でも記録だけを消します。
 
 v0.2.0 と v0.2.1 は、`pin_maps.enabled: false` で起動すると、BD peer より先に owner の pin を外していました。
-その間に停止し、次の起動で pin を有効に戻すと、owner の記録がない flood peer が残ることがあります。
+その間に停止し、次の起動で pin を有効に戻すと、owner の記録がない BD peer が残ることがあります。
 現在は peer の pin を先に外します。
-owner が分からない flood peer は operator が登録した可能性があるため、EVPN はその slot も逆引き entry も引き継げません。
+owner の記録がない flood peer は operator が登録した可能性があるため、vinberod はその peer を残します。
+起動時の警告には、BD と slot を示す `bd_id` と `index` が出ます。
+EVPN はその slot も逆引き entry も引き継げません。
 ECMP group から Ethernet Segment 用と分かる peer は、従来どおり EVPN の掃除の対象です。
-不要な peer を削除する前に、BD 全体を確認してください。`vinbero peer delete --bd-id 100` は、BD 100 の flood peer のうち、operator が登録したものと owner の記録がないものをすべて削除します。
+不要な peer を削除する前に、BD 全体を確認してください。
+`vinbero peer delete --bd-id 100` は、BD 100 の flood peer のうち、operator が登録したものと owner の記録がないものをすべて削除します。
+
+unicast 専用の範囲（64〜127）を使うのは EVPN と plugin だけです。
+この範囲に owner の記録がない peer が残っていれば、vinberod は起動時にその peer を逆引きと ESI の entry ごと削除します。
+これで slot と対向 PE の送信元アドレスを再利用できます。
 
 以前の版が trigger を復旧したときに、headend の owner を記録する key に prefix の外の host bit が残った場合があります。
 entry の書き換えで host bit が変わっていれば、古い記録を消します。
@@ -522,7 +529,8 @@ plugin が保護された prefix に headend group を移そうとすると、vi
 pin された plugin の MUP uplink がこの prefix に gate を必要とする場合、vinberod は gate への参照を保持し、VRF ID と prefix を添えて警告を出します。
 prefix が空けば、plugin は gate を設置できます。
 
-起動時の log には、owner の記録がなくて残した headend、設置できなかった gate、解除した予約、削除した ECMP path と BD peer の逆引き entry の key が 1 行ずつ残ります。
+起動時の log には、owner の記録がなくて残した headend と flood peer、設置できなかった gate の key が残ります。
+解除した予約、削除した ECMP path、owner の記録がなくて削除した unicast peer、削除した BD peer の逆引きと ESI の entry も記録します。
 種類ごとに 32 件まで記録し、残りは省略した件数を示します。
 
 ### pin 対象外の map

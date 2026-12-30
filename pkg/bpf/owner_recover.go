@@ -193,8 +193,8 @@ func (m *MapOperations) recoverFdbOwners(log *recoveryLog) error {
 }
 
 // A failed rollback can leave companions without a forward entry.
-// An older RemoveControlPins could also unpin both the owners and the
-// peers before removing reverse and ESI pins. Index all three maps once.
+// An older RemoveControlPins could unpin the owners before the peers,
+// then the peers before their companions. Walk each map once at startup.
 func (m *MapOperations) recoverBdPeerOwners(log *recoveryLog) error {
 	if m.bdPeerOwners == nil {
 		return nil
@@ -203,34 +203,59 @@ func (m *MapOperations) recoverBdPeerOwners(log *recoveryLog) error {
 	if err != nil {
 		return err
 	}
-	slots := make(map[BdPeerKey]bool) // true if the slot also has an owner record
+	type slot struct {
+		reserved, tagged bool
+		removePeer       bool
+	}
+	slots := make(map[BdPeerKey]slot)
 	for key := range remotes {
-		slots[key] = false
+		slots[key] = slot{}
 	}
 	if err := eachKey(m.objs.BdPeerL2ExtMap, func(key *BpfBdPeerL2ExtKey) bool {
-		slots[BdPeerKey(*key)] = false
+		slots[BdPeerKey(*key)] = slot{}
 		return true
 	}); err != nil {
 		return err
 	}
-	if err := eachKey(m.bdPeerOwners.m, func(key *BdPeerKey) bool {
-		slots[*key] = true
-		return true
-	}); err != nil {
+	var key BdPeerKey
+	var tag [auxOwnerTagBytes]byte
+	owners := m.bdPeerOwners.m.Iterate()
+	for owners.Next(&key, &tag) {
+		slots[key] = slot{reserved: true, tagged: tag[0] != 0}
+	}
+	if err := owners.Err(); err != nil {
 		return err
 	}
-	for key, reserved := range slots {
-		live, err := controlKeyStored[BdPeerKey, HeadendEntry](m.objs.BdPeerMap, &key, false)
-		if err != nil {
-			return fmt.Errorf("check BD %d peer %d: %w", key.BdId, key.Index, err)
-		}
-		if live {
+	// Only flood slots can belong to the operator. Leave synthetic
+	// Ethernet Segment peers to the EVPN sweep, including the old layout.
+	var entry HeadendEntry
+	peers := m.objs.BdPeerMap.Iterate()
+	for peers.Next(&key, &entry) {
+		s := slots[key]
+		if !s.tagged && UnicastPeerRange.Contains(key.Index) {
+			s.removePeer = true
+			slots[key] = s
 			continue
+		}
+		if !s.tagged && FloodPeerRange.Contains(key.Index) && !IsFloodRangeEsPeer(key.Index, &entry) {
+			log.warn("keeping flood peer without an owner for the operator", zap.Uint16("bd_id", key.BdId), zap.Uint16("index", key.Index))
+		}
+		delete(slots, key)
+	}
+	if err := peers.Err(); err != nil {
+		return err
+	}
+	for key, s := range slots {
+		if s.removePeer {
+			if err := m.objs.BdPeerMap.Delete(&key); err != nil {
+				return fmt.Errorf("delete unowned unicast peer in BD %d at index %d: %w", key.BdId, key.Index, err)
+			}
+			log.warn("removed unicast peer without an owner", zap.Uint16("bd_id", key.BdId), zap.Uint16("index", key.Index))
 		}
 		if err := m.removeStalePeerCompanions(key, remotes[key], log); err != nil {
 			return err
 		}
-		if !reserved {
+		if !s.reserved {
 			continue
 		}
 		if err := m.bdPeerOwners.Delete(&key); err != nil {

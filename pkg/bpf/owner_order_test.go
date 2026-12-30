@@ -430,6 +430,73 @@ func TestOwnerRecoveryCompletedTriggerReplacement(t *testing.T) {
 	}
 }
 
+func TestOwnerRecoveryWarnsForUntaggedFloodPeer(t *testing.T) {
+	m := newXDPTestHelper(t).mapOps
+	const bd = 17
+	// No reverse or ESI entry identifies this slot. The other untagged
+	// peer is a synthetic ES peer in the earlier layout.
+	for index, group := range map[uint16]uint32{0: EcmpGroupNone, 8: 77} {
+		if err := m.objs.BdPeerMap.Put(&BdPeerKey{BdId: bd, Index: index}, &HeadendEntry{GroupId: group}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.CreateBdPeer(bd, 1, &HeadendEntry{}, [10]byte{}, [16]byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	if err := m.RecoverEntryOwners(zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	kept := logs.FilterMessage("keeping flood peer without an owner for the operator")
+	if kept.Len() != 1 || kept.FilterField(zap.Uint16("bd_id", bd)).FilterField(zap.Uint16("index", 0)).Len() != 1 {
+		t.Errorf("expected a warning only for the untagged flood peer: %v", logs.All())
+	}
+	_, err := m.DeleteBdPeerOwned(bd, 0, OwnerBGPEVPN(65000))
+	requireOwnerMismatch(t, err)
+	if _, err := m.GetBdPeer(bd, 8); err != nil {
+		t.Errorf("lost ES peer before the EVPN sweep: %v", err)
+	}
+}
+
+func TestOwnerRecoveryRemovesUntaggedUnicastPeer(t *testing.T) {
+	m := newXDPTestHelper(t).mapOps
+	const bd = 100
+	index := UnicastPeerRange.Base
+	entry := rangeTestPeer(t, 1, true)
+	src := rangeTestSrc(1)
+	evpn := OwnerBGPEVPN(65000)
+	if err := m.CreateBdPeerOwned(bd, index, entry, [10]byte{1}, src, true, evpn); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.bdPeerOwners.Delete(&BdPeerKey{BdId: bd, Index: index}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateBdPeerOwned(bd, index+1, entry, [10]byte{}, rangeTestSrc(2), true, evpn); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	if err := m.RecoverEntryOwners(zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.GetBdPeer(bd, index); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("untagged unicast peer survived: %v", err)
+	}
+	if ok, err := m.bdPeerCompanionsPresent(bd, index); err != nil || ok {
+		t.Errorf("unicast companions left: %v, %v", ok, err)
+	}
+	if _, err := m.GetBdPeer(bd, index+1); err != nil {
+		t.Errorf("lost tagged peer: %v", err)
+	}
+	for _, event := range []string{"removed unicast peer without an owner", "removed stale BD peer reverse entry", "removed stale BD peer ESI"} {
+		if logs.FilterMessage(event).FilterField(zap.Uint16("bd_id", bd)).FilterField(zap.Uint16("index", index)).Len() != 1 {
+			t.Errorf("missing %q: %v", event, logs.All())
+		}
+	}
+	if err := m.CreateBdPeerOwned(bd, index, entry, [10]byte{}, src, true, OwnerPluginBundle("next")); err != nil {
+		t.Errorf("cannot reuse slot and source: %v", err)
+	}
+}
+
 func TestOwnerRecoveryPartialGroupsAndPeers(t *testing.T) {
 	h := newXDPTestHelper(t)
 	before := ownerRows(t, h.mapOps)
