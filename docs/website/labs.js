@@ -398,43 +398,6 @@
         render();
     }
 
-    const board = document.querySelector('.scoreboard');
-    if (board) {
-        const questions = [...document.querySelectorAll('.question')];
-        const keys = new Map(questions.map(q => [q, q.querySelector('.reason b').textContent]));
-        board.innerHTML = `<b role="status"></b><button type="button">${t('もう一度解く', 'Try again')}</button>`;
-        board.hidden = false;
-        function update() {
-            let answered = 0, correct = 0;
-            for (const question of questions) {
-                const choice = question.querySelector(':checked');
-                const ok = choice?.hasAttribute('data-correct');
-                question.classList.toggle('answered', !!choice);
-                question.classList.toggle('correct', !!ok);
-                const result = question.querySelector('.reason b');
-                if (!choice) {
-                    result.textContent = keys.get(question);
-                    continue;
-                }
-                answered++;
-                if (ok) correct++;
-                result.textContent = ok ? t('正解です', 'Correct') : t('不正解です。', 'Incorrect. ') + keys.get(question);
-            }
-            board.querySelector('b').textContent = t(`回答 ${answered} / ${questions.length} 問　正解 ${correct} 問`,
-                `Answered ${answered} / ${questions.length} · Correct ${correct}`);
-        }
-        for (const q of questions) {
-            q.addEventListener('change', update);
-            q.addEventListener('keydown', e => e.stopPropagation());
-        }
-        board.querySelector('button').onclick = () => {
-            questions.forEach(q => q.querySelectorAll('input').forEach(box => { box.checked = false; }));
-            update();
-            questions[0].querySelector('input').focus();
-        };
-        update();
-    }
-
     const catalog = document.querySelector('.plugin-catalog');
     if (catalog) {
         const recipes = [...catalog.querySelectorAll('details.recipe')];

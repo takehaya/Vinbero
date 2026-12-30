@@ -1,4 +1,4 @@
-/* Browser labs, glossary and review. Scope controls to the lesson, including
+/* Browser labs and glossary. Scope controls to the lesson, including
    on mdBook's single-page print edition. */
 .lab-directory { grid-column: 1 / -1; }
 .content .lab-directory ul {
@@ -35,7 +35,7 @@
 .content .lab-nav strong { color: var(--heading); border-color: var(--links); }
 .content .lab-nav a:hover { text-decoration: underline; }
 
-[data-lab], .question, .term-filter, .scoreboard {
+[data-lab], .term-filter {
     --green: #12796c;
     --orange: #ad4126;
     background: var(--bg);
@@ -49,37 +49,36 @@
     font-variant-numeric: tabular-nums;
     color-scheme: light;
 }
-:is(.navy, .coal, .ayu) :is([data-lab], .question, .term-filter, .scoreboard) {
+:is(.navy, .coal, .ayu) :is([data-lab], .term-filter) {
     --green: #75dfc6;
     --orange: #ffad97;
     color-scheme: dark;
 }
-:is([data-lab], .term-filter, .scoreboard, .question) * { box-sizing: border-box; }
-:is([data-lab], .term-filter, .scoreboard, .question) :is(button, input) {
+:is([data-lab], .term-filter) * { box-sizing: border-box; }
+:is([data-lab], .term-filter) :is(button, input) {
     color: inherit;
     font: inherit;
     accent-color: var(--links);
 }
-:is([data-lab], .term-filter, .scoreboard) :is(button, input:not([type=checkbox],[type=radio])),
-.question label {
+:is([data-lab], .term-filter) :is(button, input:not([type=checkbox],[type=radio])) {
     background: var(--bg);
     border: 1px solid color-mix(in srgb, var(--fg) 31%, var(--bg));
     border-radius: 3px;
     min-height: 4rem;
     padding: .5rem 1.2rem;
 }
-:is([data-lab], .scoreboard) button {
+[data-lab] button {
     font-weight: 600;
     cursor: pointer;
     color: var(--links);
     font-size: 1.5rem;
 }
-:is([data-lab], .scoreboard) button:disabled { cursor: default; opacity: .5; }
-:is([data-lab], .scoreboard) button:hover:enabled, .question label:hover {
+[data-lab] button:disabled { cursor: default; opacity: .5; }
+[data-lab] button:hover:enabled {
     border-color: var(--links);
     background-color: var(--tint);
 }
-.lab-bar, .scoreboard:not([hidden]), .steps, .term-filter {
+.lab-bar, .steps, .term-filter {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -123,8 +122,8 @@
 .options input { margin: 0; cursor: pointer; width: 1.6rem; height: 1.6rem; flex: none; }
 .options label:hover span { text-decoration: underline; text-underline-offset: .2em; }
 .options input:checked + span { color: var(--links); font-weight: 650; }
-[data-lab] .switch, .question label { display: flex; align-items: center; cursor: pointer; gap: .6em; }
-:is(.question, .switch) input { margin: 0; width: 1.8rem; height: 1.8rem; flex-shrink: 0; cursor: pointer; }
+[data-lab] .switch { display: flex; align-items: center; cursor: pointer; gap: .6em; }
+.switch input { margin: 0; width: 1.8rem; height: 1.8rem; flex-shrink: 0; cursor: pointer; }
 .senders button { flex: 1 1 auto; }
 .lab-result {
     background: color-mix(in srgb, var(--fg) 3.5%, var(--bg));
@@ -192,17 +191,6 @@
 [data-lab="usid"] .metrics { margin-top: 1.6rem; grid-template-columns: 1fr; }
 [data-lab="usid"] .metrics > div { padding: .5em .8em; }
 [data-lab="usid"] .metrics strong { font-family: monospace; }
-.question { margin-block: 1.6em .5em; border-bottom: none; }
-.question legend { padding-inline: .5em; color: var(--heading); font-weight: 600; max-width: 100%; }
-.question label { padding: .45em .8em; border: 0; }
-.question label:has(:checked) { border-color: var(--links); background: var(--tint); }
-.question .reason { margin-top: 1em; }
-.question.answered .reason b { color: var(--orange); }
-.question.correct .reason b { color: var(--green); }
-.content .reason p { margin: .25em 0 0; }
-@media screen {
-    .js .question:not(.answered) .reason { display: none; }
-}
 .term-filter > label { flex: 1; }
 .glossary .term-filter b { margin-top: 2.8rem; }
 .content .glossary ul { padding: 0; list-style: none; }
@@ -211,7 +199,7 @@
 
 @media (max-width: 730px) {
     .content .lab-directory ul { grid-template-columns: 1fr; gap: 0; }
-    [data-lab], .term-filter, .scoreboard, .question { padding: 1.25rem 0; }
+    [data-lab], .term-filter { padding: 1.25rem 0; }
     .lab-result { padding: 1.2rem; }
     .lab-nav p { column-gap: 1.35em; font-size: 1.4rem; }
     .options { gap: .4em 1.1em; }
@@ -251,16 +239,11 @@
     .steps button { font-size: 1.4rem; padding-inline: .7em; }
 }
 @media print {
-    .lab-nav, .term-filter, .scoreboard, [data-lab] button { display: none !important; }
-    [data-lab], .question { break-inside: avoid; }
+    .lab-nav, .term-filter, [data-lab] button { display: none !important; }
+    [data-lab] { break-inside: avoid; }
     .glossary :is(h2, ul)[hidden] { display: block; }
     .glossary li[hidden] { display: list-item; }
     [data-lab] * { print-color-adjust: exact; }
-}
-
-@media screen {
-    .scoreboard { position: sticky; top: var(--menu-bar-height); z-index: 2; padding: .8em 1em; }
-    main:has(.scoreboard) h2 { scroll-margin-top: 16rem; }
 }
 
 /* XDP lifecycle and the two-PE policy example. */

@@ -2,7 +2,7 @@
 
 <nav class="lab-nav" aria-label="Forwarding labs">
 
-**VRF** [MAC](lab_mac.md) [ECMP](lab_ecmp.md) [MTU](lab_mtu.md) [uSID](lab_usid.md) [Quiz](lab_review.md)
+**VRF** [MAC](lab_mac.md) [ECMP](lab_ecmp.md) [MTU](lab_mtu.md) [uSID](lab_usid.md)
 
 </nav>
 
