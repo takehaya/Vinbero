@@ -63,6 +63,11 @@ func TestRemoveControlPins(t *testing.T) {
 	if len(removed) != len(ours) {
 		t.Fatalf("removed %d pins (%v), want %d", len(removed), removed, len(ours))
 	}
+	for _, name := range []string{"bd_peer_map", "bd_peer_reverse_map", "bd_peer_l2_ext_map"} {
+		if slices.Index(removed, name) > slices.Index(removed, "bd_peer_owner_map") {
+			t.Errorf("removing the owner first can leave %s without an owner after a stop", name)
+		}
+	}
 	for _, name := range ours {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Errorf("%s still pinned (stat: %v)", name, err)

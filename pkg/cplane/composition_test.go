@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 
@@ -14,8 +15,14 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/headend"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 )
+
+func newCompositionMaps(maps ForwardingMapOps, h *headend.Reconciler) (*compositionMaps, error) {
+	return restoreCompositionMaps(maps, h, zap.NewNop())
+}
 
 type serviceFake struct {
 	uplinks6        map[bpf.MupUplinkV6Key]bpf.OwnerTag
@@ -449,6 +456,104 @@ func TestCompositionEVPNReverseIsUnicastOnly(t *testing.T) {
 		t.Fatal("multiple reverse unicast peers accepted")
 	}
 }
+
+// An older daemon could stop while repairing the gate of an existing
+// uplink, after writing the headend but before recording its owner.
+func TestCompositionRecoversUplinksWithProtectedGates(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load the BPF maps")
+	}
+	objects, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer objects.Close()
+	m := bpf.NewMapOperations(objects)
+	owner := bpf.OwnerPluginBundle("mobile")
+	const vrf, v4, v6 = 7, "192.0.2.1", "2001:db8::1"
+	entry := bpf.HeadendEntry{NumSegments: 1}
+	if err := m.CreateMupUplinkV4Owned(vrf, v4, 1, 32, &entry, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateMupUplinkV4Owned(vrf, v4, 2, 32, &entry, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateMupUplinkV6Owned(vrf, v6, 1, 32, &entry, owner); err != nil {
+		t.Fatal(err)
+	}
+	key, err := bpf.BuildHeadendV4Key(vrf, v4+"/32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.HeadendV4Map.Put(key, &entry); err != nil {
+		t.Fatal(err)
+	}
+	// The operator could also have replaced an untagged gate by RPC.
+	if err := m.CreateHeadendV6In(vrf, v6+"/128", &entry, bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	m = bpf.NewMapOperations(objects)
+	if err := m.RecoverEntryOwners(nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := headend.NewReconciler(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	s, err := restoreCompositionMaps(m, r, zap.New(core))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 2 {
+		t.Fatalf("expected one warning per gate, got %v", logs.All())
+	}
+	for _, ep := range []string{v4, v6} {
+		if !s.gates[owner][gateKey{vrf: vrf, endpoint: ep}] {
+			t.Fatalf("lost recovered reference for %s", ep)
+		}
+		af, prefix, mode, err := gateEntry(ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if logs.FilterField(zap.String("prefix", prefix)).FilterField(zap.Uint32("vrf", vrf)).Len() != 1 {
+			t.Fatalf("missing gate warning for %s: %v", prefix, logs.All())
+		}
+		if err := r.SetGateReferences(af, vrf, prefix, mode, owner, 1); !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			t.Fatalf("live update for %s: %v", ep, err)
+		}
+	}
+	// Once the operator frees the prefix, another owner can recreate
+	// and release the gate. The recovered uplink still needs it.
+	if err := m.DeleteHeadendV4In(vrf, v4+"/32", bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	af, prefix, mode, err := gateEntry(v4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, refs := range []int{1, 0} {
+		if err := r.SetGateReferences(af, vrf, prefix, mode, bpf.OwnerPluginBundle("other"), refs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, ok, err := m.GetHeadendV4OwnerIn(vrf, prefix); err != nil || !ok || got != headend.MUPGateOwner {
+		t.Fatalf("another owner's release removed the recovered gate: %q, %v, %v", got, ok, err)
+	}
+	if err := s.flush(owner); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.gates[owner]) != 0 {
+		t.Fatal("flush retained a gate reference")
+	}
+	if _, ok, err := m.GetHeadendV4OwnerIn(vrf, prefix); err != nil || ok {
+		t.Fatalf("gate still held after final release: %v, %v", ok, err)
+	}
+	if got, ok, err := m.GetHeadendV6OwnerIn(vrf, v6+"/128"); err != nil || !ok || got != bpf.OwnerRPC {
+		t.Fatalf("operator owner after flush = %q, %v, %v", got, ok, err)
+	}
+}
+
 func TestCompositionForwardingInventorySurvivesRestart(t *testing.T) {
 	p, f := compositionOps(t)
 	if err := putComposition(p, desiredComposition(1)); err != nil {

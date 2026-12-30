@@ -32,7 +32,6 @@ var pinnedControlMaps = []string{
 	"headend_l2_map",
 	"fdb_map",
 	"fdb_owner_map",
-	"bd_peer_owner_map",
 	"mup_uplink_v4_map",
 	"mup_uplink_v4_owner_map",
 	"mup_uplink_v6_map",
@@ -40,6 +39,7 @@ var pinnedControlMaps = []string{
 	"bd_peer_map",
 	"bd_peer_reverse_map",
 	"bd_peer_l2_ext_map",
+	"bd_peer_owner_map", // RemoveControlPins unpins these maps in list order.
 	"dx2v_map",
 	"sr_policy_lists_map",
 	"sr_policy_map", // headend policy_id refs persist here, so pin it alongside the headend maps

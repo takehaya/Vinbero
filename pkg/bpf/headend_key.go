@@ -144,7 +144,7 @@ func headendKeyPrefix(prefixlen uint32, addr netip.Addr) (string, bool) {
 	if prefixlen < headendKeyVRFBits || prefixlen-headendKeyVRFBits > uint32(addr.BitLen()) {
 		return "", false
 	}
-	return netip.PrefixFrom(addr, int(prefixlen-headendKeyVRFBits)).String(), true
+	return netip.PrefixFrom(addr, int(prefixlen-headendKeyVRFBits)).Masked().String(), true
 }
 
 // headendKey is a key of the headend maps: the methods above.
@@ -159,15 +159,18 @@ type headendKey[K any] interface {
 // whether the entry was there. The delete is exact on the LPM trie, so an
 // entry of a broader prefix that covers key is neither removed nor
 // counted. The caller holds headendLifecycle.
-func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester OwnerTag, force bool, family string) (bool, error) {
+func deleteHeadendKey[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, requester OwnerTag, force bool, family string) (bool, error) {
 	if !force {
-		if _, err := checkEntryOwner(owners, key, requester); err != nil {
+		if _, err := checkControlOwner[K, HeadendEntry](main, owners, key, requester, true); err != nil {
 			return false, err
 		}
 	}
 	existed, err := deleteMapKeyExisted(main, key)
 	if err != nil {
 		return false, fmt.Errorf("failed to delete headend %s entry: %w", family, err)
+	}
+	if owners != nil {
+		delete(owners.untagged, *key)
 	}
 	if err := owners.Delete(key); err != nil {
 		return existed, fmt.Errorf("failed to delete headend %s owner: %w", family, err)
@@ -254,11 +257,14 @@ func headendKeyNext[K comparable](main *ebpf.Map, key *K) (bool, error) {
 }
 
 // headendKeyListed is headendKeyPresent by a walk over every key: one
-// lookup per stored key.
+// lookup per stored key. Match headends by prefix even when
+// NextKey returns host bits. SID keys retain their exact address bytes
+// so sidKeyStored can distinguish a legacy IPv4 spelling.
 func headendKeyListed[K comparable](main *ebpf.Map, key *K) (bool, error) {
+	want := canonicalControlKey(*key)
 	found := false
 	err := eachKey(main, func(k *K) bool {
-		found = *k == *key
+		found = canonicalControlKey(*k) == want
 		return !found
 	})
 	return found, err
@@ -298,6 +304,57 @@ func probeLPMNextKeyExact() bool {
 	return err == nil && next == stored
 }
 
+// HeadendOwnerForWrite lets a reconciler check a replacement before
+// withdrawing the current set. A recorded owner can be a shared gate,
+// so report it to the caller. Refuse an untagged entry here, without
+// inventing an owner for inventory readers.
+func (m *MapOperations) HeadendOwnerForWrite(id HeadendID, requester OwnerTag) (OwnerTag, bool, error) {
+	prefix, err := netip.ParsePrefix(id.Prefix)
+	if err != nil {
+		return "", false, err
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	if prefix.Addr().Is4() {
+		return headendWriteOwner(m.objs.HeadendV4Map, m.headendV4Owners, headendV4Key(id.VRF, prefix.Masked()), requester)
+	}
+	return headendWriteOwner(m.objs.HeadendV6Map, m.headendV6Owners, headendV6Key(id.VRF, prefix.Masked()), requester)
+}
+
+func headendWriteOwner[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, requester OwnerTag) (OwnerTag, bool, error) {
+	holder, found, err := owners.Lookup(key)
+	if err == nil && !found {
+		err = checkUnownedHeadend(main, owners, key, requester)
+	}
+	return holder, found, err
+}
+
+// The startup scan records exact keys. A standalone map handle may
+// have no scan yet, and a plain lookup could hit a covering prefix.
+func checkUnownedHeadend[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, requester OwnerTag) error {
+	if requester == OwnerRPC {
+		return nil
+	}
+	if owners == nil {
+		if strings.HasPrefix(string(requester), "plugin:") {
+			return errors.New("plugin entry requires persistent owner map")
+		}
+		return nil
+	}
+	_, exists := owners.untagged[*key]
+	if owners.untagged == nil {
+		var err error
+		exists, err = headendKeyPresent(main, key)
+		if err != nil {
+			return err
+		}
+	}
+	if exists {
+		return fmt.Errorf("%w: untagged headend cannot be claimed by %q", ErrEntryOwnerMismatch, requester)
+	}
+	return nil
+}
+
 // RestoreHeadendOwner repairs an interrupted plugin trigger write. Only
 // the owner of the referenced group can have declared that trigger.
 func (m *MapOperations) RestoreHeadendOwner(id HeadendID, group uint32, owner OwnerTag) error {
@@ -305,6 +362,7 @@ func (m *MapOperations) RestoreHeadendOwner(id HeadendID, group uint32, owner Ow
 	if err != nil {
 		return err
 	}
+	prefix = prefix.Masked()
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
 	if prefix.Addr().Is4() {
@@ -377,8 +435,8 @@ func (m *MapOperations) DeleteHeadendV6Existed(vrfID uint32, triggerPrefix strin
 }
 
 // flushHeadend empties one headend map of every VRF, or of *vrfID alone
-// when it is set: the entries scope owns (and those with no owner
-// recorded), or every entry when force is set, and the owner records of
+// when it is set: the entries scope owns (also untagged entries for
+// OwnerRPC), or every entry when force is set, and the owner records of
 // scope (every one when force is set) whose entry is already gone. Each
 // removed entry or record counts once. A malformed key is left in place
 // and reported after the rest is done. The caller holds headendLifecycle.
@@ -391,7 +449,8 @@ func flushHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryO
 	// Keys first: the iterator's behaviour while the map changes is not defined.
 	live := map[K]struct{}{}
 	if err := eachKey(main, func(key *K) bool {
-		live[*key] = struct{}{}
+		k := canonicalControlKey(*key)
+		live[k] = struct{}{}
 		if !inScope(key) {
 			return true
 		}
@@ -399,7 +458,7 @@ func flushHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryO
 			malformed++
 			return true
 		}
-		keys = append(keys, *key)
+		keys = append(keys, k)
 		return true
 	}); err != nil {
 		return 0, fmt.Errorf("flush headend_%s: iterate: %w", family, err)

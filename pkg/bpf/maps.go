@@ -198,6 +198,10 @@ type MapOperations struct {
 	policyCount    int
 	policyCountErr error
 
+	// Keep the owner check, path and group changes, and owner cleanup
+	// together. A concurrent delete must not release a fresh reservation.
+	ecmpLifecycle sync.Mutex
+
 	objs *BpfObjects
 	// encapHook receives the outer destinations of every write that can
 	// add an encapsulation (SetEncapChangeHook); nil disables it.
@@ -294,8 +298,8 @@ type MapOperations struct {
 	auxCollectLogged bool
 
 	// headendLifecycle serializes the steps that span a headend_v4 or
-	// headend_v6 entry and its owner record (the owner check, the entry
-	// write or delete, the record write or delete), and the exact read of
+	// headend_v6 entry and its owner record (the owner check, owner
+	// before entry on create, entry before owner on delete), and the exact read of
 	// an entry, which takes a few lookups. The listing and the prune walk
 	// the map without it and take it per entry, so a writer waits for one
 	// entry, not a walk; only the flushes and the VRF purge hold it for a
@@ -458,46 +462,6 @@ func deleteMapKeyExisted(m *ebpf.Map, key any) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// putMainAndOwner writes value to the main map and, when not already
-// owned, mirrors the owner to the paired owner map. A failure on the
-// owner write rolls the main write back so the invariant "main entry =>
-// owner entry (or alreadyOwned)" holds. cleanup runs only when the
-// rollback is taken; pass nil if there is no extra teardown. The main write
-// goes through m.putLPM, so a full trie on an older kernel still takes a
-// change of a key it holds.
-func putMainAndOwner[K, V any](
-	main *ebpf.Map,
-	owners *entryOwnerMap,
-	key K,
-	value *V,
-	owner OwnerTag,
-	alreadyOwned bool,
-	label string,
-	cleanup func(),
-	m *MapOperations,
-) error {
-	if lost, err := m.putLPM(main, key, value, true); err != nil {
-		if lost {
-			err = fmt.Errorf("%w (the entry it replaced is gone: it could not be put back)", err)
-		}
-		if cleanup != nil {
-			cleanup()
-		}
-		return fmt.Errorf("failed to put %s entry: %w", label, err)
-	}
-	if alreadyOwned {
-		return nil
-	}
-	if err := owners.Put(key, owner); err != nil {
-		_ = main.Delete(key)
-		if cleanup != nil {
-			cleanup()
-		}
-		return fmt.Errorf("failed to put %s owner: %w", label, err)
-	}
-	return nil
 }
 
 // AuxOwnerVersion is bumped when the owner tag format changes. Tags
@@ -781,15 +745,16 @@ func (a *indexAllocator) verifyOwnerLocked(idx uint32, owner string) error {
 	return nil
 }
 
-// freeOwnerLocked is the lockless core of FreeOwner. Callers must have
-// already verified ownership and hold a.mu. BPF map clear failures are
-// best-effort: in-memory state advances regardless because blocking the
-// allocator on a transient kernel error would create an ABA hazard for
-// PluginAuxFree -> PluginAuxAlloc retries.
-func (a *indexAllocator) freeOwnerLocked(idx uint32) {
+// freeOwnerLocked releases a verified index while holding a.mu. Keep it
+// allocated on failure so a retry cannot free a later allocation and the
+// next start sees the same ownership as the running daemon.
+func (a *indexAllocator) freeOwnerLocked(idx uint32) error {
+	if err := a.ownerMap.Delete(idx); err != nil {
+		return fmt.Errorf("clear aux owner %d: %w", idx, err)
+	}
 	delete(a.owners, idx)
-	_ = a.ownerMap.Delete(idx)
 	a.freeList = append(a.freeList, idx)
+	return nil
 }
 
 // FreeOwner releases idx only if owner matches the tag recorded at Alloc
@@ -801,8 +766,7 @@ func (a *indexAllocator) FreeOwner(idx uint32, owner string) error {
 	if err := a.verifyOwnerLocked(idx, owner); err != nil {
 		return err
 	}
-	a.freeOwnerLocked(idx)
-	return nil
+	return a.freeOwnerLocked(idx)
 }
 
 // WithOwnerLocked verifies idx is owned by owner and runs fn while holding
@@ -1013,10 +977,13 @@ func (a *indexAllocator) FreeAllByOwner(ownerTag string) int {
 			idxs = append(idxs, idx)
 		}
 	}
+	freed := 0
 	for _, idx := range idxs {
-		a.freeOwnerLocked(idx)
+		if a.freeOwnerLocked(idx) == nil {
+			freed++
+		}
 	}
-	return len(idxs)
+	return freed
 }
 
 // AuxIndexInfo is one entry returned by ListAuxByOwner. Owner uses the
@@ -1672,7 +1639,9 @@ func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionE
 	// value.
 	release := func() {
 		if !m.auxReferencedAt(key, idx) {
-			_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+			if err := m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin); err != nil {
+				m.releaseAuxAt(key, idx, m.sidNow())
+			}
 		}
 	}
 	if idx > math.MaxUint16 {
@@ -1739,10 +1708,10 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 	}
 	if err := m.writeSidInstall(plan, entry); err != nil {
-		// H15: the live entry decides, not the path. A failed put-back
-		// leaves the new entry, and its aux index, live.
-		if aux != nil && !m.auxReferencedAt(key, uint32(entry.AuxIndex)) {
-			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
+		// The aux write succeeded. Clear it before releasing the owner,
+		// unless the live entry now refers to the index.
+		if aux != nil {
+			m.releaseAux(key, uint32(entry.AuxIndex))
 		}
 		return err
 	}
@@ -2042,8 +2011,7 @@ func (m *MapOperations) freePluginAuxLocked(idx uint32, owner string) error {
 		if err := m.objs.SidAuxMap.Put(idx, &zero); err != nil {
 			return fmt.Errorf("failed to zero plugin aux entry %d: %w", idx, err)
 		}
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
+		return m.auxAlloc.freeOwnerLocked(idx)
 	})
 }
 
@@ -2170,7 +2138,9 @@ func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix str
 	// succeeded is the read of the entry H15 asks for: the key no longer
 	// refers to idx.
 	if existed && auxIndex != 0 {
-		m.freeBuiltinAux(uint32(auxIndex))
+		if err := m.freeBuiltinAux(uint32(auxIndex)); err != nil {
+			m.releaseAuxAt(key, uint32(auxIndex), m.sidNow())
+		}
 	}
 	// Cleanup follows the successful main-map deletion even if removing its
 	// owner row fails. A retry can no longer recover the removed aux index.
@@ -2605,13 +2575,12 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	}
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
-	alreadyOwned, err := checkEntryOwner(m.headendV4Owners, key, owner)
-	if err != nil {
-		return err
-	}
 	prefix := netip.PrefixFrom(netip.AddrFrom4(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
 	entry = m.withLocalCover(vrfID, prefix, entry)
-	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
+	if err := putControlEntry(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, true, m); err != nil {
+		return fmt.Errorf("failed to put headend v4: %w", err)
+	}
+	return nil
 }
 
 // DeleteHeadendV4 removes a headend v4 entry of the global VRF after
@@ -3039,13 +3008,12 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	}
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
-	alreadyOwned, err := checkEntryOwner(m.headendV6Owners, key, owner)
-	if err != nil {
-		return err
-	}
 	prefix := netip.PrefixFrom(netip.AddrFrom16(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
 	entry = m.withLocalCover(vrfID, prefix, entry)
-	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
+	if err := putControlEntry(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, true, m); err != nil {
+		return fmt.Errorf("failed to put headend v6: %w", err)
+	}
+	return nil
 }
 
 // DeleteHeadendV6 removes a headend v6 entry of the global VRF after
@@ -3515,6 +3483,8 @@ func (m *MapOperations) PutEcmpGroupPolicy(groupID uint32, paths []EcmpPath, own
 		return err
 	}
 	n := len(paths)
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	alreadyOwned, err := checkEntryOwner(m.ecmpGroupOwners, groupID, owner)
 	if err != nil {
 		return err
@@ -3628,6 +3598,8 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 	if entry == nil || entry.NumSegments < 1 || entry.NumSegments > MaxSegments {
 		return fmt.Errorf("ecmp group %d: invalid path entry", groupID)
 	}
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	if _, err := checkEntryOwner(m.ecmpGroupOwners, groupID, requester); err != nil {
 		return err
 	}
@@ -3650,7 +3622,7 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 
 // DeleteEcmpGroup removes a group after verifying the caller owns it. The
 // info entry goes first so the data plane stops resolving before the paths
-// disappear; the liveness bitmap goes last.
+// disappear. The liveness bitmap goes before the owner record.
 //
 // Ordering contract: delete (or rewrite to group-less) every headend entry
 // referencing this group BEFORE deleting the group. A pure group reference
@@ -3658,18 +3630,20 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 // traffic by design -- there is nothing to fall back to -- and this layer
 // does not track back-references.
 func (m *MapOperations) DeleteEcmpGroup(groupID uint32, requester OwnerTag) error {
-	return m.deleteEcmpGroupInternal(groupID, requester, false)
+	return m.deleteEcmpGroupInternal(groupID, requester, false, nil)
 }
 
 // ForceDeleteEcmpGroup removes a group regardless of recorded owner.
 func (m *MapOperations) ForceDeleteEcmpGroup(groupID uint32) error {
-	return m.deleteEcmpGroupInternal(groupID, "", true)
+	return m.deleteEcmpGroupInternal(groupID, "", true, nil)
 }
 
-func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerTag, force bool) error {
+func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerTag, force bool, log *recoveryLog) error {
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	if !force {
 		if _, err := checkEntryOwner(m.ecmpGroupOwners, groupID, requester); err != nil {
 			return err
@@ -3680,15 +3654,19 @@ func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerT
 	}
 	for i := range EcmpMaxPaths {
 		pk := EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)}
-		if err := deleteMapKey(m.objs.EcmpPathMap, pk); err != nil {
+		removed, err := deleteMapKeyExisted(m.objs.EcmpPathMap, pk)
+		if err != nil {
 			return fmt.Errorf("delete ecmp_path_map[%d,%d]: %w", groupID, i, err)
+		}
+		if removed && log != nil {
+			log.warn("removed stale ECMP path", zap.Uint32("group_id", groupID), zap.Int("path_index", i))
 		}
 	}
 	if err := deleteMapKey(m.objs.EcmpLiveMap, groupID); err != nil {
 		return fmt.Errorf("delete ecmp_live_map[%d]: %w", groupID, err)
 	}
 	if err := m.ecmpGroupOwners.Delete(groupID); err != nil {
-		return fmt.Errorf("delete ecmp group owner: %w", err)
+		return fmt.Errorf("delete owner of ecmp group %d: %w", groupID, err)
 	}
 	return nil
 }
@@ -5001,7 +4979,7 @@ func (m *MapOperations) ForceFlushSidFunctions() (uint32, error) {
 }
 
 // FlushHeadendV4AllVRFs removes the headend_v4 entries of every VRF whose
-// owner matches scope (and those with no owner recorded), and the owner
+// owner matches scope (also untagged entries for OwnerRPC), and the owner
 // records of scope left without an entry. scope must be non-empty; use
 // ForceFlushHeadendV4 to drop every entry.
 func (m *MapOperations) FlushHeadendV4AllVRFs(scope OwnerTag) (uint32, error) {
@@ -5032,7 +5010,7 @@ func (m *MapOperations) ForceFlushHeadendV4() (uint32, error) {
 }
 
 // FlushHeadendV6AllVRFs removes the headend_v6 entries of every VRF whose
-// owner matches scope (and those with no owner recorded), and the owner
+// owner matches scope (also untagged entries for OwnerRPC), and the owner
 // records of scope left without an entry. scope must be non-empty; use
 // ForceFlushHeadendV6 to drop every entry.
 func (m *MapOperations) FlushHeadendV6AllVRFs(scope OwnerTag) (uint32, error) {

@@ -10,6 +10,7 @@ import (
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sys/unix"
 )
 
 // releaseOps returns MapOperations whose clock the test moves, with a decap
@@ -364,41 +365,25 @@ func TestReleaseDueAux_CollectsAnIndexAFailedReadKept(t *testing.T) {
 	}
 }
 
-// A create over a live entry with no owner row writes its entry, cannot
-// write the owner row, and cannot put the old entry back. The new entry
-// stays; ReleaseDueAux frees the old entry's index, which nothing refers to
-// any more.
+// A full trie on an older kernel can lose the old entry when both the
+// replacement and the put-back fail. Only the old index needs a scan:
+// the failed install has already released its new index.
 func TestReleaseDueAux_FreesTheIndexOfAnEntryNotPutBack(t *testing.T) {
-	const capacity = 32
-	m := holdOps(t, 0, capacity)
-	for i := 1; i <= capacity; i++ { // the owner map is full
-		if err := m.sidFunctionOwners.Put(mustKey(t, fmt.Sprintf("fd00:1:14::%x/128", i)), OwnerBuiltin); err != nil {
-			t.Fatal(err)
-		}
-	}
-	oldIdx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const p = "fd00:1:100::a/128"
-	old := SidFunctionEntry{Action: actionEndX, AuxIndex: uint16(oldIdx)}
-	if err := m.objs.SidFunctionMap.Put(mustKey(t, p), &old); err != nil { // no owner row
+	m := holdOps(t, 0, 32)
+	aux := NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99"))
+	old := &SidFunctionEntry{Action: actionEndX}
+	if err := m.CreateSidFunctionAs(p, old, aux, OwnerRPC, idA); err != nil {
 		t.Fatal(err)
 	}
-	m.sidPutFault = func(e *SidFunctionEntry) error {
-		if *e == old {
-			return errors.New("injected put-back failure")
-		}
-		return nil
-	}
+	failLPMWrites(m, m.objs.SidFunctionMap, unix.ENOSPC, unix.ENOMEM, unix.ENOMEM)
 	entry := &SidFunctionEntry{Action: actionEndX}
-	if err := m.CreateSidFunctionAs(p, entry, NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99")), OwnerRPC, idA); err == nil {
-		t.Fatal("create succeeded, want the owner row to fail")
+	if err := m.CreateSidFunctionAs(p, entry, aux, OwnerRPC, idA); !errors.Is(err, unix.ENOMEM) {
+		t.Fatalf("create = %v, want a failed put-back", err)
 	}
-	m.sidPutFault = nil
-	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(oldIdx) != "" || m.AuxIndexOwner(uint32(entry.AuxIndex)) != AuxOwnerBuiltin {
-		t.Fatalf("released %d, owner of the old index %q, of the new %q; want only the old one free",
-			n, m.AuxIndexOwner(oldIdx), m.AuxIndexOwner(uint32(entry.AuxIndex)))
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(uint32(old.AuxIndex)) != "" || m.AuxIndexOwner(uint32(entry.AuxIndex)) != "" {
+		t.Fatalf("released %d, owner of the old index %q, of the new %q; want both free",
+			n, m.AuxIndexOwner(uint32(old.AuxIndex)), m.AuxIndexOwner(uint32(entry.AuxIndex)))
 	}
 }
 
@@ -443,5 +428,89 @@ func TestCreateSidFunction_UpsertDropsAQueuedRecordOfTheIndex(t *testing.T) {
 		if r.idx == idx {
 			t.Fatalf("a record of released index %d is still queued", idx)
 		}
+	}
+}
+
+// Fail either clear while preserving the real maps for a retry. An aux
+// slot whose owner survived is never handed out again before cleanup.
+func TestOwnerAuxClearFailure(t *testing.T) {
+	for _, step := range []string{"data", "owner"} {
+		t.Run(step, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			const prefix = "fd00:1:10::2/128"
+			idx := builtinAuxSID(t, h, prefix)
+			m := h.mapOps
+			objs := *h.objs
+			m.objs = &objs
+			bad, err := objs.SidAuxMap.Clone()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := bad.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if step == "data" {
+				objs.SidAuxMap = bad
+			} else {
+				m.auxAlloc.ownerMap.m = bad
+			}
+			if err := m.DeleteSidFunction(prefix, OwnerBuiltin); err != nil {
+				t.Fatal(err)
+			}
+			if m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+				t.Fatal("released the index despite failed clear")
+			}
+			var data SidAuxEntry
+			if err := h.objs.SidAuxMap.Lookup(idx, &data); err != nil || (data == SidAuxEntry{}) != (step == "owner") {
+				t.Fatalf("unexpected aux contents after failed %s clear: %v", step, err)
+			}
+			now := time.Now()
+			m.sidClock = func() time.Time { return now }
+			if n := m.ReleaseDueAux(); n != 0 || len(m.auxReleases) != 1 {
+				t.Fatalf("retry released %d, pending %d", n, len(m.auxReleases))
+			}
+			now = now.Add(AuxReleaseTick())
+			m.sidReadFault = func() error {
+				t.Fatal("repeated the full SID scan one tick after a failed clear")
+				return nil
+			}
+			m.ReleaseDueAux()
+			fresh := NewMapOperations(h.objs)
+			if err := fresh.RecoverAuxIndices(); err != nil || fresh.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+				t.Fatalf("lost owner at restart: %v", err)
+			}
+			if n, err := fresh.CollectUnreferencedBuiltinAux(); err != nil || n != 1 || fresh.AuxIndexOwner(idx) != "" {
+				t.Fatalf("restart released %d indices: %v", n, err)
+			}
+			if err := h.objs.SidAuxMap.Lookup(idx, &data); err != nil || data != (SidAuxEntry{}) {
+				t.Fatalf("aux still populated: %v", err)
+			}
+		})
+	}
+}
+
+func TestSidOwnerBeforeReplacement(t *testing.T) {
+	h := newXDPTestHelper(t)
+	m := h.mapOps
+	const prefix = "fd00:1:10::1/128"
+	key := mustKey(t, prefix)
+	if err := h.objs.SidFunctionMap.Put(key, &SidFunctionEntry{Action: actionEnd}); err != nil {
+		t.Fatal(err)
+	}
+	m.sidPutFault = func(*SidFunctionEntry) error {
+		if got, ok, err := m.GetSidFunctionOwner(prefix); err != nil || !ok || got != OwnerRPC {
+			t.Errorf("owner at SID write = %q, %v, %v", got, ok, err)
+		}
+		return unix.ENOMEM
+	}
+	entry := &SidFunctionEntry{Action: actionEndX}
+	aux := NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99"))
+	if err := m.CreateSidFunction(prefix, entry, aux, OwnerRPC); !errors.Is(err, unix.ENOMEM) {
+		t.Fatalf("SID replace error = %v", err)
+	}
+	idx := uint32(entry.AuxIndex)
+	var got SidAuxEntry
+	if err := h.objs.SidAuxMap.Lookup(idx, &got); err != nil || got != (SidAuxEntry{}) || m.AuxIndexOwner(idx) != "" {
+		t.Errorf("aux %d not cleared before release, owner %q, err %v", idx, m.AuxIndexOwner(idx), err)
 	}
 }

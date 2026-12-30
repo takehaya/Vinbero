@@ -461,7 +461,7 @@ SRv6 の制御状態 (`sid_function_map`、`sid_aux_map`、`headend_*_map`、`fd
 
 - daemon 起動時: pin dir に map がなければ新規作成して pin し、既にあれば [互換条件](#pin-の互換条件) を確認したうえで再利用します。
 - daemon 終了時: ユーザ側の FD は閉じますが、bpffs の pin が FD を保持するため kernel 上の map は残ります。
-- daemon 再起動時: 同じ pin dir を指定すれば、前回書き込んだエントリがすべて残っています。
+- 同じ pin dir で再起動すると、vinberod は map を開き直し、書き込みを受け付ける前に owner の記録を調べます。
 
 ```yaml
 settings:
@@ -471,6 +471,67 @@ settings:
 ```
 
 前提として、`mount -t bpf bpf /sys/fs/bpf/` などで `/sys/fs/bpf` が bpffs としてマウントされている必要があります。netns 内で動かす場合は、その netns の mount namespace でも同様にマウントしてください。
+
+### map の更新が途中で止まったときの復旧
+
+owner 用の map がある場合、vinberod は転送用の entry を書く前に owner を記録します。
+削除するときは、entry を消してから owner の記録を消します。
+この途中で vinberod が止まって owner の記録だけが残ると、前の owner が戻らなくても次の起動時にその記録を消します。
+map を調べられない場合や、残った記録を消せない場合は、起動を中止します。
+
+- L3 headend、MUP uplink、local SID は、LPM trie で prefix が完全に一致するかどうかを調べます。たとえば、ある VRF に IPv6 の /48 があり、その中の /64 に予約だけが残っていれば、/48 の owner はそのままで /64 の予約を解除します。
+- BD peer が消えていれば、その peer の逆引きと ESI の entry を消してから index を解放します。
+- ECMP group が消えていれば、その group の path を消してから ID を解放します。
+- FDB に RPC や経路の設定で入る entry は静的です。登録前や削除直後に同じ MAC を学習すると、学習した entry に以前の owner の記録が残ることがあります。起動時には、owner が RPC でも記録だけを消します。
+
+v0.2.0 と v0.2.1 は、`pin_maps.enabled: false` で起動すると、BD peer より先に owner の pin を外していました。
+その間に停止し、次の起動で pin を有効に戻すと、owner の記録がない BD peer が残ることがあります。
+現在は peer の pin を先に外します。
+owner の記録がない flood peer は operator が登録した可能性があるため、vinberod はその peer を残します。
+起動時の警告には、BD と slot を示す `bd_id` と `index` が出ます。
+EVPN はその slot も逆引き entry も引き継げません。
+ECMP group から Ethernet Segment 用と分かる peer は、従来どおり EVPN の掃除の対象です。
+不要な peer を削除する前に、BD 全体を確認してください。
+`vinbero peer delete --bd-id 100` は、BD 100 の flood peer のうち、operator が登録したものと owner の記録がないものをすべて削除します。
+
+unicast 専用の範囲（64〜127）を使うのは EVPN と plugin だけです。
+この範囲に owner の記録がない peer が残っていれば、vinberod は起動時にその peer を逆引きと ESI の entry ごと削除します。
+これで slot と対向 PE の送信元アドレスを再利用できます。
+
+以前の版が trigger を復旧したときに、headend の owner を記録する key に prefix の外の host bit が残った場合があります。
+entry の書き換えで host bit が変わっていれば、古い記録を消します。
+書き換え後に host bit をゼロにした key で記録された owner はそのまま残します。
+元の key が転送用の entry と全バイト一致すれば、vinberod は host bit をゼロにした key に記録を写してから、元の記録を消します。
+コピー先の key がまだなければ、owner の map に 1 件分の空きが必要です。
+空きが足りない場合や、転送用の entry と一致する key とその host bit をゼロにした key で owner が異なる場合は、起動を中止します。
+
+aux index は、データを書き込む前に owner を記録し、データをゼロで消去してから解放します。
+どの SID も参照していない built-in の aux は起動時に回収します。
+plugin は SID に結び付けずに aux index を予約できるため、独立 aux は残します。
+
+vinberod v0.2.0 と v0.2.1 では、IPv4 または IPv6 の headend を書いてから owner を記録するまでに停止すると、転送用の entry だけが残ります。
+この entry は引き続き転送に使われますが、owner ごとの掃除では見つかりません。
+operator が登録した可能性があるため、vinberod は entry を残し、VRF ID と prefix を添えて警告を出します。
+ただし、すでに存在しない VRF の entry は起動時の掃除で削除します。
+また、plugin 専用の ECMP group を参照する trigger なら、plugin はその group から owner を復元できます。
+
+owner の記録がない間、この entry を書き換えたり削除したりできるのは、headend の RPC を使う operator だけです。
+BGP や plugin に prefix を使わせるには、警告に出た VRF の entry を確認し、不要なら削除します。
+たとえば、`tenant-a` の IPv4 の entry は次のコマンドで削除できます。
+
+```sh
+vinbero headend-v4 delete --trigger-prefix 192.0.2.0/24 --vrf tenant-a
+```
+
+IPv6 には `headend-v6` を使います。
+global VRF では `--vrf` を省きます。
+plugin が保護された prefix に headend group を移そうとすると、vinberod は元の group を撤去する前に変更を拒否します。
+pin された plugin の MUP uplink がこの prefix に gate を必要とする場合、vinberod は gate への参照を保持し、VRF ID と prefix を添えて警告を出します。
+prefix が空けば、plugin は gate を設置できます。
+
+起動時の log には、owner の記録がなくて残した headend と flood peer、設置できなかった gate の key が残ります。
+解除した予約、削除した ECMP path、owner の記録がなくて削除した unicast peer、削除した BD peer の逆引きと ESI の entry も記録します。
+種類ごとに 32 件まで記録し、残りは省略した件数を示します。
 
 ### pin 対象外の map
 
@@ -544,7 +605,12 @@ key と value の構造は同一のため [互換条件](#pin-の互換条件) �
 1. まず、BGP applier が書いた EVPN の FDB と peer を owner に基づいて削除します。BGP 有効起動では前回の `bgp.global.local_asn` が現在と異なる分も含めて消し、BGP 無効起動でも残存する BGP applier 所有の entry は ASN を問わず削除します。
    - 併せて、Ethernet Segment peer 範囲 (32〜63) から owner のない peer とそれを指す FDB を削除します。8〜31 では ECMP group を持つ peer だけを同じ規則で消し、ほかは flood slot の peer として残します。
    - 削除した peer を指していた学習済み MAC (owner がなく static でない remote FDB) も、後続の別 peer への誤転送を防ぐため BGP 無効起動を含め毎回削除します。
-   - `graceful_restart` と BGP がともに有効な起動では、同一 ASN の applier entry を掃除まで残します。詳細は [graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry) を参照してください。ただし 8〜31 にある旧配置の Ethernet Segment peer (同一 ASN の applier 所有または owner なし) とそれを指す FDB は起動時に削除します。残した peer を指す学習済み MAC は残し、存在しない peer を指すものだけを削除します。
+   - `graceful_restart` と BGP がともに有効な起動では、同一 ASN の applier entry を掃除まで残します。
+     詳細は [graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry) を参照してください。
+     ただし、owner のない Ethernet Segment peer は新旧どちらの配置でも起動時に削除します。
+     旧配置の flood slot（8〜31）にある Ethernet Segment peer は、同一 ASN の applier のものも削除します。
+     いずれも peer を指す FDB entry を先に削除します。
+     残した peer を指す学習済み MAC は残し、存在しない peer を指すものだけを削除します。
 2. 続いて、BGP の有無にかかわらず flood slot (0〜31) に ECMP group を持つ peer が残っていれば起動を拒否します。BGP applier 以外の owner を持つ peer や、BGP 無効起動でほかに BGP applier entry がない状態で残った owner なし peer は推測で削除しません。エラーには BD、index、group、owner が列挙されます。
 
 ```
@@ -747,7 +813,7 @@ BGP applier が書いた entry は次のように扱います。
 - 前回の FDB entry を削除した後は、EVPN auto-advertise が有効な bridge ごとに TC では bridge の FDB、XDP では `fdb_map` からローカル MAC を読み直します。掃除、掃除再試行、segment 解消、plugin 前回 entry 削除、学習済み MAC 削除のいずれの後でも実行します。停止中にローカルポートへ移った MAC は一覧にあれば local entry として再広告し、XDP で消えた MAC は通信から再学習します。bridge FDB の読み込み失敗時は対象 bridge 全体を 1、2、4、8、16 秒後に再試行し、それでも失敗すれば warning を出して終了します。`fdb_map` 書き込み失敗は debug ログのみで再試行しません。
 - 掃除で bridge domain peer を削除した後は EVPN 経路を replay し、index 不足で書けなかった経路や segment を反映します。
 - RT2 を再受信したがまだ書き込めていない FDB entry は、すでに同じ peer を指していれば peer ごと残し ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) を参照)、MAC 移動で別 peer を指していて新 peer を掃除までに書けなかった場合は旧 entry を掃除で削除します。掃除で消せなかった entry も再試行で消し直し、他 owner へ移った entry には触れません。
-- 旧版が 8〜31 に書いた Ethernet Segment peer は、参照する FDB とともに起動時に削除し ([BD peer の index](#bd-peer-の-index) を参照)、`removed earlier-layout Ethernet Segment peers in the flood range before graceful restart` をログに出します。
+- 起動時に owner のない Ethernet Segment peer や旧配置の Ethernet Segment peer を参照元の FDB entry とともに削除すると、`removed obsolete Ethernet Segment peers and FDB entries before graceful restart` を log に出します（[BD peer の index](#bd-peer-の-index) を参照）。
 
 cplane plugin が書いた entry (`PluginEvpnForward`) の扱いは次のとおりです。
 
