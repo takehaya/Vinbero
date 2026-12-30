@@ -2251,6 +2251,31 @@ func (m *Manager) mergeFormerLocked(res resolvedACs) {
 	}
 }
 
+// The ingress map changed before the policy or IRB write failed. Keep
+// earlier bindings for rollback, including a port the failed RPC claimed,
+// and record the moves that reached the map. The next full reconcile
+// checks which former ports still have their links.
+func (m *Manager) recordMovesLocked(programmed map[runtimeACKey]uint32) {
+	for key, old := range m.programmed {
+		next := programmed[key]
+		if next == 0 || next == old {
+			continue
+		}
+		m.programmed[key] = next
+		_, left := m.releasedInWrite[old]
+		if old == 0 || m.portCheck == nil || left && key.vrf == GlobalVRFName {
+			continue
+		}
+		if m.former == nil {
+			m.former = make(formerPorts)
+		}
+		port := bpf.IngressACKey{Ifindex: old, VlanId: key.ac.VLAN}
+		if !slices.Contains(m.former[port], key) {
+			m.former[port] = append(m.former[port], key)
+		}
+	}
+}
+
 func (m *Manager) setIngressMapping(res resolvedACs, snaps []acSnapshot, target *deviceTarget, success bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2258,20 +2283,12 @@ func (m *Manager) setIngressMapping(res resolvedACs, snaps []acSnapshot, target 
 	m.bindings = nil
 	programmed := res.programmed
 	m.mergeLinkChangesLocked(res, snaps, target)
-	m.mergeFormerLocked(res)
 	m.ingressIncomplete = !success
 	if !success && target == nil {
-		// A failed AC change rolls back. Record moves that reached the
-		// map, but let the old owner reclaim a temporarily displaced port.
-		maps.Copy(res.former, m.former)
-		m.former = res.former
-		for key := range m.programmed {
-			if idx := programmed[key]; idx != 0 {
-				m.programmed[key] = idx
-			}
-		}
+		m.recordMovesLocked(programmed)
 		return
 	}
+	m.mergeFormerLocked(res)
 	m.former = res.former
 	if target == nil || m.programmed == nil {
 		m.programmed = programmed

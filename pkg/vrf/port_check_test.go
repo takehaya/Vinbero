@@ -85,13 +85,13 @@ func TestReconcileWithRenamedConfigPort(t *testing.T) {
 	}
 	// A failed claim on p5 must roll back even after p4 is reused.
 	for _, former := range []bool{false, true} {
-		if former {
-			k.links["p4"] = 99
-			if err := m.Reconcile(k.resolve, fp); err != nil {
-				t.Fatal(err)
-			}
-		}
 		want := maps.Clone(fp.mapping)
+		if former {
+			// The first failed claim also moves p4 to another port.
+			// The next one starts with the former port already known.
+			k.links["p4"] = 99
+			want[bpf.IngressACKey{Ifindex: 99}] = want[bpf.IngressACKey{Ifindex: 31}]
+		}
 		for _, fail := range []*fakeProg{{policyErr: errors.New("policy")}, {irbErr: errors.New("IRB")}} {
 			if _, err := m.AddAC("b", AC{"p5", 0}); err != nil {
 				t.Fatal(err)
@@ -156,7 +156,7 @@ func TestReconcileDeviceAfterNameReuse(t *testing.T) {
 }
 
 func TestReconcileFormerPortWithTwoNames(t *testing.T) {
-	for _, phase := range []string{"together", "separate", "repair", "new-claim"} {
+	for _, phase := range []string{"together", "separate", "repair", "repair-alt-first", "rollback", "new-claim"} {
 		for _, first := range []string{"p4", "alt4"} {
 			t.Run(phase+"/"+first, func(t *testing.T) { testFormerPortWithTwoNames(t, phase, first) })
 		}
@@ -201,15 +201,32 @@ func testFormerPortWithTwoNames(t *testing.T, phase, first string) {
 		m.RemoveAC("tenant", AC{"p5", 42})
 		check(0)
 		return
-	case "separate":
+	case "separate", "rollback":
 		k.links["alt4"] = 10
 		check(id)
 		k.links["alt4"] = 12
+		if phase == "rollback" {
+			// The ingress map already has the second move when the
+			// policy write fails. The rollback resolves both names again.
+			fail := &fakeProg{policyErr: errors.New("policy")}
+			if err := m.Reconcile(k.resolve, fail); !errors.Is(err, fail.policyErr) {
+				t.Fatalf("failed policy write: %v", err)
+			}
+		}
 		check(id)
-	case "repair":
-		for _, name := range []string{"p4", "alt4"} {
+	case "repair", "repair-alt-first":
+		names := []string{"p4", "alt4"}
+		if phase == "repair-alt-first" {
+			slices.Reverse(names)
+		}
+		for _, name := range names {
 			if err := m.ReconcileDevice(k.links[name], LinkInfo{Name: name}, k.resolve, fp); err != nil {
 				t.Fatal(err)
+			}
+			for _, index := range []uint32{10, k.links[name]} {
+				if fp.mapping[bpf.IngressACKey{Ifindex: index, VlanId: 42}] != id {
+					t.Fatalf("after repairing %s: lost ifindex %d in %v", name, index, fp.mapping)
+				}
 			}
 		}
 	}
