@@ -538,11 +538,12 @@ GoBGP の native なパケットの型を使うには、任意の `cplane/gobgpp
 codec は host の MUP fork に固定されています。
 この package を使う module は、[observer の例](../../examples/cplane-bgp-observer/go.mod) にある GoBGP の replace を同じように書かなければなりません。
 `cplane.BGPPathCodec` はこの codec を `gobgp-463bc5ff-mup-draft01/binary-v1` と定義しています。host は自身の値を configure の envelope とすべての `BGPPath` に載せて送ります。
-Go は依存先の `replace` を無視します。`gobgppath` は初期化時に、リンクした codec が Color と EVPN のフラグや送信元アドレスのない draft-01 の MUP T1ST 経路を正しく再符号化できなければ、plugin を停止します。
-旧 codec では再符号化時に Color と EVPN の一部のフラグが失われます。先に新しい host と同じ SDK と GoBGP の `replace` で plugin をオフラインでビルドし、`vinberod` の再起動後すぐに再登録してください。
+Go は依存先の `replace` を無視します。`gobgppath` は初期化時に、リンクした codec が Color と EVPN のフラグや送信元アドレスのない draft-01 の MUP T1ST 経路を正しく再符号化できなければ plugin を停止し、host は登録を拒否します。
+旧 codec では再符号化時に Color と EVPN の一部のフラグが失われます。
 `DecodeInputConfig` は別の codec の envelope を拒否します。
 そのため、codec が異なる SDK でビルドした guest は `Configure` で失敗します。
 そのような path には、`gobgppath.Decode` が `ErrCodec` を返します。
+codec が変わるときは、[codec が異なる版への更新](../../../docs/design/ja/cplane-plugin.md#codec-が異なる版への更新) の手順に従ってください。
 base SDK は GoBGP に依存しないままです。
 
 保持した入力の識別には `Route.BGPKey()` を使います。

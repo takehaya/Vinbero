@@ -1172,13 +1172,26 @@ Without an input policy, custom behavior receives raw JSON config; with an input
 
 `BGPPath` uses the host’s GoBGP packet codec (`gobgp-463bc5ff-mup-draft01/binary-v1`). The previous codec loses some Color and EVPN flags when re-encoding paths. Both backends use `jsonconfig` for strict JSON decoding.
 
-When changing codecs, upgrade the daemon and plugins together. The old and new versions are incompatible in either direction.
+### Upgrading to a version with another codec
 
-1. Build the new WASM plugins offline with the new host’s SDK. Copy its GoBGP `replace` into each plugin’s own `go.mod`. Go ignores replacements in dependencies. At initialization, `gobgppath` checks the linked codec against EVPN and Color flags and a draft-01 MUP T1ST route without a source address.
-2. Restart `vinberod` with the new binary.
-3. Immediately register the rebuilt plugins again under the same names with the original grants and configuration. Re-register native plugins whose implementation identity changed. Check `vinbero plugin cplane stats` for failed restores and verify that replay completes.
+The codec `gobgp-463bc5ff-mup-draft01/binary-v1` replaces `gobgp-v4.11.0-mup-draft01/binary-v1`. Neither side reads the other's paths, so upgrade the daemon and the plugins together, in this order:
 
-During this gap, an old input-policy plugin that rejects the new codec in `Configure` stays unrestored. Its pinned BPF map entries and local SIDs remain in place. Behavior claims and MUP or EVPN delegations stay reserved. The plugin cannot apply new BGP updates or re-advertise its routes. An observer without an input policy can restore but `gobgppath.Decode` returns `ErrCodec` for the new paths.
+1. While the old daemon still runs, build the WASM plugins with the SDK of the new version. This needs Go 1.26.0 or later. Go ignores `replace` directives in dependencies, so copy the GoBGP `replace` from the new version's `go.mod` into the `go.mod` of each plugin that imports `gobgppath`. A plugin that uses `gobgppath` with upstream GoBGP or the previous fork stops in `_initialize`, and its registration is refused with `incompatible GoBGP`.
+2. Restart `vinberod` with the new binary, following [Upgrading](persistence.md#upgrading).
+3. Register the rebuilt plugins again at once, under the same names and with the same input policy, grants and configuration. Native plugins need no build, but the identity in their registration covers `go.mod` and the SDK, so register each of them again with its original flags as well.
+4. Check that `vinbero plugin cplane stats` lists no unrestored plugin and that `DELIVERY_IDLE` is `true` for each plugin.
+
+Until step 3, native plugins and WASM plugins that refuse the new codec in `Configure` stay unrestored. `DecodeInputConfig` makes a plugin with an input policy do so. For an unrestored plugin:
+
+- Entries in pinned maps stay as the old daemon left them. No BGP update changes them.
+- Behavior claims and MUP or EVPN delegations stay reserved, so the built-in applier does not install those routes either.
+- A local SID with `decap_vrf` drops the packets it passes to built-in decapsulation once the new programs take over, because its VRF grant is not pinned and returns only when the plugin declares the SID again.
+- The plugin's routes are not advertised, so neighbors remove them when the restart completes.
+- With graceful restart, the plugin's EVPN entries survive its registration only while the restart has not settled. A later registration deletes them and writes them again.
+
+A WASM plugin without an input policy starts with its old module. If it reads `BGPPath`, `gobgppath.Decode` returns `ErrCodec` for every path until you register the rebuilt module. A plugin that uses neither an input policy nor `BGPPath` needs no rebuild.
+
+To go back to a version with the previous codec, use the same order with plugins built for that version.
 
 ## Writing a plugin
 

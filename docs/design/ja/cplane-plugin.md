@@ -1190,13 +1190,26 @@ JSON で設定する専用例は `custom-cdplane-behavior` (version `1`) で、�
 
 `BGPPath` は host が固定した GoBGP の packet codec (`gobgp-463bc5ff-mup-draft01/binary-v1`) で符号化します。旧 codec では、再符号化すると Color と EVPN の一部のフラグが失われます。どちらの backend でも、JSON の厳密な検証には `jsonconfig` を使います。
 
-codec を変更するときは、daemon と plugin を一緒に更新します。新旧の組み合わせには、どちらの方向にも互換性がありません。
+### codec が異なる版への更新
 
-1. 新しい host と同じ SDK で、先に WASM plugin をオフラインでビルドします。Go は依存先の `replace` を無視するため、各 plugin の `go.mod` にも host と同じ GoBGP の `replace` を記載してください。`gobgppath` は初期化時に、リンクした codec が EVPN と Color のフラグ、および送信元アドレスのない draft-01 の MUP T1ST 経路を正しく再符号化できるか検査します。
-2. 新しいバイナリで `vinberod` を再起動します。
-3. 再起動後すぐに、ビルドし直した plugin を同じ名前、権限、設定で再登録します。実装の識別子が変わった native plugin も再登録します。`vinbero plugin cplane stats` で復元に失敗した plugin がないか調べ、replay の完了を確認してください。
+codec は `gobgp-v4.11.0-mup-draft01/binary-v1` から `gobgp-463bc5ff-mup-draft01/binary-v1` に変わります。新旧の daemon と plugin は互いの path を読めないため、次の順序でまとめて更新してください。
 
-再登録までの間、input policy を持つ旧 plugin が `Configure` で新しい codec を拒否すると、未復元のままになります。pin された BPF map の entry と local SID は残り、behavior の予約と MUP や EVPN の委譲も維持されます。plugin は新しい BGP 更新を反映できず、自身の経路も再広告できません。input policy のない observer は復元できても、新しい経路に対して `gobgppath.Decode` が `ErrCodec` を返します。
+1. 旧 daemon を動かしたまま、新しい版の SDK で WASM plugin をビルドします。Go 1.26.0 以上が必要です。Go は依存先の `replace` を無視するため、`gobgppath` を import する plugin の `go.mod` には、新しい版の `go.mod` にある GoBGP の `replace` を書き写します。upstream の GoBGP や以前の fork のまま `gobgppath` を使う plugin は `_initialize` で停止し、登録は `incompatible GoBGP` で拒否されます。
+2. [新しい版に更新する](persistence.md#新しい版に更新する) の手順に従い、新しいバイナリで `vinberod` を再起動します。
+3. すぐに、ビルドし直した plugin を同じ名前、input policy、権限、設定で登録し直します。native plugin のビルドは不要ですが、登録に記録した識別子は `go.mod` と SDK の内容で変わるため、すべて元のフラグで登録し直してください。
+4. `vinbero plugin cplane stats` で、未復元の plugin がなく、各 plugin の `DELIVERY_IDLE` が `true` であることを確認します。
+
+手順 3 を終えるまで、native plugin と、`Configure` で新しい codec を拒否する WASM plugin は未復元のままです。input policy を持つ plugin は `DecodeInputConfig` を使っていれば拒否します。未復元の plugin は次の状態になります。
+
+- pin した map の entry は旧 daemon が残した内容のままで、BGP の更新を反映しません。
+- behavior の予約と MUP や EVPN の委譲も残るため、組み込みの applier も該当する経路を設定しません。
+- `decap_vrf` を指定した local SID では、新しいプログラムに切り替わると、組み込みの decap に渡したパケットが破棄されます。VRF の grant は pin されず、plugin が SID を宣言し直すまで戻らないためです。
+- plugin の経路は広告されないため、再起動が完了すると neighbor から消えます。
+- graceful restart が有効な場合、plugin の EVPN entry を残したまま登録し直せるのは、graceful restart の完了が決まるまでです。その後に登録すると、entry をいったん削除してから書き直します。
+
+input policy のない WASM plugin は、以前の module のまま起動します。`BGPPath` を読む plugin では、ビルドし直した module を登録するまで、`gobgppath.Decode` がすべての path に `ErrCodec` を返します。input policy も `BGPPath` も使わない plugin は、ビルドし直す必要がありません。
+
+以前の codec を使う版へ戻すときも、その版向けにビルドした plugin を用意し、同じ順序で進めます。
 
 ## plugin を書く
 

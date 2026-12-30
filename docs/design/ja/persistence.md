@@ -843,7 +843,7 @@ EVPN と plugin local SID の graceful restart には次の限界があります
 
 ### 新しい版に更新する
 
-1. 更新先の版で [pin の互換条件](#pin-の互換条件) を確認します。[pin した map の作り直し](#pin-した-map-の作り直し) が必要な場合は転送停止の作業時間を確保します。REPLACE-CSID を使う場合は [service SID の prefix の移行](#auto-advertise-の-service-sid) も確認してください。
+1. 更新先の版で [pin の互換条件](#pin-の互換条件) を確認します。[pin した map の作り直し](#pin-した-map-の作り直し) が必要な場合は転送停止の作業時間を確保します。REPLACE-CSID を使う場合は [service SID の prefix の移行](#auto-advertise-の-service-sid) も確認してください。更新先で BGP path の codec が変わる場合は、[control plane plugin を先にビルドします](cplane-plugin.md#codec-が異なる版への更新)。
 2. `vinberod` を停止し、状態ファイルと 2 つの plugin ディレクトリのうち存在するものを別ディレクトリへバックアップします。以下はデフォルトパスを使う例なので、環境に合わせて調整してください。
 
    ```bash

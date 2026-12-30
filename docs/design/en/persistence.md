@@ -835,7 +835,7 @@ Keep the original startup options on every start, including temporary starts. Fo
 
 ### Upgrading
 
-1. Check the target build against the [pin compatibility conditions](#pin-compatibility-conditions). Schedule an outage if you need to [rebuild pinned maps](#rebuilding-pinned-maps). For REPLACE-CSID, review the [service prefix migration](#auto-advertise-service-sids).
+1. Check the target build against the [pin compatibility conditions](#pin-compatibility-conditions). Schedule an outage if you need to [rebuild pinned maps](#rebuilding-pinned-maps). For REPLACE-CSID, review the [service prefix migration](#auto-advertise-service-sids). If the target uses another BGP path codec, [build the control-plane plugins for it first](cplane-plugin.md#upgrading-to-a-version-with-another-codec).
 2. Stop `vinberod` and copy the state file and whichever plugin directories exist into a new backup directory. Adjust the paths below if you do not use the defaults:
 
    ```bash

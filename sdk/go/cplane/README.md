@@ -548,8 +548,9 @@ This adapter does not expose GoBGP server calls or change write permissions.
 The codec is pinned to the host's MUP fork; consumer modules must repeat the GoBGP replacement from the [observer example](../../examples/cplane-bgp-observer/go.mod).
 `cplane.BGPPathCodec` names it (`gobgp-463bc5ff-mup-draft01/binary-v1`), and the host sends its own value in the configure envelope and on every `BGPPath`.
 Go ignores replacements in dependencies. At initialization, `gobgppath` stops the plugin if the linked codec cannot round-trip Color and EVPN flags or a source-less draft-01 MUP T1ST route.
-Build plugins offline with the new host’s SDK and GoBGP replacement. Register them again immediately after restarting `vinberod`. The previous codec loses some Color and EVPN flags when it re-encodes a path.
-`DecodeInputConfig` refuses an envelope with another codec, so a guest built with the SDK of another Vinbero version fails `Configure`. For such a path, `gobgppath.Decode` returns `ErrCodec`.
+The host then refuses the registration. The previous codec loses some Color and EVPN flags when it re-encodes a path.
+`DecodeInputConfig` refuses an envelope with another codec, so a guest built with an SDK that names another codec fails `Configure`. For such a path, `gobgppath.Decode` returns `ErrCodec`.
+When the codec changes, follow [Upgrading to a version with another codec](../../../docs/design/en/cplane-plugin.md#upgrading-to-a-version-with-another-codec).
 The base SDK remains independent of GoBGP.
 
 Use `Route.BGPKey()` to identify retained inputs.
