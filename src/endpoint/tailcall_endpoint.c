@@ -333,13 +333,8 @@ int tailcall_endpoint_end_m_gtp6_d(struct xdp_md *ctx)
     if (srh->nexthdr == IPPROTO_UDP)
         action = CALL_WITH_CONST_L3(l3_off, process_end_m_gtp6_d, ctx, ip6h, srh,
                                     &tctx->sid_entry, aux);
-    if (action == GTP6D_NOT_CONVERTED) {
-        // Read the offset again: holding l3_off across the conversion costs
-        // the stack slot that takes the chain over the budget.
-        tctx = tailcall_ctx_read_endpoint();
-        if (!tctx) TAILCALL_RETURN(ctx, XDP_DROP);
-        action = gtp6d_segments_left(ctx, tctx->l3_offset);
-    }
+    if (action == GTP6D_NOT_CONVERTED)
+        action = gtp6d_segments_left(ctx);
     TAILCALL_RETURN(ctx, action);
 }
 
