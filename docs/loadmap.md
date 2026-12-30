@@ -58,7 +58,7 @@
 | Args.Mob.Session     | Supported   | GTP-U mobile session args in SID                            | RFC 9433 Sec.6.1 |
 | End.MAP              |             | Endpoint function with SID argument mapping                 | RFC 9433 Sec.6.2 |
 | End.M.GTP6.D         | Supported   | GTP-U/IPv6 => SRv6 (no SRH, policy bound to the SID; also GTP-U behind SL >= 1) | RFC 9433 Sec.6.3 |
-| End.M.GTP6.D.Di      | Partial     | GTP-U/IPv6 Drop-In: the packet goes to the kernel as it is; the XDP program does not convert it | RFC 9433 Sec.6.4 |
+| End.M.GTP6.D.Di      | Partial     | GTP-U/IPv6 Drop-In: the packet goes to the kernel as it is; the XDP program does not convert it, and drops it when the kernel would only forward it | RFC 9433 Sec.6.4 |
 | End.M.GTP6.E         | Supported   | SRv6 => GTP-U/IPv6 (gNB from SRH[0]; SL 0 / no SRH: from aux) | RFC 9433 Sec.6.5 |
 | End.M.GTP4.E         | Supported   | SRv6 => GTP-U/IPv4                                          | RFC 9433 Sec.6.6 |
 | End.Limit            |             | Rate limiting function                                      | RFC 9433 Sec.6.8 |

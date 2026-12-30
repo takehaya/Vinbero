@@ -7,8 +7,8 @@ existing GTP-U deployment with minimal change.
 
 ## Overview
 
-Vinbero's End.M.GTP6.D.Di is a SID-triggered endpoint that recognises GTP-U
-carried inside an SRv6 packet. In Drop-In mode it:
+Vinbero's End.M.GTP6.D.Di is a SID-triggered endpoint for GTP-U carried
+inside an SRv6 packet. In Drop-In mode it:
 
 - does not decrement SL or update the DA
 - passes the packet to the kernel's SRv6 stack with `XDP_PASS`, without
@@ -38,11 +38,14 @@ sudo ./teardown.sh
 ## How it behaves
 
 1. The packet arrives as `[IPv6][SRH(nexthdr=UDP)][UDP:2152][GTP-U][Inner IP]`.
-2. Vinbero XDP verifies that the SRH `nexthdr` is UDP and that the GTP-U
-   header is well formed.
+2. Vinbero XDP verifies that the SRH fits the packet and that SL is 1 or more.
 3. The packet is handed to the kernel with `XDP_PASS`, leaving SL, DA, and
    `nexthdr` unchanged.
-4. The kernel SRv6 stack handles the rest of the processing.
+4. The kernel SRv6 stack handles the rest of the processing. It does so only
+   because `fc00:1::1` is an address of router1 and `seg6_enabled` is set.
+   If the kernel would instead forward the packet towards another node,
+   Vinbero drops it as `SEGMENTS_LEFT_DROP`, because the packet would come
+   back with the same destination.
 
 Because nothing is converted, `test.sh` checks the per-slot invocation counter
 (`vinbero stats slot show`) to confirm that the Di program actually ran for
