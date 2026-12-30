@@ -73,8 +73,7 @@ static __always_inline int process_end_as(
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         if (aux->service.iface_out == 0)
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
-        int strip_len = calc_decap_strip_len(srh, l3_offset);
-        if (bpf_xdp_adjust_head(ctx, strip_len))
+        if (srv6_strip_outer(ctx, srh, l3_offset))
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
@@ -334,7 +333,7 @@ static __always_inline int process_end_ad(
 
     struct endpoint_ctx ectx;
     int ret = endpoint_init(&ectx, ctx, ip6h, srh, entry, l3_offset);
-    if (ret != 0)
+    if (ret != 0 || ectx.new_sl >= MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     if (srh->hdrlen != (__u16)(srh->first_segment + 1) * 2)
@@ -387,7 +386,8 @@ static __always_inline int process_end_am(
 
     struct endpoint_ctx ectx;
     int ret = endpoint_init(&ectx, ctx, ip6h, srh, entry, l3_offset);
-    if (ret != 0)
+    // The index must also fit the End.AM return path.
+    if (ret != 0 || ectx.new_sl >= MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     // The segment list advances: spend the outer hop as End does (RFC 8986

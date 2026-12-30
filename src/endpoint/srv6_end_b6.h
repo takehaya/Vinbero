@@ -65,10 +65,8 @@ static __noinline int end_b6_insert_core(
     struct endpoint_ctx ectx;
     int ret = endpoint_init(&ectx, ctx, ip6h, srh, NULL, l3_offset);
 
-    if (ret == -1) {
-        DEBUG_PRINT("End.B6.Insert: SL=0, pass to upper layer\n");
-        return XDP_PASS;
-    }
+    if (ret == -1)
+        return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
     if (ret == -2) {
         DEBUG_PRINT("End.B6.Insert: Invalid SL\n");
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
@@ -188,7 +186,7 @@ static __always_inline int b6_replace_step(struct xdp_md *ctx, struct ipv6hdr *i
     __u8 sl = srh->segments_left, last = srh->first_segment;
     if (block < 1 || block > 15 - len)
         return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
-    if (last >= MAX_SEGMENTS || srh->hdrlen < 2 * (last + 1))
+    if (last >= MAX_SEGMENTS || !srh_list_fits(srh) || !srh_fits_packet(ip6h, srh, end))
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (!sl) {
@@ -242,6 +240,9 @@ static __always_inline int b6_advance(struct xdp_md *ctx, struct ipv6hdr *ip6h,
 {
     __u8 kind = aux->b6_csid.kind;
     if (kind) {
+        void *data_end = (void *)(long)ctx->data_end;
+        if (!srh_packet_fits(ip6h, srh, data_end))
+            return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
         if (kind == B6_REPLACE)
             return b6_replace(ctx, ip6h, srh, aux);
         if (kind != B6_NEXT)

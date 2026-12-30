@@ -44,6 +44,7 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
 
 #include "core/srv6_fib.h"
 #include "core/xdp_stats.h"
@@ -136,6 +137,29 @@ static __always_inline bool decap_fib_leaves(struct xdp_md *ctx, int ret, __u32 
     return ret == BPF_FIB_LKUP_RET_NO_NEIGH && fib_ifindex != ctx->ingress_ifindex;
 }
 
+// A unicast lookup can return the default gateway even for multicast,
+// limited broadcast, loopback or an unspecified destination. Treat such a
+// next hop as NOT_FWDED before spending a hop or handing a neighbour to
+// tc. Preserve explicit blackhole, prohibit and unreachable results.
+static __always_inline bool decap_fib_has_nexthop(int ret)
+{
+    return ret == BPF_FIB_LKUP_RET_SUCCESS || ret == BPF_FIB_LKUP_RET_NO_NEIGH;
+}
+
+static __always_inline bool decap_special_v4(const struct iphdr *iph)
+{
+    __u8 first = ((const __u8 *)&iph->daddr)[0];
+    return (first & 0xf0) == 0xe0 || first == 127 ||
+           iph->daddr == 0xffffffff || iph->daddr == 0;
+}
+
+static __always_inline bool decap_special_v6(const struct ipv6hdr *ip6h)
+{
+    const __be32 *d = ip6h->daddr.s6_addr32;
+    return ip6h->daddr.s6_addr[0] == 0xff ||
+           (!(d[0] | d[1] | d[2]) && (d[3] == 0 || d[3] == bpf_htonl(1)));
+}
+
 static __always_inline int decap_fib_forward_v4_impl(
     struct xdp_md *ctx,
     struct ethhdr *eth,
@@ -145,6 +169,8 @@ static __always_inline int decap_fib_forward_v4_impl(
 {
     struct bpf_fib_lookup p = {};
     int ret = srv6_fib_lookup_v4_params(ctx, &p, iph, fib_ifindex);
+    if (decap_fib_has_nexthop(ret) && decap_special_v4(iph))
+        ret = BPF_FIB_LKUP_RET_NOT_FWDED;
     if (!neigh_only && decap_fib_leaves(ctx, ret, fib_ifindex) && ipv4_spend_hop(iph) != 0)
         return decap_fib_expired(ctx, fib_ifindex);
     return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);
@@ -160,6 +186,8 @@ static __always_inline int decap_fib_forward_v6_impl(
     struct bpf_fib_lookup p = { .flowinfo = ipv6_flow_label(ip6h) };
     srv6_fib_v6_params_set(&p, &ip6h->saddr, &ip6h->daddr, srv6_fib_dev(fib_ifindex), 0);
     int ret = bpf_fib_lookup(ctx, &p, sizeof(p), srv6_fib_dev_flags(fib_ifindex, AF_INET6, p.ipv6_dst));
+    if (decap_fib_has_nexthop(ret) && decap_special_v6(ip6h))
+        ret = BPF_FIB_LKUP_RET_NOT_FWDED;
     if (!neigh_only && decap_fib_leaves(ctx, ret, fib_ifindex) && ipv6_spend_hop(ip6h) != 0)
         return decap_fib_expired(ctx, fib_ifindex);
     return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);

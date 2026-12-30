@@ -106,6 +106,10 @@ func TestB6CSIDNext(t *testing.T) {
 			installBinding(t, h, c.prefix, c.shape, modeHEncaps, 2)
 			pkt := bindingPacket(t, c.da, 1, "fd00:2::1", c.da)
 			checkBinding(t, h, pkt, bindingFrame(pkt, c.next, 1, modeHEncaps, 2), XDP_PASS)
+			bad := bindingPacket(t, c.da, 1, "fd00:2::1", c.da)
+			bad[ethHeaderLen+ipv6HeaderLen+1] = 32 // the SRH extends past the frame
+			bad[ethHeaderLen+ipv6HeaderLen+4] = 1  // Last Entry fits that declaration
+			checkBinding(t, h, bad, bad, XDP_DROP)
 			pkt = bindingPacket(t, c.da, 0, "fd00:2::1")
 			checkBinding(t, h, pkt, bindingFrame(pkt, c.next, 0, modeHEncaps, 2), XDP_PASS)
 			pkt = bindingPacket(t, c.da, 0)
