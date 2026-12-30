@@ -759,6 +759,12 @@ Only `legacy` mode accepts manual DF settings.
   - When `es create` changes `local_pe_src_addr`, with or without changing `rd`, the old RT4 is withdrawn before advertising the new one because the address is part of the NLRI and would otherwise remain a candidate on peers.
   - While the BGP speaker is enabled, `es create` for an attached segment rejects any `local_pe_src_addr` that is not a routable IPv6 address (IPv4, IPv4-mapped, `::`, loopback, link-local or multicast), because peers could not receive an RT4 for it and multiple PEs could become DF. In legacy mode, `--df-pe` and `es df-set` require a routable IPv6 address as well, and `es df-set` also rejects empty and `::`; use `es df-clear` to clear the DF.
   - Without BGP enabled, these checks do not apply and `es df-set` with empty or `::` clears the DF like `es df-clear`. A segment saved with a non-routable address while BGP was off or on an earlier version is still restored at startup, logging a warning if BGP is enabled so you can recreate it with a routable address. No RT4 is advertised for a non-routable `local_pe_src_addr` (and any previously advertised one is withdrawn), and a restored invalid manual DF remains until replaced by `es df-set`, `es df-clear`, or election.
+- If EVPN auto-advertise fails to withdraw an RT4, peers may still elect this PE as DF.
+  `vinberod` retries the withdrawal on each FDB reconciliation pass, even after `es delete`.
+  A successful advertisement with the same ESI and RD cancels that retry.
+  Withdrawals for older RDs continue.
+  The warning identifies the ESI and RD once per pending withdrawal.
+  The gauge `vinbero_bgp_evpn_export_rt4_pending_withdrawals` counts the withdrawals still pending.
 - ESI validation (RFC 7432 §5): an ESI is 10 octets whose first octet is the type. `vinbero es create`, `bgp advertise-evpn-mac` / `advertise-evpn-es` / `advertise-evpn-ad`, `hl2 create` and `bd-peer create` all enforce the same check on `--esi` and return an error naming the invalid octet and expected layout without auto-correcting it.
   - type 0 (arbitrary): the remaining 9 octets can be anything; all zeros means single-homed.
   - type 1 (LACP): 6-octet system MAC, 2-octet port key, and final octet `0x00`.

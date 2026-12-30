@@ -107,6 +107,7 @@ type Collector struct {
 	evpnExportRT3       *prometheus.Desc
 	evpnExportAtLimit   *prometheus.Desc
 	evpnExportES        *prometheus.Desc
+	evpnPendingRT4      *prometheus.Desc
 
 	proberEnabled   *prometheus.Desc
 	proberPathUp    *prometheus.Desc
@@ -221,6 +222,11 @@ func NewCollector(src Sources) *Collector {
 			"Number of local Ethernet Segments currently auto-advertised as EVPN RT4.",
 			nil, nil,
 		),
+		evpnPendingRT4: prometheus.NewDesc(
+			"vinbero_bgp_evpn_export_rt4_pending_withdrawals",
+			"Number of EVPN RT4 withdrawals waiting for a retry.",
+			nil, nil,
+		),
 		proberEnabled: prometheus.NewDesc(
 			"vinbero_prober_enabled",
 			"Whether the active SRv6 ECMP path prober is enabled (1 or 0).",
@@ -302,7 +308,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 		c.bgp.stale, c.bgp.rt5, c.bgp.waiting, c.bgp.hosts, c.bgp.neighbors,
 		c.bgpEnabled, c.bgpPeerEstablished, c.bgpPeerState,
 		c.bgpExportPrefixes, c.bgpExportAtLimit, c.bgpUnderlayPrefixes, c.bgpUnderlayAtLimit,
-		c.evpnExportMACs, c.evpnExportRT3, c.evpnExportAtLimit, c.evpnExportES,
+		c.evpnExportMACs, c.evpnExportRT3, c.evpnExportAtLimit, c.evpnExportES, c.evpnPendingRT4,
 		c.proberEnabled, c.proberPathUp, c.proberPathRTT, c.proberPathMiss, c.proberPathTrans,
 		c.cplaneAlive, c.cplaneHeadends, c.cplaneRoutes, c.cplaneLocalSIDs,
 		c.cplaneDropped, c.cplaneQuarantined, c.cplaneRestarts, c.cplaneMemBytes,
@@ -425,6 +431,9 @@ func (c *Collector) collectBGPExports(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.evpnExportAtLimit, prometheus.GaugeValue, boolFloat(bd.AtLimit), bdStr, bd.VRFName)
 		}
 		ch <- prometheus.MustNewConstMetric(c.evpnExportES, prometheus.GaugeValue, float64(esCount))
+		if src, ok := c.src.EVPNExport.(interface{ PendingRT4Withdrawals() int }); ok {
+			ch <- prometheus.MustNewConstMetric(c.evpnPendingRT4, prometheus.GaugeValue, float64(src.PendingRT4Withdrawals()))
+		}
 	}
 }
 

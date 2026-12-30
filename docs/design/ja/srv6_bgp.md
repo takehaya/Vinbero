@@ -741,6 +741,12 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   - `es create` で `local_pe_src_addr` を変更すると、アドレスが NLRI の一部で自動置換されないため、`rd` の変更有無にかかわらず旧アドレスの RT4 を撤去してから新 RT4 を広告します。
   - BGP speaker が有効なとき、attached segment の `es create` は routable でない `local_pe_src_addr` (IPv4、IPv4-mapped、`::`、loopback、link-local、multicast) を拒否します。RT4 で広報できず複数 PE が DF になり得るためです。`legacy` の `--df-pe` や `es df-set` も同様の検証を行い、`es df-set` では空や `::` も拒否します。DF なしにするには `es df-clear` を使ってください。
   - BGP 無効時はこれらの検証を行わず、`es df-set` の空や `::` は `es df-clear` と同じ動作になります。BGP 無効時や旧版で保存された非 routable アドレスの segment も起動時に復元されますが、BGP 有効時は Warn ログを出すため routable なアドレスで作り直してください。非 routable な `local_pe_src_addr` の RT4 は広告せず、既広告分も撤去します。不正な手動 DF は `es df-set`、`es df-clear`、または election で上書きされるまで残ります。
+- EVPN auto-advertise が RT4 の撤去に失敗すると、ほかの PE がこの PE を引き続き DF に選ぶことがあります。
+  `vinberod` は `es delete` の後も、定期的に FDB を照合するたびに撤去を再試行します。
+  同じ ESI と RD で RT4 の広告に成功すると、その組の再試行を取り消します。
+  以前の RD の撤去は引き続き試みます。
+  撤去待ちになったときに一度だけ、警告に ESI と RD を記録します。
+  撤去待ちの件数は `vinbero_bgp_evpn_export_rt4_pending_withdrawals` で確認できます。
 - ESI の検証規則 (RFC 7432 §5): ESI は 10 octet で先頭 1 octet が type です。`vinbero es create`、`bgp advertise-evpn-mac` / `advertise-evpn-es` / `advertise-evpn-ad`、`hl2 create`、`bd-peer create` の `--esi` に共通で適用し、不正値は補正せず誤った octet と期待形式をエラーで返します。
   - type 0 (任意): 続く 9 octet は任意です。全 0 は single-homed を表します。
   - type 1 (LACP): system MAC 6 octet、port key 2 octet、末尾 1 octet は `0x00` です。
