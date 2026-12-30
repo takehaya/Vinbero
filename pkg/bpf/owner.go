@@ -196,6 +196,9 @@ func decodeOwnerTag(v []byte) (string, bool) {
 // so the two stay separate.
 type entryOwnerMap struct {
 	m *ebpf.Map
+	// Tests observe the owner check and can interrupt a create or delete
+	// while only the reservation exists.
+	testHook func(operation string)
 }
 
 func newEntryOwnerMap(m *ebpf.Map) *entryOwnerMap {
@@ -210,7 +213,13 @@ func (o *entryOwnerMap) Put(key any, tag OwnerTag) error {
 		return nil
 	}
 	v := encodeOwnerTag(string(tag))
-	return o.m.Put(key, v)
+	if err := o.m.Put(key, v); err != nil {
+		return err
+	}
+	if o.testHook != nil {
+		o.testHook("put")
+	}
+	return nil
 }
 
 // Delete tolerates ErrKeyNotExist so the caller can use Delete
@@ -218,6 +227,9 @@ func (o *entryOwnerMap) Put(key any, tag OwnerTag) error {
 func (o *entryOwnerMap) Delete(key any) error {
 	if o == nil {
 		return nil
+	}
+	if o.testHook != nil {
+		o.testHook("delete")
 	}
 	if err := o.m.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
@@ -255,6 +267,9 @@ func (o *entryOwnerMap) IterateU32() (map[uint32]OwnerTag, error) {
 func (o *entryOwnerMap) Lookup(key any) (OwnerTag, bool, error) {
 	if o == nil {
 		return "", false, nil
+	}
+	if o.testHook != nil {
+		o.testHook("lookup")
 	}
 	var v [auxOwnerTagBytes]byte
 	if err := o.m.Lookup(key, &v); err != nil {

@@ -198,6 +198,10 @@ type MapOperations struct {
 	policyCount    int
 	policyCountErr error
 
+	// Keep the owner check, path and group changes, and owner cleanup
+	// together. A concurrent delete must not release a fresh reservation.
+	ecmpLifecycle sync.Mutex
+
 	objs *BpfObjects
 	// encapHook receives the outer destinations of every write that can
 	// add an encapsulation (SetEncapChangeHook); nil disables it.
@@ -3521,6 +3525,8 @@ func (m *MapOperations) PutEcmpGroupPolicy(groupID uint32, paths []EcmpPath, own
 		return err
 	}
 	n := len(paths)
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	alreadyOwned, err := checkEntryOwner(m.ecmpGroupOwners, groupID, owner)
 	if err != nil {
 		return err
@@ -3634,6 +3640,8 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 	if entry == nil || entry.NumSegments < 1 || entry.NumSegments > MaxSegments {
 		return fmt.Errorf("ecmp group %d: invalid path entry", groupID)
 	}
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	if _, err := checkEntryOwner(m.ecmpGroupOwners, groupID, requester); err != nil {
 		return err
 	}
@@ -3656,7 +3664,7 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 
 // DeleteEcmpGroup removes a group after verifying the caller owns it. The
 // info entry goes first so the data plane stops resolving before the paths
-// disappear; the liveness bitmap goes last.
+// disappear. The liveness bitmap goes before the owner record.
 //
 // Ordering contract: delete (or rewrite to group-less) every headend entry
 // referencing this group BEFORE deleting the group. A pure group reference
@@ -3676,6 +3684,8 @@ func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerT
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}
+	m.ecmpLifecycle.Lock()
+	defer m.ecmpLifecycle.Unlock()
 	if !force {
 		if _, err := checkEntryOwner(m.ecmpGroupOwners, groupID, requester); err != nil {
 			return err
