@@ -966,7 +966,8 @@ func createHeadend(ops MapOps, af Family, key ID, entry *bpf.HeadendEntry, owner
 		create = v.CreateHeadendV6In
 	}
 	err := create(key.VRF, key.Prefix, entry, owner)
-	if errors.Is(err, syscall.ENOSPC) {
+	// A new key can fill the owner hash (E2BIG) before the trie (ENOSPC).
+	if errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.ENOSPC) {
 		return &MapFullError{Family: af, err: err}
 	}
 	return err

@@ -298,8 +298,8 @@ type MapOperations struct {
 	auxCollectLogged bool
 
 	// headendLifecycle serializes the steps that span a headend_v4 or
-	// headend_v6 entry and its owner record (the owner check, the entry
-	// write or delete, the record write or delete), and the exact read of
+	// headend_v6 entry and its owner record (the owner check, owner
+	// before entry on create, entry before owner on delete), and the exact read of
 	// an entry, which takes a few lookups. The listing and the prune walk
 	// the map without it and take it per entry, so a writer waits for one
 	// entry, not a walk; only the flushes and the VRF purge hold it for a
@@ -462,46 +462,6 @@ func deleteMapKeyExisted(m *ebpf.Map, key any) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// putMainAndOwner writes value to the main map and, when not already
-// owned, mirrors the owner to the paired owner map. A failure on the
-// owner write rolls the main write back so the invariant "main entry =>
-// owner entry (or alreadyOwned)" holds. cleanup runs only when the
-// rollback is taken; pass nil if there is no extra teardown. The main write
-// goes through m.putLPM, so a full trie on an older kernel still takes a
-// change of a key it holds.
-func putMainAndOwner[K, V any](
-	main *ebpf.Map,
-	owners *entryOwnerMap,
-	key K,
-	value *V,
-	owner OwnerTag,
-	alreadyOwned bool,
-	label string,
-	cleanup func(),
-	m *MapOperations,
-) error {
-	if lost, err := m.putLPM(main, key, value, true); err != nil {
-		if lost {
-			err = fmt.Errorf("%w (the entry it replaced is gone: it could not be put back)", err)
-		}
-		if cleanup != nil {
-			cleanup()
-		}
-		return fmt.Errorf("failed to put %s entry: %w", label, err)
-	}
-	if alreadyOwned {
-		return nil
-	}
-	if err := owners.Put(key, owner); err != nil {
-		_ = main.Delete(key)
-		if cleanup != nil {
-			cleanup()
-		}
-		return fmt.Errorf("failed to put %s owner: %w", label, err)
-	}
-	return nil
 }
 
 // AuxOwnerVersion is bumped when the owner tag format changes. Tags
@@ -2615,13 +2575,12 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	}
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
-	alreadyOwned, err := checkEntryOwner(m.headendV4Owners, key, owner)
-	if err != nil {
-		return err
-	}
 	prefix := netip.PrefixFrom(netip.AddrFrom4(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
 	entry = m.withLocalCover(vrfID, prefix, entry)
-	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
+	if err := putControlEntry(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, true, m); err != nil {
+		return fmt.Errorf("failed to put headend v4: %w", err)
+	}
+	return nil
 }
 
 // DeleteHeadendV4 removes a headend v4 entry of the global VRF after
@@ -3049,13 +3008,12 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	}
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
-	alreadyOwned, err := checkEntryOwner(m.headendV6Owners, key, owner)
-	if err != nil {
-		return err
-	}
 	prefix := netip.PrefixFrom(netip.AddrFrom16(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
 	entry = m.withLocalCover(vrfID, prefix, entry)
-	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
+	if err := putControlEntry(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, true, m); err != nil {
+		return fmt.Errorf("failed to put headend v6: %w", err)
+	}
+	return nil
 }
 
 // DeleteHeadendV6 removes a headend v6 entry of the global VRF after
