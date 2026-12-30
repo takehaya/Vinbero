@@ -322,3 +322,48 @@ func TestAgeFdbConcurrentDelete(t *testing.T) {
 		t.Fatalf("the walk counted entries twice, reported %d after ageing", count)
 	}
 }
+
+// A writer can delete an entry the walk has counted and insert another in a
+// bucket it has yet to read. Counting both must not report a map that never
+// held more than capacity-1 entries as full.
+func TestFdbMapUsageConcurrentReplace(t *testing.T) {
+	h := newXDPTestHelper(t)
+	// The buckets are seeded per map, so try until the walk sees the new entry.
+	for range 64 {
+		m, fdb, _ := fdbAgeMaps(t, h, false, false)
+		n := int(fdb.MaxEntries()) - 1
+		now := CurrentKtimeNs()
+		for i := range n {
+			k := fdbAgeKey(byte(i))
+			// One second old: due for the scope check, which keeps them all.
+			if err := fdb.Put(&k, &FdbEntry{Oif: 1, LastSeen: now - uint64(time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		added := fdbAgeKey(200)
+		replaced, seen := false, false
+		if _, err := m.ageFdbEntries(0, func(k FdbKey, _ FdbEntry) bool {
+			seen = seen || k == added
+			if replaced {
+				return false
+			}
+			replaced = true
+			if err := m.DeleteLearnedFdb(k.BdId, k.Mac[:], 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := fdb.Put(&added, &FdbEntry{Oif: 1, LastSeen: 1}); err != nil {
+				t.Fatal(err)
+			}
+			return false
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if entries, capacity, _ := m.FdbMapUsage(); entries != n && seen || entries >= capacity {
+			t.Fatalf("reported %d entries, the map holds %d of %d", entries, n, capacity)
+		}
+		if seen {
+			return
+		}
+	}
+	t.Fatal("no walk read the bucket of the new entry after the replacement")
+}

@@ -4260,9 +4260,21 @@ func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEnt
 			deleted = append(deleted, aged)
 		}
 	}
+	remaining := entries - len(deleted)
+	if remaining >= int(m.objs.FdbMap.MaxEntries()) {
+		// This would be reported as a full map, and the count can be too high
+		// (agedFdbEntries). Count again; at this age no entry is a candidate.
+		// Writers are not blocked here either, so replacements during both
+		// walks can still give a full count, which the next pass corrects.
+		if _, remaining, err = m.agedFdbEntries(math.MaxUint64, nil); err != nil {
+			// The entries are gone all the same: the caller must withdraw
+			// them. The next pass counts again.
+			return deleted, nil
+		}
+	}
 	m.controlLifecycle.Lock()
 	if !m.fdbAgeRefused {
-		m.observeFdbLocked(entries - len(deleted))
+		m.observeFdbLocked(remaining)
 	}
 	m.controlLifecycle.Unlock()
 	return deleted, nil
@@ -4309,8 +4321,11 @@ type fdbAgeCandidate struct {
 }
 
 // agedFdbEntries counts all entries, including static and owned ones,
-// without blocking writers. Learning and deletion make this count best
-// effort. Finish the iteration before deleting any of its keys.
+// without blocking writers, so the count is best effort. It is too low when an
+// entry is added to a bucket already read. It is too high when a writer deletes
+// an entry already counted, and can then reach the capacity of a map that has
+// room if another entry is added to a bucket still to be read. Finish the
+// iteration before deleting any of its keys.
 func (m *MapOperations) agedFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]fdbAgeCandidate, int, error) {
 	// The batch cursor advances by hash bucket. A key cursor would
 	// restart the walk if a writer deleted its current key.
