@@ -59,17 +59,19 @@ MAC学習により、2回目以降のユニキャストは不要なPEに送ら�
 
 ```json
 {
-  "vlan_id": 100,
-  "interface_name": "eth0",
-  "src_addr": "fc00:1::1",
-  "segments": ["fc00:2::1", "fc00:3::3"],
-  "bd_id": 100
+  "headend_l2s": [
+    {
+      "vlan_id": 100,
+      "interface_name": "eth0",
+      "bd_id": 100
+    }
+  ]
 }
 ```
 
 `eth0` の VLAN 100 に入ってきたフレームを BD 100 として扱います。Vinbero が管理し、unreachable default で閉じた VRF に属するポートは指定できません。encap や BUM コピーの外側経路をそのポートの VRF table で引くと転送が止まるため、`HeadendL2Create` はエラーを返します。詳細は [vrf.md](vrf.md#encap-の外側の経路) を参照してください。
 
-- `bd_id: 100` を指定すると、MAC 学習と FDB 判定が有効になります。encap には BD peer の `src_addr` と segment を使うため、回線の `segments` は省略できます。指定しても encap には使われません。
+- `bd_id: 100` を指定すると、MAC 学習と FDB 判定が有効になります。encap には BD peer の `src_addr` と segment を使うため、回線の `src_addr` と `segments` はどちらも省略できます。指定しても encap には使われません。
 - `bd_id` が 0（省略時の既定値）なら、回線の `segments` で全フレームを直接 encap します。H.Encaps.L2（既定）では 1〜9 個、H.Encaps.L2.Red では 1〜10 個の segment を指定できます。H.Encaps.L2 で 10 個指定すると Ethernet、IPv6、SRH の各ヘッダで 222 byte が必要です。generic XDP や headroom が 256 byte のドライバでは 216 byte しか使えず、XDP が全フレームを破棄します。
 - 直接 encap する場合は、`src_addr` にこの PE の IPv6 アドレスを指定します。省略するか `::` を指定すると、外側の送信元は `::` になります。先頭の segment と、`::` 以外の `src_addr` には SRv6 ノードのアドレスを指定します。これは zone のない IPv6 unicast アドレスであり、loopback、link-local、IPv4-mapped を除いたものです。2 個目以降の segment には、IPv6 アドレスのほかに packed 形式の REPLACE-C-SID container（RFC 9800）も使えます。どの segment にも `::` と zone 付きアドレスは使えません。
 - `bd_id` は 0〜65535、`vlan_id` は 0〜4095 です。範囲外の値は切り詰めず拒否します。
@@ -79,10 +81,14 @@ MAC学習により、2回目以降のユニキャストは不要なPEに送ら�
 
 ```json
 {
-  "trigger_prefix": "fc00:3::3/128",
-  "action": "SRV6_LOCAL_ACTION_END_DT2",
-  "bd_id": 100,
-  "bridge_name": "br100"
+  "sid_functions": [
+    {
+      "trigger_prefix": "fc00:3::3/128",
+      "action": "SRV6_LOCAL_ACTION_END_DT2",
+      "bd_id": 100,
+      "bridge_name": "br100"
+    }
+  ]
 }
 ```
 
@@ -118,7 +124,7 @@ BD 100 にリモート PE を追加します。BUM トラフィックが発生�
 - `peer delete` と `peer flush` は、削除対象 peer の背後で End.DT2 が学習したリモート MAC もコマンドごとに FDB を 1 回走査して削除します。残すと、その slot を次に使う peer へ既知 unicast が届いてしまうためです。`FdbCreate` で登録したエントリと static エントリは残します。削除した MAC は、該当 peer から再び受信した際に再学習されます。その間にローカルポートへ移った MAC に対応するため、vinberod は bridge の FDB をもう一度 EVPN 処理に通します。
 - リモート MAC の削除が終わるまで、その slot は同じ範囲にほかの空き slot がない場合にだけ新たな peer（運用者、plugin、BGP EVPN を問わず）に割り当てます。削除に失敗した場合は、同じ範囲に次の peer を置く前と、次の `peer delete` または `peer flush` で再試行します。このとき `peer delete` はエラーを返し、`peer flush` は削除した peer 数を返します。
 
-`FdbCreate` で静的エントリを作るときは、`oif` にこのホスト上のインターフェースの ifindex を指定する必要があります。静的エントリは学習で置き換わりません。存在しない ifindex を書くと、削除するまで End.DT2 で受けた該当 MAC 宛てのフレームはその ifindex への redirect となり破棄されます。ローカルポートから入るユニキャストフレームも、xdp モードで devmap を持つ BD では同様に破棄されます。tc モードの BD や devmap を持たない BD では bridge に渡し、bridge の転送に従います。
+`FdbCreate` で静的エントリを作るときは、`oif` にこのホスト上のインターフェースの ifindex を指定します。0、2,147,483,647 を超える値、存在しないインターフェースの指定は `InvalidArgument` で拒否されます。別のポートを誤って指定しても、MAC 学習で静的エントリは書き換わりません。
 
 BD 0 の静的エントリは、`bd_id` 0 の End.DT2 が参照するため作成できます。group MAC（先頭 octet の group bit が立った MAC）は警告を出して受け付けます。ただし group 宛てフレームはエントリを使わず flood されるため、登録しても転送には影響しません。
 
@@ -176,7 +182,7 @@ vinberod は次の 2 つの構成を受け付けますが、data plane はこれ
 
 segment の有無が混ざる BD や複数 segment のポートを持つ BD で、split horizon と DF フィルタをポートごとに判定するにはポート表が必要です。詳細は [srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) を参照してください。表が無いと、1 つの AC の segment 判定が BD 全体に適用されます。そのためリモート PE からの BUM フレームが全ポートに出るか、どのポートにも出ないかのどちらかになります。その結果、multi-homing の CE に重複フレームが届いたり、別ポート配下のホストに届かなかったりします。
 
-これを防ぐには、BD 内の全 AC に同じ VLAN ID を付け、AC ごとに別のポートへ配置し、AC は 32 個まで、segment は 8 個までにしてください。回線作成でこの構成になったときと起動時に検出したときは、`bridge domain mixes ports of an Ethernet Segment` で始まる警告に BD、理由、判定に使う segment を添えてログに出します。`rfc7432` では `es list` の `FALLBACK_ESI` に先頭 segment を表示し、全ポートの `V`、`SOURCE`、`ROLE` がこれに従います。`DF_STATUS`、N、順位は各行の segment の値です。
+これを防ぐには、BD 内の全 AC に同じ VLAN ID を付け、AC ごとに別のポートへ配置し、AC は 32 個まで、segment は 8 個までにしてください。回線作成でこの構成になったときと起動時に検出したときは、`bridge domain mixes ports of an Ethernet Segment` で始まる警告に BD、理由、判定に使う segment を添えてログに出します。`rfc7432` では `es list` の `FALLBACK_ESI` に先頭 segment を表示し、その BD の各 segment 行の `V`、`SOURCE`、`ROLE` がこれに従います。`DF_STATUS`、`N`、`RANK`は各行の segment の値です。
 
 2 つ目は、AC の VLAN デバイスを bridge の member にする構成です。たとえば AC `{eth0, 100}` に対して `eth0.100` を bridge に入れる場合が該当します。リモート PE から届いて decap したフレームは AC の tag 100 を持ったままのため、`eth0.100` から出るときに 2 つ目の tag が付いてしまいます。その結果、そのポート配下のホストは ARP などリモート PE からの broadcast を受け取れません。
 
@@ -206,7 +212,7 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 End.DT2 がリモート MAC を学習するには、フレームの外側送信元がその BD の逆引きキーと一致する必要があります。EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きキーとして書き込みます。SID Structure がない場合は `/48` の locator とみなします。RT3 は flood slot だけを用意し、逆引きキーは書き込みません。
 
-End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは MAC を学習しません。そのフレームは segment 上のホストから届いた可能性があり、この PE にとってローカルなホストだからです。また、RT2 を送らない運用者 peer の背後にいる single-homed ホストは、End.DT2 で受信した unicast フレームからのみ学習します。学習するまで、そのホスト宛てのフレームは flood されます。
+End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは MAC を学習しません。そのフレームは segment 上のホストから届いた可能性があり、この PE にとってローカルなホストだからです。このような運用者 peer が配下の single-homed ホストの RT2 を送らなくても、End.DT2 が受信フレームの送信元 unicast MAC を学習できます。それまではそのホスト宛てのフレームを flood します。segment を共有しない peer からの BUM フレームなら End.DT2M も学習できます。
 
 End.DT2 で MAC を学習させるには、送信側 PE で `source_locator` と `default_locator` の base を揃えてください。値が異なっていても、vinberod は警告を出したうえで経路を広告できます。受信側では、フレームの送信元が逆引きキーと一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 
@@ -224,9 +230,9 @@ tag は回線に固有であり、それを知っているのは回線を持つ 
 
 XDP のローカル学習はリモートエントリを上書きしません。End.DT2 で PE3 の先にいると学習した MAC の記録が、H.Encaps.L2 側のローカル学習で壊されるのを防ぐためです。ローカルフレームはリモートエントリの経過時間も更新しないため、自 PE へ移ってきたホストのフレームがリモートエントリを生かし続けることはありません。
 
-control plane が MAC を引き継ぐ契機はモードで異なります。xdp モードの BD では学習で置き換えられない MAC の通知を使い、tc モードの BD では bridge の通知を使います。引き継ぎが起きない場合、`fdb_aging_seconds` が 0 より大きければリモートエントリは ageing で消え、ホストの次のフレームでローカルとして学習されます。
+control plane が MAC を引き継ぐ契機はモードで異なります。xdp モードの BD では学習で置き換えられない MAC の通知を使い、tc モードの BD では bridge の通知を使います。引き継ぎが起きない場合、`fdb_aging_seconds` が 0 より大きければ動的に学習したリモートエントリは ageing で消え、ホストの次のフレームでローカルとして学習されます。
 
-`fdb_aging_seconds: 0` の場合、リモートエントリは ageing で消えません。control plane による引き継ぎ、背後 peer の削除、または別 PE の RT2 による上書きまで残り続け、BD の `max_learned_macs` の枠を 1 つ消費します。リモートエントリで枠が埋まった BD は新しいローカル MAC を `fdb_map` に取り込みません。その結果、xdp モードでは該当 MAC 宛てのフレームが flood され、どちらのモードでもその MAC の RT2 は広告されません。
+`fdb_aging_seconds: 0` の場合、動的に学習したリモートエントリは ageing で消えません。control plane による引き継ぎ、背後 peer の削除、または別 PE の RT2 による上書きまで残り続け、BD の `max_learned_macs` の枠を 1 つ消費します。BGP や control plane plugin が登録したリモートエントリは静的です。`fdb_aging_seconds` にかかわらず ageing の対象外で、この枠も使いません。動的に学習したリモートエントリで枠が埋まった BD は新しいローカル MAC を `fdb_map` に取り込みません。その結果、xdp モードでは該当 MAC 宛てのフレームが flood され、どちらのモードでもその MAC の RT2 は広告されません。
 
 group bit の立った送信元 MAC（broadcast と multicast）は単一ホストを指さないため、ローカルでもコアからでも学習しません。group MAC 宛てのフレームは FDB を引かず flood します。
 
@@ -254,7 +260,8 @@ attachment circuit が動作不能になったとき（carrier 喪失や down �
 
 ただし次の 3 種類のエントリは残します。削除されたインターフェース以外の静的エントリ、経路が書き込んだエントリ、そして tc モードで bridge がそのポートに保持しているエントリです。bridge は carrier 喪失時も静的エントリを残し、動的エントリは自分で消して通知するためです。一方、bridge がその MAC を別のポートに持っている場合は削除します。ホストが bridge から見えないまま障害ポートへ移った場合、bridge が古いポートの MAC を消しても `fdb_map` と RT2 が残ってしまうためです。回線が復旧すると、次のフレームから MAC を再学習します。
 
-link 監視は XDP を attach したインターフェースを対象に行います。連続して届いた link 通知を処理し終えるたびに各インターフェースの状態を読み直し、その間に失われたポートを 1 回の `fdb_map` 走査でまとめて処理します。見落としを防ぐため、1 分ごとにも同様に確認します。FDB 監視の開始前や走査失敗時は、次の走査または 1 分ごとの確認まで削除を待ちます。
+link 監視は XDP を attach したインターフェースを対象に行います。連続して届いた link 通知を処理し終えるたびに各インターフェースの状態を読み直し、その間に失われたポートを 1 回の `fdb_map` 走査でまとめて処理します。見落としを防ぐため、1 分ごとに加え、link 通知の購読開始時と再購読時にも掃除を行います。
+FDB 監視の開始前に残った削除は、開始後の次の通知処理または掃除で実行できます。削除に失敗した場合は次の掃除で再試行します。
 
 ## 設定例
 
@@ -270,6 +277,8 @@ API=http://127.0.0.1:8080
 
 ### P2P 構成（BD なし）
 
+router3 では `net.ipv6.conf.all` と SRv6 の受信 interface の両方で `seg6_enabled=1` を設定し、SID を local 経路として登録します。
+
 ```bash
 # router1: 全VLAN 100トラフィックをSRv6 encapする（bd_idは省略して0にする）
 curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
@@ -278,7 +287,7 @@ curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: 
 }'
 
 # router3: decapして直接出力する（Linux native）
-ip -6 route add fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
+ip -6 route add local fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
 ```
 
 ### P2MP 構成（BD あり）

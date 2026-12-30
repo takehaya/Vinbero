@@ -422,21 +422,22 @@ kernel は VRF の port と VRF device に付けたアドレスの経路をこ�
 
 l3mdev rule は、VRF device かそれに enslave された interface での lookup を、その VRF の table へ向けます。kernel はこの rule を netns で最初の VRF device を作ったときにだけ追加し、一度消した rule を戻しません。rule が無いと、XDP が kernel へ渡した tenant の AC のパケットは main table で転送されます。
 
-`enable_l3mdev_rule` を指定しない VRF は、kernel device と AC を持つ間、l3mdev rule を保ちます。vinberod は reconcile のたびに family ごとに l3mdev rule を探します。reconcile が実行されるのは起動時、AC や policy の操作時、および AC を持つ VRF への device 作成時です。数えるのは kernel が追加するものと同じ標準形の rule だけです。selector や `not` が付いたもの (vinberod が読み取れない selector を含むものも含む) は、一部のパケットにしか一致しないため対象外とします。どの pref にも無ければ pref 1000 に追加し、追加した事実と理由を info log に出力します。動作中に消された rule も、次の reconcile で再追加します。
+`enable_l3mdev_rule` を省略すると、vinberod は kernel device のある VRF が有効な AC を持つか、IRB の bridge SVI から `l3_vrf` として参照されている間、l3mdev rule を保ちます。
+vinberod は reconcile のたびに family ごとに l3mdev rule を探します。起動時や AC、IRB、policy の変更時などに reconcile を実行します。数えるのは kernel が追加するものと同じ標準形の rule だけです。selector や `not` が付いたもの (vinberod が読み取れない selector を含むものも含む) は、一部のパケットにしか一致しないため対象外とします。どの pref にも無ければ pref 1000 に追加し、追加した事実と理由を info log に出力します。動作中に消された rule も、次の reconcile で再追加します。
 
 rule を置きたくない VRF には `enable_l3mdev_rule: false` を指定します。info log でもこの指定を案内します。vinberod はほかの rule の追加・削除・並べ替えを行わず、自分で追加した rule も VRF の削除時や vinberod の停止時に消したり戻したりしません。起動時は config を読んで設定が決まってから追加します。
 
 - `enable_l3mdev_rule: true` を指定すると、device の作成時と adopt 時にも rule を追加し、AC が無くても reconcile で保ちます。
-- `enable_l3mdev_rule: false` を指定すると、この VRF のためには rule を追加せず、AC を持つ間 warning を 1 度出力します。ただし rule は netns で family ごとに 1 つのため、ほかの VRF のために追加することはあります。
+- `enable_l3mdev_rule: false` を指定すると、この VRF のためには rule を追加せず、有効な AC または IRB の bridge SVI を持つ間に warning を 1 度出力します。ただし rule は netns で family ごとに 1 つのため、ほかの VRF のために追加することはあります。
 
 reconcile は、kernel が l3mdev rule より先に読む rule も調べます。同じ pref で l3mdev rule より先に追加された rule も対象です。tenant のパケットを別の table へ送りうる rule があれば、rule 自体は変更せずに `pref 100 from all lookup main` の形式で warning を 1 度ずつ出力します。次の rule は tenant のパケットを動かさないため warning に出しません。
 
-- table を引かない rule (`blackhole` など) です。
+- table の lookup と `goto` 以外の action を実行する rule (`blackhole` など) です。
 - local table を引く rule です。
 - `oif` を持つ rule (`not` の付いたものを除きます) です。
 - `uidrange` が uid 0 を含まない rule (`not` の付いたものを除きます) です。転送するパケットの lookup は uid 0 で行われます。
-- `iif` が AC でも VRF device でもない rule (`not` の付いたものを除きます) です。
-- `iif` が AC か VRF device であり、その VRF の table を引く rule です。ただし 1 つの interface に VLAN ごとに別の VRF の AC がある場合は除きます。
+- `iif` が AC、VRF device、IRB の bridge SVI のどれにも該当しない rule (`not` の付いたものを除きます) です。
+- `iif` に対応する VRF の table が 1 つだけで、その table を引く rule (`not` の付いたものを除きます) です。
 
 l3mdev rule の追加や rule の一覧の取得に失敗しても reconcile は続け、失敗は family ごとに warning を 1 度出力します。
 
@@ -463,7 +464,7 @@ IRB と CNI L2 bridge および IPv6 の制約は次のとおりです。
 - vinbero CNI の L2 network が使う bridge (ingress に tc filter `vinbero_cni_drop` を持ち node の stack への経路を塞いだ bridge) には IRB を付けられません。`vinbero vrf irb-attach` は bridge に何も変えずに `FailedPrecondition` で拒否し、error で bridge を示します。anycast IPv6 アドレスを持つ IRB は、IPv6 が無効な bridge (`net.ipv6.conf.<bridge>.disable_ipv6=1`) にも付けられず、同じく拒否します。CNI の側も IRB を持つ bridge domain を拒否します。詳細は [cni.md](cni.md) を参照してください。
 - 起動時に記録か config の IRB の bridge がこの状態になっていた場合は、bridge を示す error を log に出し、その IRB の MAC・master・アドレスを bridge に付けずに起動を続けます。記録のある IRB は VRF に残り、`VrfShow`・data plane の gateway entry・EVPN 広告にも残るため detach してください。記録の無い config の IRB は attach されません。再起動で bridge が作り直されると filter も消えて IRB が付き、その後の L2 network の ADD が拒否されます。
 - bridge の MTU が 1280 未満になると、kernel は IPv6 device と一緒に `disable_ipv6` も消します。起動時は記録と config のどちらの IRB でも、bridge と追加できなかった anycast IPv6 アドレスを示す warning を出し、MAC・master・anycast IPv4 アドレスを設定して起動を続けます。RPC で anycast IPv6 アドレスを指定して attach した場合 (`vinbero vrf irb-attach`) は失敗して変更を巻き戻しますが、記録には IPv6 アドレスを残し、MTU が 1280 以上になった後の attach か起動で追加します。detach は、kernel がその bridge に無いと返す IPv6 アドレスを既に無いものとして扱います。
-- IRB (`vinbero vrf irb-attach --vrf X`) は bridge を L3 VRF の SVI にし、anycast MAC の設定、L3 VRF への enslave、anycast アドレスの付与、state への記録を行います。起動時も記録から同じ処理を行います。MAC を設定するたびに kernel が bridge の neighbour (graceful restart で残す permanent な SVI neighbour を含みます。詳細は [persistence.md](persistence.md) を参照) を消去するため、MAC は bridge が別の MAC を持つときか、同じ MAC を設定ではなく port から得ているときだけ設定します。なお、`/sys/class/net` から判別できないときは warning を出して設定しません。
+- IRB は bridge を L3 VRF の SVI にし、anycast MAC の設定、L3 VRF への enslave、anycast アドレスの付与、state への記録を行います。起動時も記録から同じ処理を行います。MAC を設定するたびに kernel が bridge の neighbour (graceful restart で残す permanent な SVI neighbour を含みます。詳細は [persistence.md](persistence.md) を参照) を消去するため、MAC は bridge が別の MAC を持つときか、同じ MAC を設定ではなく port から得ているときだけ設定します。なお、`/sys/class/net` から判別できないときは warning を出して設定しません。
 - IRB の attach の途中で失敗した場合や state 書き込みに失敗した場合は、呼ぶ前の bridge に無かったアドレス (前の run や operator が付けた anycast アドレスは残します)、MAC、master を元に戻し、消していた以前の anycast アドレスを付け直します。ただし記録と同じ parameter の attach で書き込みに失敗したときは、disk の記録が既にその IRB を示しているため、付け直した状態を bridge に残して書き込みの error を返します。state の書き込みに失敗した detach は IRB を bridge に戻して記録を残します。元に戻した attach と detach では error で再試行を促します。
 - IRB の記録が bridge か L3 VRF を名指ししている間は、次の起動が止まるのを防ぐためその device の削除を拒否し、error で `vinbero vrf irb-detach --vrf X` を案内します。`vrf bridge-detach` は `FailedPrecondition` を返し、`vrf delete` は応答の error で返します。bridge が無くなった IRB の記録 (その名前の device が無いか別種の device になっている場合) を起動時に見つけたときは、warning を出して記録を消し起動を続けます。
 
@@ -495,7 +496,11 @@ EVPN export RT 付きの binding の再 bind と失敗時の挙動は次のと�
 
 ### 作成
 
-facet ごとに入口が違っても、name が同じなら同じ VRF に集まります。`ac-add` が先でも `vrf create` が先でも同じであり、順序の制約はありません。
+facet ごとに入口が違っても、name が同じなら同じ VRF に集まります。`ac-add`、`vrf create`、`bridge-attach`、`vrf-bgp bind` はどの順でも実行できます。
+
+`irb-attach` の前に、`--vrf` で指定する VRF に bridge を attach し、`--l3-vrf` で指定する VRF の kernel device を作成します。`--l3-vrf` を省くと `--vrf` と同じ VRF を使います。
+anycast MAC と、prefix 長を付けたアドレスを少なくとも 1 つ (`--anycast-ipv4`、`--anycast-ipv6`、または両方) 指定します。
+たとえば `evi-100` に bridge があり、`blue` に device がある場合は `vinbero vrf irb-attach --vrf evi-100 --l3-vrf blue --anycast-mac 02:00:00:00:00:01 --anycast-ipv4 10.10.0.1/24` を実行します。
 
 ### 削除
 
@@ -503,8 +508,9 @@ facet ごとに入口が違っても、name が同じなら同じ VRF に集ま�
 
 1. ingress AC が残っている場合は拒否します。先に `vrf ac-remove` で外してください。
 2. `vrf-bgp` binding が存在する場合は拒否します。先に `vrf-bgp unbind` で外してください。なお、vpnv4 または vpnv6 の RT を持つ最後の binding を外すと、その family は default-allow に戻って受信済みの経路がすべて入ります。詳細は [srv6_bgp.md](srv6_bgp.md#binding-と-locator-の変更による再評価) を参照してください。
-3. bridge facet が付いている場合は拒否します。先に `vrf bridge-detach` で外してください。
-4. その `vrf_id` の headend entry がある場合は拒否します。`vrf_id` は二度と使わないため、残すと名前で消せない entry になるためです。拒否の理由には owner ごとの件数と削除操作が表示されます。BGP の entry は binding を外すと loc-rib の再評価で非同期に消えるため、unbind 直後は拒否されることがありますが、消えてからやり直してください。
+3. この VRF が IRB facet を持つ場合や、別の VRF がこの VRF を `l3_vrf` として参照している場合は、該当する各 IRB facet を `vrf irb-detach` で外してください。
+4. bridge facet は `vrf bridge-detach` で外してください。
+5. その `vrf_id` の headend entry がある場合は拒否します。`vrf_id` は二度と使わないため、残すと名前で消せない entry になるためです。拒否の理由には owner ごとの件数と削除操作が表示されます。BGP の entry は binding を外すと loc-rib の再評価で非同期に消えるため、unbind 直後は拒否されることがありますが、消えてからやり直してください。
    - operator の entry は `vinbero headend-v4 delete --vrf X` または `headend-v4 flush --yes --vrf X` (v6 も同様) で削除します。
    - owner の無い entry は `headend-v4 flush --yes --vrf X` で削除します。
    - control plane plugin の entry は plugin が宣言から外すか、`vinbero plugin cplane unregister --name P` で登録を外します。
@@ -512,8 +518,8 @@ facet ごとに入口が違っても、name が同じなら同じ VRF に集ま�
    - entry が消えて owner の記録だけ残ったものは、operator と plugin の分を数えます。これらは上の flush や plugin の宣言更新で消えます。それ以外の owner の記録はどの API も表示も削除もしないため数えず、VRF と一緒に消します。
 
    検査は、headend entry を書く RPC や plugin が VRF 名を解決してから書き終えるまでの間を避けて行います。検査を通った時点から名前解決はその VRF を拒否するため、書きかけの entry を見落とすことはありません。書き手が待つのは検査の間だけで、device の teardown や state の保存の間は待ちません。
-5. End.T / DT4 / DT6 / DT46 の SID が device ifindex を参照している場合は拒否します。先に `sid delete` で外してください。参照チェック中に aux が読めない場合も fail-closed で拒否します。調べるのは VRF の記録にある ifindex と現在の名前が指す ifindex の両方です。Vinbero の外で device が作り直されると、次の `vrf create` か再起動まで両者は食い違います。名前の lookup が不存在以外の理由で失敗したときも拒否します。
-6. すべて clear であれば device を teardown し (その VRF が足した unreachable default も外します。詳細は [kernel device facet](#kernel-device-facet) を参照)、identity を削除します。ID は他の VRF には使いません。device 削除が失敗した場合は identity に触れず、再試行できます。
+6. End.T / End.DT4 / End.DT6 / End.DT46 / uT / End.T(REP) の SID または plugin の decap-VRF grant が device ifindex を参照している場合は、先に `sid delete` で SID を削除するか、grant を取り消してください。参照チェック中に aux が読めない場合も fail-closed で拒否します。調べるのは VRF の記録にある ifindex と現在の名前が指す ifindex の両方です。Vinbero の外で device が作り直されると、次の `vrf create` か再起動まで両者は食い違います。名前の lookup が不存在以外の理由で失敗したときも拒否します。
+7. すべて clear であれば device を teardown し (その VRF が足した unreachable default も外します。詳細は [kernel device facet](#kernel-device-facet) を参照)、identity を削除します。ID は他の VRF には使いません。device 削除が失敗した場合は identity に触れず、再試行できます。
 
 `global` と、Vinbero 管理外の raw な kernel device (先に `vrf create` で adopt すれば管理下に入ります) は削除できません。
 
@@ -531,16 +537,16 @@ ID は `ingress_vrf_map` への書き込み前に state へ保存します。さ
 1. state に保存した Ethernet Segment を `esi_map` に戻します。Ethernet Segment は interface を持たないため照合は行いません。ESI を持つ回線の最初のフレームから split horizon と DF 判定が効くように、次の回線より前かつ attach より前に完了させます。詳細は [persistence.md](persistence.md#ethernet-segment) を参照してください。
 2. state に保存した L2 headend の回線を `headend_l2_map` と ESI の表に戻します。保存した ifindex の interface が同じ名前と hardware address を持つものだけを戻し、削除中の印が付いたものと照合できないものは記録と entry を削除します。詳細は [persistence.md](persistence.md#l2-headend-の回線) を参照してください。次の reconcile が table を閉じるかを決める前に完了させます。
 3. `netresource.Reconcile` が state の device と bridge を kernel と突き合わせ、消えていれば再作成し、存在するものは Create と同じ検証と収束で adopt します。その前に各 entry の unreachable default の設定を config の値で決め (config に無い entry は記録の値、未決定なら既定)、opt-out になった entry が足した経路を外したうえで、opt-out していない entry の table に経路を追加します。L2 headend の circuit が port にある table は、[encap の外側の経路](#encap-の外側の経路) の確認と同じ基準で開けたままにします。実体化できない entry があれば stale な ifindex を FDB watcher や EVPN、SID 参照ガードに渡さないよう fail-closed で起動を拒否し、エラーに修復手順を出力します。起動を止める前に state を保存するため、それより前の entry に足した経路は Vinbero のものとして記録に残ります。
-4. `Manager.Restore` が保存された `vrf_id`、次に割り当てる ID、および実行時の AC を戻します。これより前に ID を割り当てる処理はありません。同じ ID を持つ 2 つの VRF や `next_vrf_id` 以上の ID のように矛盾した state は推測で直さずに起動を拒否します。続けて、pin された map のうち `vrf_id` を key に持つもの (headend と MUP uplink、それぞれの owner map) にある最大の `vrf_id` より上から割り当てるようにし、state file を失った場合でも状態が残っている ID を新しい VRF に渡さないようにします。
+4. device への attach に先立ち、記録済みの XDP plugin を slot に戻します。`Manager.Restore` が保存された `vrf_id`、次に割り当てる ID、および実行時の AC を戻します。これより前に ID を割り当てる処理はありません。同じ ID を持つ 2 つの VRF や `next_vrf_id` 以上の ID のように矛盾した state は推測で直さずに起動を拒否します。続けて、pin された map のうち `vrf_id` を key に持つもの (headend と MUP uplink、それぞれの owner map) にある最大の `vrf_id` より上から割り当てるようにし、state file を失った場合でも状態が残っている ID を新しい VRF に渡さないようにします。
 5. `--bgp-enabled` のとき、config の `bgp.vrf_bindings` の VRF に ID を割り当てます。続けて BGP の有無にかかわらず、state に保存した API 作成 binding の VRF を確認します。保存した ID があるため、通常は何も割り当てません。
-6. `seedVrfDevices` と `seedVrfBridges` が state を VRF オブジェクトに mirror し、再起動後も facet 付きの一級 VRF として見えるようにします。facet 化以前の bridge record は owning VRF を持たないため、bridge 名を仮の VRF 名として seed します。state file の `vrf` フィールドを書いて再起動すれば本来の VRF に移せ、仮の VRF は手順 8 の規則で消えます。
+6. `seedVrfDevices`、`seedVrfBridges`、`seedVrfIRBs` が state を VRF オブジェクトに mirror し、再起動後も facet 付きの一級 VRF として見えるようにします。facet 化以前の bridge record は owning VRF を持たないため、bridge 名を仮の VRF 名として seed します。state file の `vrf` フィールドを書いて再起動すれば本来の VRF に移せ、仮の VRF は手順 8 の規則で消えます。
 7. `loadVRFs` が config の `vrfs:` (冪等な device / bridge adopt、AC、policy) を適用します。config が `vrfs.default_deny` も `vrfs.deny_action` も書いていなければ、続けて state に保存した ingress policy (`vinbero vrf policy` で決めたもの) を戻します。手順 9 で data plane に書く前のため、attach 後の最初のパケットから効きます。詳細は [persistence.md](persistence.md#vrf-の-ingress-policy) を参照してください。
-8. `Manager.FinishRestore` が、起動時の読み込みで作られた VRF (`config` 付き) のうち、config がもう宣言しておらず AC・device・bridge・保存した binding のいずれも持たないものを外します。その ID は再利用せず、API で作った VRF は `vinbero vrf delete` まで残ります。続けて、どの VRF も持たない `vrf_id` の headend entry と owner 記録を owner に関係なく削除し、ID ごとに件数を log に出力します。BGP の applier と plugin の restore はこの後に動作します。
+8. `Manager.FinishRestore` が、起動時の読み込みで作られた VRF (`config` 付き) のうち、config がもう宣言しておらず AC・device・bridge・IRB facet・保存した binding のいずれも持たず、`l3_vrf` としても参照されていないものを外します。その ID は再利用せず、API で作った VRF は `vinbero vrf delete` まで残ります。続けて、どの VRF も持たない `vrf_id` の headend entry と owner 記録を owner に関係なく削除し、ID ごとに件数を log に出力します。BGP の applier と control plane plugin の restore はこの後に動作します。
 9. state を保存し、`ingress_vrf_map` と policy を書き込みます。この reconcile で interface の消えた `remove_with_interface` の AC を外し、もう一度保存します。続けて、前回の BGP applier が書いた entry を削除します。`--bgp-enabled` を付けない起動でも同様に削除します。詳細は [起動時の BGP の entry の削除](#起動時の-bgp-の-entry-の削除) を参照してください。
 10. `internal.devices` と、state に記録された実行時 attach の device に XDP / TC を attach します。
-11. state に保存した binding を戻します。config が同じ VRF を bind していれば config を優先します。詳細は [persistence.md](persistence.md#vrf-の-bgp-binding) を参照してください。BGP の applier、exporter、plugin はこの後に作成され、session もこの後に起動します。
+11. state に保存した API の binding を戻します。config が bind する VRF はここでは飛ばします。詳細は [persistence.md](persistence.md#vrf-の-bgp-binding) を参照してください。BGP の applier、exporter、control plane plugin はこの後に作成され、session もこの後に起動します。
 12. state の bridge とすべての bridge facet を FDB watcher に登録してから watcher を起動し、起動時に 1 回だけ届く既存の FDB dump を登録済み bridge で処理します。起動後に登録した bridge は、登録時点で既存の FDB を `fdb_map` に入れます。VRF オブジェクトの復元前に登録しようとすると起動を失敗させるため、順序の誤りで監視から漏れることはありません。
-13. locator を登録します。順序は cplane plugin の SID 予約の復元、`--bgp-enabled` 時の config の `bgp.locators`、state に保存した API 登録 locator (BGP の有無にかかわらず) です。予約の後なので plugin の function は使用中のまま戻り、config と名前または prefix が重なる保存 locator は config に負けます。BGP の applier・exporter・session、plugin の restore、auto-advertise の有効化、RPC server はこの後なので、binding の `default_locator` と `bgp.global.source_locator` は最初から解決できます。詳細は [persistence.md](persistence.md#locator) を参照してください。
+13. locator を登録します。順序は cplane plugin の SID 予約の復元、`--bgp-enabled` 時の config の `bgp.locators`、state に保存した API 登録 locator (BGP の有無にかかわらず) です。予約の後なので plugin の function は使用中のまま戻り、config と名前または prefix が重なる保存 locator は config に負けます。`--bgp-enabled` 時は locator を登録した後で `bgp.vrf_bindings` を適用します。BGP の applier・exporter・session、control plane plugin の restore、auto-advertise の有効化、RPC server はこの後なので、binding の `default_locator` と `bgp.global.source_locator` は最初から解決できます。詳細は [persistence.md](persistence.md#locator) を参照してください。
 14. `--bgp-enabled` のとき、session 起動の後に state から戻した Ethernet Segment の DF を選び直し、EVPN auto-advertise が有効であれば RD を持つものの RT4 を広告します。
 
 手順 5 から 7 の順は、ID を保存していなかった頃の割り当て順と同じです。`vrf_objects` の無い state で初めて起動しても、各 VRF は前回の起動と同じ ID を受け取ります。
@@ -564,6 +570,9 @@ RPC は `VrfService` に集約されています。
 | VRF 全体の削除 | `VrfDelete` | `vinbero vrf delete --name X` |
 | bridge attach (adopt 込み) | `VrfBridgeAttach` | `vinbero vrf bridge-attach --vrf X --name brN --bd-id N` |
 | bridge detach | `VrfBridgeDetach` | `vinbero vrf bridge-detach --vrf X` |
+| IRB gateway の attach | `VrfIrbAttach` | `vinbero vrf irb-attach --vrf evi-100 --l3-vrf blue --anycast-mac 02:00:00:00:00:01 --anycast-ipv4 10.10.0.1/24` |
+| IRB gateway の detach | `VrfIrbDetach` | `vinbero vrf irb-detach --vrf evi-100` |
+| IRB gateway の一覧 | `VrfIrbList` | `vinbero vrf irb-list` |
 | bridge member の追加 / 削除 | `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` | `vinbero vrf bridge-member-add\|bridge-member-remove --vrf X --interface I` |
 | AC 追加 (VRF の遅延作成込み) | `VrfAcAdd` | `vinbero vrf ac-add --vrf X --interface I [--vlan V] [--remove-with-interface]` |
 | AC 削除 | `VrfAcRemove` | `vinbero vrf ac-remove --vrf X --interface I [--vlan V]` |

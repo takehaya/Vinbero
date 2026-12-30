@@ -437,21 +437,22 @@ The kernel inserts routes for addresses configured on VRF ports and the VRF devi
 
 The l3mdev rule directs lookups on a VRF device or an interface enslaved to one into that VRF's table. The kernel installs this rule only when the first VRF device is created in a netns and never restores it if deleted. Without it, tenant AC packets handed to the kernel by XDP are forwarded using the main table.
 
-A VRF that leaves `enable_l3mdev_rule` unset maintains the l3mdev rule while it has both a kernel device and ACs. On every reconcile (at startup, on AC or policy operations, and when creating a device for a VRF with ACs), vinberod checks for a standard-shape l3mdev rule per family. Rules with selectors, `not`, or unreadable selectors match only a subset of tenant packets and do not count. If no qualifying rule exists at any priority, vinberod installs one at pref 1000 and logs an info message explaining why; a rule deleted at runtime is restored on the next reconcile.
+By default, vinberod maintains the l3mdev rule for a VRF with a kernel device while it has an active AC or serves as the `l3_vrf` for an IRB bridge SVI.
+On every reconcile (including startup and changes to ACs, IRB or policy), vinberod checks for a standard-shape l3mdev rule per family. Rules with selectors, `not`, or unreadable selectors match only a subset of tenant packets and do not count. If no qualifying rule exists at any priority, vinberod installs one at pref 1000 and logs an info message explaining why; a rule deleted at runtime is restored on the next reconcile.
 
 To opt a VRF out, set `enable_l3mdev_rule: false`, which the info log also mentions. vinberod never adds, deletes, or reorders other rules, and never deletes or restores rules it installed when deleting a VRF or shutting down. At startup, rules are added after loading config and settling settings:
 
 - `enable_l3mdev_rule: true`: also installs the rule on device creation or adoption, and reconcile maintains it even without ACs.
-- `enable_l3mdev_rule: false`: does not install the rule for this VRF and logs a warning once while the VRF has ACs. Because a netns shares one rule per family, another VRF may still cause the rule to be installed.
+- `enable_l3mdev_rule: false`: does not install the rule for this VRF and logs a warning once while the VRF has an active AC or an IRB bridge SVI. Because a netns shares one rule per family, another VRF may still cause the rule to be installed.
 
 Reconcile also inspects rules evaluated before the l3mdev rule, including rules at the same priority added earlier. Any rule that could steer tenant packets to another table is logged once as a warning in the form `pref 100 from all lookup main` without modifying rules. The following rules cannot divert tenant packets and are skipped:
 
-- rules that do not look up a table, such as `blackhole`
+- actions other than a table lookup or `goto`, such as `blackhole`
 - rules targeting the local table
 - rules with `oif`, except those with `not`
 - rules whose `uidrange` excludes uid 0 (except those with `not`), since forwarded packet lookups run as uid 0
-- rules whose `iif` is neither an AC nor a VRF device, except those with `not`
-- rules whose `iif` is an AC or VRF device and that look up that VRF's own table, unless the interface holds ACs for multiple VRFs across different VLANs
+- rules whose `iif` matches none of the ACs, VRF devices or IRB bridge SVIs, except those with `not`
+- rules that look up the only VRF table associated with their `iif`, except those with `not`
 
 Reconcile continues even if installing the l3mdev rule or listing rules fails, logging each failure once per family as a warning.
 
@@ -478,7 +479,7 @@ IRB, CNI L2 bridges, and IPv6 constraints are as follows:
 - A bridge used by a vinbero CNI L2 network (carrying the ingress tc filter `vinbero_cni_drop` blocking the host stack) cannot carry an IRB: `vinbero vrf irb-attach` fails with `FailedPrecondition` naming the bridge before modifying anything. An IRB with an anycast IPv6 address is likewise refused on a bridge with `net.ipv6.conf.<bridge>.disable_ipv6=1`. CNI also refuses bridge domains that already carry an IRB; see [cni.md](cni.md).
 - If startup finds a recorded or configured IRB whose bridge is in that state, it logs an error naming the bridge and continues without configuring that IRB's MAC, master, or addresses on the bridge. A recorded IRB stays on the VRF (visible in `VrfShow`, data plane gateways, and EVPN advertisements) and should be detached; an unrecorded config IRB is skipped. After a reboot recreates the bridge without the filter, the IRB attaches and subsequent L2 network ADDs are refused.
 - When bridge MTU drops below 1280, the kernel removes IPv6 and `disable_ipv6` from the bridge. At startup, vinberod handles recorded and configured IRBs identically: it logs a warning naming the bridge and missing IPv6 anycast address, configures MAC, master, and IPv4 anycast addresses, and continues. An explicit RPC `vinbero vrf irb-attach` requesting an IPv6 anycast address fails and rolls back, while existing records keep the IPv6 address and apply it on the next attach or start once MTU is 1280 or higher. Detach treats an IPv6 address absent from the bridge as already removed.
-- IRB (`vinbero vrf irb-attach --vrf X`) turns the bridge into an L3 VRF SVI by setting its anycast MAC, enslaving it to the L3 VRF, adding anycast addresses, and saving the IRB record; startup replays the same steps. Because setting the MAC flushes bridge neighbours including permanent SVI neighbours preserved across graceful restart (see [persistence.md](persistence.md)), vinberod sets the MAC only if the bridge has a different MAC or inherits it from a port, logging a warning and skipping if `/sys/class/net` cannot determine origin.
+- IRB turns the bridge into an L3 VRF SVI by setting its anycast MAC, enslaving it to the L3 VRF, adding anycast addresses, and saving the IRB record; startup replays the same steps. Because setting the MAC flushes bridge neighbours including permanent SVI neighbours preserved across graceful restart (see [persistence.md](persistence.md)), vinberod sets the MAC only if the bridge has a different MAC or inherits it from a port, logging a warning and skipping if `/sys/class/net` cannot determine origin.
 - On mid-attach or state-write failure, attach rolls back newly added addresses (preserving pre-existing anycast addresses), MAC, and master, and restores any deleted prior anycast address. If a state write fails when re-applying identical recorded parameters, the bridge keeps the restored settings since disk already matches, and the write error is returned. A detach whose state write fails restores the IRB on the bridge and retains the record; rolled-back calls tell the caller to retry.
 - While an IRB record references a bridge or L3 VRF, deleting either device is refused with an error pointing to `vinbero vrf irb-detach --vrf X` (`FailedPrecondition` on `vrf bridge-detach`, per-VRF error on `vrf delete`) so the next startup is not blocked. If startup encounters an IRB record whose bridge no longer exists or changed link type, it drops the record with a warning and continues.
 
@@ -510,7 +511,11 @@ Re-binding an EVPN export RT binding and handling failures work as follows:
 
 ### Creation
 
-Each facet has its own entry point, and all of them attach to the same VRF as long as the name matches. There is no ordering constraint between `ac-add`, `vrf create`, `bridge-attach`, and `vrf-bgp bind`.
+Use the same VRF name for facets that belong together. You can run `ac-add`, `vrf create`, `bridge-attach` and `vrf-bgp bind` in any order.
+
+Before `irb-attach`, attach the bridge to the VRF named by `--vrf` and create the kernel device for `--l3-vrf` (defaults to `--vrf`).
+Supply the anycast MAC and at least one address with a prefix length (`--anycast-ipv4`, `--anycast-ipv6` or both).
+For example, when `evi-100` has the bridge and `blue` has the device, run `vinbero vrf irb-attach --vrf evi-100 --l3-vrf blue --anycast-mac 02:00:00:00:00:01 --anycast-ipv4 10.10.0.1/24`.
 
 ### Deletion
 
@@ -518,8 +523,9 @@ Each facet has its own entry point, and all of them attach to the same VRF as lo
 
 1. Ingress ACs remain: refused; remove them first with `vrf ac-remove`.
 2. A `vrf-bgp` binding exists: refused; remove it first with `vrf-bgp unbind`. Note that removing the last binding carrying `vpnv4` or `vpnv6` RTs returns that family to default-allow so all received routes enter; see [srv6_bgp.md](srv6_bgp.md#re-evaluation-when-bindings-or-locators-change).
-3. A bridge facet is attached: refused; detach it first with `vrf bridge-detach`.
-4. Headend entries with that `vrf_id` exist: refused, because `vrf_id` is never reused and leftover entries could no longer be deleted by name. The refusal reports counts per owner and the command to remove them. Because BGP entries vanish asynchronously after unbind via loc-rib re-evaluation, retry deletion once they clear.
+3. If this VRF has an IRB facet or another VRF uses it as `l3_vrf`, run `vrf irb-detach` on each VRF with the referencing facet.
+4. Detach any bridge facet with `vrf bridge-detach`.
+5. Headend entries with that `vrf_id` exist: refused, because `vrf_id` is never reused and leftover entries could no longer be deleted by name. The refusal reports counts per owner and the command to remove them. Because BGP entries vanish asynchronously after unbind via loc-rib re-evaluation, retry deletion once they clear.
    - Operator entries: `vinbero headend-v4 delete --vrf X` or `headend-v4 flush --yes --vrf X`, and equivalently for v6.
    - Ownerless entries: `headend-v4 flush --yes --vrf X`.
    - Control plane plugin entries: have the plugin drop them from its declaration, or unregister the plugin with `vinbero plugin cplane unregister --name P`.
@@ -527,8 +533,8 @@ Each facet has its own entry point, and all of them attach to the same VRF as lo
    - Orphaned owner records whose entries disappeared are counted for operators and plugins (cleared by flush or plugin declaration updates); other orphaned owner records are not exposed by any API and are deleted alongside the VRF.
 
    The check synchronizes against the window between an RPC or plugin resolving a VRF name to an ID and completing its write, and once passed, name resolution refuses that VRF so half-written entries cannot slip through. Writers block only during the check, not during device teardown or state saving.
-5. An End.T/DT4/DT6/DT46 SID references the device ifindex: refused; delete it first with `sid delete`. Unreadable aux entries also fail closed. Both the recorded ifindex and the current ifindex of the VRF's name are checked because deletion acts by name and external device recreation diverges the two until adopted; lookup errors other than non-existence also refuse deletion.
-6. Once all checks pass, the device is torn down along with any unreachable defaults the VRF added (see [Kernel device facet](#kernel-device-facet)) and the VRF identity is deleted without reusing its ID. If device teardown fails, the identity remains intact so deletion can be retried.
+6. If an End.T, End.DT4, End.DT6, End.DT46, uT or End.T(REP) SID or a plugin decap-VRF grant references the device ifindex, delete the SID with `sid delete` or withdraw the grant first. Unreadable aux entries also fail closed. Both the recorded ifindex and the current ifindex of the VRF's name are checked because deletion acts by name and external device recreation diverges the two until adopted; lookup errors other than non-existence also refuse deletion.
+7. Once all checks pass, the device is torn down along with any unreachable defaults the VRF added (see [Kernel device facet](#kernel-device-facet)) and the VRF identity is deleted without reusing its ID. If device teardown fails, the identity remains intact so deletion can be retried.
 
 `global` and unmanaged raw kernel devices cannot be deleted; adopt an unmanaged device first with `vrf create` to bring it under management.
 
@@ -546,16 +552,16 @@ Boot proceeds in this order:
 1. Restore saved Ethernet Segments into `esi_map`. Because Ethernet Segments have no interface, no interface matching occurs. Restoring before circuits and attach ensures split horizon and DF election apply from the first frame; see [persistence.md](persistence.md#ethernet-segment).
 2. Restore saved L2 headend circuits into `headend_l2_map` and the ESI table, keeping only circuits whose saved ifindex still belongs to an interface with matching name and hardware address and deleting records/entries marked for deletion or mismatched; see [persistence.md](persistence.md#l2-headend-circuits). This finishes before the next reconcile decides whether to close tables.
 3. Run `netresource.Reconcile` to compare saved devices and bridges with the kernel, recreating missing ones and adopting existing ones with the same validation and convergence as Create. First it settles each entry's unreachable default setting from config (or recorded/default values), removes routes from newly opted-out entries, and installs routes on non-opted-out tables while leaving tables with L2 headend circuits open, matching the check in [Outer route of an encap](#outer-route-of-an-encap). Any entry that cannot be materialized fails closed and aborts startup with repair instructions so stale ifindexes never reach FDBWatcher, EVPN, or SID guards; state is saved before aborting so routes added earlier remain recorded as Vinbero's.
-4. Run `Manager.Restore` to restore saved `vrf_id` mappings, `next_vrf_id`, and runtime ACs before anything allocates IDs. Contradictory state (duplicate IDs or an ID at or above `next_vrf_id`) aborts startup rather than guessing. Allocation then advances past the highest `vrf_id` present in pinned `vrf_id`-keyed maps (headend, MUP uplink, and their owner maps) so even a lost state file never hands an occupied ID to a new VRF.
+4. Reload recorded XDP plugins into their slots before attaching devices. Run `Manager.Restore` to restore saved `vrf_id` mappings, `next_vrf_id`, and runtime ACs before anything allocates IDs. Contradictory state (duplicate IDs or an ID at or above `next_vrf_id`) aborts startup rather than guessing. Allocation then advances past the highest `vrf_id` present in pinned `vrf_id`-keyed maps (headend, MUP uplink, and their owner maps) so even a lost state file never hands an occupied ID to a new VRF.
 5. With `--bgp-enabled`, assign IDs to VRFs in `bgp.vrf_bindings` in config; then, regardless of BGP, inspect VRFs of API-created bindings saved in state, which normally already have IDs.
-6. Run `seedVrfDevices` and `seedVrfBridges` to mirror state into first-class VRF objects with facets. Legacy bridge records lacking an owning VRF are seeded under the bridge name as a provisional VRF; setting the `vrf` field in state and restarting moves them to their real VRF and lets step 8 drop the empty provisional VRF.
+6. Run `seedVrfDevices`, `seedVrfBridges` and `seedVrfIRBs` to mirror state into first-class VRF objects with facets. Legacy bridge records lacking an owning VRF are seeded under the bridge name as a provisional VRF; setting the `vrf` field in state and restarting moves them to their real VRF and lets step 8 drop the empty provisional VRF.
 7. Run `loadVRFs` to apply `vrfs:` from config, covering idempotent device/bridge adoption, ACs, and policy. If the config sets neither `vrfs.default_deny` nor `vrfs.deny_action`, restore the ingress policy saved in state from `vinbero vrf policy` before step 9 writes the data plane; see [persistence.md](persistence.md#vrf-ingress-policy).
-8. Run `Manager.FinishRestore` to drop startup-created (`config`-marked) VRFs no longer declared in config that hold no AC, device, bridge, or saved binding, without reusing their IDs; API-created VRFs stay until `vinbero vrf delete`. It then deletes headend entries and owner records for unowned `vrf_id` values regardless of owner and logs counts per ID, before the BGP applier and plugin restore run.
+8. Run `Manager.FinishRestore` to drop startup-created (`config`-marked) VRFs no longer declared in config that have no AC, device, bridge, IRB facet or saved binding and are not referenced as `l3_vrf`. Their IDs stay reserved. API-created VRFs stay until `vinbero vrf delete`. It then deletes headend entries and owner records for unowned `vrf_id` values regardless of owner and logs counts per ID, before the BGP applier starts and control plane plugins are restored.
 9. Save state, then write `ingress_vrf_map` and policy. Reconcile drops `remove_with_interface` ACs whose interfaces are gone and saves again. Next, purge entries written by the previous BGP applier even without `--bgp-enabled`; see [Removing BGP entries at startup](#removing-bgp-entries-at-startup).
 10. Attach XDP and TC to `internal.devices` and runtime-attached devices recorded in state.
-11. Restore bindings saved in state, with config bindings taking precedence on the same VRF; see [persistence.md](persistence.md#vrf-bgp-bindings). The BGP applier, exporter, plugins, and BGP sessions start afterward.
+11. Restore saved API bindings, skipping VRFs with a config binding. See [persistence.md](persistence.md#vrf-bgp-bindings). The BGP applier, exporter, control plane plugins and BGP sessions start afterward.
 12. Register bridges from state and all bridge facets with FDBWatcher before starting the watcher so the single startup FDB dump sees every bridge; bridges registered later load their existing FDB on registration. Attempting to register before VRF restoration fails startup so reordering steps can never leave bridges unwatched.
-13. Register locators in order: cplane plugin SID reservations, `bgp.locators` from config when `--bgp-enabled`, then API-registered locators saved in state (with or without BGP), so plugin functions stay reserved and config locators win on name or prefix overlap. BGP applier, exporter, sessions, plugin restore, auto-advertise, and the RPC server all start afterward so `default_locator` and `bgp.global.source_locator` resolve from the beginning; see [persistence.md](persistence.md#locator).
+13. Register locators in order: cplane plugin SID reservations, `bgp.locators` from config when `--bgp-enabled`, then API-registered locators saved in state (with or without BGP), so plugin functions stay reserved and config locators win on name or prefix overlap. With `--bgp-enabled`, apply `bgp.vrf_bindings` after registering the locators. The BGP applier, exporter, sessions, control plane plugin restore, auto-advertise and the RPC server all start afterward so `default_locator` and `bgp.global.source_locator` resolve from the beginning; see [persistence.md](persistence.md#locator).
 14. With `--bgp-enabled`, after sessions start, re-elect DF for Ethernet Segments restored from state and, when EVPN auto-advertise is enabled, advertise RT4 for those with an RD.
 
 Steps 5 through 7 preserve the original allocation order from before IDs were persisted, so even the first boot from a state file without `vrf_objects` assigns each VRF the same ID as the previous run.
@@ -579,6 +585,9 @@ All RPCs are grouped under `VrfService`.
 | Delete the whole VRF | `VrfDelete` | `vinbero vrf delete --name X` |
 | Attach a bridge (including adopt) | `VrfBridgeAttach` | `vinbero vrf bridge-attach --vrf X --name brN --bd-id N` |
 | Detach a bridge | `VrfBridgeDetach` | `vinbero vrf bridge-detach --vrf X` |
+| Attach an IRB gateway | `VrfIrbAttach` | `vinbero vrf irb-attach --vrf evi-100 --l3-vrf blue --anycast-mac 02:00:00:00:00:01 --anycast-ipv4 10.10.0.1/24` |
+| Detach an IRB gateway | `VrfIrbDetach` | `vinbero vrf irb-detach --vrf evi-100` |
+| List IRB gateways | `VrfIrbList` | `vinbero vrf irb-list` |
 | Add / remove a bridge member | `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` | `vinbero vrf bridge-member-add\|bridge-member-remove --vrf X --interface I` |
 | Add an AC (including lazy VRF creation) | `VrfAcAdd` | `vinbero vrf ac-add --vrf X --interface I [--vlan V] [--remove-with-interface]` |
 | Remove an AC | `VrfAcRemove` | `vinbero vrf ac-remove --vrf X --interface I [--vlan V]` |

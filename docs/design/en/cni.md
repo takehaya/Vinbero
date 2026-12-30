@@ -87,7 +87,7 @@ ADD proceeds in this order.
 5. Confirms that the VRF device exists on the host as a VRF with the `tableId` table, enslaves the host veth, and calls `VrfAcAdd` and `DeviceAttach`. The AC gets a `remove_with_interface` mark so vinberod removes it when the veth disappears.
 6. Finally adds the /32 and permanent neighbour to the VRF table. The advertisement goes out only after the veth is on the data plane.
 
-If IPAM ADD fails in steps 1 and 2, a lease may have been allocated before the failure, so the plugin runs IPAM DEL, removes the record, and returns the error. If the IPAM plugin binary is missing and could not be started, IPAM DEL is skipped. The record is kept when a lease may still remain:
+If IPAM ADD fails in steps 1 and 2, a lease may have been allocated before the failure, so the plugin runs IPAM DEL, removes the record, and returns the error. If the IPAM plugin could not start, the CNI skips IPAM DEL and removes the record. If the 2-minute deadline or a signal killed the plugin before it replied, the CNI leaves IPAM DEL to a later DEL or sweep. The record is kept when a lease may still remain:
 
 - The IPAM plugin stopped before replying due to the 2-minute deadline or a signal
 - The result could not be parsed and the follow-up IPAM DEL also failed
@@ -139,9 +139,10 @@ An L3 mode DEL that cannot connect to vinberod, or gets no reply in time while v
 3. Waits for vinberod to reply and retries `DeviceDetach` and `VrfAcRemove`. The wait lasts until 10 seconds after the plugin first failed to reach vinberod during that outage. If vinberod comes back, DEL finishes like a normal DEL.
 4. If the deadline passes with no reply, DEL still deletes the record and returns success. It writes a warning to stderr and sets `daemonUnreachable` in the op log.
 
-Outage state is tracked per `dataDir`. When L3 mode cleanup proceeds without reaching vinberod, it writes the outage start time and the last failure time to `dataDir/.daemon-unreachable`. This covers DEL, ADD rollback, cleanup of a previous attachment, and sweeps triggered by L2 mode commands. A successful ADD, or an L3 mode cleanup or L3 mode CHECK that gets a reply from vinberod, deletes this file unless another command recorded an unreachable failure after that call started. CHECK never writes the file, and L2 mode cleanup and CHECK neither read nor write it.
+Outage state is tracked per `dataDir`. When L3 mode cleanup proceeds without reaching vinberod, it writes the outage start time and the last failure time to `dataDir/.daemon-unreachable`. This covers DEL, ADD rollback, cleanup of a previous attachment, and sweeps triggered by L2 mode commands. A successful ADD, or an L3 mode cleanup or L3 mode CHECK that gets a reply from vinberod, deletes this file unless another command recorded an unreachable failure after that call started. CHECK never writes the file. L2 CHECK does not read it either. L2 cleanup never updates it and reads it only to forget an unwired attachment with no host veth.
 
-A command that takes the attachment lock ([Locks](#locks)) within 2 seconds of the last failure time is part of the same outage. A command that takes the lock more than 2 seconds later and fails to reach vinberod starts a new outage. Within one outage, the deadline cuts off ADD wiring and the first attempt of L3 mode cleanup. This includes L2 mode ADD and netlink steps, except deleting the VRF after a rejected bind, which waits up to the RPC timeout. If less than 1 second remains before the deadline, the cutoff is 1 second. L2 mode cleanup and CHECK in either mode do not cut their RPCs short.
+A command that takes the attachment lock ([Locks](#locks)) within 2 seconds of the last failure time is part of the same outage. A command that takes the lock more than 2 seconds later and fails to reach vinberod starts a new outage. The outage deadline limits waits for `.node.lock` during ADD and calls to vinberod during L2 and L3 ADD and the first L3 cleanup attempt.
+Netlink operations have no outage deadline. Deleting the VRF after a rejected bind can take the full RPC timeout. If less than 1 second remains before the deadline, the cutoff is 1 second. L2 cleanup uses the outage deadline only when the host veth is absent and the record contains neither a host ifindex nor either veth MAC (including when there is no record). CHECK in either mode uses the normal RPC timeout.
 
 With a stopped vinberod that refuses connections, concurrent or back-to-back L3 mode DELs do not each wait 10 seconds. They share the same deadline while commands for other pods proceed. A DEL that takes the lock after the deadline within the same outage proceeds without waiting, whereas a gap of more than 2 seconds starts a new outage with a fresh 10-second wait. If vinberod recovers and stops again, that counts as a new outage, except when the recovery and second stop happen within a single command. Delay between taking the lock and discovering vinberod is unreachable, such as a slow IPAM ADD, does not split an outage.
 
@@ -307,7 +308,7 @@ If the primary CNI masquerades traffic to destinations outside the cluster CIDR,
 On a dual-stack cluster, apply both the `iptables` and `ip6tables` rules if the CNI masquerades both IPv4 and IPv6.
 
 Packets that the kernel forwards between pods on the same node pass through the node's netfilter rules.
-Exclude traffic to the host veths from NAT.
+Exclude traffic to the host veths from NAT. Use `vb+` only if all interfaces starting with `vb` are Vinbero host veths. Otherwise, specify each host veth by name.
 The host veth has no IPv4 address, so masquerading drops the packet and `dmesg` shows `vbXXXXXXXXXXX ate my IP address`.
 
 ```bash
@@ -324,12 +325,16 @@ iptables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
 ip6tables -t nat -I POSTROUTING 1 -o br-l2 -j RETURN
 ```
 
-If the CNI also masquerades IPv6 traffic from the node, exempt the source prefix reserved for the nodes' BGP loopbacks (`2001:db8::/64` here).
-Otherwise, even with `src` on the route, the peer sees the node's `eth0` address and cannot match it to the configured BGP neighbor.
+If the CNI also masquerades IPv6 traffic from the node, preserve the BGP loopback as the TCP source so that the peer can match its configured neighbor.
+On node 1, match only packets from a local socket using `2001:db8::1/128` and addressed to the nodes' loopback range.
+Substitute each node's own address.
+Matching just the source range would also exempt forwarded packets and skip `KUBE-POSTROUTING` for unrelated destinations.
 
 ```bash
-ip6tables -t nat -I POSTROUTING 1 -s 2001:db8::/64 -j RETURN
+ip6tables -t nat -I POSTROUTING 1 -m owner --socket-exists -s 2001:db8::1/128 -d 2001:db8::/64 -j RETURN
 ```
+
+If the [prober](ecmp.md#prober) sends from the same loopback through an SR Policy, also exempt its local probes to the first SID's locator where necessary.
 
 ## Installation
 
@@ -431,7 +436,7 @@ pod netns                               node (host netns)
 
 - The pod side gets the IPAM prefix as it is, on-link. No pseudo gateway and no permanent neighbour are used. Because L2 carries only the directly connected subnet, ADD fails if IPAM returns external routes or a default route. IPv6 IPAM is out of scope and fails ADD if IPAM returns IPv6, though IPv6/ND can still travel as Ethernet traffic.
 - The host-side veth becomes a bridge member (`VrfBridgeMemberAdd`), a tenant AC `{veth, VLAN 0}` (`VrfAcAdd`), and a `headend_l2` circuit with `bd_id` (`HeadendL2Create`), and is attached to XDP with `DeviceAttach`.
-- In tc BUM mode, ADD registers the pod's MAC in the bridge's static FDB. RT2 can then be advertised before the pod has sent a single frame, so even a silent pod is reachable from other nodes.
+- ADD registers the pod's MAC in the bridge's static FDB in both BUM modes. In tc BUM mode, vinberod can then advertise RT2 before the pod has sent a single frame, so even a silent pod is reachable from other nodes.
 - This static FDB entry is sticky. Even if another port sends frames with this MAC as the source, the kernel does not move the entry to that port. If the entry moved, DEL would not find it on the pod's port, leaving the entry and RT2 advertisement behind.
 
 Frames the pod sends on `net1` are processed by the host veth's XDP. If the destination MAC is known in the bridge domain (learned through RT2), the frame is SRv6-encapsulated with End.DT2U and sent to the remote node; unknown unicast and broadcast/multicast are flooded as BUM to the RT3 peers. On the remote node End.DT2U/DT2M decapsulates the frame and delivers it to the local pod through the bridge domain's FDB.
@@ -476,7 +481,7 @@ ADD runs in the following order. The pod side stays down until the end to avoid 
 5. Creates the veth and, unless `txChecksumOffload: true` is set, turns off TX checksum offload on the pod side while it is still down.
 6. Makes the host veth a bridge member, sets `group_fwd_mask` on the port so reserved group addresses are forwarded, and brings it up.
 7. Sets up the front door with `VrfAcAdd`, `HeadendL2Create` (`bd_id`), and `DeviceAttach`.
-8. With tc BUM, registers the pod MAC in the bridge's static FDB.
+8. Registers the pod MAC in the bridge's static FDB.
 9. Finally gives the pod side its on-link address and brings it up.
 
 Each entry in `headend_l2_map`, `dx2v_map`, and `esi_map` belongs to the last writer through the API, and CNI manages only the VLAN 0 circuit on its own host veth.

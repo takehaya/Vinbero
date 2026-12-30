@@ -59,17 +59,19 @@ Thanks to MAC learning, unicast traffic from the second packet on is not sent to
 
 ```json
 {
-  "vlan_id": 100,
-  "interface_name": "eth0",
-  "src_addr": "fc00:1::1",
-  "segments": ["fc00:2::1", "fc00:3::3"],
-  "bd_id": 100
+  "headend_l2s": [
+    {
+      "vlan_id": 100,
+      "interface_name": "eth0",
+      "bd_id": 100
+    }
+  ]
 }
 ```
 
 Frames that arrive on VLAN 100 of `eth0` are handled as BD 100. A port of a VRF that Vinbero manages and closes with an unreachable default cannot be used here. Looking up the outer route of encapsulated packets or BUM copies in that port's VRF table stops forwarding, so `HeadendL2Create` returns an error. See [vrf.md](vrf.md#outer-route-of-an-encap) for details.
 
-- With `bd_id: 100`, MAC learning and FDB lookups are enabled. Encapsulation uses the `src_addr` and segments of the BD's peers, so the circuit's `segments` can be left out, and the circuit's `src_addr` and `segments` are not used for encap.
+- With `bd_id: 100`, MAC learning and FDB lookups are enabled. Encapsulation uses the `src_addr` and segments of the BD's peers, so you can omit both fields on the circuit. Values set on the circuit have no effect on encapsulation.
 - With `bd_id: 0` (the default), the circuit encapsulates every frame directly. Set `segments` to 1-9 entries for H.Encaps.L2 (the default) or 1-10 for H.Encaps.L2.Red. With 10 segments, H.Encaps.L2 needs 222 bytes for the Ethernet, IPv6 and SRH headers. Generic XDP and drivers with 256 bytes of headroom leave only 216 bytes, so XDP drops every such frame.
 - For direct encapsulation, set `src_addr` to this PE's IPv6 address. If omitted or set to `::`, the outer source is `::`. The first segment and any nonzero `src_addr` must be SRv6 node addresses: IPv6 unicast addresses without a zone, excluding loopback, link-local and IPv4-mapped addresses. Later segments can be IPv6 addresses or packed REPLACE-C-SID containers per RFC 9800. Neither `::` nor a zone is allowed in any segment.
 - `bd_id` is 0-65535 and `vlan_id` is 0-4095. Values out of range are rejected rather than truncated into another BD or VLAN.
@@ -79,10 +81,14 @@ Frames that arrive on VLAN 100 of `eth0` are handled as BD 100. A port of a VRF 
 
 ```json
 {
-  "trigger_prefix": "fc00:3::3/128",
-  "action": "SRV6_LOCAL_ACTION_END_DT2",
-  "bd_id": 100,
-  "bridge_name": "br100"
+  "sid_functions": [
+    {
+      "trigger_prefix": "fc00:3::3/128",
+      "action": "SRV6_LOCAL_ACTION_END_DT2",
+      "bd_id": 100,
+      "bridge_name": "br100"
+    }
+  ]
 }
 ```
 
@@ -122,7 +128,7 @@ This adds a remote PE to BD 100. When BUM traffic occurs, a copy is sent to ever
 - `peer delete` and `peer flush` also remove the remote MACs that End.DT2 learned behind the peers they delete, with one read of the FDB per command. Left there, they would send known unicast to whichever peer takes the slot next. Entries written with `FdbCreate` and static entries stay. The MACs are learned again behind the peer that now sends them, and vinberod runs the bridge FDB through EVPN again for a MAC that moved to a local port meanwhile.
 - Until those remote MACs are removed, a new peer (an operator's, a plugin's or one of BGP EVPN) is given such a slot only when no other slot in that range is free. A removal that fails is tried again before the next peer is placed in that range, and by the next `peer delete` or `peer flush`. `peer delete` reports an error on failure, and `peer flush` reports the count of peers it removed.
 
-The `oif` of a static entry created with `FdbCreate` must be the ifindex of an interface on this host. Static entries are not replaced by learning, so if you write an ifindex that does not exist, frames to that MAC received by End.DT2 are redirected to that ifindex and discarded until the entry is deleted. Unicast frames that come in from a local port are discarded in the same way in an xdp-mode BD that has a devmap. In a tc-mode BD, and in a BD without a devmap, they are passed to the bridge and follow the bridge's forwarding from there.
+`FdbCreate` requires the `oif` of a static entry to identify an interface on this host. It rejects zero, values above 2,147,483,647 and missing interfaces with `InvalidArgument`. MAC learning cannot repair a static entry that points at the wrong port.
 
 A static entry in BD 0 can be created, because End.DT2 with `bd_id` 0 looks it up. A group MAC (with the group bit set in the first octet) is accepted with a warning: frames to a group address are flooded and never steered by the entry, so the entry has no effect.
 
@@ -180,7 +186,7 @@ The first setup is a BD whose ACs are split across different Ethernet Segments, 
 
 A BD that mixes ports on no segment with ports on a segment, or that has ports on several segments, needs a port table to apply split horizon and the DF filter per port; see [srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon). Without a port table, the verdict of one AC's segment applies to every port of the BD, so a BUM frame from a remote PE leaves either all ports of the BD or none of them. A multi-homed CE can then receive duplicate frames, and a host behind another port can receive none.
 
-To avoid this, give every AC of the BD the same VLAN ID, place each AC on its own port, and keep the BD within 32 ACs and 8 segments. When a circuit creation produces this setup or startup detects one, vinberod logs a warning starting with `bridge domain mixes ports of an Ethernet Segment` that names the BD, the reason, and the segment whose verdict applies. In `rfc7432` mode, `es list` names that first segment in `FALLBACK_ESI`, and `V`, `SOURCE` and `ROLE` for every port in the BD follow that segment. `DF_STATUS`, N and rank still describe each listed segment.
+To avoid this, give every AC of the BD the same VLAN ID, place each AC on its own port, and keep the BD within 32 ACs and 8 segments. When a circuit creation produces this setup or startup detects one, vinberod logs a warning starting with `bridge domain mixes ports of an Ethernet Segment` that names the BD, the reason, and the segment whose verdict applies. In `rfc7432` mode, `es list` names that first segment in `FALLBACK_ESI`, and `V`, `SOURCE` and `ROLE` on every segment row for the BD follow that segment. `DF_STATUS`, `N` and `RANK` still describe each listed segment.
 
 The second setup is adding an AC's VLAN device as a bridge member, for example using `eth0.100` in the bridge for the AC `{eth0, 100}`. A frame decapsulated from a remote PE keeps the AC's tag 100, and `eth0.100` adds a second tag when the frame leaves through it. Hosts behind that port then receive no broadcast traffic from remote PEs, such as ARP.
 
@@ -210,7 +216,7 @@ The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to P
 
 End.DT2 can learn a remote MAC only if the frame's outer source matches a reverse key in the BD. For an EVPN peer, RT2 writes the key using the locator base derived from the advertised SRv6 SID. Without a SID Structure, the receiver assumes a `/48` locator. RT3 supplies a flood slot without writing a reverse key.
 
-End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with this PE, because the frame may come from a host on that segment, which is local here. A single-homed host behind an operator peer that sends no RT2 is learned only from a unicast frame that arrives through End.DT2, and frames to it are flooded until then.
+End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with this PE, because the frame may come from a host on that segment, which is local here. If such an operator peer sends no RT2 for a single-homed host, End.DT2 can still learn the host's unicast source MAC from a frame it receives. Frames to that host are flooded until then. End.DT2M can learn from BUM frames sent by peers that share no segment with this PE.
 
 For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base. If they differ, vinberod can warn and still advertise the route. The receiver can install the RT2 MAC in the FDB even when the frame's source misses the reverse key.
 
@@ -228,9 +234,9 @@ The tag belongs to the circuit, and only the PE holding the circuit knows it. RF
 
 Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned about a MAC behind PE3. Local frames do not refresh a remote entry's age either, so frames from a host that moved here do not keep its remote entry alive.
 
-How the control plane takes a MAC over depends on the mode. An xdp-mode BD uses the held-MAC notification from XDP, and a tc-mode BD uses the bridge's notification. If takeover does not occur and `fdb_aging_seconds` is above 0, the remote entry ages out and the host's next frame learns it as local.
+How the control plane takes a MAC over depends on the mode. An xdp-mode BD uses the held-MAC notification from XDP, and a tc-mode BD uses the bridge's notification. If takeover does not occur and `fdb_aging_seconds` is above 0, a dynamically learned remote entry ages out and the host's next frame learns it as local.
 
-With `fdb_aging_seconds: 0`, a remote entry never ages out. It keeps its place until the control plane takes the MAC over, removes it with the peer behind it, or overwrites it with another PE's RT2, and it counts against the BD's `max_learned_macs` while it stays. A BD that fills with remote entries takes no new local MAC into `fdb_map`: an xdp-mode BD floods frames to that MAC, and neither mode advertises its RT2.
+With `fdb_aging_seconds: 0`, a learned remote entry never ages out. It keeps its place until the control plane takes the MAC over, removes it with the peer behind it, or overwrites it with another PE's RT2, and it counts against the BD's `max_learned_macs` while it stays. Remote entries installed by BGP or control plane plugins are static. They never age out or count toward this limit, regardless of `fdb_aging_seconds`. A BD that fills with learned remote entries takes no new local MAC into `fdb_map`: an xdp-mode BD floods frames to that MAC, and neither mode advertises its RT2.
 
 A source MAC with the group bit set (broadcast or multicast) names no single host and is not learned, locally or from the core. A frame addressed to a group MAC is flooded without an FDB lookup.
 
@@ -257,7 +263,8 @@ When an attachment circuit stops running (its carrier is lost or it is set down)
 
 Three kinds of entries stay: static entries except those of a deleted interface (described above), entries written by a route, and in a tc-mode BD entries the bridge still holds on that port. The bridge keeps its static entries over a loss of carrier, and removes its dynamic ones itself and reports it. An entry the bridge holds on another port is removed: the host moved to the lost port without the bridge seeing it, so the bridge's removal of the MAC from the old port would otherwise leave the `fdb_map` entry and its RT2 behind. A circuit that runs again learns its MACs from its next frames.
 
-The link watcher checks this for interfaces with XDP attached. After each burst of link notifications, it reads each interface's state again and clears every lost port in one pass over `fdb_map`. It also runs the same check once a minute to catch any missed loss. Before the FDB watcher starts, or after a failed pass, removal waits for the next pass or the minute check.
+The link watcher checks this for interfaces with XDP attached. After each burst of link notifications, it reads each interface's state again and clears every lost port in one pass over `fdb_map`. A sweep checks for missed losses every minute and whenever the link watcher subscribes or resubscribes.
+If the FDB watcher has yet to start, the next notification pass or sweep can handle the removal once it starts. After a failed removal, the link watcher retries on the next sweep.
 
 ## Configuration examples
 
@@ -273,6 +280,8 @@ If a customer host sends tagged frames over a veth pair, [disable TX VLAN offloa
 
 ### Minimal P2P setup without a BD
 
+On router3, enable `seg6_enabled=1` both under `net.ipv6.conf.all` and on the SRv6 ingress interface. Install the SID as a local route.
+
 ```bash
 # router1: SRv6-encapsulate all VLAN 100 traffic (bd_id left out, so it is 0)
 curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: application/json' -d '{
@@ -281,7 +290,7 @@ curl -X POST $API/vinbero.v1.HeadendL2Service/HeadendL2Create -H 'Content-Type: 
 }'
 
 # router3: decapsulate and output directly (Linux native)
-ip -6 route add fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
+ip -6 route add local fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
 ```
 
 ### P2MP setup with a BD

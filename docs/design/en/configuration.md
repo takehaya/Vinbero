@@ -133,7 +133,7 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-The pinned maps are the control maps listed in `pinnedControlMaps` in `pkg/bpf/bpf.go`: SIDs (`sid_function_map`, `sid_aux_map`), headends (`headend_v4_map`, `headend_v6_map`, `headend_l2_map`), the FDB and `bd_peer`, MUP F-TEID, `dx2v_map`, `sr_policy_map`, ECMP groups, and `service_ingress_map`, each with its owner map. The Ethernet Segment maps `esi_map` and `esi_peer_map` (`pinnedRebuiltMaps`) are also pinned, though their contents survive only across a graceful restart and an incompatible pin is replaced rather than blocking startup; see [persistence.md](persistence.md#ethernet-segment). `stats`, `slot_stats`, `PROG_ARRAY`, `ecmp_live_map`, and similar runtime maps are not pinned, except that `settings.graceful_restart` pins `PROG_ARRAY` under a per-load name; see [persistence.md](persistence.md#attaching-the-xdp-program). For pin reuse rules including key sizes, see [persistence.md](persistence.md#pin-compatibility-conditions).
+The pinned maps are the control maps listed in `pinnedControlMaps` in `pkg/bpf/bpf.go`: SIDs (`sid_function_map`, `sid_aux_map`), headends (`headend_v4_map`, `headend_v6_map`, `headend_l2_map`), the FDB and `bd_peer`, MUP F-TEID, `dx2v_map`, `sr_policy_map`, `sr_policy_lists_map`, ECMP groups and `service_ingress_map`, along with the corresponding owner maps where present. The Ethernet Segment maps `esi_map` and `esi_peer_map` (`pinnedRebuiltMaps`) are also pinned, though their contents survive only across a graceful restart and an incompatible pin is replaced rather than blocking startup; see [persistence.md](persistence.md#ethernet-segment). `stats`, `slot_stats`, `PROG_ARRAY`, `ecmp_live_map`, and similar runtime maps are not pinned, except that `settings.graceful_restart` pins `PROG_ARRAY` under a per-load name; see [persistence.md](persistence.md#attaching-the-xdp-program). For pin reuse rules including key sizes, see [persistence.md](persistence.md#pin-compatibility-conditions).
 
 ### `settings.graceful_restart.*`
 
@@ -227,7 +227,7 @@ Short classic locators and short REPLACE-C-SID blocks can produce shorter SIDs, 
 
 On [kernels that reject updates to full LPM tries](getting_started.md#prerequisites), vinberod deletes the entry before writing the marker in a full `sid_function_map`.
 If writing the marker fails, it logs `SID removed without a hold` and leaves no hold.
-If reclaiming an address fails to write either the new SID or the marker after deletion, the hold survives without a marker until expiry or restart.
+If reclaiming an address fails to write either the new SID or the marker after deletion, the hold survives without a marker until it expires, an operator releases it or the daemon restarts.
 Other owners still cannot take the address, but a covering SID can be installed and receive the packets.
 
 ### `settings.l2.*`
@@ -262,6 +262,7 @@ Free unused FDB entries to make room now. To increase `settings.entries.fdb.capa
 
 Specify `capacity` as an integer from 0 to 4,294,967,295.
 For `ecmp_group.capacity` the maximum is 536,870,911 because each group needs eight path entries.
+For `sr_policy.capacity` the maximum is 4,294,967,294 because the loader reserves one extra trie slot for replacements.
 
 `max_entries` of each BPF map, set at load time. Without the key a map gets the default below, which can be smaller than the size compiled into the ELF: `fdb_map` is 8192 there, and the ECMP group tables are 4096 with `ecmp_path_map` at 32768, but they load with 1024 and `ecmp_path_map` at 8192. `capacity: 0` keeps the ELF size. A pinned map retains the size it was created with, so changing capacity makes the pin incompatible; see [persistence.md](persistence.md#pin-compatibility-conditions).
 
@@ -275,7 +276,7 @@ For `ecmp_group.capacity` the maximum is 536,870,911 because each group needs ei
 | `fdb.capacity` | `1024` | `fdb_map`, `fdb_owner_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_owner_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
-| `sr_policy.capacity` | `1024` | `sr_policy_map` |
+| `sr_policy.capacity` | `1024` | `sr_policy_map`, `sr_policy_lists_map` (one extra slot for replacements) |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map`, `ecmp_group_owner_map`, `ecmp_live_map` (`ecmp_path_map` is 8 times this) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` and `ad_cache_map` (both keyed by proxy circuit) |
 | `max_segments` | `10` | Has no effect: a segment list holds at most 10 segments, fixed when the data plane is built. Another value is accepted, and vinberod logs a warning at start |
@@ -687,7 +688,7 @@ Declares VRF objects at boot; see [vrf.md](vrf.md) for the design. Runtime chang
 | `vrfs.entries[].name` | string | VRF name. The reserved name `global` maps to vrf_id 0 (underlay); it can have ACs but not a kernel device |
 | `vrfs.entries[].table_id` | uint32 | A non-zero value creates a kernel VRF device or adopts an existing one. The FIB lookup target of End.DT4/DT6/DT46. The kernel-reserved 253 (default), 254 (main) and 255 (local) cannot be used; specifying one stops startup; see [vrf.md](vrf.md#kernel-device-facet) |
 | `vrfs.entries[].members` | []string | Interfaces to enslave to the device. Requires `table_id` |
-| `vrfs.entries[].enable_l3mdev_rule` | bool | Omitted: while the VRF has ACs, add the l3mdev ip rule at prio 1000 if it is missing. `true`: also add it when the device is created or adopted. `false`: do not add it, and log a warning while the VRF has ACs. Requires `table_id`; see [vrf.md](vrf.md#l3mdev-rule) |
+| `vrfs.entries[].enable_l3mdev_rule` | bool | By default, add a missing l3mdev rule at priority 1000 while the VRF has an active AC or an IRB bridge SVI. `true` also maintains the rule from device creation or adoption. `false` skips installation and warns while an AC or SVI is active. Requires `table_id`. See [vrf.md](vrf.md#l3mdev-rule) |
 | `vrfs.entries[].no_unreachable_default` | bool | Do not add the IPv4 / IPv6 `unreachable default` to the device's table. By default (false) it is added, so destinations not in the table stop there instead of going on to the main table. The value is applied at startup, taking precedence over the recorded state, and a changed value takes effect at the next startup, where opting out removes the routes Vinbero added. Requires `table_id` |
 | `vrfs.entries[].acs[].interface` | string | Ingress interface to classify into this VRF |
 | `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
