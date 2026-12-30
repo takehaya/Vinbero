@@ -59,6 +59,7 @@ type Vinbero struct {
 	// renameACs renames the runtime ACs of the devices whose renames
 	// vinberod follows (SetACRenamer); nil renames none. Guarded by devMu.
 	renameACs acRenamer
+	ingress   *deviceIngress // set before the first attachment
 	// bumDev is the device the tc BUM copies are cloned into; nil without
 	// one (bum_copy_dev.go). Guarded by devMu.
 	bumDev *bumCopyDev

@@ -66,7 +66,8 @@ type deviceAttachment struct {
 	kept bool
 	// formerNames are the names the device had before renames vinberod
 	// followed (Vinbero.formerNames).
-	formerNames []string
+	formerNames     []string
+	ingressRevision uint64
 }
 
 // deviceLinkOps is the kernel surface of a device attach. Tests replace it.
@@ -265,12 +266,12 @@ func (v *Vinbero) AttachDevice(name, mode string) (Device, error) {
 	return d, saved()
 }
 
-// attachLocked attaches TCX and XDP to name as a pair (see openLinks): if
+// attachOnceLocked attaches TCX and XDP to name as a pair (see openLinks): if
 // the XDP attach fails, the TCX link is closed again so no half-attached
 // device is left.
 // An internal.devices entry always uses internal.bpf.device_mode, the mode
 // the next start attaches it in. Caller holds v.devMu.
-func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
+func (v *Vinbero) attachOnceLocked(name, mode string, restoreMember bool) (*deviceAttachment, error) {
 	mode, flags, err := v.resolveMode(mode)
 	if err != nil {
 		return nil, err
@@ -329,6 +330,9 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	}
 
 	a := &deviceAttachment{Device: Device{Name: name, Ifindex: ifindex, Mode: mode, Config: fromConfig}}
+	if err := v.checkIngressLocked(a, restoreMember); err != nil {
+		return nil, err
+	}
 	// Before XDP sees the first frame. A driver may rebuild its rings for
 	// the change. A failed attach turns back on what this one turned off.
 	var turned []string
@@ -447,6 +451,10 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 	}
 	a.xdp, a.xdpTaken, xdpPinned, err = v.openLink(pinXDP, a.Ifindex, a.Mode, func() bool { return tcPinned }, func() (link.Link, error) {
 		if err := v.ownTakenTC(a, &tcPinned); err != nil {
+			return nil, err
+		}
+		// RX VLAN and TC setup may have taken time. Check the port again.
+		if err := v.checkIngressLocked(a, false); err != nil {
 			return nil, err
 		}
 		return ops.attachXDP(a.Ifindex, flags)
@@ -652,6 +660,9 @@ func (v *Vinbero) detachLocked(name string) (detached string, closeErr error, sa
 		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
 	} else {
 		delete(v.uncertainAttach, name)
+		if v.ingress != nil {
+			v.ingress.mgr.DeviceDetached(uint32(a.Ifindex))
+		}
 	}
 	v.logger.Info("Detached device", zap.String("device", name))
 	saved = done
@@ -830,6 +841,16 @@ func (v *Vinbero) markNativeIngressLocked(a *deviceAttachment, attached bool) {
 // dropLocked forgets a stale attachment (its interface is gone or was
 // recreated). Caller holds v.devMu.
 func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
+	if v.ingress != nil {
+		// If the index is vacant now, even entries written after the
+		// last successful XDP link check belong to a deleted port.
+		if rev := v.ingress.mgr.IngressRevision(); rev != a.ingressRevision {
+			if _, err := v.linkOps().name(a.Ifindex); errors.Is(err, ErrNoInterface) {
+				a.ingressRevision = rev
+			}
+		}
+		v.ingress.mgr.DeviceDeleted(uint32(a.Ifindex), a.ingressRevision)
+	}
 	if err := v.closeAttachments(true, a); err != nil {
 		v.logger.Debug("close stale device links", zap.String("device", a.Name), zap.Error(err))
 		v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))

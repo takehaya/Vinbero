@@ -38,6 +38,7 @@ func (m *Manager) RenameRuntimeACsLater(renames map[string]InterfaceRename) func
 	moves := m.acMovesLocked(renames)
 	m.moveACsLocked(moves)
 	if len(moves) > 0 {
+		m.bindings = nil
 		m.dirty = true
 	}
 	m.mu.Unlock()
@@ -115,6 +116,12 @@ func (m *Manager) moveACsLocked(moves []acMove) {
 		v := m.byName[name]
 		renameEach(v.ACs, to)
 		renameEach(v.RemoveWithInterface, to)
+	}
+	// Former ports follow the AC that still protects them.
+	for port, key := range m.former {
+		if ac, ok := byVRF[key.vrf][key.ac]; ok {
+			m.former[port] = runtimeACKey{key.vrf, ac}
+		}
 	}
 	idx := make(map[runtimeACKey]uint32, len(moves))
 	m.goneMu.Lock()

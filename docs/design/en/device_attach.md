@@ -15,6 +15,22 @@ Attaches are managed per interface. One attach is a pair: the XDP entry program 
 
 By default the bpf_link is not pinned. The attach is tied to the daemon's lifetime and is removed from the kernel when the daemon exits. After a restart, recovery re-attaches from the state file, following the same approach as the other resources in [persistence.md](persistence.md). With `settings.graceful_restart.enabled`, the link is pinned and stays attached even when the daemon stops. The next daemon takes over the link as described in [attaching the XDP program](persistence.md#attaching-the-xdp-program).
 
+Before attaching XDP, vinberod checks the [ACs](vrf.md) for the interface name and its altnames against the VLANs and VRFs programmed for the current ifindex.
+If a recreated port needs a new mapping, vinberod reconciles that port once and checks again before attaching it.
+A port renamed while detached can still have tenant ACs under its old name.
+`DeviceAttach` returns `FAILED_PRECONDITION` if any of those VLANs lacks a replacement AC.
+Add the AC under the new name or remove the old AC before retrying.
+After a confirmed deletion, a replacement cannot inherit an explicit `global` AC by ifindex alone.
+Under default-deny, add the AC under the replacement's current name to let its traffic through.
+
+If a recorded member comes back without a master, vinberod puts it back on its bridge or kernel VRF device and logs a warning.
+It leaves an existing master in place.
+If the kernel refuses a bridge member, vinberod warns and continues.
+If the port cannot rejoin its VRF device or its names point to different masters, check the membership records and retry the attach.
+A port with an L2 headend circuit cannot rejoin a VRF whose table ends in an unreachable default.
+Move the circuit off the port or [keep the table open](vrf.md#outer-route-of-an-encap) before retrying.
+Bridge membership alone does not select a tenant VRF for XDP. That requires an AC.
+
 ## API
 
 | Operation | RPC | CLI |

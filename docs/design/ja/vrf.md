@@ -54,7 +54,11 @@ config の `vrfs.entries[].acs` に宣言した AC は、起動時と起動後�
 
 - 設定の誤りを見逃さないため、起動時に interface を解決できなければ起動を失敗させます。
 - 起動後に interface が削除された場合は、`VrfAcAdd` と同じく warning を 1 度出してその AC だけを飛ばし、他の AC や policy の操作を続けられます。同じ名前の interface が戻れば次の reconcile から再び効きます。戻る前にその AC を `VrfAcAdd` で指定すると、効いていないことが分かるようにエラーを返します。戻らないまま vinberod を再起動すると起動に失敗するため、使わない AC は config からも削除してください。
-- 削除ではなく改名された場合 (前の reconcile で解決した ifindex の interface が残っており、vinberod の XDP link がまだ付いている場合) や、それを確かめられない場合は飛ばさず、reconcile を失敗させて `ingress_vrf_map` を変更しません。飛ばすとその port のパケットが `vrf_id` 0 に分類されるためです。
+- 改名した port に vinberod の XDP link が残っていると確認できれば、その ifindex の entry を残して warning を出します。
+  別の port が以前の名前を引き継いだ場合は、その port にも reconcile で同じ VRF を設定します。
+  元の port の entry は、detach するか、AC を削除するか、その port の同じ VLAN に別の AC を指定するまで残ります。
+  再起動すると、この対応は失われます。
+  config で指定した名前の interface がなく、元の port に XDP link が残っているかも確認できない場合は、reconcile が失敗し、`ingress_vrf_map` は変わりません。
 
 `VrfAcAdd` の AC に `remove_with_interface` を付ける (`vinbero vrf ac-add --remove-with-interface`) と、interface 消滅時に自動で片付けます。
 

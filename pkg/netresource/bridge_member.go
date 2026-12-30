@@ -267,3 +267,28 @@ func (m *ResourceManager) enslaveRuntimeMembers(bridge string, ifindex uint32, m
 	}
 	return kept
 }
+
+// RestoreMember puts a recreated port back on its recorded bridge or VRF
+// device. Check both ends before enslaving, and never move a port away
+// from another master. The existing membership record stays unchanged.
+func (m *ResourceManager) RestoreMember(name string, index uint32, master string, masterIndex, table uint32) error {
+	port, err := netlink.LinkByName(name)
+	if err != nil {
+		return err
+	}
+	link, err := netlink.LinkByName(master)
+	if err != nil {
+		return err
+	}
+	_, bridge := link.(*netlink.Bridge)
+	vrf, isVRF := link.(*netlink.Vrf)
+	if uint32(port.Attrs().Index) != index || uint32(link.Attrs().Index) != masterIndex ||
+		!(bridge && table == 0 || isVRF && vrf.Table == table) {
+		return fmt.Errorf("port %s or master %s changed before restoring membership", name, master)
+	}
+	if err := m.enslave(port, link, false); err != nil {
+		return err
+	}
+	m.logger.Warn("Restored device membership before attach", zap.String("device", name), zap.String("master", master))
+	return nil
+}
