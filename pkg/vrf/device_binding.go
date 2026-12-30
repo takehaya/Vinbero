@@ -208,6 +208,7 @@ func (m *Manager) keepAttachedPorts(res *resolvedACs, previous formerPorts, targ
 			delete(res.former, port)
 			continue
 		}
+		m.markRemovalCandidate(port.Ifindex)
 		if held, err := check(port.Ifindex); !held && err == nil {
 			delete(res.former, port)
 			continue

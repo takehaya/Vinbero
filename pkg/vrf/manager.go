@@ -145,7 +145,7 @@ type VRF struct {
 type Manager struct {
 	mutations         sync.Mutex
 	releasedInWrite   map[uint32]portRelease // detached or deleted during reconcile
-	changing          map[uint32]bool        // ifindexes affected by the current map write
+	changing          map[uint32]bool        // ifindexes under review for removal or affected by the write
 	ingressRevision   uint64                 // last full resolution of AC names
 	bindings          *deviceBindings        // invalidated under mu on AC, member or ingress changes
 	ingressIncomplete bool                   // map and policy have not both been written
@@ -1709,6 +1709,7 @@ func (m *Manager) reconcileIngress(resolve func(string) (uint32, error), prog Pr
 	// an AC. The old binding index cannot tell us about that AC yet.
 	m.mu.Lock()
 	m.releasedInWrite = make(map[uint32]portRelease)
+	m.changing = make(map[uint32]bool)
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -1753,6 +1754,14 @@ func (m *Manager) reconcileIngress(resolve func(string) (uint32, error), prog Pr
 	}
 	m.setIngressMapping(res, previous, snaps, target, err == nil)
 	return res.gone, err
+}
+
+// A name can return after HoldsPort finds no attachment. Make the attach
+// wait for repair before deciding whether to remove the port's entry.
+func (m *Manager) markRemovalCandidate(index uint32) {
+	m.mu.Lock()
+	m.changing[index] = true
+	m.mu.Unlock()
 }
 
 // SetIngressVrf leaves unchanged entries in place. A concurrent attach
@@ -2080,6 +2089,7 @@ func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) (uint32, error) 
 		}
 		return 0, goneErr
 	}
+	m.markRemovalCandidate(last)
 	exists, err := m.ifindexExists(last)
 	if check := m.portChecker(); exists && err == nil && check != nil {
 		exists, err = check(last)

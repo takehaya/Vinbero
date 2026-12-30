@@ -616,8 +616,57 @@ func TestDeviceIngressUnrelatedWriteBeforeXDP(t *testing.T) {
 		if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
 			t.Errorf("new AC still being written: %v", err)
 		}
+		// Once q changes name the old map looks complete for that port,
+		// even though the write is about to put it into a tenant.
+		renameIface(ops.fakeLinkOps, "q", "r")
+		a.Name = "r"
+		if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
+			t.Errorf("port renamed during the first write of its AC: %v", err)
+		}
 	}
 	addIngressAC(t, m, ops, "q", 0, true)
+}
+
+func TestDeviceIngressReturnDuringResolution(t *testing.T) {
+	for _, phase := range []string{"missing", "moved"} {
+		t.Run(phase, func(t *testing.T) {
+			v, m, ops := newIngressDevice(t)
+			id := addIngressAC(t, m, ops, "p4", 0, true)
+			renameIface(ops.fakeLinkOps, "p4", "p5")
+			if phase == "moved" {
+				ops.ifindexes["p4"] = 99
+			}
+			// The lookup saw no XDP link. Return the name and start an
+			// attach before reconciliation can publish the new mapping.
+			checked := false
+			m.SetPortCheck(func(idx uint32) (bool, error) {
+				held, err := v.HoldsPort(idx)
+				if checked || idx != 10 {
+					return held, err
+				}
+				checked = true
+				renameIface(ops.fakeLinkOps, "p5", "p4")
+				v.devMu.Lock()
+				_, attachErr := v.attachOnceLocked("p4", "", true)
+				v.devMu.Unlock()
+				var stale *staleIngress
+				if !errors.As(attachErr, &stale) || ops.live() != 0 {
+					t.Errorf("attach must wait for repair: err=%v, links=%v", attachErr, ops.calls)
+				}
+				return held, err
+			})
+			if err := m.Reconcile(ops.resolve, ops); err != nil {
+				t.Fatal(err)
+			}
+			if !checked || ops.mapping[bpf.IngressACKey{Ifindex: 10}] != 0 {
+				t.Fatalf("expected removal of the old entry, got %v", ops.mapping)
+			}
+			attachIngress(t, v, "p4")
+			if ops.mapping[bpf.IngressACKey{Ifindex: 10}] != id || !slices.Equal(ops.got, []uint32{id}) {
+				t.Fatalf("map %v, VRFs at XDP attach %v, want [%d]", ops.mapping, ops.got, id)
+			}
+		})
+	}
 }
 
 func TestDeviceIngressReturnDuringMapWrite(t *testing.T) {
