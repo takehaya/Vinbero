@@ -12,6 +12,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -869,7 +870,13 @@ func TestDeviceIngressClosedTableNeedsEvidenceOfCircuit(t *testing.T) {
 		t.Fatal(err)
 	}
 	maps := newFakeL2Maps()
-	v.l2 = NewL2Circuits(maps, nil, nil)
+	// Delete can clear the map and then fail to remove the saved record.
+	store := &fakeL2Store{mem: []netresource.ManagedL2Circuit{{Ifindex: 10, VLAN: 42, Deleting: true}}}
+	v.l2 = NewL2Circuits(maps, store, nil)
+	a := &deviceAttachment{Device: Device{Name: "p4", Ifindex: 10}}
+	if err := v.checkIngressLocked(a, false); !errors.Is(err, vrf.ErrIngressChanged) {
+		t.Fatalf("deleted circuit let the port stay masterless: %v", err)
+	}
 	maps.failWhere = true
 	if _, err := v.AttachDevice("p4", ""); err == nil || !strings.Contains(err.Error(), "injected lookup failure") || ops.live() != 0 {
 		t.Fatalf("unreadable circuit map: err=%v, links=%v", err, ops.calls)

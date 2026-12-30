@@ -55,7 +55,9 @@ func (v *Vinbero) keepMasterless(index uint32, repair vrf.DeviceRepair) (bool, e
 	if repair.Table == 0 || !v.ingress.mgr.TableClosed(repair.Table) {
 		return false, nil
 	}
-	return v.hasHeadendL2(index)
+	// A saved record can outlast the circuit if the final save of a
+	// delete fails. Only a circuit in the map needs the exception.
+	return v.hasHeadendL2(index, false)
 }
 
 func (v *Vinbero) checkIngressLocked(a *deviceAttachment, restoreMember bool) error {

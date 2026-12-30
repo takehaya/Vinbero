@@ -182,7 +182,7 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 	if v.bumCopyDevDeleted(ifindex) {
 		return
 	}
-	hasL2, l2Err := v.hasHeadendL2(uint32(ifindex))
+	hasL2, l2Err := v.hasHeadendL2(uint32(ifindex), true)
 	// On a map read failure still confirm deletion and try cleanup.
 	hasL2 = hasL2 || l2Err != nil
 	hasFdb := v.mapOps != nil && v.mapOps.MayHaveStaticFdbOif(uint32(ifindex))
@@ -251,13 +251,13 @@ func (v *Vinbero) hasAttachment(ifindex int) bool {
 	return ok
 }
 
-func (v *Vinbero) hasHeadendL2(ifindex uint32) (bool, error) {
+func (v *Vinbero) hasHeadendL2(ifindex uint32, includeSaved bool) (bool, error) {
 	if ifindex == 0 {
 		return false, nil
 	}
 	switch {
 	case v.l2 != nil:
-		return v.l2.hasIfindex(ifindex)
+		return v.l2.hasIfindex(ifindex, includeSaved)
 	case v.mapOps != nil:
 		return v.mapOps.HasHeadendL2(ifindex)
 	default:

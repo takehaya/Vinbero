@@ -40,8 +40,10 @@ Any successful AC or ingress policy RPC runs a full reconcile, even an AC change
 Once that clears the detached port's entry, the same attach succeeds in the global VRF (`vrf_id` 0) without a replacement AC, as in v0.2.1.
 Always check the AC for the current name before attaching a tenant port.
 
-After a confirmed deletion, a replacement cannot inherit an explicit `global` AC by ifindex alone.
+When vinberod confirms the deletion of an attached port, the replacement cannot inherit an explicit `global` AC by ifindex alone.
 Under default-deny, add the AC under the replacement's current name to let its traffic through.
+If the old port was already detached when it disappeared, its `global` entry can remain.
+Check the ACs and run a full reconcile before attaching a replacement that reuses the ifindex.
 
 ### Restoring bridge and VRF membership
 

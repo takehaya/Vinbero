@@ -43,8 +43,10 @@ vinberod は AC や ingress policy を変更する RPC のたびに全体を rec
 このとき、port は v0.2.1 と同じく global VRF（`vrf_id` 0）に入ります。
 tenant の port を attach する前に、現在の名前で AC があることを確認してください。
 
-削除を確認した port と同じ ifindex を持つだけでは、新しい port は `global` の AC を引き継ぎません。
+vinberod が attach 中の port の削除を確認した場合、新しい port が同じ ifindex を使っても、`global` の AC は引き継ぎません。
 default-deny が有効な場合は、新しい port の現在の名前で AC を追加すると通信が通ります。
+一方、detach した後に port を削除すると、`global` の entry が残ることがあります。
+同じ ifindex を使う別の port を attach する前に、AC を確認し、全体の reconcile を実行してください。
 
 ### bridge と VRF の member の復旧
 
