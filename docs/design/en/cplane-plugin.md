@@ -3140,9 +3140,9 @@ The one that declares later is refused as another owner's declaration, as withou
 While input is incomplete, the host does not let declarations be opened.
 The custom behavior logs that only once, and declares again when the next replay completes, not on every event or tick.
 A composition refused for any other reason is logged and declared again the next time routes change.
-BGPPath is encoded with the GoBGP packet codec fixed by the host (`gobgp-v4.11.0-mup-draft01/binary-v1`).
+BGPPath is encoded with the GoBGP packet codec fixed by the host (`gobgp-463bc5ff-mup-draft01/binary-v1`).
+Rebuild plugins with the host’s SDK and GoBGP replacement before upgrading. The previous codec loses some Color and EVPN flags when it re-encodes a path.
 The SDK's `DecodeInputConfig` refuses an envelope whose codec differs from its own, so a plugin built with another version of the SDK fails in `Configure`.
-In that case, rebuild the plugin with the same SDK version as the host's Vinbero and the same GoBGP replace.
 Strict JSON decoding is provided in common by the SDK's `jsonconfig`, with the same result on both backends.
 
 ## Writing a plugin

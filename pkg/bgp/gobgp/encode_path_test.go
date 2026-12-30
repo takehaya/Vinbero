@@ -289,3 +289,42 @@ func TestGoBGPAdapterOwnsDecodedData(t *testing.T) {
 		}
 	}
 }
+
+// Older packet codecs accepted these attributes but lost flags when a
+// guest serialized the decoded path again.
+func TestPluginBGPPathPreservesFlags(t *testing.T) {
+	for name, wire := range map[string][]byte{
+		"color":        {0xc0, 16, 8, 3, 11, 0x40, 0, 0, 0, 0, 100},
+		"tunnel color": {0xc0, 23, 14, 0, 8, 0, 10, 4, 8, 3, 11, 0x80, 0, 0, 0, 0, 100},
+		"multicast":    {0xc0, 16, 8, 6, 9, 0, 3, 0, 0, 0, 0},
+		"layer 2":      {0xc0, 16, 8, 6, 4, 0, 3, 5, 0xdc, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			attr, err := gobgppkt.GetPathAttribute(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := attr.DecodeFromBytes(wire); err != nil {
+				t.Fatal(err)
+			}
+			p := pluginBGPFixtures(t)["evpn"]
+			p.Attrs = []gobgppkt.PathAttributeInterface{attr}
+			event, ok := pathToRouteEvent(p)
+			if !ok {
+				t.Fatal("path not delivered")
+			}
+			route := decodePluginInput(t, cplane.EncodeRouteEvent(event))
+			decoded, err := gobgppath.Decode(route)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded.Attributes) != 1 {
+				t.Fatalf("got %d attributes", len(decoded.Attributes))
+			}
+			got, err := decoded.Attributes[0].Serialize()
+			if err != nil || !bytes.Equal(got, wire) {
+				t.Fatalf("guest serialized %x as %x: %v", wire, got, err)
+			}
+		})
+	}
+}

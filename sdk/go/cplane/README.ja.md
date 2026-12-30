@@ -531,9 +531,10 @@ GoBGP の native なパケットの型を使うには、任意の `cplane/gobgpp
 この adapter は GoBGP の server の呼び出しを提供せず、書き込みの権限も変えません。
 codec は host の MUP fork に固定されています。
 この package を使う module は、[observer の例](../../examples/cplane-bgp-observer/go.mod) にある GoBGP の replace を同じように書かなければなりません。
-`cplane.BGPPathCodec` はこの codec を `gobgp-v4.11.0-mup-draft01/binary-v1` と名付け、host は自分の値を configure の envelope とすべての `BGPPath` に載せて送ります。
+`cplane.BGPPathCodec` はこの codec を `gobgp-463bc5ff-mup-draft01/binary-v1` と名付け、host は自分の値を configure の envelope とすべての `BGPPath` に載せて送ります。
+以前の codec では、再符号化すると Color と EVPN の一部のフラグが失われます。更新前に、host と同じ SDK と GoBGP の replace を使って plugin をビルドし直してください。
 `DecodeInputConfig` は別の codec の envelope を拒否します。
-そのため、別の版の Vinbero の SDK でビルドした guest は `Configure` で失敗し、host と同じ版の SDK と GoBGP の replace でビルドし直す必要があります。
+そのため、別の版の Vinbero の SDK でビルドした guest は `Configure` で失敗します。
 そのような path には、`gobgppath.Decode` が `ErrCodec` を返します。
 base SDK は GoBGP に依存しないままです。
 
