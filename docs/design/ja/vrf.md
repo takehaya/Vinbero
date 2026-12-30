@@ -523,8 +523,10 @@ vrfs:
       bridge:              # L2 facet (adopt 冪等)
         name: br100
         bd_id: 100
-        members: [eth2]
+        members: [eth3]
 ```
+
+1 つの interface は 1 つの device の `members` にだけ書きます。interface の master は 1 つなので、config で 2 つの device (VRF device や bridge) に書いても vinberod は起動しますが、interface は config で最後の一覧の device に入り、書かれている一覧をすべて挙げた警告が出ます。同じ entry の中では、`members` の後に `bridge.members` を適用します。
 
 `default_deny` か `deny_action` を書くと、値が既定と同じでも ingress policy は config のものになり、`vinbero vrf policy` の変更は保存されずに次の起動で config の値に戻ります。どちらも書かなければ、`vinbero vrf policy` で決めた policy が再起動の後も残ります。
 

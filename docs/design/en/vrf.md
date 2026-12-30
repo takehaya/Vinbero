@@ -522,8 +522,10 @@ vrfs:
       bridge:              # L2 facet (adopt is idempotent)
         name: br100
         bd_id: 100
-        members: [eth2]
+        members: [eth3]
 ```
+
+Name each interface in the `members` of one device only. An interface has one master, so if the config names it for two devices (VRF devices or bridges), vinberod still starts, the last list in the config takes the interface, and a warning names every list it is in. Within one entry, `bridge.members` comes after `members`.
 
 If you write `default_deny` or `deny_action`, the ingress policy belongs to the config even if the value equals the default, and changes made with `vinbero vrf policy` are not saved and revert to the config value at the next startup. If you write neither, the policy set with `vinbero vrf policy` stays across restarts.
 
