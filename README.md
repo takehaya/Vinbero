@@ -48,6 +48,8 @@ see below.
 
 ### Build
 
+[Getting Started](./docs/design/en/getting_started.md#prerequisites) lists the tools and kernel modules a fresh system needs.
+
 ```bash
 # make protobuf-gen   # only after editing proto/
 # make bpf-gen        # only after editing src/
@@ -246,6 +248,8 @@ Plugins are loaded into reserved PROG_ARRAY slots and can be dynamically
 registered / unregistered via the Connect RPC API or the `vinbero plugin` CLI.
 
 ### Quick Start
+
+The build needs `clang` and the libbpf headers (`clang` and `libbpf-dev` on Ubuntu).
 
 ```c
 #include <vinbero/plugin.h>

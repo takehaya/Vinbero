@@ -154,7 +154,7 @@ func TestEntryOwnerConflictMatrix(t *testing.T) {
 // TestHeadendV4OwnerConflictMatrix mirrors TestEntryOwnerConflictMatrix
 // for headend_v4_map. The conflict semantics must hold uniformly across
 // all three main maps; covering v4 explicitly catches regressions in
-// the headendV4Owners wiring (key type, putMainAndOwner specialization).
+// the headendV4Owners wiring (key type, putControlEntry specialization).
 func TestHeadendV4OwnerConflictMatrix(t *testing.T) {
 	h := newXDPTestHelper(t)
 	bgpOwner := OwnerBGPVPN(65000, "65000:200")

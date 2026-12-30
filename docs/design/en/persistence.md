@@ -461,7 +461,7 @@ Behavior:
 
 - On daemon startup: if a map is missing from the pin directory, it is created and pinned; if it exists, `vinberod` checks the [pin compatibility conditions](#pin-compatibility-conditions) and reuses it.
 - On daemon exit: user-space FDs close, while the bpffs pin retains a reference so the kernel map survives.
-- On daemon restart: using the same pin directory exposes every entry written in the previous run.
+- On restart with the same pin directory, vinberod reopens the maps and checks the owner records before accepting writes.
 
 ```yaml
 settings:
@@ -471,6 +471,62 @@ settings:
 ```
 
 Prerequisite: `/sys/fs/bpf` must be mounted as bpffs, for example with `mount -t bpf bpf /sys/fs/bpf/`. When running inside a netns, mount bpffs the same way in that netns's mount namespace.
+
+### Recovery after an interrupted map update
+
+For entries with an owner map, vinberod records the owner before publishing the entry and deletes the entry before removing the record.
+If vinberod stops between those writes, the next start removes the unused reservation, even if the previous owner never returns.
+If vinberod cannot check the maps or remove a stale entry owner, startup fails.
+
+- For L3 headends, MUP uplinks and local SIDs, only an exact prefix match in the LPM trie counts. For example, an IPv6 /48 in one VRF keeps its owner even if startup removes a stale reservation for a /64 inside it.
+- If a BD peer is missing, vinberod removes its reverse and ESI entries before releasing the index.
+- If an ECMP group is missing, vinberod removes its paths before releasing the ID.
+- The FDB RPC and route writers install static entries. A MAC learned before a create or just after a delete can share a key with a stale owner record. Startup keeps the learned entry and removes the record, even for an RPC owner.
+
+On a start with `pin_maps.enabled: false`, v0.2.0 and v0.2.1 could stop after removing the BD peer owner pin but before removing the peers.
+Vinberod now removes the peer pins first.
+If you turn pinning back on after such a stop, vinberod keeps unowned flood peers because the operator may have installed them.
+The startup warning identifies the BD and slot by `bd_id` and `index`.
+EVPN cannot take the slot or its reverse entry.
+A synthetic Ethernet Segment peer identified by its ECMP group still follows the EVPN sweep rules.
+To clear obsolete operator peers, check the whole BD first.
+`vinbero peer delete --bd-id 100` removes all operator and unowned flood peers in BD 100.
+
+Only EVPN and plugins use the unicast range (64–127).
+At startup vinberod removes unowned peers in this range along with their reverse and ESI entries so the slot and remote source address can be reused.
+
+A headend owner key written during an earlier trigger repair may contain host bits outside the prefix.
+If a replacement changed the host bits, vinberod discards the old unmasked record and keeps the replacement's masked record if present.
+If the unmasked key still matches the stored entry byte for byte, vinberod copies the owner to the masked key before removing the old copy.
+If the masked key is missing, the owner map needs one free slot for the copy.
+Startup stops if there is no room for the copy or if the stored unmasked key and its masked form name different owners.
+
+Vinberod records the owner of an aux index before writing the data and zeroes the data before releasing the index.
+Startup reclaims built-in aux that no SID references.
+A plugin can reserve an index without binding it to a SID, so startup keeps standalone plugin aux.
+
+Vinberod v0.2.0 and v0.2.1 could stop after writing an IPv4 or IPv6 headend and before recording its owner.
+The entry can still forward traffic, but a sweep by owner cannot find it.
+Since the operator may have installed it, vinberod keeps it and warns with the VRF ID and prefix.
+The startup purge still removes entries of VRFs that no longer exist.
+If a trigger points to a plugin's private ECMP group, the plugin can recover the owner from the group.
+
+While the entry has no recorded owner, only the operator can replace or delete it through the headend RPC.
+To free the prefix for BGP or a plugin, check the entry in the indicated VRF and delete it if it is obsolete.
+For example, to remove an IPv4 entry in `tenant-a`, run the following command.
+
+```sh
+vinbero headend-v4 delete --trigger-prefix 192.0.2.0/24 --vrf tenant-a
+```
+
+Use `headend-v6` for IPv6 and omit `--vrf` for the global VRF.
+If a plugin tries to move a headend group to a protected prefix, vinberod rejects the change before withdrawing the previous group.
+If a pinned plugin MUP uplink needs a gate at that prefix, vinberod keeps the reference and warns with the VRF ID and prefix.
+The plugin can install the gate once the prefix is free.
+
+Startup logs the headends and flood peers it keeps without an owner and the gates it cannot install.
+It also logs each reservation, ECMP path, unowned unicast peer, BD peer reverse entry and ESI entry it removes.
+For each kind of event it logs up to 32 keys, then reports how many it omitted.
 
 ### Maps that are not pinned
 
@@ -544,7 +600,10 @@ Pins from the older layout (where flood slots and RT2 peers shared 0–7 and Eth
 1. First, startup deletes EVPN FDB entries and peers written by the BGP applier based on owner. With BGP enabled, this includes entries owned by a previous `bgp.global.local_asn`; with BGP disabled, any remaining BGP applier entries are deleted regardless of ASN.
    - Ownerless peers in the Ethernet Segment peer range (32–63) and FDB entries pointing to them are deleted as well. In 8–31, only peers carrying an ECMP group (the old layout's Ethernet Segment peers) are deleted under this rule, while other peers stay as flood slot peers.
    - Dynamically learned MACs pointing to deleted peers (ownerless non-static remote FDB entries) are deleted on every start, even with BGP disabled, so known unicast traffic is not misforwarded to another peer that later reuses the index.
-   - With `graceful_restart` and BGP both enabled, startup keeps same-ASN applier entries until the sweep; see [EVPN entries under graceful restart](#evpn-entries-under-graceful-restart). Old-layout Ethernet Segment peers in 8–31 owned by the same-ASN applier or without an owner are still deleted at startup along with their FDB entries. Learned MACs behind kept peers stay, while those pointing to missing peers are removed.
+   - With `graceful_restart` and BGP both enabled, startup keeps same-ASN applier entries until the sweep (see [EVPN entries under graceful restart](#evpn-entries-under-graceful-restart)).
+     Startup still removes unowned Ethernet Segment peers in either layout and same-ASN Ethernet Segment peers in flood slots (8–31).
+     It removes their FDB entries first.
+     Learned MACs behind kept peers stay, while those pointing to missing peers are removed.
 2. Next, with or without BGP, if any peer with an ECMP group remains in a flood slot (0–31), startup is refused. Such entries have a non-applier owner, or are ownerless peers left during a BGP-disabled start with no other applier entries, and are never deleted by guessing. The error lists the BD, index, group, and owner.
 
 ```
@@ -746,7 +805,7 @@ Entries written by the BGP applier:
 - After deleting previous FDB entries (during the sweep, a sweep retry, pre-sweep segment dissolution, plugin previous-entry deletion, or learned-MAC cleanup), each bridge with EVPN auto-advertise replays local MACs from the Linux bridge FDB in TC mode or from `fdb_map` in XDP mode. A MAC that moved behind a local port while the daemon was down and whose old PE no longer advertises RT2 is installed and advertised if present there; XDP relearns missing MACs from traffic. If reading a bridge FDB fails, `vinberod` retries the failed bridges after 1, 2, 4, 8, and 16 seconds before logging warnings and stopping; `fdb_map` write failures log at debug level without retrying.
 - After the sweep deletes any bridge domain peer, EVPN routes replay so routes or segments previously blocked by peer-index exhaustion install.
 - An FDB entry whose RT2 arrived again but could not yet be written stays with its peer until [Retrying failed writes](srv6_bgp.md#retrying-failed-writes) succeeds, provided the entry already points to the route's peer. If the MAC moved to another peer that could not be written by the sweep, the sweep deletes the old entry and frees its peer index until the retry writes the new entry. Undeleted sweep entries retry through the same mechanism, while entries that moved to another owner are untouched.
-- Old-layout Ethernet Segment peers in 8–31 are deleted at startup with their referencing FDB entries ([BD peer indexes](#bd-peer-indexes)), logging `removed earlier-layout Ethernet Segment peers in the flood range before graceful restart`.
+- If startup removes unowned or old-layout Ethernet Segment peers and their FDB entries, it logs `removed obsolete Ethernet Segment peers and FDB entries before graceful restart` (see [BD peer indexes](#bd-peer-indexes)).
 
 Entries written by a cplane plugin (`PluginEvpnForward`):
 

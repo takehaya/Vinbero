@@ -1,6 +1,7 @@
 package headend
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -18,6 +19,11 @@ import (
 // anonymous maps -- nothing is pinned or attached -- and returns map
 // operations over them.
 func newHeadendBPFMaps(tb testing.TB, maxEntries uint32) *bpf.MapOperations {
+	tb.Helper()
+	return bpf.NewMapOperations(newHeadendBPFObjects(tb, maxEntries))
+}
+
+func newHeadendBPFObjects(tb testing.TB, maxEntries uint32) *bpf.BpfObjects {
 	tb.Helper()
 	if os.Geteuid() != 0 {
 		tb.Skip("creating BPF maps needs root")
@@ -47,7 +53,44 @@ func newHeadendBPFMaps(tb testing.TB, maxEntries uint32) *bpf.MapOperations {
 		tb.Cleanup(func() { _ = m.Close() })
 		*dst = m
 	}
-	return bpf.NewMapOperations(objs)
+	return objs
+}
+
+func TestRefuseUntaggedReplacementBeforeWithdrawal(t *testing.T) {
+	const old, target = "10.0.0.1/32", "10.0.0.2/32"
+	for _, mode := range []string{"delta", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			objs := newHeadendBPFObjects(t, 32)
+			k, _ := bpf.BuildHeadendV4Key(0, target)
+			if err := objs.HeadendV4Map.Put(k, entry(7)); err != nil {
+				t.Fatal(err)
+			}
+			m := bpf.NewMapOperations(objs)
+			if err := m.RecoverEntryOwners(nil); err != nil {
+				t.Fatal(err)
+			}
+			r, clock := newRecordingReconciler(t, m)
+			stamp := deltaStart(t, r, ownerA, declare(1))
+			if mode == "full" {
+				clock.advance(DefaultFullApplyInterval)
+			}
+			if err := r.CheckReplacement(ownerA, AFv4, ID{Prefix: target}, false, true); !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+				t.Errorf("composition preflight: %v", err)
+			}
+			var calls int
+			put := put4(target, 2)
+			_, next, err := r.ApplyDelta(ownerA, stamp, []Change{drop4(old), put}, -1, fullOf([]Desired{put.Desired}, &calls))
+			if !errors.Is(err, bpf.ErrEntryOwnerMismatch) || ChangedMaps(err) || next != stamp || r.stamp(ownerA) != stamp {
+				t.Errorf("refusal changed state: stamp %d -> %d, full calls %d, err %v", stamp, next, calls, err)
+			}
+			if got, err := m.GetHeadendV4Exact(0, old); err != nil || *got != *entry(1) {
+				t.Errorf("lost previous trigger: %v", err)
+			}
+			if _, owned, err := m.GetHeadendV4Owner(target); err != nil || owned {
+				t.Errorf("assigned an owner to the protected prefix: %v, %v", owned, err)
+			}
+		})
+	}
 }
 
 // countedBPF counts the entry writes and deletes that reach the maps.

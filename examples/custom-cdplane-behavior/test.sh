@@ -49,7 +49,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 for node in 1 2; do
-    sed "s|__STATE_PATH__|$work/pe$node-state.json|" "$EXAMPLE_DIR/vinbero_pe$node.yaml" > "$work/pe$node.yaml"
+    sed "s|__STATE_PATH__|$work/pe$node/state.json|" "$EXAMPLE_DIR/vinbero_pe$node.yaml" > "$work/pe$node.yaml"
     ip netns exec "cpdp-pe$node" "$VINBEROD_BIN" --bgp-enabled -c "$work/pe$node.yaml" > "$work/pe$node.log" 2>&1 &
     pids+=("$!")
 done

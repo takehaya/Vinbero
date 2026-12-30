@@ -793,6 +793,10 @@ For plugins without an input policy, snapshot replay after queue overflow uses n
 
 Headend writes verify per-key ownership up front: BPF per-entry owner maps are final enforcement, while leases reject conflicts early with the conflicting owner's name. Preventing creation of stronger overlapping keys is handled by [Scope](#scope).
 
+A pinned headend with no recorded owner can block a replacement even when no lease covers the prefix.
+The host keeps the previous group and reports the protected prefix at startup.
+See [Recovery after an interrupted map update](persistence.md#recovery-after-an-interrupted-map-update) for the operator's removal procedure.
+
 ### Per-group declarations
 
 Plugins with an input policy can declare headends by group via `PLUGIN_APPLY_KIND_GROUPS`. A group is a headend set tagged with a plugin-chosen UTF-8 key; byte-string route keys for IP, VPN, or opaque families are formatted as RD plus prefix or hex. A transaction includes only changed groups, each given in full (`PluginGroupReplace`). The host passes only diffs to the reconciler and leaves unnamed groups untouched. Empty headend sets delete the group. Empty keys (reserved for composition), NUL-prefixed keys (host-reserved), duplicate keys in one transaction, and invalid UTF-8 are rejected.
@@ -849,11 +853,16 @@ Advertise the SID using a claimed codepoint such as `0x8001`. For `ADVERTISE`, t
 
 Re-declaring an existing SID with changes only to aux bytes or slot (keeping name, locator, argument length, CSID flavor, and decap VRF unchanged) updates the dispatch entry in place without deleting it. The host writes the new aux to a fresh aux index, installs its decap grant if needed, and overwrites the same key with the new slot and aux index. Because single-key LPM trie updates appear atomic to readers, packets never miss the SID.
 
-On kernels that reject updates to a full LPM trie (see [prerequisites](getting_started.md#prerequisites)), a full `sid_function_map` falls back to delete-and-recreate, restoring the old entry on failure or returning an error with no entry if restore also fails. Because the address does not change, referring routes are not withdrawn. After waiting 1 second for in-flight packets, the host deletes the old grant and frees the old aux index, retrying every 0.1 seconds on failure while blocking VRF deletion; on daemon stop, waiting indexes remain for graceful restart and are reclaimed on next startup.
+On kernels that reject updates to a full LPM trie (see [prerequisites](getting_started.md#prerequisites)), a full `sid_function_map` falls back to delete-and-recreate, restoring the old entry on failure or returning an error with no entry if restore also fails. Because the address does not change, referring routes are not withdrawn. After waiting one second for packets in flight, the host deletes the old grant, clears the aux data and releases the index.
+If a step fails, the host logs the index and SID prefix and retries the release.
+After a failed write to the aux data or owner map, it waits one second before retrying.
+While the grant remains, vinberod refuses to delete the VRF.
+When the daemon stops, it leaves pending indices for graceful restart and reclaims them at the next startup.
 
 The inventory record updates before the map entry and rolls back on failure; if rollback also fails, the next startup detects the mismatch and rebuilds the entry. Each replacement with aux or decap VRF consumes one new aux index freed 1 second later, so exceeding free indexes within 1 second fails and preserves the old pair.
 
-Post-restart unconfirmed SIDs are rebuilt as before. Changing locator, argument length, or CSID flavor performs a handover when the store is enabled (see [The data plane boundary and aux](#the-data-plane-boundary-and-aux)) or rebuilds when disabled. Missing entries or owner records are rebuilt without withdrawing referring routes; if rebuild fails, the address stays held so the next declaration withdraws and recreates. Because removing an old slot from scope at re-registration prunes the SID before re-declaration, include both old and new slots in scope when migrating slots.
+Post-restart unconfirmed SIDs are rebuilt as before. Changing locator, argument length, or CSID flavor performs a handover when the store is enabled (see [The data plane boundary and aux](#the-data-plane-boundary-and-aux)) or rebuilds when disabled. If the entry or its owner record is missing during a live update, the host rebuilds the entry without withdrawing referring routes.
+If the rebuild fails, the host keeps the address and the next declaration withdraws the routes before recreating the entry. Because removing an old slot from scope at re-registration prunes the SID before re-declaration, include both old and new slots in scope when migrating slots.
 
 ## Lifecycle
 
@@ -993,7 +1002,11 @@ Plugins with an input policy also adopt restored local SIDs regardless of the st
 
 The daemon restores plugins before adding BGP neighbors and waits up to 5 seconds total for initial declarations before sending End-of-RIB. Startup proceeds even on restore failure or timeout, and declarations depending on unregistered locators or VRFs retry on later ticks or declarations.
 
-With pinning enabled, `sid_function_owner_map` is also preserved. Ownerless leftover entries are recreated only when exact `/128`, slot, and flavor match the restored inventory. If another owner's entry sits at a recorded address, the name moves to a new generation without touching that entry; new allocations colliding with existing entries fail before writing inventory.
+With pinning enabled, vinberod saves `sid_function_owner_map` alongside the dispatch.
+At restart, a record in the persistent ledger lets the host remove a leftover dispatch without an owner only at the exact recorded prefix.
+Ignoring the aux index, the entry must contain just the recorded slot as its action, with every other field zero.
+The host leaves entries with different contents or another owner in place.
+If another owner's entry sits at a recorded address, the name moves to a new generation without touching that entry; new allocations colliding with existing entries fail before writing inventory.
 
 Allocations write maps and grants only after an atomic inventory write and fsync, returning the address to the guest afterward. Confirmed SIDs changing only aux or slot update in place per [Changing the aux and slot of a live SID](#changing-the-aux-and-slot-of-a-live-sid); other changes hand over when the store is enabled per [The data plane boundary and aux](#the-data-plane-boundary-and-aux) or withdraw and recreate when disabled, except changing `decap_vrf` is refused with the store disabled. Deletion runs in order: withdraw referring advertisements, remove dispatch and grant, update and sync inventory, and release the reservation.
 

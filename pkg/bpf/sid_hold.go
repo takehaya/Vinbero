@@ -269,7 +269,7 @@ type sidInstall struct {
 	droppedRow   sidIdentRow // the row dropRow deletes, put back while the old entry stays
 	newKey       bool
 	live         bool             // a live entry is there: old
-	old          SidFunctionEntry // put back when its owner row cannot be written
+	old          SidFunctionEntry // the entry whose identity may need restoring
 	alreadyOwned bool
 	superseded   uint16 // aux index of the live entry it replaces
 }
@@ -516,42 +516,19 @@ func (m *MapOperations) restoreDroppedRow(p *sidInstall) {
 	}
 }
 
-// writeOwnerAndEntry writes the caller's owner row, unless it is there, and
-// the entry. Where no live entry is, the owner row goes first: a crash leaves
-// a row the start deletes. Over a live entry without one it goes after, and
-// a failure puts the old entry back: no crash or failure attributes an entry
-// to a caller that did not write it, and none deletes one. A new key's
-// identity row, if any, is deleted by the caller before the error counts
-// rows (sidCapacityError).
+// writeOwnerAndEntry reserves the key before publishing the dispatch.
+// A failed write releases only the reservation made here. In particular,
+// failure to reserve an untagged live SID never changes its dispatch.
 func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntry) error {
-	switch {
-	case p.alreadyOwned:
-		if err := m.putSidEntry(p.key, entry); err != nil {
-			return sidWriteError{"SID function entry", err}
-		}
-		return nil
-	case p.live:
-		if err := m.putSidEntry(p.key, entry); err != nil {
-			return sidWriteError{"SID function entry", err}
-		}
+	if !p.alreadyOwned {
 		if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
-			if rerr := m.putSidEntry(p.key, &p.old); rerr != nil {
-				// The old entry's builtin aux index, if any, is no longer
-				// referred to; ReleaseDueAux frees it.
-				m.auxCollectPending = true
-				m.sidLog().Error("SID entry not put back after a failed owner row; the new entry stays, without an owner row",
-					zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(rerr))
-				err = fmt.Errorf("%w (the new entry stays without an owner row: put-back failed: %v)", err, rerr)
-			}
 			return sidWriteError{"SID function owner", err}
 		}
-		return nil
-	}
-	if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
-		return sidWriteError{"SID function owner", err}
 	}
 	if err := m.putSidEntry(p.key, entry); err != nil {
-		_ = m.sidFunctionOwners.Delete(p.key)
+		if !p.alreadyOwned {
+			err = errors.Join(err, m.sidFunctionOwners.Delete(p.key))
+		}
 		return sidWriteError{"SID function entry", err}
 	}
 	return nil
@@ -778,8 +755,8 @@ func (m *MapOperations) staleSidRows(all map[LpmKeyV6]bool) (idents, owners []Lp
 }
 
 // RecoverSidHolds runs at start, before anything installs: it deletes the
-// rows that mean nothing (a row it cannot delete is logged: H5 rows are
-// deleted again before a create at their key, or at the next start) and
+// rows that mean nothing (an identity it cannot delete is retried before
+// the next create, an owner it cannot delete stops the start) and
 // starts a full hold for every held key; with a zero hold time it ends
 // them, and it ends a held key shorter than minHeldSidPrefixLen at any
 // hold time (left by an earlier version). holds counts the holds it starts,
@@ -800,8 +777,13 @@ func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 	for i := range idents {
 		rowErrs = errors.Join(rowErrs, m.deleteSidIdentRow(&idents[i]))
 	}
+	log := newRecoveryLog(m.sidLog())
+	defer log.finish()
 	for i := range owners {
-		rowErrs = errors.Join(rowErrs, m.sidFunctionOwners.Delete(&owners[i]))
+		if err := m.sidFunctionOwners.Delete(&owners[i]); err != nil {
+			return 0, 0, fmt.Errorf("delete stale SID owner at %s: %w", lpmKeyV6ToString(&owners[i]), err)
+		}
+		log.warn("removed stale SID reservation", zap.String("prefix", lpmKeyV6ToString(&owners[i])))
 	}
 	if rowErrs != nil {
 		m.sidLog().Warn("SID rows left by a stop not all deleted", zap.Error(rowErrs))

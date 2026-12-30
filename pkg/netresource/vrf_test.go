@@ -143,6 +143,24 @@ func TestDeleteVrfLeavesTheL3mdevRule(t *testing.T) {
 	}
 }
 
+// A kernel without the vrf module answers EOPNOTSUPP: the error of the create
+// names the module and still wraps the errno. Another errno gets no hint.
+func TestCreateVrfNamesTheMissingModule(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	t.Cleanup(func() { vrfLinkAdd = netlink.LinkAdd })
+	for _, tc := range []struct {
+		errno unix.Errno
+		hint  bool
+	}{{unix.EOPNOTSUPP, true}, {unix.EPERM, false}} {
+		vrfLinkAdd = func(netlink.Link) error { return tc.errno }
+		_, err := m.CreateVrf("vrf-m", 100, nil, l3mdevOn(), false)
+		if !errors.Is(err, tc.errno) || strings.Contains(err.Error(), "vrf kernel module") != tc.hint {
+			t.Errorf("CreateVrf with %v = %v, want the errno and hint = %t", tc.errno, err, tc.hint)
+		}
+	}
+}
+
 // CreateVrf creates the device, enslaves members, and persists; the adopt
 // path refuses a non-VRF link and a table mismatch, and converges members on
 // a legitimate re-create. DeleteVrf is idempotent when the device was removed

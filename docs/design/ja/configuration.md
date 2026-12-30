@@ -62,6 +62,9 @@ internal:
 `device_mode` は環境に応じて次のように選びます。
 
 - `generic` は、どの NIC や veth でも動作する汎用モードで、開発や検証に向いています。
+  検証用の PE 間には bridge を挟みます。
+  [`bum_mode`](bum_mode.md) が既定の `tc` の場合、tc は BUM フレームの複製を uplink に redirect します。
+  veth で直結すると、対向の generic XDP が redirect されたフレームを処理しないため、flood が届きません。
 - `driver` は、NIC ドライバ側で実行する native XDP モードで、本番環境で最も高い性能を発揮します。
 - `offload` は、対応 NIC のハードウェアへ処理をオフロードするモードです。
 
@@ -514,7 +517,7 @@ session 1 つ分の BFD です。
 |---|---|---|---|
 | `name` | string | なし | 必須で、重複できません。128 byte までで、`/`、空白、制御文字は使えません |
 | `peer_asn` | uint32 | なし | 所属する peer の AS |
-| `description` | string | なし | peer group に持つ自由な文章で、`PeerGroupList` が返します (`vinbero bgp peer-group list --json` で出ます)。所属する peer には渡さず、peer の status は自分の `description` を出します |
+| `description` | string | なし | peer group に持つ自由な文章で、`PeerGroupList` が返します (`vinbero --json bgp peer-group list` で出ます)。所属する peer には渡さず、peer の status は自分の `description` を出します |
 | `local_address` | string | なし | 所属する peer の session の送信元 address |
 | `hold_time_sec` | uint32 | `90` | 3..65535 |
 | `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 | `hold_time_sec` より小さくします |
@@ -690,7 +693,7 @@ VRF オブジェクトを起動時に宣言します。設計の詳細は [vrf.m
 | `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
 | `vrfs.entries[].bridge.name` | string | L2 facet の bridge device 名。End.DT2/DT2M の配送先 |
 | `vrfs.entries[].bridge.bd_id` | uint32 | Bridge Domain ID (1..65535)。EVPN の bridge domain はこの facet が唯一の出所で、同じ VRF の binding が受信した EVPN route はこの bd に install される |
-| `vrfs.entries[].bridge.members` | []string | bridge に enslave する interface |
+| `vrfs.entries[].bridge.members` | []string | bridge に所属させる interface。複数の device に同じ interface を指定すると、[vinberod は警告を出し、最後の指定を適用します](vrf.md#config)。 |
 | `vrfs.entries[].irb.l3_vrf` | string | gateway の経路を入れる VRF の kernel device。既定は同じ entry の VRF で、`table_id` を持つ VRF が必要です。`global` は使えません |
 | `vrfs.entries[].irb.anycast_mac` | string | 必須の gateway の MAC。48 bit で、unicast かつ 0 以外です |
 | `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | gateway の address を CIDR で書きます。どちらか一方は必須です。prefix の長さは IPv4 が 1..32、IPv4-mapped でない IPv6 が 1..128 で、`/0` は拒否します。未指定、loopback、link-local、multicast の address は拒否し、IPv4 では /30 までの prefix の network と broadcast、および 255.255.255.255 も拒否します |

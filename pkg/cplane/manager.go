@@ -503,7 +503,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if cfg.RetryForwardingCleanup != nil {
 		cfg.RetryForwardingCleanup()
 	}
-	services, err := newCompositionMaps(cfg.ForwardingMaps, reconciler)
+	services, err := restoreCompositionMaps(cfg.ForwardingMaps, reconciler, logger)
 	if err != nil {
 		return nil, fmt.Errorf("forwarding inventory: %w", err)
 	}

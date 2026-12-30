@@ -3,13 +3,20 @@
 ## Prerequisites
 
 - Linux kernel 6.6 or later; Vinbero uses XDP, and TCX to attach its TC program. On older kernels without the full LPM trie in-place update fix (6.6 before 6.6.66, 6.7 through 6.11, and 6.12 before 6.12.5), map updates fall back to a delete-and-reinsert path; see [vrf.md](vrf.md#connected-prefixes-and-own-addresses) for details.
-- Go 1.26.0 or later when building from source. Installing `mise` first lets `make install-dev-pkg` install the pinned toolchain.
+- Building from source requires `git`, `make` and Go 1.26.0 or later.
+  The steps below use [`mise`](https://mise.jdx.dev/) to install the pinned Go toolchain.
+  Install `mise` and activate it in the shell you use for the build (in Bash, run `eval "$(mise activate bash)"`) so the shell can find `go`.
 - Docker, required only when regenerating the committed BPF objects with `make bpf-gen` after editing `src/`.
 - Root privileges for running `vinberod` and performing eBPF operations.
+- The L3VPN examples use `vinbero vrf create`, which requires kernel support for VRF devices.
+  If an Ubuntu cloud image lacks the `vrf` kernel module, install `linux-modules-extra-$(uname -r)`.
+  Without VRF support, the command fails with `operation not supported`.
 
 ## Installation
 
-On Linux (`amd64`), you can install prebuilt binaries from GitHub Releases directly into `/usr/local/bin` with the install script: `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash`. The script requires `curl`, `jq`, and `install`; append `-- --with-sdk` to install the SDK headers alongside the binaries. Download the `vinbero-cni` binary from v0.2.0 or later release assets and install it as `/opt/cni/bin/vinbero`.
+On Linux (`amd64`), you can install prebuilt binaries from GitHub Releases directly into `/usr/local/bin` with the install script: `curl -fsSL https://raw.githubusercontent.com/takehaya/Vinbero/main/scripts/install_vinbero.sh | sudo bash`. The script requires `curl`, `jq`, and `install`.
+To install the SDK headers as well, install `tar` and end the pipeline with `sudo bash -s -- --with-sdk`.
+Download the `vinbero-cni` binary from v0.2.0 or later release assets and install it as `/opt/cni/bin/vinbero`.
 
 To build from source, clone the repository and run the build commands:
 
@@ -53,7 +60,8 @@ settings:
 
 ## Starting the daemon
 
-Start `vinberod` with your configuration file:
+If several routers run on one host, give each `vinberod` [separate paths for state, pinned maps and plugins](persistence.md#several-vinberod-instances-on-one-host), even in separate network namespaces.
+Start `vinberod` with the configuration file for that router.
 
 ```bash
 sudo ./out/bin/vinberod -c vinbero.yml
@@ -99,22 +107,49 @@ Run `vinbero <command> --help` for detailed options on each subcommand. List com
 
 ## L2VPN (P2MP) setup example
 
-This example assumes two edge routers (`router1` and `router3`) connected over an IPv6 underlay through a transit router (`router2`) using transit SIDs `fc00:2::1` and `fc00:2::2`. It builds a multipoint L2VPN on Bridge Domain 100 via the CLI, with `router1` accepting VLAN 100 frames on customer port `eth0` and `router3` on `eth1`. To test end-to-end connectivity in network namespaces, see [examples/end-dt2-p2mp](../../../examples/end-dt2-p2mp/README.md).
+This example connects two edge routers (`router1` and `router3`) through a transit router (`router2`) over an IPv6 underlay.
+`router2` uses SID `fc00:2::1` on the forward path and `fc00:2::2` on the return path.
+On all three routers, enable IPv6 forwarding with `sysctl -w net.ipv6.conf.all.forwarding=1` and add underlay routes to the other routers' SIDs.
+On Bridge Domain 100, `router1` accepts VLAN 100 frames on customer port `eth0` and `router3` on `eth1`.
 
-### 1. Create the bridge (router3, decap side)
+In network namespaces with generic XDP, put a bridge on each underlay link between routers.
+With a direct veth pair, [flooded frames such as ARP requests can be lost](configuration.md#internalbpf).
+On each customer host, disable TX VLAN offload on the parent veth so XDP can see the VLAN 100 tag.
+For example, if the host sends on `eth0.100`, run `ethtool -K eth0 txvlan off` in that host's namespace.
+For an end-to-end test, see [examples/end-dt2-p2mp](../../../examples/end-dt2-p2mp/README.md).
 
-On `router3`, attach bridge `br100` as the L2 facet of VRF object `evi-100` and add customer port `eth1`. See [vrf.md](vrf.md) for the relationship between VRF objects and bridges.
+### 1. Create the bridge (both ends)
+
+On `router1` and `router3`, attach bridge `br100` as the L2 facet of VRF object `evi-100` and add the customer port. See [vrf.md](vrf.md) for the relationship between VRF objects and bridges.
 
 ```bash
+# router1
+vinbero vrf bridge-attach \
+  --vrf evi-100 --name br100 --bd-id 100 --members eth0
+
+# router3
 vinbero vrf bridge-attach \
   --vrf evi-100 --name br100 --bd-id 100 --members eth1
 ```
 
-### 2. Register the SID (End.DT2 on decap side)
+### 2. Register the SIDs (End.DT2 on both ends, End on router2)
 
-On `router3`, register an `End.DT2` SID that decapsulates SRv6 packets and forwards them into BD 100 and `br100`.
+On `router1` and `router3`, register an `End.DT2` SID that decapsulates SRv6 packets and forwards them into BD 100 and `br100`.
+On `router2`, register the two transit SIDs.
 
 ```bash
+# router1: decap of the return path
+vinbero sid create \
+  --trigger-prefix fc00:1::2/128 \
+  --action END_DT2 \
+  --bd-id 100 \
+  --bridge-name br100
+
+# router2: transit, one SID per direction
+vinbero sid create --trigger-prefix fc00:2::1/128 --action END
+vinbero sid create --trigger-prefix fc00:2::2/128 --action END
+
+# router3: decap of the forward path
 vinbero sid create \
   --trigger-prefix fc00:3::3/128 \
   --action END_DT2 \
@@ -204,6 +239,8 @@ Prepare the host before starting `vinberod`:
 - Run `sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1` to enable IPv4 and IPv6 forwarding.
 - Add underlay routes to each peer's loopback (`next_hop`) with `src` set to this PE's loopback.
 - Add underlay routes to each peer's locator prefix.
+- When testing EVPN with generic XDP in network namespaces, connect the PEs through a bridge.
+  With a direct veth pair, [EVPN flooding can fail](configuration.md#internalbpf) even when L3VPN works.
 
 Configuration for PE 1 follows. On PE 2, replace `router_id`, `next_hop`, locator `prefix`, and `peers[].neighbor` with PE 2's values:
 

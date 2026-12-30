@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -439,6 +440,59 @@ func TestLoadVRFs_ForwardReferenceIRB(t *testing.T) {
 	v, _ := mgr.Get("evi-100")
 	if v.IRB == nil || v.IRB.L3VRF != "tenant-a" {
 		t.Fatalf("evi-100 IRB = %+v", v.IRB)
+	}
+}
+
+// An interface in the members of a VRF device and of a bridge does not stop the
+// start: one warning names the interface and both lists.
+func TestLoadVRFs_WarnsOfAnInterfaceInTwoMembersLists(t *testing.T) {
+	cfg := config.VRFsConfig{Entries: []config.VRFConfig{
+		{Name: "vrf-cust", TableID: 100, Members: []string{"eth2"}},
+		{Name: "evi-100", Bridge: &config.VRFBridgeConfig{Name: "br100", BdID: 100, Members: []string{"eth2", "eth3"}}},
+	}}
+	core, logs := observer.New(zap.WarnLevel)
+	if err := loadVRFs(cfg, vrf.NewManager(), fakeBootDeviceOps{}, fakeBootBridgeOps{}, &fakeBootIRBOps{}, zap.New(core)); err != nil {
+		t.Fatalf("loadVRFs refused the config: %v", err)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("%d warnings, want 1: %v", logs.Len(), logs.All())
+	}
+	got := fmt.Sprint(logs.All()[0].ContextMap())
+	for _, want := range []string{"eth2", "vrfs.entries[0].members (vrf-cust)", "vrfs.entries[1].bridge.members (br100)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the warning does not name %q: %s", want, got)
+		}
+	}
+}
+
+// The kernel accepts either name of a port. Listing it under an altname
+// must not hide the move from the first bridge to the second at startup.
+func TestLoadVRFs_WarnsOfSharedMemberByAltname(t *testing.T) {
+	withBootNetns(t)
+	port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ma-0"}}
+	if err := netlink.LinkAdd(port); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAddAltName(port, "ma-alternative-name"); err != nil {
+		t.Skipf("altnames: %v", err)
+	}
+	cfg := config.VRFsConfig{Entries: []config.VRFConfig{
+		{Name: "a", Bridge: &config.VRFBridgeConfig{Name: "br-a", BdID: 100, Members: []string{"ma-alternative-name"}}},
+		{Name: "b", Bridge: &config.VRFBridgeConfig{Name: "br-b", BdID: 200, Members: []string{"ma-0"}}},
+	}}
+	core, logs := observer.New(zap.WarnLevel)
+	res := resourceManagerWith(t, "{}")
+	if err := loadVRFs(cfg, vrf.NewManager(), res, res, &fakeBootIRBOps{}, zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("want one warning, got %v", logs.All())
+	}
+	got := fmt.Sprint(logs.All()[0].ContextMap())
+	for _, want := range []string{"ma-0", "ma-alternative-name", "vrfs.entries[0].bridge.members (br-a)", "vrfs.entries[1].bridge.members (br-b)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the warning does not name %q: %s", want, got)
+		}
 	}
 }
 

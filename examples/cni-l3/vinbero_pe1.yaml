@@ -13,6 +13,7 @@ internal:
 settings:
   # Network namespaces share the filesystem. test.sh supplies a private path.
   state_path: __STATE_PATH__
+  cplane_plugins: {enabled: false}
   pin_maps:
     enabled: false
 bgp:

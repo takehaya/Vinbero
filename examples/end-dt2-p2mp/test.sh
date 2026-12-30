@@ -81,7 +81,6 @@ bum_native_prepare "$ns_host1" "$ns_host2" "$ns_host3" "$ns_host4" \
 # every BUM mode also runs through a runtime-attached AC. The state file is
 # private because the attach is recorded there, with the L2 headend circuit.
 sed -e "/- ${TOPO_NS_PREFIX}rt1h1/d" \
-    -e '/^settings:/a\  state_path: /tmp/vinbero_p2mp_pe1_state.json' \
     -e '/^settings:/a\  pin_maps:' \
     -e '/^settings:/a\    enabled: true' \
     -e "/^settings:/a\\    path: ${PE1_PIN_DIR}" \

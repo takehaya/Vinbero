@@ -16,6 +16,9 @@ COMMON_DIR="${REPO_ROOT}/examples/common"
 source "${COMMON_DIR}/test_utils.sh"
 check_root
 
+# The state of an earlier run would bring its records and its plugin back.
+rm -rf /tmp/vinbero_plugin_acl_prefix
+
 VINBEROD_BIN="${REPO_ROOT}/out/bin/vinberod"
 VINBERO_BIN="${REPO_ROOT}/out/bin/vinbero"
 VINBERO_CONFIG="${SCRIPT_DIR}/vinbero_config.yaml"

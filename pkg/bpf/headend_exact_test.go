@@ -76,8 +76,7 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 }
 
 // A delete by another producer must not take a live entry's owner record
-// with it: the record is written after the entry, and the delete looked at
-// both without a lock.
+// with it. The lock covers both writes and both steps of a delete.
 func TestHeadendForeignDeleteKeepsOwnerRecord(t *testing.T) {
 	m := headendTestOps(t)
 	const prefix = "10.1.0.0/16"
