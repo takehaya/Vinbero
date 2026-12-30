@@ -13,6 +13,8 @@ internal:
     add_caller: true
 
 settings:
+  state_path: /tmp/vinbero_p2mp_pe1_state.json
+  cplane_plugins: {enabled: false}
   enable_stats: true
   entries:
     sid_function:

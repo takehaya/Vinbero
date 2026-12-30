@@ -403,7 +403,7 @@ func (m *Manager) WarnMembersWithoutACFor(links Links, only string, ac AC, ifind
 func logMemberWithoutAC(lg *zap.Logger, f MemberWithoutAC) {
 	lg.Warn("VRF member port is not an access circuit of its VRF: packets from it are in the global VRF, "+
 		"and their encapsulation is dropped at the VRF table's unreachable default; "+
-		"make the port an AC of the VRF (vbctl vrf ac-add / vrfs.entries[].acs) or opt the VRF out (no_unreachable_default)",
+		"make the port an AC of the VRF (vinbero vrf ac-add / vrfs.entries[].acs) or opt the VRF out (no_unreachable_default)",
 		zap.String("vrf", f.VRF), zap.String("interface", f.Interface),
 		zap.String("ac_interface", f.AC.Interface), zap.Uint16("ac_vlan", f.AC.VLAN))
 }
@@ -606,7 +606,7 @@ func (m *Manager) WarnSIDPorts(links Links, lg *zap.Logger) {
 	for _, p := range m.SIDPortsNotNamed(links) {
 		lg.Warn("VRF member port is not an access circuit: packets from it are in the global VRF, "+
 			"and the lookups local SIDs do for them follow the host's rules, into the VRF's table with the l3mdev rule "+
-			"and into main without it; make the port an AC of the VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
+			"and into main without it; make the port an AC of the VRF (vinbero vrf ac-add / vrfs.entries[].acs) "+
 			"or take it out of the VRF device",
 			zap.String("vrf", p.VRF), zap.String("interface", p.Interface))
 	}

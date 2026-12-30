@@ -242,3 +242,30 @@ func TestPutEcmpGroupFailures(t *testing.T) {
 		}
 	})
 }
+
+// Even a single-path update must check the owner inside the same
+// critical section as creation and deletion. Otherwise it can write
+// into a different group that has reused the ID.
+func TestEcmpLifecycleCoversOwnerOperations(t *testing.T) {
+	m := newXDPTestHelper(t).mapOps
+	for _, step := range []struct {
+		name string
+		run  func(OwnerTag) error
+	}{
+		{"create", func(owner OwnerTag) error { return m.PutEcmpGroup(42, []EcmpPath{ecmpPutPath(1, 1)}, owner) }},
+		{"path", func(owner OwnerTag) error { return m.SetEcmpPath(42, 0, ecmpPutPath(2, 1).Entry, owner) }},
+		{"delete", func(owner OwnerTag) error { return m.DeleteEcmpGroup(42, owner) }},
+	} {
+		checked := false
+		m.ecmpGroupOwners.testHook = func(op string) {
+			checked = checked || op == "lookup"
+			if m.ecmpLifecycle.TryLock() {
+				m.ecmpLifecycle.Unlock()
+				t.Errorf("%s: %s outside the group lock", step.name, op)
+			}
+		}
+		if err := step.run(OwnerRPC); err != nil || !checked {
+			t.Fatalf("%s: checked owner = %v, err = %v", step.name, checked, err)
+		}
+	}
+}

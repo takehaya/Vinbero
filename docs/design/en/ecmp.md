@@ -82,7 +82,9 @@ No double buffering is used; a convention on the order of writes absorbs inconsi
 - `DeleteEcmpGroup` checks the owner and deletes the group info, paths, liveness and owner in that order. `ForceDeleteEcmpGroup` ignores the owner.
 - `GetEcmpGroup` / `ListEcmpGroups` are for introspection.
 
-The owner tag uses the same mechanism as the other headend maps and is recorded per group_id.
+Vinberod records the owner of each group_id before writing the first path.
+If a restart finds an owner and no group info, it clears the remaining paths before releasing the ID.
+The startup log gives the group ID and path index for the first 32 paths it removes, then counts the rest.
 
 ## Capacity settings
 

@@ -44,7 +44,7 @@ trap 'exit 143' TERM
 start_pe() {
     local n=$1 ns=$PE1
     [[ $n == 2 ]] && ns=$PE2
-    sed "s|__STATE_PATH__|$work/state-pe$n.json|g" "$EXAMPLE_DIR/vinbero_pe$n.yaml" > "$work/pe$n.yaml"
+    sed "s|__STATE_PATH__|$work/pe$n/state.json|g" "$EXAMPLE_DIR/vinbero_pe$n.yaml" > "$work/pe$n.yaml"
     ip netns exec "$ns" "$VINBEROD_BIN" --bgp-enabled -c "$work/pe$n.yaml" > "$work/pe$n.log" 2>&1 &
     pids["pe$n"]=$!
 }

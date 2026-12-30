@@ -257,7 +257,7 @@ func (s *SidFunctionServer) warnSIDPorts(created []*v1.SidFunction) {
 	}
 	s.logger.Warn("local SIDs without a VRF take packets from VRF member ports that are not access circuits: "+
 		"their lookups for those packets follow the host's rules, into the VRF's table with the l3mdev rule "+
-		"and into main without it; make each port an AC of its VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
+		"and into main without it; make each port an AC of its VRF (vinbero vrf ac-add / vrfs.entries[].acs) "+
 		"or take it out of the VRF device",
 		zap.Strings("sids", sids), zap.Strings("ports", names))
 }

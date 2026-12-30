@@ -11,4 +11,4 @@ source "${SCRIPT_DIR}/../common/topologies/three_router.sh"
 
 teardown_three_router_topology
 # The daemons' state files (their L2 headend circuits).
-rm -f /tmp/vinbero_end_dt2_*_state.json
+rm -f /tmp/vinbero_end_dt2_router1_state.json /tmp/vinbero_end_dt2_router3_state.json

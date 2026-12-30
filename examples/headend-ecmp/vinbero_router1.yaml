@@ -14,6 +14,10 @@ internal:
     add_caller: true
 
 settings:
+  # A second vinberod on the same state file refuses to start, so each
+  # example has its own and can run beside the others.
+  state_path: /tmp/vinbero_headend_ecmp_router1_state.json
+  cplane_plugins: {enabled: false}
   entries:
     sid_function:
       capacity: 1024

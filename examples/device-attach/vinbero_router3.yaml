@@ -13,3 +13,4 @@ internal:
 
 settings:
   state_path: /tmp/vinbero_device_attach_state.json
+  cplane_plugins: {enabled: false}

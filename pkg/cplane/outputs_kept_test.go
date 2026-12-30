@@ -2007,6 +2007,7 @@ func TestKeptHeadendBeforeLocalSID(t *testing.T) {
 type sharedHeadendMaps struct {
 	*fakeHeadendOps
 	reads, capacity int
+	fullErr         error
 }
 
 func (m *sharedHeadendMaps) ListHeadendV4() (map[string]*bpf.HeadendEntry, error) {
@@ -2018,14 +2019,14 @@ func (m sharedHeadendMaps) HeadendV4Capacity() int { return m.capacity }
 func (m sharedHeadendMaps) HeadendV6Capacity() int { return 2 }
 func (m sharedHeadendMaps) CreateHeadendV4(key string, e *bpf.HeadendEntry, o bpf.OwnerTag) error {
 	if len(m.v4) >= m.HeadendV4Capacity() && m.v4[key] == nil {
-		return syscall.ENOSPC
+		return m.fullErr
 	}
 	return m.fakeHeadendOps.CreateHeadendV4(key, e, o)
 }
 
 func keptSharedMap(t *testing.T) (*PluginOps, *sharedHeadendMaps) {
 	t.Helper()
-	m := &sharedHeadendMaps{fakeHeadendOps: newFakeHeadendOps(), capacity: 2}
+	m := &sharedHeadendMaps{fakeHeadendOps: newFakeHeadendOps(), capacity: 2, fullErr: syscall.ENOSPC}
 	h, err := headend.NewReconciler(m, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2120,7 +2121,14 @@ func TestKeptHeadendsAtBothLimits(t *testing.T) {
 }
 
 func TestKeptHeadendsMakeRoomInSharedMap(t *testing.T) {
+	t.Run("full trie", func(t *testing.T) { checkKeptHeadendRetry(t, syscall.ENOSPC) })
+	t.Run("full owner map", func(t *testing.T) { checkKeptHeadendRetry(t, syscall.E2BIG) })
+}
+
+func checkKeptHeadendRetry(t *testing.T, fullErr error) {
+	t.Helper()
 	p, m := keptSharedMap(t)
+	m.fullErr = fullErr
 	const v6 = "fd00:123::/64"
 	c := desiredComposition(1)
 	c.MupUplinks = nil
