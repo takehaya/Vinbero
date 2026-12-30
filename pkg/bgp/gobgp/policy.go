@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -603,30 +604,40 @@ func definedSetToAPI(d bgp.DefinedSet) *gobgpapi.DefinedSet {
 		}
 		return out
 	}
-	if d.Type == bgp.DefinedSetExtCommunity {
-		out.List = make([]string, len(d.List))
+	out.List = slices.Clone(d.List)
+	switch d.Type {
+	case bgp.DefinedSetCommunity:
+		for i, e := range d.List {
+			out.List[i] = bgp.CommunityPattern(e)
+		}
+	case bgp.DefinedSetExtCommunity:
 		for i, e := range d.List {
 			out.List[i] = extCommunityPatternToAPI(e)
 		}
-		return out
 	}
-	out.List = slices.Clone(d.List)
 	return out
 }
 
-// extCommunityPatternToAPI is the pattern GoBGP gets for an ext_community set
-// entry or removal value. GoBGP matches a pattern as a regular expression
-// against the text it prints a value in, which spells a 4-octet AS dotted, so
-// rt:70000:100 would never match and the dot of rt:1.1:200 would also match
-// 101:200. A pattern naming one value (bgp.ExactExtCommunityValue) is sent as
-// the anchored, escaped text of that value: rt:^1\.4464:100$. Any other
-// pattern is a regular expression the operator wrote and goes unchanged.
+// extCommunityPatternToAPI translates set entries and removal patterns.
+// Only a single valid RT or SoO is a literal. Newer GoBGP versions also
+// parse other numeric-looking patterns as values, which can reject saved
+// policies or turn leading zeros into a match.
 func extCommunityPatternToAPI(p string) string {
-	sub, text, ok := gobgpExtCommunityText(bgp.ExactExtCommunityValue(p))
-	if !ok {
-		return p
+	if sub, text, ok := gobgpExtCommunityText(bgp.ExactExtCommunityValue(p)); ok {
+		return sub + ":^" + regexp.QuoteMeta(text) + "$"
 	}
-	return sub + ":^" + regexp.QuoteMeta(text) + "$"
+	sub, body, _ := strings.Cut(p, ":")
+	if pattern := bgp.CommunityPattern(body); pattern != body {
+		return sub + ":" + pattern
+	}
+	// IPv6 patterns were unanchored. Group a literal-looking address
+	// to keep it a regexp without normalizing the address or its suffix.
+	if i := strings.LastIndexByte(body, ':'); i > 0 && i+1 < len(body) && strings.Trim(body[i+1:], "0123456789") == "" {
+		if addr, err := netip.ParseAddr(body[:i]); err == nil && addr.Is6() && addr.Zone() == "" {
+			return sub + ":(?:" + body + ")"
+		}
+	}
+	return p
 }
 
 // extCommunityValueToAPI is the value GoBGP gets for an ext_community add or
@@ -740,9 +751,9 @@ func asPathLengthOpToAPI(op bgp.AsPathLengthOp) gobgpapi.Comparison {
 func actionsToAPI(a bgp.PolicyActions) *gobgpapi.Actions {
 	out := &gobgpapi.Actions{
 		RouteAction:    routeDispositionToAPI(a.Disposition),
-		Community:      communityModToAPI(a.Community),
+		Community:      communityModToAPI(a.Community, bgp.CommunityPattern),
 		ExtCommunity:   extCommunityModToAPI(a.ExtCommunity),
-		LargeCommunity: communityModToAPI(a.LargeCommunity),
+		LargeCommunity: communityModToAPI(a.LargeCommunity, nil),
 	}
 	if a.LocalPref != nil {
 		out.LocalPref = &gobgpapi.LocalPrefAction{Value: *a.LocalPref}
@@ -782,7 +793,7 @@ func routeDispositionToAPI(d bgp.RouteDisposition) gobgpapi.RouteAction {
 	}
 }
 
-func communityModToAPI(c *bgp.CommunityModAction) *gobgpapi.CommunityAction {
+func communityModToAPI(c *bgp.CommunityModAction, removalPattern func(string) string) *gobgpapi.CommunityAction {
 	if c == nil {
 		return nil
 	}
@@ -795,23 +806,22 @@ func communityModToAPI(c *bgp.CommunityModAction) *gobgpapi.CommunityAction {
 	case bgp.CommunityModReplace:
 		typ = gobgpapi.CommunityAction_TYPE_REPLACE
 	}
-	return &gobgpapi.CommunityAction{
-		Type:        typ,
-		Communities: slices.Clone(c.Values),
+	values := slices.Clone(c.Values)
+	if c.Op == bgp.CommunityModRemove && removalPattern != nil {
+		for i, v := range values {
+			values[i] = removalPattern(v)
+		}
 	}
+	return &gobgpapi.CommunityAction{Type: typ, Communities: values}
 }
 
 func extCommunityModToAPI(c *bgp.CommunityModAction) *gobgpapi.CommunityAction {
-	out := communityModToAPI(c)
-	if out == nil {
-		return nil
-	}
-	conv := extCommunityValueToAPI
-	if c.Op == bgp.CommunityModRemove {
-		conv = extCommunityPatternToAPI
+	out := communityModToAPI(c, extCommunityPatternToAPI)
+	if out == nil || c.Op == bgp.CommunityModRemove {
+		return out
 	}
 	for i, v := range out.Communities {
-		out.Communities[i] = conv(v)
+		out.Communities[i] = extCommunityValueToAPI(v)
 	}
 	return out
 }

@@ -139,7 +139,7 @@ See [grouping route updates](../../cplane-route-api.md#grouping-route-updates) f
 
 Build with standard Go; Go 1.24 or later supports WASI reactors. This
 repository builds its committed WASM artifacts with the `go.mod` version
-(currently 1.25.5) through `GOTOOLCHAIN`; the Go 1.27.3 that `mise.toml` pins
+(currently 1.26.0) through `GOTOOLCHAIN`; the Go 1.27.3 that `mise.toml` pins
 is for daemon builds and tests:
 
 ```sh
@@ -546,8 +546,11 @@ For native packet types, import the optional `cplane/gobgppath` package and call
 The returned NLRI and attributes own their data and use `github.com/osrg/gobgp/v4/pkg/packet/bgp` types.
 This adapter does not expose GoBGP server calls or change write permissions.
 The codec is pinned to the host's MUP fork; consumer modules must repeat the GoBGP replacement from the [observer example](../../examples/cplane-bgp-observer/go.mod).
-`cplane.BGPPathCodec` names it (`gobgp-v4.11.0-mup-draft01/binary-v1`), and the host sends its own value in the configure envelope and on every `BGPPath`.
-`DecodeInputConfig` refuses an envelope with another codec, so a guest built with the SDK of another Vinbero version fails `Configure` and must be rebuilt with the SDK and GoBGP replacement of the host's version; `gobgppath.Decode` returns `ErrCodec` for such a path.
+`cplane.BGPPathCodec` names it (`gobgp-463bc5ff-mup-draft01/binary-v1`), and the host sends its own value in the configure envelope and on every `BGPPath`.
+Go ignores replacements in dependencies. At initialization, `gobgppath` stops the plugin if the linked codec cannot round-trip Color and EVPN flags or a source-less draft-01 MUP T1ST route.
+The host then refuses the registration. The previous codec loses some Color and EVPN flags when it re-encodes a path.
+`DecodeInputConfig` refuses an envelope with another codec, so a guest built with an SDK that names another codec fails `Configure`. For such a path, `gobgppath.Decode` returns `ErrCodec`.
+When the codec changes, follow [Upgrading to a version with another codec](../../../docs/design/en/cplane-plugin.md#upgrading-to-a-version-with-another-codec).
 The base SDK remains independent of GoBGP.
 
 Use `Route.BGPKey()` to identify retained inputs.

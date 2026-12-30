@@ -24,7 +24,7 @@ func newBGPDescriptors() bgpDescriptors {
 	return bgpDescriptors{
 		bfdUp:     desc("bfd_session_up", "Whether the BFD session is up (1 or 0).", "neighbor"),
 		bfdState:  desc("bfd_session_state_info", "Current local BFD session state.", "neighbor", "state"),
-		received:  desc("peer_received_paths", "Adj-RIB-In paths received from an established peer, before import policy.", "neighbor", "peer_asn", "family"),
+		received:  desc("peer_received_paths", "Adj-RIB-In paths before import policy, including stale paths retained during graceful restart.", "neighbor", "peer_asn", "family"),
 		grActive:  desc("gr_active", "Whether the helper is retaining stale paths for a peer family (1 or 0).", "neighbor", "peer_asn", "family"),
 		grPhase:   desc("gr_phase_info", "Current graceful restart helper phase.", "neighbor", "peer_asn", "family", "phase"),
 		stale:     desc("llgr_stale_vpn_paths", "LLGR-stale paths held in VPN destinations, counted per importing VRF.", "family"),

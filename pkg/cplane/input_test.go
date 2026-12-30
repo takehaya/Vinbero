@@ -49,7 +49,7 @@ func inputBatch(r *v1.PluginRoute) *v1.PluginEventBatch {
 // A guest built for another GoBGP packet codec refuses the configuration and
 // says what to do about it.
 func TestInputConfigRejectsOtherCodec(t *testing.T) {
-	const other = "gobgp-v4.7.0-mup-draft01/binary-v1"
+	const other = "gobgp-v4.11.0-mup-draft01/binary-v1"
 	wire, err := proto.Marshal(&v1.PluginInputConfig{Version: 1, Codec: other,
 		Contexts: []*v1.PluginInputContext{{Name: "mobile", Families: []string{"mup_ipv4"}}}})
 	if err != nil {

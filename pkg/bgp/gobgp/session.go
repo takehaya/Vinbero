@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/netip"
@@ -160,10 +161,50 @@ func NewSession(logger *zap.Logger) *Session {
 	}
 }
 
+// StopBgp allows graceful restart, but only Stop shuts down BFD and gRPC.
+// Stop calls StopBgp again and logs the closed management loop as an error.
+// Ignore just that diagnostic once this server's Serve has returned.
+type serverLogHandler struct {
+	slog.Handler
+	serveDone <-chan struct{}
+}
+
+func (h serverLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level == slog.LevelError && r.Message == "failed to stop BGP server" {
+		select {
+		case <-h.serveDone:
+			if isStoppedServerError(r) {
+				return nil
+			}
+		default:
+		}
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func isStoppedServerError(r slog.Record) bool {
+	var server, stopped bool
+	r.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "Topic":
+			server = a.Value.String() == "BgpServer"
+		case "Error":
+			err, ok := a.Value.Any().(error)
+			stopped = ok && err.Error() == "server stopped"
+		}
+		return true
+	})
+	return server && stopped
+}
+
 // Start brings up the in-process BgpServer and runs the OPEN handshake
 // for the configured global identity. Calling Start on an already-
 // started Session is an error so a double-wire bug surfaces loudly.
 func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
+	return s.start(ctx, cfg, os.Stderr)
+}
+
+func (s *Session) start(ctx context.Context, cfg bgp.GlobalConfig, logOutput io.Writer) error {
 	s.srvMu.Lock()
 	defer s.srvMu.Unlock()
 	if s.server != nil {
@@ -177,11 +218,12 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 	// (FSM and per-update lines stay at debug and are suppressed).
 	gobgpLevel := new(slog.LevelVar)
 	gobgpLevel.Set(slog.LevelInfo)
-	gobgpLogger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: gobgpLevel}))
+	serveDone := make(chan struct{})
+	handler := slog.NewTextHandler(logOutput, &slog.HandlerOptions{Level: gobgpLevel})
+	gobgpLogger := slog.New(serverLogHandler{Handler: handler, serveDone: serveDone})
 	srv := gobgpsrv.NewBgpServer(gobgpsrv.LoggerOption(gobgpLogger, gobgpLevel))
 	// Serve() is the blocking API event loop; it must run in its own
 	// goroutine for the duration of the session.
-	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
 		srv.Serve()
@@ -329,9 +371,8 @@ func (s *Session) Stop(ctx context.Context) error {
 	}
 
 	// Run the graceful stop off the caller's goroutine so a wedged gobgp
-	// management loop cannot hang us. StopBgp may return before Serve clears
-	// isServing; wait for Serve itself before Stop calls StopBgp again, or
-	// that call can enqueue into a management channel with no reader.
+	// management loop cannot hang us. Wait for Serve to close the management
+	// loop before Stop calls StopBgp again during BFD and gRPC cleanup.
 	//
 	// AllowGracefulRestart closes the sessions that negotiated Graceful
 	// Restart without a NOTIFICATION, so those neighbors keep this node's

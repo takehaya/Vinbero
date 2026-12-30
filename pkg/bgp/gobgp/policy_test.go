@@ -955,3 +955,65 @@ func TestGlobalImportKeepsLocalAdvertisements(t *testing.T) {
 	}
 	t.Run("explicit reject after rebuild", check)
 }
+
+// Give the path a peer so the global import policy sees its communities.
+func addImportTestPath(t *testing.T, s *Session, prefix string, communities gobgppkt.PathAttributeInterface) {
+	t.Helper()
+	peer := netip.MustParseAddr("192.0.2.2")
+	nlri, err := gobgppkt.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nh, err := gobgppkt.NewPathAttributeNextHop(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.bgpServer().AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
+		PeerASN: 65002, PeerAddress: peer, PeerID: peer,
+		Family: gobgppkt.RF_IPv4_UC, Nlri: nlri,
+		Attrs: []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), nh, communities},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPolicyStandardCommunityWildcard(t *testing.T) {
+	ctx := t.Context()
+	s := startPolicyTestSession(t, 65001, "192.0.2.1", -1, false)
+	if err := s.PutDefinedSet(ctx, bgp.DefinedSet{
+		Type: bgp.DefinedSetCommunity, Name: "wildcard", List: []string{"65.00:100"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPolicy(ctx, bgp.RoutePolicy{
+		Name: "in",
+		Statements: []bgp.PolicyStatement{{
+			Name:       "10",
+			Conditions: bgp.PolicyConditions{CommunitySet: &bgp.MatchSetRef{Name: "wildcard"}},
+			Actions: bgp.PolicyActions{
+				Disposition: bgp.RouteDispositionAccept,
+				Community:   &bgp.CommunityModAction{Op: bgp.CommunityModRemove, Values: []string{"65.00:100"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionImport,
+		Policies: []string{"in"}, DefaultAction: bgp.RouteDispositionReject,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "192.0.2.0/24"
+	const keep = 65000<<16 | 101
+	addImportTestPath(t, s, prefix, gobgppkt.NewPathAttributeCommunities([]uint32{65000<<16 | 100, keep}))
+	for _, attr := range getRibPath(t, s, gobgppkt.RF_IPv4_UC, prefix).Attrs {
+		if comms, ok := attr.(*gobgppkt.PathAttributeCommunities); ok {
+			if !slices.Equal(comms.Value, []uint32{keep}) {
+				t.Fatalf("communities after removal = %v, want only 65000:101", comms.Value)
+			}
+			return
+		}
+	}
+	t.Fatal("missing 65000:101 after removal")
+}

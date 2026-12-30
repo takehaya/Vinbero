@@ -1,7 +1,10 @@
 package gobgp
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -39,6 +42,27 @@ func TestSession_StartStop(t *testing.T) {
 	// Stop is idempotent: a second call on a stopped session is a no-op.
 	if err := s.Stop(context.Background()); err != nil {
 		t.Errorf("second Stop: %v", err)
+	}
+}
+
+func TestSession_StopLogs(t *testing.T) {
+	s := newTestSession(t)
+	var logs bytes.Buffer
+	cfg := bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.1", ListenPort: -1}
+	if err := s.start(t.Context(), cfg, &logs); err != nil {
+		t.Fatal(err)
+	}
+	logger := s.bgpServer().Log()
+	const msg = "failed to stop BGP server"
+	// The same error while Serve is running must stay visible.
+	logger.Error(msg, "Topic", "BgpServer", "Error", errors.New("server stopped"))
+	if err := s.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	logger.Error(msg, "Topic", "BgpServer", "Error", errors.New("cleanup failed"))
+	got := logs.String()
+	if strings.Count(got, msg) != 2 || strings.Count(got, "server stopped") != 1 || !strings.Contains(got, "cleanup failed") {
+		t.Fatalf("unexpected BGP shutdown logs:\n%s", got)
 	}
 }
 

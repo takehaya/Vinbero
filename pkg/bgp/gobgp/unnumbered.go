@@ -171,7 +171,7 @@ func (s *Session) demoteLiveUnnumberedLocked(
 		if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{
 			Address:   resolved,
 			Interface: "",
-		}); err != nil && !strings.Contains(err.Error(), "can't delete a peer configuration") {
+		}); err != nil && !peerAlreadyGone(err, resolved) {
 			return fmt.Errorf("demote unnumbered peer %s: %w", iface, err)
 		}
 	}
@@ -547,25 +547,23 @@ func (s *Session) pendingPeerStatus(p bgp.PeerConfig) bgp.PeerStatus {
 // name (Conf.NeighborInterface) or its canonical IP address
 // (Conf.NeighborAddress / State.NeighborAddress), and returns the peer along
 // with its non-empty resolved neighbor address suitable for GoBGP API requests
-// (notably DeletePeer, which panics on empty Address and fails on down links
-// if Interface is populated).
-//
-// GoBGP converts every peer that a ListPeer returns, so the lookup first asks
-// for the key alone and lists all peers only when that finds nothing: a peer
-// that is not there, or one GoBGP keeps under another form of the key's
-// address (an IPv4-mapped address for an IPv4 key).
+// such as DeletePeer. GoBGP stores IPv4-mapped peers under their IPv4
+// address, the same key canonicalPeerAddr produces.
 func (s *Session) resolveLivePeer(ctx context.Context, srv *gobgpsrv.BgpServer, key string, enableAdvertised bool) (*gobgpapi.Peer, string, error) {
 	raw := strings.TrimSpace(key)
 	canon := canonicalPeerAddr(raw)
-	found, err := findLivePeer(ctx, srv, &gobgpapi.ListPeerRequest{
+	if canon == "" {
+		return nil, "", nil
+	}
+	var found *gobgpapi.Peer
+	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{
 		Address:          canon,
 		EnableAdvertised: enableAdvertised,
-	}, raw, canon)
-	if err == nil && found == nil && canon != "" {
-		found, err = findLivePeer(ctx, srv, &gobgpapi.ListPeerRequest{
-			EnableAdvertised: enableAdvertised,
-		}, raw, canon)
-	}
+	}, func(p *gobgpapi.Peer) {
+		if found == nil && peerMatchesKey(p, raw, canon) {
+			found = p
+		}
+	})
 	if err != nil {
 		return nil, "", err
 	}
@@ -574,16 +572,6 @@ func (s *Session) resolveLivePeer(ctx context.Context, srv *gobgpsrv.BgpServer, 
 	}
 	resolved := resolvedAPIPeerAddr(found)
 	return found, resolved, nil
-}
-
-func findLivePeer(ctx context.Context, srv *gobgpsrv.BgpServer, req *gobgpapi.ListPeerRequest, raw, canon string) (*gobgpapi.Peer, error) {
-	var found *gobgpapi.Peer
-	err := srv.ListPeer(ctx, req, func(p *gobgpapi.Peer) {
-		if found == nil && peerMatchesKey(p, raw, canon) {
-			found = p
-		}
-	})
-	return found, err
 }
 
 func peerMatchesKey(p *gobgpapi.Peer, raw, canon string) bool {

@@ -4,7 +4,7 @@ This read-only control-plane plugin decodes received routes into GoBGP's native 
 It makes no forwarding declarations or BGP advertisements and needs no write capabilities.
 The shared [`bgpobserver`](../../go/cplane/bgpobserver) package implements the controller for both WASM and native execution.
 
-Build from the repository root with Go 1.25.5:
+Build from the repository root with Go 1.26.0:
 
 ```sh
 make cplane-bgp-observer
