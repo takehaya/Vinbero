@@ -245,6 +245,7 @@ On a segment, only a live bridge learning notification can trigger takeover.
 In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto-advertisement turns it into RT2 routes.
 
 - The MACs of the bridge's ports and the bridge's own MAC are copied into `fdb_map` but are not advertised as RT2. Decapsulated frames are redirected to the bridge's transmit path, so they never reach the host. A MAC that the operator placed on a port, as with `bridge fdb add MAC dev tap0 master`, is advertised as RT2
+- If the bridge takes a port's MAC, Linux can report the removal of that permanent entry on the bridge alone. When the recorded port no longer exists, vinberod removes its entry from `fdb_map` so the next ageing pass cannot advertise the port's MAC
 - Both ageing passes keep a local MAC while the bridge holds it on the port recorded in `fdb_map`. If the host moves to another bridge port, the old entry ages normally even if XDP does not watch the new port. Ageing withdraws the RT2. The bridge can report the MAC again when it relearns it or when vinberod replays the FDB.
 - When the bridge expires a MAC, vinberod keeps its local entry and RT2 if `fdb_map` was refreshed within the last 30 seconds. This covers hosts that send only to remote hosts through XDP. A bridge FDB replay also refreshes the timestamp. Without further updates, the entry ages out.
 - For an older entry on the same port, bridge expiry withdraws the RT2. If XDP learns the MAC again, the next ageing cycle restores the RT2.
