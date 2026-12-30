@@ -710,6 +710,10 @@ mask の長さをどちらも省略すると、その prefix 自身の長さで�
 | `policies` | 文字列の list | 順に当てる policy。どれも存在し、1 回だけ書きます |
 | `default_action` | string | 必須。どの policy にも一致しなかった経路の扱いで、`accept` か `reject` です |
 
+`global` の import policy は neighbor から受信した経路に適用します。
+`default_action: reject` でも、自ノードが生成した経路はそのまま残ります。
+自ノードのどの経路を neighbor に広告するかは export policy で指定します。
+
 target と direction が同じ assignment が 2 つあると起動できません。
 peer に assignment を指定すると、その向きの group の policy 一覧を置き換えます。
 残したい group の policy は assignment にも並べます。

@@ -198,10 +198,17 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 		srv.Stop()
 		return fmt.Errorf("start bgp (asn=%d router_id=%s): %w", cfg.LocalASN, cfg.RouterID, err)
 	}
-	if err := s.startDynamicPeerWatcher(srv); err != nil {
+	stop := func() {
 		_ = srv.StopBgp(context.Background(), &gobgpapi.StopBgpRequest{})
 		<-serveDone
 		srv.Stop()
+	}
+	if err := srv.AddPolicy(ctx, &gobgpapi.AddPolicyRequest{Policy: acceptLocalPolicy()}); err != nil {
+		stop()
+		return fmt.Errorf("install local route policy: %w", err)
+	}
+	if err := s.startDynamicPeerWatcher(srv); err != nil {
+		stop()
 		return fmt.Errorf("start bgp dynamic peer watcher: %w", err)
 	}
 	s.server = srv

@@ -65,7 +65,10 @@ func TestGoBGPRemoveRTKeepsValidationState(t *testing.T) {
 	keep := gobgppkt.NewValidationExtended(gobgppkt.VALIDATION_STATE_VALID)
 	rt := gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, true)
 	ext := gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{keep, rt})
+	// Give the path a peer so it goes through global import.
+	peer := netip.MustParseAddr("192.0.2.2")
 	if _, err := s.bgpServer().AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
+		PeerASN: 65002, PeerAddress: peer, PeerID: peer,
 		Family: gobgppkt.RF_IPv4_UC, Nlri: nlri,
 		Attrs: []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), nh, ext},
 	}}}); err != nil {
