@@ -110,6 +110,39 @@ func TestReconcileWithRenamedConfigPort(t *testing.T) {
 	}
 }
 
+// A policy rollback keeps both pre-existing ACs. If one took the other
+// port, removing the new owner later must not revive the old one.
+func TestReconcileRollbackWithMovedOwner(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"p4": 10, "p5": 11}}
+	m, fp := NewManagerWithIfindexCheck(k.exists), &fakeProg{}
+	m.SetPortCheck(func(idx uint32) (bool, error) { return idx == 10, nil })
+	for _, name := range []string{"p4", "p5"} {
+		if _, err := m.AddAC("tenant", AC{name, 42}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.MarkRuntimeAC("tenant", AC{"p5", 42}, false)
+	if err := m.Reconcile(k.resolve, fp); err != nil {
+		t.Fatal(err)
+	}
+	k.links = map[string]uint32{"p4": 12, "p5": 10}
+	fail := &fakeProg{policyErr: errors.New("policy")}
+	if err := m.Reconcile(k.resolve, fail); !errors.Is(err, fail.policyErr) {
+		t.Fatalf("failed policy write: %v", err)
+	}
+	if err := m.Reconcile(k.resolve, fp); err != nil {
+		t.Fatal(err)
+	}
+	m.RemoveAC("tenant", AC{"p5", 42})
+	if err := m.Reconcile(k.resolve, fp); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := m.IDForName("tenant")
+	if !maps.Equal(fp.mapping, map[bpf.IngressACKey]uint32{{Ifindex: 12, VlanId: 42}: id}) {
+		t.Fatalf("old AC reclaimed p5 after rollback: %v", fp.mapping)
+	}
+}
+
 func TestDeviceWithConflictingMemberNames(t *testing.T) {
 	m := NewManager()
 	for i, name := range []string{"p4", "p5"} {

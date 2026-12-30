@@ -2256,12 +2256,14 @@ func (m *Manager) mergeFormerLocked(res resolvedACs) {
 // and record the moves that reached the map. The next full reconcile
 // checks which former ports still have their links.
 func (m *Manager) recordMovesLocked(programmed map[runtimeACKey]uint32) {
+	var claimed []bpf.IngressACKey
 	for key, old := range m.programmed {
 		next := programmed[key]
 		if next == 0 || next == old {
 			continue
 		}
 		m.programmed[key] = next
+		claimed = append(claimed, bpf.IngressACKey{Ifindex: next, VlanId: key.ac.VLAN})
 		_, left := m.releasedInWrite[old]
 		if old == 0 || m.portCheck == nil || left && key.vrf == GlobalVRFName {
 			continue
@@ -2273,6 +2275,12 @@ func (m *Manager) recordMovesLocked(programmed map[runtimeACKey]uint32) {
 		if !slices.Contains(m.former[port], key) {
 			m.former[port] = append(m.former[port], key)
 		}
+	}
+	// A move by an existing AC survives rollback. A new AC added by
+	// the failed RPC was absent from m.programmed and leaves no claim.
+	// Apply the claims last so the order of simultaneous moves is immaterial.
+	for _, port := range claimed {
+		delete(m.former, port)
 	}
 }
 
