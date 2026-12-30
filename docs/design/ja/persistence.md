@@ -472,6 +472,13 @@ map を調べられない場合や、残った記録を消せない場合は、�
 - ECMP group が消えていれば、その group の path を消してから ID を解放します。
 - FDB に RPC や経路の設定で入る entry は静的です。登録前や削除直後に同じ MAC を学習すると、学習した entry に以前の owner の記録が残ることがあります。起動時には、owner が RPC でも記録だけを消します。
 
+v0.2.0 と v0.2.1 は、`pin_maps.enabled: false` で起動すると、BD peer より先に owner の pin を外していました。
+その間に停止し、次の起動で pin を有効に戻すと、owner の記録がない flood peer が残ることがあります。
+現在は peer の pin を先に外します。
+owner が分からない flood peer は operator が登録した可能性があるため、EVPN はその slot も逆引き entry も引き継げません。
+ECMP group から Ethernet Segment 用と分かる peer は、従来どおり EVPN の掃除の対象です。
+不要な peer を削除する前に、BD 全体を確認してください。`vinbero peer delete --bd-id 100` は、BD 100 の flood peer のうち、operator が登録したものと owner の記録がないものをすべて削除します。
+
 以前の版が trigger を復旧したときに、headend の owner を記録する key に prefix の外の host bit が残った場合があります。
 転送用の entry と key が全バイト一致すれば、vinberod は host bit をゼロにした key に記録を写してから、元の記録を消します。
 host bit が違う古い記録だけでは、書き換え後の entry の owner は分かりません。

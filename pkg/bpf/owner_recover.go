@@ -202,43 +202,74 @@ func (m *MapOperations) recoverFdbOwners(log *recoveryLog) error {
 	return nil
 }
 
-// A failed rollback may have removed the forward entry but left a
-// reverse entry or ESI. Index the reverse map once for the whole sweep.
+// A failed rollback can leave companions without a forward entry.
+// An older RemoveControlPins could also unpin both the owners and the
+// peers before removing reverse and ESI pins. Index all three maps once.
 func (m *MapOperations) recoverBdPeerOwners(log *recoveryLog) error {
-	stale, err := staleHashOwners(m.bdPeerOwners, func(key *BdPeerKey) (bool, error) {
-		return controlKeyStored[BdPeerKey, HeadendEntry](m.objs.BdPeerMap, key, false)
-	})
-	if err != nil || len(stale) == 0 {
-		return err
+	if m.bdPeerOwners == nil {
+		return nil
 	}
 	remotes, err := m.ListBdPeerRemotes()
 	if err != nil {
 		return err
 	}
-	for _, key := range stale {
-		for _, src := range remotes[key] {
-			reverse := BdPeerReverseKey{BdId: key.BdId, SrcAddr: src}
-			removed, err := deleteMapKeyExisted(m.objs.BdPeerReverseMap, &reverse)
-			if err != nil {
-				return fmt.Errorf("delete reverse entry for BD %d peer %d source %s: %w", key.BdId, key.Index, netip.AddrFrom16(src), err)
-			}
-			if removed {
-				log.warn("removed stale BD peer reverse entry", zap.Uint16("bd_id", key.BdId),
-					zap.Uint16("index", key.Index), zap.Stringer("source", netip.AddrFrom16(src)))
-			}
-		}
-		ext := BpfBdPeerL2ExtKey{BdId: key.BdId, Index: key.Index}
-		removed, err := deleteMapKeyExisted(m.objs.BdPeerL2ExtMap, &ext)
+	slots := make(map[BdPeerKey]bool) // true if the slot also has an owner record
+	for key := range remotes {
+		slots[key] = false
+	}
+	if err := eachKey(m.objs.BdPeerL2ExtMap, func(key *BpfBdPeerL2ExtKey) bool {
+		slots[BdPeerKey(*key)] = false
+		return true
+	}); err != nil {
+		return err
+	}
+	if err := eachKey(m.bdPeerOwners.m, func(key *BdPeerKey) bool {
+		slots[*key] = true
+		return true
+	}); err != nil {
+		return err
+	}
+	for key, reserved := range slots {
+		live, err := controlKeyStored[BdPeerKey, HeadendEntry](m.objs.BdPeerMap, &key, false)
 		if err != nil {
-			return fmt.Errorf("delete ESI for BD %d peer %d: %w", key.BdId, key.Index, err)
+			return fmt.Errorf("check BD %d peer %d: %w", key.BdId, key.Index, err)
 		}
-		if removed {
-			log.warn("removed stale BD peer ESI", zap.Uint16("bd_id", key.BdId), zap.Uint16("index", key.Index))
+		if live {
+			continue
+		}
+		if err := m.removeStalePeerCompanions(key, remotes[key], log); err != nil {
+			return err
+		}
+		if !reserved {
+			continue
 		}
 		if err := m.bdPeerOwners.Delete(&key); err != nil {
 			return fmt.Errorf("delete reservation for BD %d peer %d: %w", key.BdId, key.Index, err)
 		}
 		log.warn("removed stale BD peer reservation", zap.Uint16("bd_id", key.BdId), zap.Uint16("index", key.Index))
+	}
+	return nil
+}
+
+func (m *MapOperations) removeStalePeerCompanions(key BdPeerKey, sources [][IPv6AddrLen]byte, log *recoveryLog) error {
+	for _, src := range sources {
+		reverse := BdPeerReverseKey{BdId: key.BdId, SrcAddr: src}
+		removed, err := deleteMapKeyExisted(m.objs.BdPeerReverseMap, &reverse)
+		if err != nil {
+			return fmt.Errorf("delete reverse entry for BD %d peer %d source %s: %w", key.BdId, key.Index, netip.AddrFrom16(src), err)
+		}
+		if removed {
+			log.warn("removed stale BD peer reverse entry", zap.Uint16("bd_id", key.BdId),
+				zap.Uint16("index", key.Index), zap.Stringer("source", netip.AddrFrom16(src)))
+		}
+	}
+	ext := BpfBdPeerL2ExtKey{BdId: key.BdId, Index: key.Index}
+	removed, err := deleteMapKeyExisted(m.objs.BdPeerL2ExtMap, &ext)
+	if err != nil {
+		return fmt.Errorf("delete ESI for BD %d peer %d: %w", key.BdId, key.Index, err)
+	}
+	if removed {
+		log.warn("removed stale BD peer ESI", zap.Uint16("bd_id", key.BdId), zap.Uint16("index", key.Index))
 	}
 	return nil
 }

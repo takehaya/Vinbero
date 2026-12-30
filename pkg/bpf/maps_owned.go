@@ -10,19 +10,24 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// Older daemons could leave an L3 headend without an owner. Only
-// the operator can take it over. Other maps keep their existing rule:
-// a plugin may not claim an entry without proof of ownership.
+// An older daemon could leave an L3 headend or a flood peer without
+// an owner. Only the operator can take it over. A plugin also needs
+// proof of ownership for the other entry types.
 func checkControlOwner[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap, key *K, owner OwnerTag, lpm bool) (bool, error) {
 	owned, err := checkEntryOwner(owners, key, owner)
 	if err != nil || owned {
 		return owned, err
 	}
-	switch any(key).(type) {
+	plugin := strings.HasPrefix(string(owner), "plugin:")
+	switch k := any(key).(type) {
 	case *HeadendV4Key, *HeadendV6Key:
 		return false, checkUnownedHeadend(main, owners, key, owner)
+	case *BdPeerKey:
+		if !plugin && owner != OwnerRPC && owners != nil && FloodPeerRange.Contains(k.Index) {
+			return false, checkUntaggedFloodPeer(main, k)
+		}
 	}
-	if !strings.HasPrefix(string(owner), "plugin:") {
+	if !plugin {
 		return false, nil
 	}
 	if owners == nil {
@@ -218,6 +223,24 @@ func (m *MapOperations) CreateBdPeerOwned(bdID, index uint16, entry *HeadendEntr
 	defer m.bdPeerLifecycle.Unlock()
 	return m.createBdPeerOwnedLocked(bdID, index, entry, esi, remoteSrc, writeReverse, owner)
 }
+
+// RemoveControlPins used to unpin the owner map before the peers.
+// A surviving flood peer may be the operator's. Only a synthetic ES
+// peer of the earlier layout is unambiguously EVPN's to sweep.
+func checkUntaggedFloodPeer(main *ebpf.Map, key *BdPeerKey) error {
+	var entry HeadendEntry
+	if err := main.Lookup(key, &entry); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
+		return err
+	}
+	if IsFloodRangeEsPeer(key.Index, &entry) {
+		return nil
+	}
+	return fmt.Errorf("%w: untagged flood peer in BD %d at index %d", ErrEntryOwnerMismatch, key.BdId, key.Index)
+}
+
 func (m *MapOperations) checkBdPeerReverseOwnerLocked(bdID, index uint16, remoteSrc [IPv6AddrLen]byte, owner OwnerTag) error {
 	var existing BdPeerReverseVal
 	err := m.objs.BdPeerReverseMap.Lookup(&BdPeerReverseKey{BdId: bdID, SrcAddr: remoteSrc}, &existing)
@@ -232,11 +255,12 @@ func (m *MapOperations) checkBdPeerReverseOwnerLocked(bdID, index uint16, remote
 	}
 	// The reverse key is shared across slots. It cannot be taken from
 	// another producer, even when the new forward slot is free.
-	tag, ok, err := m.bdPeerOwners.Lookup(&BdPeerKey{BdId: bdID, Index: existing.Index})
+	key := &BdPeerKey{BdId: bdID, Index: existing.Index}
+	owned, err := checkControlOwner[BdPeerKey, HeadendEntry](m.objs.BdPeerMap, m.bdPeerOwners, key, owner, false)
 	if err != nil {
 		return err
 	}
-	if (ok && tag != owner) || (!ok && strings.HasPrefix(string(owner), "plugin:")) {
+	if !owned && strings.HasPrefix(string(owner), "plugin:") {
 		return fmt.Errorf("%w: BD reverse entry belongs to another peer", ErrEntryOwnerMismatch)
 	}
 	return nil

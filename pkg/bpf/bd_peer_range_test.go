@@ -295,10 +295,13 @@ func TestCheckBdPeerLayout(t *testing.T) {
 			t.Errorf("refusal does not name %q: %v", want, err)
 		}
 	}
-	for _, k := range []BdPeerKey{k9, k31} {
-		if err := h.objs.BdPeerMap.Delete(&k); err != nil {
-			t.Fatal(err)
-		}
+	// The ECMP group identifies slot 9 as an ES peer even without an
+	// owner. EVPN must still be able to sweep it from the flood range.
+	if removed, err := m.DeleteBdPeerOwned(k9.BdId, k9.Index, OwnerBGPEVPN(65000)); err != nil || !removed {
+		t.Fatalf("sweep of unowned ES peer = %v, %v", removed, err)
+	}
+	if err := h.objs.BdPeerMap.Delete(&k31); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.CheckBdPeerLayout(); err != nil {
 		t.Errorf("after removing them: %v", err)

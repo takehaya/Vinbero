@@ -471,6 +471,12 @@ If vinberod cannot check the maps or remove a stale entry owner, startup fails.
 - If an ECMP group is missing, vinberod removes its paths before releasing the ID.
 - The FDB RPC and route writers install static entries. A MAC learned before a create or just after a delete can share a key with a stale owner record. Startup keeps the learned entry and removes the record, even for an RPC owner.
 
+On a start with `pin_maps.enabled: false`, v0.2.0 and v0.2.1 could stop after removing the BD peer owner pin but before removing the peers.
+Vinberod now removes the peer pins first.
+If you turn pinning back on after such a stop, an unowned flood peer may belong to the operator.
+EVPN cannot take its slot or reverse entry. A synthetic Ethernet Segment peer identified by its ECMP group still follows the EVPN sweep rules.
+To clear obsolete operator peers, check the whole BD first. `vinbero peer delete --bd-id 100` removes all operator and unowned flood peers in BD 100.
+
 A headend owner key written during an earlier trigger repair may contain host bits outside the prefix.
 If the owner key still matches the stored entry byte for byte, vinberod copies the owner to the masked key before removing the old copy.
 An old key with different host bits cannot establish who wrote a replacement entry.
