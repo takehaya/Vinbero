@@ -747,7 +747,7 @@ func (e *EVPNExporter) learnedESLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 		return esiID{}, false
 	}
 	if !tracked && e.ad.enabled[bd] == 0 {
-		return e.learnedESOptOutLocked(k, bd, static)
+		return e.learnedESOptOutLocked()
 	}
 	if tracked && k.Ifindex == 0 {
 		k = prev
@@ -759,7 +759,7 @@ func (e *EVPNExporter) learnedESLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 		}
 	}
 	if static && k.VlanId == 0 {
-		return e.learnedESStaticPortLocked(st, key, k, bd)
+		return e.learnedESStaticPortLocked(st, key, k, prev, bd)
 	}
 	ac, found := e.ad.ports[k.Ifindex][k.VlanId]
 	ambiguous := k.VlanId == 0 && e.ad.portBD[k.Ifindex][bd] > 1
@@ -781,10 +781,9 @@ func (e *EVPNExporter) learnedESLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 	return ac.esi, ac.up
 }
 
-func (e *EVPNExporter) learnedESOptOutLocked(k bpf.HeadendL2Key, bd uint16, static bool) (esiID, bool) {
-	if static && !e.livePortInBDLocked(k.Ifindex, bd) {
-		return esiID{}, false
-	}
+func (e *EVPNExporter) learnedESOptOutLocked() (esiID, bool) {
+	// With automatic ESI disabled, preserve ordinary static and dynamic FDB
+	// publication even when the port is not managed by an A-D circuit.
 	return esiID{}, true
 }
 
@@ -801,11 +800,17 @@ func (e *EVPNExporter) learnedESLastCircuitLocked(st *bdState, key bgp.EVPNMACKe
 	return esiID{}, false, true
 }
 
-func (e *EVPNExporter) learnedESStaticPortLocked(st *bdState, key bgp.EVPNMACKey, k bpf.HeadendL2Key, bd uint16) (esiID, bool) {
-	delete(st.learnedOn, key)
+func (e *EVPNExporter) learnedESStaticPortLocked(st *bdState, key bgp.EVPNMACKey, k, prev bpf.HeadendL2Key, bd uint16) (esiID, bool) {
 	if !e.livePortInBDLocked(k.Ifindex, bd) {
 		return esiID{}, false
 	}
+	// Keep the remembered tagged circuit until a later link/removal event
+	// reconciles it. A different live circuit on the same port makes the
+	// static pin an explicit zero-ESI move, so its old memory can be dropped.
+	if prev.VlanId != 0 && !e.liveOtherCircuitInBDLocked(k.Ifindex, bd, prev.VlanId) {
+		return esiID{}, true
+	}
+	delete(st.learnedOn, key)
 	return esiID{}, true
 }
 
@@ -826,6 +831,15 @@ func (e *EVPNExporter) learnedESUnresolvedLocked(st *bdState, key bgp.EVPNMACKey
 func (e *EVPNExporter) livePortInBDLocked(port uint32, bd uint16) bool {
 	for _, c := range e.ad.ports[port] {
 		if c.up && c.bd == bd {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *EVPNExporter) liveOtherCircuitInBDLocked(port uint32, bd, exceptVLAN uint16) bool {
+	for vlan, c := range e.ad.ports[port] {
+		if vlan != exceptVLAN && c.up && c.bd == bd {
 			return true
 		}
 	}

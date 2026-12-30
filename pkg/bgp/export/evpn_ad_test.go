@@ -1154,6 +1154,18 @@ func TestAutoESIHostMemoryLifetime(t *testing.T) {
 	}
 }
 
+func TestAutoESIStaticFDBWithoutCircuit(t *testing.T) {
+	e, a, row := newADExporter(t)
+	row.IsStatic, row.Oif, row.PeerIndex = 1, 99, 0
+	if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
+		t.Fatal(err)
+	}
+	e.OnLocalMAC(100, adMAC, true)
+	if len(a.pushed) != 1 || a.pushed[0].MAC != adMAC.String() || a.pushed[0].ESI != (esiID{}) {
+		t.Fatalf("ordinary static FDB was suppressed: pushed=%v events=%v", a.pushed, a.events)
+	}
+}
+
 // A BD without automatic segments retains the ordinary retry and refill
 // points even when the operator sets a prefix cap.
 func TestAutoESIOffRefillTiming(t *testing.T) {
