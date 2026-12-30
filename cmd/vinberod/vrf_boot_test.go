@@ -465,6 +465,37 @@ func TestLoadVRFs_WarnsOfAnInterfaceInTwoMembersLists(t *testing.T) {
 	}
 }
 
+// The kernel accepts either name of a port. Listing it under an altname
+// must not hide the move from the first bridge to the second at startup.
+func TestLoadVRFs_WarnsOfSharedMemberByAltname(t *testing.T) {
+	withBootNetns(t)
+	port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ma-0"}}
+	if err := netlink.LinkAdd(port); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAddAltName(port, "ma-alternative-name"); err != nil {
+		t.Skipf("altnames: %v", err)
+	}
+	cfg := config.VRFsConfig{Entries: []config.VRFConfig{
+		{Name: "a", Bridge: &config.VRFBridgeConfig{Name: "br-a", BdID: 100, Members: []string{"ma-alternative-name"}}},
+		{Name: "b", Bridge: &config.VRFBridgeConfig{Name: "br-b", BdID: 200, Members: []string{"ma-0"}}},
+	}}
+	core, logs := observer.New(zap.WarnLevel)
+	res := resourceManagerWith(t, "{}")
+	if err := loadVRFs(cfg, vrf.NewManager(), res, res, &fakeBootIRBOps{}, zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("want one warning, got %v", logs.All())
+	}
+	got := fmt.Sprint(logs.All()[0].ContextMap())
+	for _, want := range []string{"ma-0", "ma-alternative-name", "vrfs.entries[0].bridge.members (br-a)", "vrfs.entries[1].bridge.members (br-b)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the warning does not name %q: %s", want, got)
+		}
+	}
+}
+
 // A configured IRB whose bridge cannot carry a gateway (the bridge of a CNI
 // L2 network) is left out with an error log that names it, and the rest of
 // the config loads: such a bridge must not keep vinberod from starting.

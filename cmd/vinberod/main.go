@@ -2472,9 +2472,9 @@ func loadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf
 		return fmt.Errorf("deny_action %q: want \"drop\" or \"pass\"", cfg.DenyAction)
 	}
 	mgr.SetPolicy(vrf.Policy{DefaultDeny: cfg.DefaultDeny, DenyAction: action})
-	for _, s := range cfg.SharedMembers() {
+	for _, s := range cfg.SharedMembers(vrf.ResolveByName) {
 		lg.Warn("interface is in the members of more than one device in the config; it has one master, so the last of these lists takes it and the others lose it",
-			zap.String("interface", s.Interface), zap.Strings("members_lists", s.Lists))
+			zap.Strings("interface_names", s.Names), zap.Strings("members_lists", s.Lists))
 	}
 	for _, v := range cfg.Entries {
 		if err := loadVRFEntry(v, mgr, dev, br, lg); err != nil {

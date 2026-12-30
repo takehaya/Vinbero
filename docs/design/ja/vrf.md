@@ -605,6 +605,7 @@ vrfs:
 各 interface は、VRF device か bridge のどれか 1 つの `members` にだけ指定します。
 interface が持てる master は 1 つです。
 複数の device に同じ interface を指定すると、vinberod は指定箇所をすべて警告に記して起動を続けます。
+名前が異なっても、同じ ifindex に解決できれば同じ interface として扱います。
 その interface は、最後に指定した device に所属します。
 同じ entry の中では、`members` の後に `bridge.members` を適用します。
 

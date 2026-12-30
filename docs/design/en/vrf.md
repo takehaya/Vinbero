@@ -620,6 +620,7 @@ vrfs:
 List each interface in the `members` of only one VRF device or bridge.
 An interface can have only one master.
 If several devices list the same interface, vinberod logs a warning naming all the lists and continues startup.
+The check also matches different names that resolve to the same interface index.
 The last device listed for that interface takes it.
 Within an entry, vinberod applies `members` before `bridge.members`.
 
