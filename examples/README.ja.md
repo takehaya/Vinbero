@@ -39,7 +39,7 @@ sudo ./teardown.sh # クリーンアップ
    - `setup.sh`: 環境構築（`common/`の関数を使用）
    - `test.sh`: テスト実行
    - `teardown.sh`: クリーンアップ
-   - `vinbero_*.yaml`: Vinbero設定。`settings.state_path` にはほかの example が使わないファイルを指定します。同じ state file を使う 2 つ目の vinberod は起動しません
+   - `vinbero_*.yaml`: Vinbero設定。`settings.state_path` にはほかの example が使わないファイルを指定します。同じ state file を使う 2 つ目の vinberod は起動しません。XDP plugin を登録する example では、state file を置くディレクトリも分けます。vinberod は plugin の記録を隣の `xdp-plugins/` に置き、起動のたびにそこから load するためです
 3. **プレフィックス設定**: 他 example と衝突しない固有のプレフィックスを `TOPO_NS_PREFIX` に設定します。ディレクトリ名から導くか、短い固有文字列を直接指定します。
    ```bash
    EXAMPLE_NAME="$(basename "$SCRIPT_DIR")"

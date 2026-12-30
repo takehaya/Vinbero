@@ -44,7 +44,7 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
    - `setup.sh`: environment setup using the helpers in `common/`.
    - `test.sh`: test execution.
    - `teardown.sh`: cleanup.
-   - `vinbero_*.yaml`: Vinbero configuration. Set `settings.state_path` to a file no other example uses: a second vinberod with the same state file refuses to start.
+   - `vinbero_*.yaml`: Vinbero configuration. Set `settings.state_path` to a file no other example uses: a second vinberod with the same state file refuses to start. If the example registers an XDP plugin, give the state file a directory of its own as well: vinberod records plugins in `xdp-plugins/` beside it and loads them at every start.
 3. Set `TOPO_NS_PREFIX` to a prefix that does not overlap with other examples.
    Derive it from the directory name or choose a short prefix explicitly:
 
