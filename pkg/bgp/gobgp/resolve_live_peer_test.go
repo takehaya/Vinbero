@@ -70,8 +70,8 @@ func TestResolveLivePeerKeyForms(t *testing.T) {
 		{"198.51.100.2", "198.51.100.2"},
 		{" 198.51.100.3 ", "198.51.100.3"},
 		{"2001:DB8:0::1", "2001:db8::1"},
-		{"192.0.2.9", "::ffff:192.0.2.9"},
-		{"::ffff:192.0.2.9", "::ffff:192.0.2.9"},
+		{"192.0.2.9", "192.0.2.9"},
+		{"::ffff:192.0.2.9", "192.0.2.9"},
 		{"198.51.100.99", ""},
 		{"", ""},
 	} {
@@ -82,5 +82,13 @@ func TestResolveLivePeerKeyForms(t *testing.T) {
 		if (p == nil) != (tc.want == "") || resolved != tc.want {
 			t.Errorf("resolveLivePeer(%q) = %v, %q; want %q", tc.key, p != nil, resolved, tc.want)
 		}
+	}
+	// The returned key must work directly with the server's IPv4 peer map.
+	_, resolved, err := s.resolveLivePeer(ctx, srv, "::ffff:192.0.2.9", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: resolved}); err != nil {
+		t.Fatalf("delete mapped peer using %q: %v", resolved, err)
 	}
 }

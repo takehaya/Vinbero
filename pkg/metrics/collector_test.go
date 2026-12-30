@@ -166,7 +166,7 @@ vinbero_bgp_bfd_session_up{neighbor="2001:db8::2"} 1
 # HELP vinbero_bgp_bfd_session_state_info Current local BFD session state.
 # TYPE vinbero_bgp_bfd_session_state_info gauge
 vinbero_bgp_bfd_session_state_info{neighbor="2001:db8::2",state="up"} 1
-# HELP vinbero_bgp_peer_received_paths Adj-RIB-In paths received from an established peer, before import policy.
+# HELP vinbero_bgp_peer_received_paths Adj-RIB-In paths before import policy, including stale paths retained during graceful restart.
 # TYPE vinbero_bgp_peer_received_paths gauge
 vinbero_bgp_peer_received_paths{family="evpn",neighbor="2001:db8::2",peer_asn="65000"} 5
 # HELP vinbero_bgp_gr_active Whether the helper is retaining stale paths for a peer family (1 or 0).
