@@ -15,33 +15,34 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-**Packet walk (host1 to host2):**
-1. host1 pings 172.0.2.1 over IPv4
-2. router1 runs Linux native H.Encaps and wraps the IPv4 packet in IPv6 + SRH
-3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
-4. router3 (Vinbero XDP) runs End.DT4 on fc00:3::3:
-   - strips the outer IPv6 + SRH headers
-   - resolves the inner packet in VRF vrf100's routing table and forwards it
-     to host2
-5. host2 receives the ping
+Packet walk from host1 to host2:
+
+1. host1 pings `172.0.2.1` over IPv4.
+2. router1 runs Linux native H.Encaps and wraps the IPv4 packet in IPv6 + SRH.
+3. router2 runs End on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. router3 (Vinbero XDP) runs End.DT4 on `fc00:3::3`:
+   - Strips the outer IPv6 + SRH headers.
+   - Resolves the inner packet in VRF `vrf100`'s routing table and forwards it
+     to host2.
+5. host2 receives the ping.
 
 The difference from End.DX4 is the VRF routing table lookup, which lets
 several customer networks stay separated per VRF.
 
 ## SIDs and tenant ACs
 
-Only packets that enter on the global VRF (vrf_id 0) look up local SIDs.
+Only packets that enter on the global VRF (`vrf_id 0`) look up local SIDs.
 `test.sh` checks this in its third phase. host2 encapsulates its traffic
 to host1 straight to the End.DT4 SID `fc00:3::3`, and the test reads
-router3's End.DT4 slot counter (`vinbero stats slot show --type endpoint`,
-which is why `vinbero_router3.yaml` sets `enable_stats`):
+router3's End.DT4 slot counter with `vinbero stats slot show --type endpoint`.
+For this reason, `vinbero_router3.yaml` enables `enable_stats`:
 
 - while router3's host-facing port has no AC, the port is in the global
   VRF and End.DT4 decapsulates host2's packets
 - after `vinbero vrf ac-add --vrf vrf100 --interface dt4-rt3h2` the port is
   a tenant AC: the SID is not looked up, End.DT4 does not run, and the
   packets go on to the headend lookup like any tenant packet and are
-  passed to the kernel (the XDP_PASS counter rises)
+  passed to the kernel, incrementing the `XDP_PASS` counter
 - the same packets with a VLAN 5 tag, which has no AC and no configured
   circuit, are dropped before any L3 or SID processing, because the
   untagged side of the port is a tenant AC
@@ -81,8 +82,9 @@ which makes it behave as on a kernel whose `bpf_fib_lookup` lacks
 VRF tables stay open.
 
 - Without `pin_maps`, only the `vrf100` VRF object and its AC return from
-  `state.json` ([persistence.md](../../docs/design/en/persistence.md)), and
-  the restart removes the `unreachable default` routes from table 100.
+  `state.json`, and the restart removes the `unreachable default` routes from
+  table 100. See [persistence.md](../../docs/design/en/persistence.md) for
+  how persistence works.
 - The BPF maps start empty, so `test.sh` re-registers the End.DT4 SID and the
   `vrf100` `hv4` entry over the API.
 - host2 to host1 is encapsulated again (its outer header reaches the main

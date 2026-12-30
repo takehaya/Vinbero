@@ -1,7 +1,7 @@
 # plugin-custom-behavior
 
-custom-behavior の example の data plane half です。
-cplane half は [`../cplane-custom-behavior`](../cplane-custom-behavior/README.ja.md) で、どちらも片方だけではほとんど役に立ちません。
+custom-behavior の example の data plane 側です。
+control plane 側は [`../cplane-custom-behavior`](../cplane-custom-behavior/README.ja.md) にあり、どちらも片方だけでは機能しません。
 
 2 つを合わせると、operator が定義した 1 つの SRv6 endpoint behavior が端から端まで動きます。
 
@@ -14,12 +14,12 @@ cplane half は [`../cplane-custom-behavior`](../cplane-custom-behavior/README.j
 ## 何をするか
 
 plugin は自分の SID 宛てのパケットを数えます。
-`next_csid_format` を指定すると、control plane 側が NEXT を宣言し、`plugin_raw[0]` に形式を書き込みます（F3216 は 1、F4816 は 2、F3232 は 3）。
+`next_csid_format` を指定すると、control plane 側が NEXT を宣言し、`plugin_raw[0]` に形式の番号を書き込みます。対応は F3216 が 1、F4816 が 2、F3232 が 3 です。
 argument が 0 以外なら、plugin は node と function を取り除き、`XDP_PASS` を返して shift 後のパケットの転送を Linux に任せます。
 次の宛先が自ノードでも kernel に経路が必要です。
 
 argument が 0 の場合と形式を省いた場合は、組み込みの End.DT4 に渡して decap します。
-cplane half は local SID を確保するときに、許可された scope の VRF を使って `decap_vrf` を要求しなければなりません。
+control plane 側は local SID を確保するときに、許可された scope の VRF を使って `decap_vrf` を要求しなければなりません。
 host はその VRF を SID の aux が参照する grant に記録し、End.DT4 は共有の tail call context からその grant を読みます。
 grant が無ければ、End.DT4 は受信 interface の table に fallback せずにパケットを drop します。
 
@@ -31,9 +31,9 @@ vinbero plugin register --type endpoint --index 32 \
     --prog plugin.o --program plugin_custom_behavior
 ```
 
-index は endpoint の plugin slot (32-63) のどれかで、cplane half が設定で指定するものと同じでなければなりません。
-cplane half が確保する SID の dispatch 先がその slot だからです。
+index は endpoint の plugin slot (32-63) のどれかで、control plane 側が設定で指定するものと同じでなければなりません。
+control plane 側が確保する SID の dispatch 先がその slot だからです。
 
 ## どこで検証しているか
 
-`examples/interop-clab/scenarios/cplane-plugin-2site` は、2 台目の vinbero を相手に両方の half を動かし、control plane plugin が確保した SID を通して customer の address に ping します。
+`examples/interop-clab/scenarios/cplane-plugin-2site` では、2 台目の vinbero を対向にして data plane と control plane の両方を動かします。control plane plugin が確保した SID を経由し、customer の address への ping で疎通を検証します。

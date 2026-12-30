@@ -1,9 +1,9 @@
-# mup-2site-multivrf — two VRFs on one GW, overlapping F-TEIDs
+# mup-2site-multivrf (two VRFs on one GW, overlapping F-TEIDs)
 
 *(日本語: [README.ja.md](./README.ja.md))*
 
-A [containerlab](https://containerlab.dev/) scenario for **per-VRF MUP uplink
-scoping**. Two VPNs (A / B) share one Vinbero MUP-GW and one Vinbero MUP-PE and
+A [containerlab](https://containerlab.dev/) scenario for per-VRF MUP uplink
+scoping. Two VPNs (A / B) share one Vinbero MUP-GW and one Vinbero MUP-PE and
 deliberately overlap everywhere a VPN may overlap: the same N3 endpoint
 (`172.16.0.254`), the same TEID (`256`), the same inner UE (`10.1.0.1`) and the
 same DN host (`10.0.0.1`). The only thing separating their uplink traffic is
@@ -33,17 +33,18 @@ graph LR
 
 ## What it exercises
 
-The F-TEID maps key uplink sessions as {vrf_id, endpoint, TEID-prefix}, and the
+The F-TEID maps key uplink sessions as `{vrf_id, endpoint, TEID-prefix}`, and the
 ingress front door (`ingress_vrf_map`, resolved into `tailcall_ctx.vrf_id` at
-the XDP entry) classifies a packet to its VRF from the ingress access circuit
-({interface, VLAN}). Without per-VRF keying, the two T2STs below would collide
-on the same {endpoint, TEID} key and the second install would overwrite the
+the XDP entry) classifies a packet to its VRF from the ingress access circuit,
+`{interface, VLAN}`. Without per-VRF keying, the two T2STs below would collide
+on the same `{endpoint, TEID}` key and the second install would overwrite the
 first.
 
-- mup-gw defines one VRF per VPN at runtime. `vbctl vrf ac-add --vrf vpn-a
+- `mup-gw` defines one VRF per VPN at runtime. `vbctl vrf ac-add --vrf vpn-a
   --interface eth1` adds the ingress access circuit (and allocates the VRF's
-  vrf_id), and `vbctl vrf-bgp bind --vrf vpn-a --rt mup_ipv4:100:6001:import`
-  attaches the BGP policy to the same VRF (the mirror for vpn-b on eth2). The
+  `vrf_id`), and `vbctl vrf-bgp bind --vrf vpn-a --rt mup_ipv4:100:6001:import`
+  attaches the BGP policy to the same VRF, with the same setup mirrored for
+  `vpn-b` on `eth2`. The
   import RT decides which T2STs install under the VRF; the AC membership
   decides which packets classify to it.
 - mup-c advertises two SID-less T2STs with identical `{endpoint, TEID}`,
@@ -88,9 +89,9 @@ routes and logs the same DSD again), and both T2STs are installed under
 distinct vrf_ids, each behind a gate of its own VRF (the gate is a headend
 entry, and a packet is looked up in the headend entries of the VRF its AC
 classifies it to, so vpn-a and vpn-b each have one and the global VRF none).
-For each VPN, the burst must reach its own DN, and the other DN — which would
-happily accept the byte-identical inner packet — must capture nothing (no
-cross-VRF leak). Each capture must have opened (tcpdump printed `listening
+For each VPN, the burst must reach its own DN, and the other DN (which would
+happily accept the byte-identical inner packet) must capture nothing, proving
+there is no cross-VRF leak. Each capture must have opened (tcpdump printed `listening
 on`) before the burst and still be running after it; if not, the check that
 reads it fails rather than passing on an empty capture.
 

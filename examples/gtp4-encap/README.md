@@ -15,16 +15,13 @@ graph LR
     router3 -->|GTP-U| UPF[UPF/host2<br/>172.0.2.1<br/>GTP-U/IPv4]
 ```
 
-**Packet walk (gNB to UPF):**
-1. gNB sends a GTP-U/IPv4 packet carrying a TEID and QFI
-2. **router1 (H.M.GTP4.D)** strips GTP-U and encapsulates in SRv6, encoding
-   Args.Mob.Session (IPv4Dst, QFI, TEID) into the End.M.GTP4.E SID as a single
-   segment
-3. router2 transits it as plain IPv6 (no localsid, and no End hop because
-   there is only one segment)
-4. **router3 (End.M.GTP4.E)** strips SRv6, decodes TEID and QFI from the SID,
-   and re-encapsulates as GTP-U/IPv4
-5. UPF receives the GTP-U/IPv4 packet
+Packet flow from gNB to UPF:
+
+1. gNB sends a GTP-U/IPv4 packet carrying a TEID and QFI.
+2. `router1` (`H.M.GTP4.D`) strips GTP-U and encapsulates the packet in SRv6, encoding `Args.Mob.Session` (IPv4Dst, QFI, TEID) into the `End.M.GTP4.E` SID as a single segment.
+3. `router2` transits it as plain IPv6; no localsid or End hop is needed because there is only one segment.
+4. `router3` (`End.M.GTP4.E`) strips SRv6, decodes TEID and QFI from the SID, and re-encapsulates the packet as GTP-U/IPv4.
+5. UPF receives the GTP-U/IPv4 packet.
 
 ## Quick start
 

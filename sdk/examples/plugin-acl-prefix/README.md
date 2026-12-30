@@ -1,4 +1,4 @@
-# plugin-acl-prefix — Source-prefix ACL driven by plugin aux
+# plugin-acl-prefix, source-prefix ACL driven by plugin aux
 
 A Vinbero plugin that drops (or passes) packets whose outer IPv6 source
 address is inside a configured prefix. The rule lives in plugin aux
@@ -22,8 +22,8 @@ the plugin.
   destination, and the kernel, which does not own the SID, would not
   process it.
 - Two SIDs are created pointing at the same plugin slot but carrying
-  different aux rules — this is the whole point of keeping the rule in
-  aux rather than in the plugin's own map.
+  different aux rules. That is why the rule lives in aux rather than in
+  the plugin's own map.
 
 ## Quickstart
 
@@ -59,9 +59,9 @@ sudo ip netns exec plgacl-router2 \
 
 ## Files
 
-- `plugin.c` — BPF plugin source, declares `plugin_acl_prefix_aux` so the
+- `plugin.c`: BPF plugin source; declares `plugin_acl_prefix_aux` so the
   server picks it up via BTF
-- `Makefile` — thin wrapper over `sdk/c/Makefile.plugin`
-- `setup.sh` / `teardown.sh` — three-router netns topology
-- `test.sh` — E2E assertions: the probes through the drop SID get no reply, the probes through the pass SID do
-- `vinbero_config.yaml` — runtime config for the router2 daemon
+- `Makefile`: thin wrapper over `sdk/c/Makefile.plugin`
+- `setup.sh` / `teardown.sh`: three-router netns topology
+- `test.sh`: E2E assertions verifying that probes through the drop SID get no reply while probes through the pass SID succeed
+- `vinbero_config.yaml`: runtime config for the router2 daemon

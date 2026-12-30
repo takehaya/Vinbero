@@ -22,7 +22,7 @@ Where it differs from the built-in End:
   addressed to another host.
 - No re-dispatch. The built-in runs the next segment's behavior when that
   segment is another SID of the node; the plugin looks it up in the FIB.
-- The packet is rewritten in a subprogram (`plugin_end_process`). The plugin
+- The packet is rewritten in the `plugin_end_process` subprogram. The plugin
   validator refuses a store in the entry body whose target it cannot resolve
   to a map, and a store into the packet is one. The built-in End is inlined
   into its entry, so the plugin makes one BPF-to-BPF call more.

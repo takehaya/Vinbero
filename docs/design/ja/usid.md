@@ -2,9 +2,9 @@
 
 ## 概要
 
-このドキュメントは RFC 9800 の NEXT-C-SID flavor による uSID のデータプレーンとコントロールプレーンの設計を説明します。uSID は 128 bit の IPv6 アドレス 1 つに複数の SID を詰め込む圧縮方式で、SRH を短縮または省略できるため encap の MTU オーバーヘッドが減ります。
+このドキュメントは RFC 9800 の NEXT-C-SID flavor による uSID のデータプレーンとコントロールプレーン設計を説明します。uSID は 128 bit の IPv6 アドレス 1 つに複数の SID を詰める圧縮方式です。SRH を短縮または省略できるため、encap の MTU オーバーヘッドを減らせます。
 
-Vinbero は uN、uA、uT と binding SID の uB6 で NEXT-C-SID に対応します。uN は End の、uA は End.X の、uT は End.T の NEXT-C-SID 版です。SID 構造は F3216、F4816、F3232 の 3 つに対応し、どれを使うかは aux の block 長と C-SID 長で決まります。このページの bit 幅、byte offset、prefix 長は、断りがなければ F3216 の値です。uDT4 のような terminal behavior は専用実装を持たず、既存の End.* を zero-padded /128 に登録する形で container の最終 uSID になります (後述)。
+Vinbero は uN、uA、uT と binding SID の uB6 で NEXT-C-SID に対応します。uN は End、uA は End.X、uT は End.T の NEXT-C-SID 版です。SID 構造は F3216、F4816、F3232 の 3 種類に対応し、aux の block 長と C-SID 長で決まります。本ページの bit 幅、byte offset、prefix 長は、断りがない限り F3216 の値です。uDT4 などの terminal behavior に専用実装は不要です。後述のとおり、既存の End.* をゼロ埋めした `/128` へ登録して container の最終 uSID とします。
 
 | behavior | 対応する classic behavior | trigger prefix | 1 回の実行で消費する幅 | 転送先 |
 |---|---|---|---|---|
@@ -15,7 +15,7 @@ Vinbero は uN、uA、uT と binding SID の uB6 で NEXT-C-SID に対応しま�
 
 ## SID 構造と用語
 
-RFC 9800 の用語で、SID は LBL (locator block)、LNL (locator node)、FL (function)、AL (argument) に分かれます。F3216 は LBL が 32 bit、uSID が 16 bit という意味です。Vinbero の NEXT-C-SID 実装はこのほかに F4816 (LBL 48 bit、uSID 16 bit) と F3232 (LBL 32 bit、uSID 32 bit) を受け付けます。下の図は F3216 の例です。
+RFC 9800 では SID を 4 要素に分けます。locator block の LBL、locator node の LNL、function の FL、argument の AL です。F3216 は LBL が 32 bit、uSID が 16 bit の構造です。Vinbero の NEXT-C-SID 実装は、さらに 2 つの構造を受け付けます。F4816（LBL 48 bit、uSID 16 bit）と F3232（LBL 32 bit、uSID 32 bit）です。下図は F3216 の例です。
 
 ```
              0        32       48       64                          128
@@ -35,21 +35,21 @@ uA の SID    |  LBL   |  LNL   |   FL   |          Argument         |
 
 container は SID 列を 1 つのアドレスに並べたもので、Argument はまだ消費されていない残りの uSID 列を指します。Argument が全ゼロなら container はこのノードで終わりです。
 
-CSID 0x0000 は container の終端を示す予約値です。node CSID にも function CSID にも 0 は使えません。この予約には転送上の意味もあります。uN の shift は末尾 2 byte をゼロ埋めするので、function CSID 0 を許すと shift 結果が既存の service SID の /128 エントリと偶然一致しえます。allocator が 0 を配らないことで、この alias が構造的に閉じています。
+CSID `0x0000` は container の終端を示す予約値であり、node CSID にも function CSID にも使えません。この予約には転送上の意味もあります。uN の shift は末尾 2 byte をゼロ埋めします。function CSID 0 を許すと、shift 後のアドレスが既存の service SID の `/128` エントリと偶然一致し得ます。allocator が 0 を払い出さないことで、この衝突を構造的に防いでいます。
 
 ## dispatch 経路
 
-uN / uA / uT は SRH の有無に関係なく動きます。shift 処理は SRH を読まないので、両方の入口から同じ core 関数へ入ります。
+uN、uA、uT は SRH の有無にかかわらず動作します。shift 処理は SRH を読まないため、どちらの入口からも同じコア関数へ入ります。
 
-- SRH ありのパケットは `process_srv6_localsid` が `sid_function_map` を引き、`DISPATCH_LOCALSID` として endpoint slot へ tail call します
-- SRH なしのパケットは `process_srv6_decap_nosrh` が payload を調べるより前に SID を引きます。uN、uA、uT、uB6、REPLACE-C-SID は上位の protocol を問わず受け付け、それ以外の action は IPIP、IPv6、Ethernet を受け付けます (`segments` を持つ End.M.GTP6.D は宛先 port 2152 の UDP も受け付けます)
-- どちらも VRF 0 で IRB を経由しないパケットだけが対象です。tenant VRF の AC から来たパケットは SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md) の「local SID と AC」)。組み込みの endpoint program も、plugin からの tail call に備えて、受けた context の vrf_id が 0 でなければ drop します
+- SRH ありのパケットは `process_srv6_localsid` が `sid_function_map` を検索し、`DISPATCH_LOCALSID` として endpoint slot へ tail call します。
+- SRH なしのパケットは `process_srv6_decap_nosrh` が payload 検査より前に SID を検索します。uN、uA、uT、uB6、REPLACE-C-SID は上位プロトコルを問わず受け付け、それ以外の action は IPIP、IPv6、Ethernet を受け付けます。`segments` を持つ End.M.GTP6.D は宛先ポート 2152 の UDP も受け付けます。
+- どちらも VRF 0 で IRB を経由しないパケットだけが対象です。テナント VRF の AC から来たパケットは SID 表を引かずに headend lookup へ進みます。詳しくは [vrf.md](vrf.md#local-sid-と-ac) を参照してください。組み込み endpoint プログラムも、plugin からの tail call に備えて `vrf_id` が 0 でなければ破棄します。
 
-`sid_function_map` は LPM trie なので、/48 や /64 の locator prefix エントリと、container 終端の /128 service SID エントリが同居できます。終端 DA では /128 が longest match で勝つため、uDT4 のような terminal behavior は従来の実装のまま動きます。
+LPM trie である `sid_function_map` では、`/48` や `/64` の locator prefix エントリと、container 終端の `/128` service SID エントリが同居できます。終端 DA では `/128` が最長一致で勝つため、uDT4 などの terminal behavior は既存の実装のまま動作します。
 
-入口の検索で SID に一致しない場合や、payload が対象外の場合は IPv6 headend の lookup に進みます。一致した SID が保持中ならその場で drop し、有効なら action が指す `sid_endpoint_progs` の slot を選びます。その slot が空のときは、kernel に渡すと behavior を経ずに転送されてしまうパケットを drop します。uSID の slot (26、27、28) は `sid_aux_map` から形式を読み取り、block 長や C-SID 長が不正なら drop します。
+入口の検索で SID に一致しない場合や payload が対象外の場合は、IPv6 headend lookup に進みます。一致した SID が撤去のため保持中ならその場で破棄し、有効なら action が指す `sid_endpoint_progs` の slot を選びます。その slot が空の場合は、カーネルへ渡すと behavior を経ずに転送されてしまうため破棄します。uSID の slot（26、27、28）は `sid_aux_map` から形式を読み取り、block 長や C-SID 長が不正なら破棄します。
 
-次の図は uN と uT の loop を示します。アドレスを shift したあと、uN と uT は新しい宛先で再び SID を引きます。一方 uA は再検索を行わず、設定された adjacency を使います。出力先 device を指定した link-local の next hop であれば、uA はパケットを直接 tc に渡します。
+次の図は uN と uT のループを示します。アドレスを shift したあと、uN と uT は新しい宛先で再び SID を検索します。一方 uA は再検索せず、設定された adjacency を使います。出力先デバイスを指定した link-local の next hop であれば、uA はパケットを直接 tc に渡します。
 
 ```mermaid
 flowchart TD
@@ -61,29 +61,30 @@ flowchart TD
 
 ## shift アルゴリズム
 
-`src/endpoint/srv6_endpoint_usid.h` が実装です。処理は次のとおりです。
+`src/endpoint/srv6_endpoint_usid.h` に実装があります。処理手順は次のとおりです。
 
-1. Argument 全体がゼロかを判定します。uN は byte 6 から 10 byte、uA は byte 8 から 8 byte を見ます。
-   1. 次の 16 bit だけを見る実装は誤りで、後続に uSID が残っていても終端と誤判定します
-2. Argument を locator block の直後にあたる byte 4 へ左詰めし、空いた末尾をゼロ埋めします。uN は 2 byte、uA は 4 byte です
-3. hop limit が 0 か 1 なら、そのままの値で下記の traceroute の処理に進みます
-4. それ以外は論理 hop ごとに hop limit を 1 減らします
-5. 更新後の DA で転送します。uN は DA 自身を、uA は aux の nexthop を FIB lookup のキーにします
+1. Argument 全体がゼロか判定します。uN は byte 6 から 10 byte、uA は byte 8 から 8 byte を確認します。次の 16 bit だけを見る実装は誤りであり、後続に uSID が残っていても終端と誤判定してしまいます。
+2. Argument を locator block 直後の byte 4 へ左詰めし、空いた末尾をゼロ埋めします。埋める幅は uN が 2 byte、uA が 4 byte です。
+3. Hop Limit が 0 または 1 の場合は、値を変えず後述の traceroute 処理へ進みます。
+4. それ以外は論理 hop ごとに Hop Limit を 1 減らします。
+5. 更新後の DA で転送します。uN は DA 自身を、uA は aux の nexthop を FIB lookup のキーにします。
 
-traceroute の probe が NEXT の shift または REPLACE の更新で hop limit 切れになると、Linux は更新後の DA を含むパケットを引用して ICMPv6 Time Exceeded を返せます。
-IPv6 forwarding を有効にし、入口での経路を `ip -6 route get <更新後の DA> from <送信元> iif <入口の device>` で確認します。
-応答には probe の送信元への戻り経路が必要で、`FORWARD` chain のルールでは応答を止められません。
-次の SID が自ノードにある場合、behavior に VRF を指定した場合、転送経路がない場合、CPU ごとの token bucket (毎秒 50 パケット、burst は 8 パケット) が空の場合は XDP で drop します。
-VLAN device が別の経路表を使うことがあるため、XDP から VLAN tag が見える probe も hop limit 切れで drop します。
-classic SID と uB6 では応答を返さずに drop するので、traceroute には `*` と表示されます。
+traceroute の probe が NEXT の shift や REPLACE の更新で Hop Limit 切れになると、Linux は ICMPv6 Time Exceeded を返します。この応答には更新後 DA を含むパケットが引用されます。IPv6 forwarding を有効にし、入口経路を `ip -6 route get <更新後の DA> from <送信元> iif <入口の device>` で確認してください。応答には送信元への戻り経路が必要で、`FORWARD` chain のルールでは応答を止められません。
 
-offset はすべてコンパイル時定数で、SID 構造ごとに別の組を持ちます。tail call の冒頭で `usid_resolve_format` が `aux->usid.block_len_bytes` と `csid_len_bytes` から構造を決め (古い F3216 の entry が持つ `csid_len_bytes` 0 は 2 byte とみなします)、F3216 / F4816 / F3232 のどれでもない entry はそこで drop します。
+ただし次の条件に当てはまる場合は XDP で破棄します。
 
-[NEXT を宣言した plugin](cplane-plugin.md) は uA と同じ範囲を消費し、[XDP SDK](plugin-sdk.md) で宛先を shift してから kernel の FIB に渡します。
+- 次の SID が自ノードにある、または behavior に VRF を指定している場合
+- 転送経路がない、または CPU ごとの token bucket（毎秒 50 パケット、burst 8 パケット）が空の場合
 
-### shift 幅が uN と uA で違う理由
+VLAN デバイスが別経路表を使うことがあるため、XDP から VLAN tag が見える probe も Hop Limit 切れで破棄します。classic SID と uB6 は応答を返さず破棄するため、traceroute には `*` が表示されます。
 
-uN が 16 bit、uA が 32 bit なのは特例を 2 つ持っているのではなく、1 つの規則から出てきます。RFC 9800 Sec.4.1.1 の N05 と N06 は次のとおりです。
+offset はすべてコンパイル時定数として SID 構造ごとに用意しています。tail call 冒頭で `usid_resolve_format` が `aux->usid.block_len_bytes` と `csid_len_bytes` から構造を決定します。旧 F3216 エントリの `csid_len_bytes` が 0 の場合は 2 byte とみなします。対応構造（F3216、F4816、F3232）に該当しないエントリはそこで破棄します。
+
+[NEXT を宣言した plugin](cplane-plugin.md) は uA と同じ範囲を消費し、[XDP SDK](plugin-sdk.md) で宛先を shift してからカーネル FIB に渡します。
+
+### uN と uA の shift 幅の違い
+
+uN の 16 bit と uA の 32 bit は、RFC 9800 Sec.4.1.1 の N05・N06 という 1 つの規則から導かれます。
 
 ```
 N05.   Copy DA.Argument into the bits [LBL..(LBL+AL-1)] of the
@@ -92,35 +93,35 @@ N06.   Set the bits [(LBL+AL)..127] of the Destination Address to
           zero.
 ```
 
-DA.Argument は bits [LBL+LNFL..127] で、LNFL は Terminology で the sum of the LNL and the FL of the SID と定義されています。Sec.4.1.2 は N08 を adjacency 転送に差し替えるだけで、N05 と N06 は変えません。したがって shift 幅はその SID の LNL + FL です。
+ここで `DA.Argument` は bits `[LBL+LNFL..127]` であり、LNFL は SID の LNL と FL の和として定義されています。Sec.4.1.2 は N08 を adjacency 転送に置き換えるだけで N05 と N06 を変えないため、shift 幅は常に LNL + FL になります。
 
-- uN は Function を持たないので LNL = 16 bit を消費します
-- uA は adjacency を識別する Function を持つので LNL + FL = 32 bit を消費します
+- uN は Function を持たないため LNL の 16 bit を消費します。
+- uA は adjacency を識別する Function を持つため LNL + FL の 32 bit を消費します。
 
-uA を 16 bit shift にすると Function を消費しないまま転送し、container の次の CSID として自分の Function を読み直すことになります。Linux kernel の seg6local も `End.X flavors next-csid lblen 32 nflen 32` で 32 bit を消費し、この導出と一致します。
+uA を 16 bit だけ shift すると Function を消費せず転送してしまい、次の CSID として自分の Function を読み直すことになります。Linux カーネルの `seg6local` も `End.X flavors next-csid lblen 32 nflen 32` で 32 bit を消費し、同じ仕様に従います。
 
-### 同一ノードに連続する uSID
+### 同一ノードの連続 uSID
 
-container に自ノードの uSID が連続して並ぶことがあります。この場合 shift 後の DA が再び自ノードの prefix にマッチしますが、FIB に返しても自分宛なので XDP には再入せず kernel に落ちてしまいます。そこで shift 後に `sid_function_map` を引き直します。
+container 内に自ノードの uSID が連続して並ぶ場合があります。shift 後の DA が再び自ノードの prefix に一致しても、FIB に返すと自分宛てとなって XDP に再入できずカーネルへ落ちてしまいます。そこで shift 後に `sid_function_map` を再検索します。
 
-- 再検索した先が保持中の SID なら drop します。現在の SID と action および `aux_index` が両方とも一致すれば、そのまま loop 内で shift を続けます。上限は 5 回で、F3216 の container が最大 6 uSID を持つことから導かれます (F4816 は 4 回、F3232 は 2 回)
-- 別の local entry にヒットした場合は、その entry の action と aux で tailcall context を書き直し、対応する slot へ tail call します。別の uN でも、terminal behavior でも同じ扱いです。slot が空か context の書き込みに失敗した場合は fail-closed で drop します
-- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT / uB6 / REPLACE-C-SID のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもなく、`segments` を持つ End.M.GTP6.D あての GTP-U でもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher と同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ただし tunnel の payload は、kernel が転送するなら `DECAP_PROTO_DROP` として drop します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot にも SRH の無いパケットが届くので、plugin が dispatch type (`DISPATCH_NOSRH`) で見分けるか、Next Header と Routing Type の両方を調べる必要があります。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
-- 自ノードのどの SID でもない場合は転送します
+- 再検索先が撤去保持中の SID なら破棄します。現在の SID と action および `aux_index` がともに一致する場合はループ内で shift を継続します。回数上限は F3216 で 5 回（最大 6 uSID）、F4816 で 4 回、F3232 で 2 回です。
+- 別のローカルエントリに一致した場合は、その action と aux で tailcall context を書き換えて対応 slot へ tail call します。別の uN でも terminal behavior でも同様です。slot が空の場合や context 書き込みに失敗した場合は fail-closed で破棄します。
+- SRH のないパケットには例外があります。一致エントリが uN、uA、uT、uB6、REPLACE-C-SID のいずれでもなく、inner プロトコルも IPIP、IPv6、Ethernet でなく、`segments` 付き End.M.GTP6.D 宛ての GTP-U でもない場合は、no-SRH dispatcher と同じく tail call せずカーネルへ渡します。tail call 先の組み込み slot も SRH なしパケットの上位ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor かつ inner が IPIP または IPv6 なら decap し、それ以外はカーネルへ渡しますが、カーネルが転送する tunnel payload は `DECAP_PROTO_DROP` として破棄します。ほかの組み込み slot は SRH の有無で分岐するか、Next Header が type 4 の Routing header でなければ破棄します。plugin の slot にも SRH なしパケットが届くため、`DISPATCH_NOSRH` または Next Header と Routing Type の両方で判定してください。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ破棄します。
+- 自ノードのどの SID にも一致しなければ転送します。
 
-uA はこの loop を持ちません。uA は adjacency へ転送する behavior なので、RFC 9800 Sec.4.1.2 のとおり、同じ uA が container に 2 回現れるなら adjacency も 2 回通るのが正しい挙動です。
+uA はこのループを持ちません。RFC 9800 Sec.4.1.2 のとおり adjacency へ転送するため、同じ uA が 2 回並べば adjacency を 2 回通過します。
 
 ### FIB 結果の扱い
 
-DA を書き換えた後なので、転送に失敗したパケットを kernel に渡すと半端に処理された container が流れます。したがって blackhole、unreachable、prohibit は fail-closed で drop します。
+DA を書き換えた後に転送失敗パケットをカーネルへ渡すと、中途半端に処理された container が流れてしまいます。そのため blackhole、unreachable、prohibit は fail-closed で破棄します。
 
-neighbour 未解決を表す `BPF_FIB_LKUP_RET_NO_NEIGH` だけは扱いが分かれます。これは経路自体は存在し、NDP がまだ解決していないだけの状態です。XDP は Neighbor Solicitation を送れないので、ここで drop すると他のトラフィックが偶然 neighbour を解決するまで通信が復旧しません。
+neighbour 未解決を表す `BPF_FIB_LKUP_RET_NO_NEIGH` だけは扱いを分けます。経路自体は存在し、NDP が未解決なだけの状態です。XDP は Neighbor Solicitation を送れないため、ここで破棄すると別トラフィックが解決するまで復旧しません。
 
-- uN は kernel に渡します。uN の FIB lookup のキーは shift 後の DA そのものなので、kernel は同じ転送判断をやり直します。classic End と同じ動作です。kernel に渡す直前に、この実行で減らした hop limit を 1 戻します。`ip6_forward` がもう一度減らすためで、戻さないと hop limit 2 のパケットが 1 論理 hop で Time Exceeded になります。結果として消費は論理 hop あたり 1 のままです
-- uA は tc に渡します。uA は設定した adjacency へ転送する behavior なので、kernel に渡すと DA 側の経路で転送されてしまいます。そこで lookup が答えた出口の device と next hop を metadata に書いて XDP_PASS し、`vinbero_tc_ingress` が `bpf_redirect_neigh` で adjacency へ送ります。kernel が adjacency の neighbour を解決し、その後のパケットは XDP の redirect で送ります。uA で減らした hop limit は戻しません。tc からの送信は kernel の転送経路を通らず、hop limit がもう一度減らないためです。詳しくは [adjacency への転送](forwarding_model.md#adjacency-への転送) にあります。adjacency に経路が無いなど、neighbour の未解決以外の理由で引けないパケットは drop します
-- uT は shift 後や SRH を進めたあとの lookup で `NO_NEIGH` が返ると、必ずパケットを drop します。kernel に渡しても、SID の bind 先の VRF での lookup を再現できないためです。その VRF であらかじめ neighbour を解決してください。SL=0 で USD decap を行ったあとは、End.T と同じく bind 先の VRF で inner パケットを引きます。このとき neighbour が未解決なら、XDP は VRF で得た出力先 device と next hop を添えて inner パケットを tc に渡します。
+- uN はカーネルへ渡します。FIB lookup のキーは shift 後の DA 自身のため、カーネルが同じ転送判断をやり直せます。`ip6_forward` が再度減算するため、カーネルへ渡す直前にこの実行で減らした Hop Limit を 1 戻し、論理 hop あたりの消費を 1 に保ちます。
+- uA は tc へ渡します。設定された adjacency へ送る必要があるため、lookup で得た出口デバイスと next hop を metadata に書いて `XDP_PASS` し、`vinbero_tc_ingress` が `bpf_redirect_neigh` で adjacency へ送信します。カーネルが neighbour を解決すると、後続パケットは XDP redirect で送られます。tc 送信はカーネル転送経路を通らないため Hop Limit は戻しません。詳しくは [adjacency への転送](forwarding_model.md#adjacency-への転送) を参照してください。neighbour 未解決以外の失敗は破棄します。
+- uT は shift 後や SRH 進行後の lookup で `NO_NEIGH` となった場合、必ず破棄します。カーネルへ渡しても bind 先 VRF での lookup を再現できないため、その VRF で事前に neighbour を解決してください。一方、SL=0 で USD decap を行った後は End.T と同じく bind 先 VRF で inner パケットを引き、未解決なら出力デバイスと next hop を添えて tc へ渡します。
 
-### container がこのノードで終わる場合
+### container の終端処理
 
 Argument が 0 なら、uN は End、uA は End.X、uT は End.T の処理に進みます。
 SRH がないか Segments Left が 0 なら、通常は kernel が次の header を処理します ([RFC 8986 §4.1.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1.1))。
@@ -129,23 +130,25 @@ Vinbero はその場合にパケットを drop し (`DECAP_PROTO_DROP`)、この
 classic の End、End.AN、End.T、End.X、End.B6、End.B6.Encaps、End.M.GTP6.D、End.M.GTP6.D.Di と、進める C-SID が残っていない NEXT-C-SID、REPLACE-C-SID でこの判定を行います。
 USP は従来どおり SRH を取り除いて kernel に渡します。
 
-この経路には 2 つの形があります。1 つは shift を 1 回も行わなかった場合で、DA は uN SID そのものです。もう 1 つは container が自ノードの uSID だけで構成されていた場合で、DA は shift されて uN SID まで縮んでいます。どちらも kernel が見る DA は自ノードの SID なので、書き換え済みのパケットを渡してよいのはここだけです。ただしこれは uN SID がノードのローカルアドレスとして設定されていることを前提にします。設定がないと kernel は locator prefix の経路でルーティングを試みます。
+この終端経路には、1 度も shift しなかった場合と、自ノードの uSID だけの container が shift されて縮んだ場合の 2 通りがあります。どちらもカーネルが見る DA は自ノードの SID になるため、書き換え済みパケットを渡せるのはここだけです。ただし uN SID が自ノードのローカルアドレスとして設定されている必要があり、未設定だとカーネルは locator prefix 経路でルーティングを試みます。
 
-例外が USD flavor です。SRH なしの container 終端で entry の flavor が USD、かつ inner が IPIP / IPv6 の tunnel payload なら、kernel に渡す代わりに outer IPv6 を剥がして inner パケットを FIB 転送します。H.Encaps.Red は単一 container のとき SRH を出さないため、SRH あり SL=0 を前提にした既存の USD 処理 (`endpoint_handle_usd`) はこの形を扱えず、ここが唯一の追加点です。decap ヘルパは tailcall 側 (`tailcall_endpoint.c`) にあるため、core は sentinel (`USID_RET_USD_NOSRH`) を返して判断だけを伝えます。uT では decap 後の FIB も VRF table になります。PSP と USP は pop すべき SRH が存在しないため、この経路では何もしません (SRH ありの終端では classic End への fall-through で 3 flavor とも従来どおり適用されます)。uA の USD は adjacency 転送で decap します。RFC 8986 Sec.4.16.3 の End.X 系 USD は inner の FIB lookup でなく adjacency J への転送であり、外側パケットが残っているうちに nexthop を引いて MAC を eth に書き (decap の eth 保存復元で生き残ります)、decap 後に redirect します。adjacency の neighbour が未解決なら、decap した inner パケットを lookup の答えとともに tc へ渡します。それ以外の理由で adjacency を引けなければ、decap せずに drop します。
+例外は USD flavor です。SRH なしの終端で USD が有効なら、IPIP または IPv6 の inner を取り出して FIB 転送します。H.Encaps.Red は単一 container で SRH を省くため、既存の SL=0 処理（`endpoint_handle_usd`）では扱えません。そこで core が sentinel（`USID_RET_USD_NOSRH`）を返し、`tailcall_endpoint.c` の decap ヘルパへ引き継ぎます。uT では decap 後の FIB も VRF table を使います。PSP と USP は pop すべき SRH がないためこの経路では何もしません。SRH あり終端では classic End への fall-through で 3 flavor とも通常どおり適用されます。
+
+uA の USD は RFC 8986 Sec.4.16.3 に従い、adjacency J へ転送して decap します。外側パケットが残っているうちに nexthop を引いて宛先 MAC を Ethernet ヘッダに書き、decap 後に redirect します。この MAC は decap 時の Ethernet 保存復元で維持されます。adjacency の neighbour が未解決なら decap 後の inner パケットを lookup 結果とともに tc へ渡します。それ以外の理由で引けなければ decap せず破棄します。
 
 ## uT
 
-uT (RFC 9800 Sec.4.1.3) は uN と同じ /48・同じ 16 bit shift・同じ loop で、shift 後の FIB lookup が SID に bind した VRF table で行われる点だけが違います。実装も `process_end_un_core` を `is_ut` リテラル付きで共有し、呼び出し側の tailcall body (`tailcall_endpoint_end_ut`、slot 28) が 1 を渡します。`__always_inline` の定数畳み込みで死んだ側の分岐は消えるため、uN の slot に End.T のコードは混入しません。
+uT（RFC 9800 Sec.4.1.3）は uN と同じ `/48`、16 bit shift、ループ処理を使います。違いは shift 後の FIB lookup を SID に bind した VRF table で行う点だけです。実装も `process_end_un_core` を `is_ut` リテラル付きで共有し、呼び出し側の `tailcall_endpoint_end_ut`（slot 28）が 1 を渡します。`__always_inline` の定数畳み込みで不要分岐が消えるため、uN の slot に End.T のコードは混入しません。
 
-aux に新しい variant は増やしていません。uT は nexthop を持たないので、usid variant の先頭 4 byte (uA なら nexthop の先頭) に VRF ifindex を書き、data plane は l3vrf view で読みます。uN は先頭が全ゼロなので `aux_vrf_or_ingress_ifindex` の ingress fallback と両立します。uA が nexthop variant と layout を揃えているのと同じ view aliasing です。
+aux には新 variant を増やさず、usid variant の先頭 4 byte に VRF ifindex を書き込みます。データプレーンはこれを l3vrf view として読みます。uN は先頭がゼロのため `aux_vrf_or_ingress_ifindex` の ingress fallback と両立します。
 
-Argument がゼロになったときの fall-through は `process_end_t` です。SRH の Segments Left が残っていれば、classic End.T として次の segment へ進み、VRF table を引きます。次の segment が自ノードの local SID なら、classic End.T と同じく table を引かずにその SID の behavior へ渡します。
+Argument がゼロになった際の fall-through 先は `process_end_t` です。SRH に Segments Left が残っていれば classic End.T として次 segment へ進み VRF table を引きます。次 segment が自ノードの local SID なら、classic End.T と同じく table を引かずその behavior へ渡します。
 
-RFC 9800 Sec.4.1.3 は shift 後の lookup を table T で行うと定めていますが、shift 後の DA が自ノードの local SID に一致した場合だけは、uN と同じく loop 内で直接消費または re-dispatch し、table T を引きません。これは意図した設計です。XDP は自分宛の FIB 転送で自プログラムに再入できないため、loop 内消費が動作する唯一の形であることに加え、宛先が自ノードの local SID なら送信者は uT を経由せず /128 に直接パケットを当てられるので、この短絡が VRF 分離の迂回になることはありません。
+RFC 9800 Sec.4.1.3 は shift 後の lookup を table T で行うと定めます。しかし shift 後 DA が自ノードの local SID に一致した場合だけは、uN と同じくループ内で直接消費または再 dispatch し、table T を引きません。XDP は自分宛て FIB 転送で自プログラムへ再入できないための設計であり、送信者は uT を経由せず `/128` へ直接送信できるため VRF 分離の迂回にはなりません。
 
 ## terminal uSID (uDT4 / uDT6 / uDT46 / uDX4 / uDX6)
 
-`sid_function_map` の lookup はすべて prefixlen 128 なので、zero-padded な終端 uSID に /128 で既存の End.DT4 などを登録すると、uN / uT の /48 より longest match で勝ちます。shift loop が自ノードの別 entry に着地した場合も、その entry の action の slot へ tail call で引き継ぐため、`[uN, 自ノードの uDT4]` のような container も 1 ノード内で完結します。専用 action・専用コードは不要で、`examples/end-udt4/` が Linux oracle との比較でこれを実証しています。なお Linux の seg6local は shift 後の DA を自ノードの local SID へ転送できない (FIB 経由の self-forward になる) ため、この 1 ノード内引き継ぎは Vinbero 側だけの検証です。
+`sid_function_map` の検索はすべて prefix 長 128 のため、ゼロ埋め終端 uSID に `/128` で既存の End.DT4 などを登録すれば uN や uT の `/48` に最長一致で勝ちます。shift ループが自ノードの別エントリへ着地した場合も対応 slot へ tail call で引き継ぐため、`[uN, 自ノードの uDT4]` のような container も 1 ノード内で完結します。専用 action や専用コードは不要で、`examples/end-udt4/` が Linux oracle との比較で実証しています。なお Linux の `seg6local` は shift 後 DA を自ノードの local SID へ転送できないため、1 ノード内引き継ぎは Vinbero 側でのみ検証しています。
 
 ## map とエントリ
 
@@ -167,54 +170,51 @@ struct {
 
 nexthop を offset 0 に置いているので、uA の fall-through が `process_end_x` に aux をそのまま渡せます。既存の nexthop variant と同じ view になるためで、変換コードも分岐も増えません。
 
-`sid_aux_entry` は plugin ABI として 256 byte 固定です。union の variant 追加は sizeof も既存 member の offset も動かしませんが、これは静かに壊れる種類の制約なので `_Static_assert(sizeof(struct sid_aux_entry) == SID_AUX_PLUGIN_RAW_MAX)` でコンパイル時に固定しました。
+plugin ABI として `sid_aux_entry` は 256 byte 固定です。union の variant 追加は sizeof も既存 member の offset も動かしませんが、静かに壊れやすい制約のため `_Static_assert(sizeof(struct sid_aux_entry) == SID_AUX_PLUGIN_RAW_MAX)` でコンパイル時に固定しました。
 
 ## コントロールプレーン
 
-`SidFunctionCreate` で prefix を直接指定すると、まず `protoToEntry` が `trigger_prefix` の prefix 長、node と function の C-SID、next hop、`usid_block_len` と `csid_len` で決まる形式を検査します。一致する locator があれば、`claimLocatorFunction` が map への書き込みが終わるまでその function を仮確保し、エラー時を含めて書き込みから戻った時点で解放します。書き込み後は `locator.Manager` の allocator が既存の SID キーの index を参照して使用状況を確かめるためです。`LocatorCreate` は既存の予約を取り込み、locator を保存してから公開します。
+`SidFunctionCreate` で prefix を直接指定すると、まず `protoToEntry` が形式を検査します。検査対象は `trigger_prefix` の長さ、node と function の C-SID、next hop、および `usid_block_len` と `csid_len` です。一致する locator があれば `claimLocatorFunction` が map 書き込み完了までその function を仮確保し、エラー時を含めて終了時に解放します。書き込み後は `locator.Manager` の allocator が既存の SID キー index を参照して使用状況を確認するためです。`LocatorCreate` は既存の予約を取り込んだうえで locator を保存して公開します。
 
-実際の登録では、`CreateSidFunctionAs` が prefix に対応する action と `aux_index` を `sid_function_map` に書き込みます。`aux_index` は `sid_aux_map` に格納したパラメータを指します。SID の owner は `sid_function_owner_map` に、aux の owner は `aux_owner_map` に記録します。削除時は `SidFunctionDelete` が `removeOneSidFunction` を通じて SID を取り除きます。
-
-BGP からの経路は `pkg/bgp/apply` の applier 経由で headend map に入ります。詳細は BGP 統合の節を参照してください。
+実際の登録では `CreateSidFunctionAs` が prefix に対応する action と `aux_index` を `sid_function_map` に書き込みます。その `aux_index` が `sid_aux_map` 内のパラメータを指します。SID の owner は `sid_function_owner_map`、aux の owner は `aux_owner_map` に記録します。削除時は `SidFunctionDelete` が `removeOneSidFunction` で SID を取り除きます。BGP からの経路は `pkg/bgp/apply` の applier 経由で headend map に入ります。詳細は [BGP 統合](#bgp-統合) を参照してください。
 
 ### locator
 
-`pkg/locator` の `BehaviorUSID` が uSID locator を表します。`Validate` は、block、node、function、argument の長さが F3216 (32/16/16/0)、F4816 (48/16/16/0)、F3232 (32/32/32/0) のどれかであることと、prefix の node CSID が非ゼロであることを検査します。classic に課している bit 長の合計が 128 という条件は課しません。この長さの組は locator が払い出す service SID の構造を表していて、その service SID は Argument を使わないためです。転送中の uN / uA SID のほうには RFC 9800 の意味での Argument があり、その長さは 128 - LBL - LNFL です。uN なら 80 bit、uA なら 64 bit になります。
+`pkg/locator` の `BehaviorUSID` が uSID locator を表します。`Validate` は prefix の node CSID が非ゼロであることと、4 要素の長さの組を検査します。受け付ける組は F3216（32/16/16/0）、F4816（48/16/16/0）、F3232（32/32/32/0）のいずれかです。この組は Argument を使わない service SID の構造を表すため、classic に課す合計 128 bit の条件は課しません。転送中の uN や uA の SID には RFC 9800 の Argument があり、長さは `128 - LBL - LNFL`（uN は 80 bit、uA は 64 bit）になります。
 
-`BuildSID` と `ParseSID` は service uSID の形、つまり block + node + function が並び残りがゼロの形を扱います。CSID 0 は `BuildSID`、`ParseSID`、allocator の manual と auto の全経路で拒否します。
+`BuildSID` と `ParseSID` は block、node、function が並び残りがゼロの service uSID を扱います。CSID 0 は `BuildSID`、`ParseSID`、および allocator の手動・自動の全経路で拒否します。
 
-`BehaviorReplaceCSID` (`replace_csid` / `LOCATOR_BEHAVIOR_MODE_REPLACE_CSID`) は REPLACE-C-SID の locator を表します。`Validate` は、`block_len` が 8 bit 以上の byte 境界であること、`function_len > 0`、`node_len + function_len` が 16 bit または 32 bit であること、container 内の index 用に byte 15 を残すため `block_len + node_len + function_len <= 120` であることを検査します。`argument_len` は 0 か、32 bit C-SID で 2 bit 以上・16 bit C-SID で 3 bit 以上の index bit を含めて合計 128 bit になる値を受け付けます。`node_len` が 0 か prefix の node bit が 0 のときは、払い出す C-SID が全ゼロにならないよう function 0 を予約値として拒否します。
+`BehaviorReplaceCSID`（`replace_csid` / `LOCATOR_BEHAVIOR_MODE_REPLACE_CSID`）は REPLACE-C-SID の locator を表します。`Validate` は次の条件を検査します。`block_len` が 8 bit 以上の byte 境界であること、`function_len > 0`、`node_len + function_len` が 16 bit または 32 bit であることです。さらに container 内 index 用に byte 15 を残すため `block_len + node_len + function_len <= 120` も確認します。`argument_len` は 0 か、index bit（32 bit C-SID は 2 bit 以上、16 bit C-SID は 3 bit 以上）を含めて合計 128 bit になる値を受け付けます。`node_len` が 0 または prefix の node bit が 0 のときは、払い出す C-SID が全ゼロにならないよう function 0 を拒否します。
 
-BGP へ渡す SID Structure sub-sub-TLV は locator の長さで、F3216 なら LBL/LNL/FL/AL = 32/16/16/0 です。これは locator が払い出す service SID の構造であって、uN / uA 自身の構造ではありません。RFC 9252 の AL は behavior が実際に使う argument 幅で、合計が 128 になる必要はありません。
+BGP へ渡す SID Structure sub-sub-TLV は locator が払い出す service SID の構造を表します。F3216 の場合は LBL/LNL/FL/AL = 32/16/16/0 です。RFC 9252 の AL は behavior が実際に使う argument 幅のため、合計が 128 である必要はありません。
 
 ### 自動の function の範囲 (GIB / LIB)
 
-RFC 9800 の Section 5 は、block の C-SID の値を、どのノードでも同じ意味を持つ GIB (uN と uT の node C-SID) と、1 つのノードの中でだけ意味を持つ LIB に分けてよいとしています。Section 9.2 は、NEXT-C-SID の End.X、End.T、End.DT*、End.DX* を LIB に置くよう勧めています。ほかのノードの node C-SID と同じ値の function は、その node C-SID を覆い隠します。ノード b002 で function 0x0011 の uA は blk:b002:0011::/64 に入り、uN の blk:b002::/48 より長く一致します。そのため、ノード 0011 へ向かう container [b002, 0011, ...] は、shift されずに uA へ渡ります。uDT4 が blk:b002:0011::/128 にあれば、0x0011 が最後の C-SID の container はそこに入ります。
+RFC 9800 Sec.5 は、block 内の C-SID 値を GIB と LIB に分ける運用を認めています。GIB は全ノード共通の node C-SID（uN と uT）、LIB は単一ノード固有の領域です。同 Sec.9.2 は、End.X や End.T、End.DT*、End.DX* の NEXT-C-SID を LIB に置くよう推奨しています。他ノードの node C-SID と同じ値を function に使うと、その node C-SID を覆い隠してしまいます。たとえばノード `b002` で function `0x0011` の uA は `blk:b002:0011::/64` に入り uN の `blk:b002::/48` より長く一致するため、ノード `0011` へ向かう container `[b002, 0011, ...]` が shift されずに uA へ渡ります。同様に `uDT4` が `blk:b002:0011::/128` にあれば、`0x0011` を最終 C-SID とする container はそこへ入ります。
 
-そこで、config や create の要求が `function_auto_start` と `function_auto_end` のどちらも指定しない uSID locator は、LIB の帯 0xE000〜0xFDFF (F3232 では 0xE0000000〜0xFDFFFFFF) から function を渡します。0xFE00 以上は、手で pin する function のために空けておきます。ほかの実装の `usid-f3216` 形式 (明示の LIB は 0xFE00 から、W-LIB は 0xFFF0 から) と同じ分け方です。block のノードは 0xE000 より下で番号付けしてください。classic と REPLACE-C-SID の locator は 16〜65534 のままです。function が 16 bit より狭いときは、範囲は function の最大値の手前で終わります (8 bit なら 16〜254)。16 が入らないときは 1 から始まります。設定は [configuration.md の bgp.locators[]](configuration.md#bgplocators) を参照してください。
+そこで、`function_auto_start` と `function_auto_end` をどちらも指定しない uSID locator は、LIB 帯の `0xE000〜0xFDFF`（F3232 では `0xE0000000〜0xFDFFFFFF`）から function を自動割り当てします。`0xFE00` 以上は手動 pin 用に空けており、他実装の `usid-f3216` 形式（明示 LIB は `0xFE00` から、W-LIB は `0xFFF0` から）と揃えています。block 内のノード番号は `0xE000` 未満に収めてください。classic と REPLACE-C-SID の locator は従来どおり 16〜65534 を使います。function が 16 bit 未満なら最大値の手前で終わります。たとえば 8 bit なら 16〜254 となり、16 が収まらない幅では 1 から始めます。設定の詳細は [configuration.md の bgp.locators[]](configuration.md#bgplocators) を参照してください。
 
-重なりは log で警告し、拒否はしません。前の版に向けて書いた範囲が動き続ける必要があるからです。
+既存の運用設定を壊さないため、範囲の重なりは拒否せずログで警告します。
 
-- 登録のとき、uSID locator の自動の範囲が、同じ block の uSID locator (自分を含む) の node C-SID を含む場合
-- uSID locator で 0xE000 (F3232 では 0xE0000000) より下の function が使われている場合。locator ごとに 1 回だけで、自動で渡したもの、再起動の後に取り戻したもの、手で pin したもの、plugin が予約したもののうち最初の 1 つで警告します
+- 登録時に、uSID locator の自動範囲が同じ block の uSID locator（自身を含む）の node C-SID を含んでいる場合です。
+- uSID locator で `0xE000`（F3232 では `0xE0000000`）未満の function が使われている場合です。自動割り当て、再起動後の復元、手動 pin、plugin 予約のうち最初の 1 つを locator ごとに 1 回だけ警告します。
 
-受け取った経路は検査しません。相手の SID の node C-SID が手元で使用中の function と一致するかを見るには、受け取った経路ごとに allocator を引き、すでに出した警告の記録を持つ必要があるからです。
+なお、受信経路は検査しません。受信経路ごとに allocator を引いて既出警告を管理するコストを避けるためです。
 
-帯には 7,680 個の function が入ります。それより多く使うノードは、たとえば `function_auto_start: 0xe000` と `function_auto_end: 0xfffe` のように両方の境界を書きます。domain がノードをほかの値で番号付けしているなら、0xE000 より下の範囲でもかまいません。片方の境界だけを書くと、書いていない境界は uSID locator でも 16 または 65534 と読みます。そのため `function_auto_end: 0xfffe` だけでは 16〜65534 に戻り、その function は node C-SID と一致しえます。範囲がいっぱいになると、自動の割り当ては、locator の名前、その範囲、2 つの設定の名前を含み、両方を書くよう求めるエラーで失敗します。
+既定の LIB 帯には 7,680 個の function が入ります。さらに多く使うノードでは、`function_auto_start: 0xe000` と `function_auto_end: 0xfffe` のように両方の境界を指定してください。ドメインのノード採番と重ならなければ `0xE000` 未満の範囲も指定できます。片方の境界だけを省略すると、uSID locator でも省略側は 16 または 65534 として解釈されます。たとえば `function_auto_end: 0xfffe` だけでは 16〜65534 となり node C-SID と衝突し得るため注意してください。範囲が枯渇すると、自動割り当ては locator 名、範囲、両設定名を添えてエラーを返します。
 
 #### 前の版からの upgrade
 
-前の版は、範囲を書いていない `bgp.locators[]` の locator と、範囲の flag なしで `vinbero locator create` で作った locator に 16〜65534 を与えていました。upgrade の後は次のようになります。
+範囲未指定の uSID locator の既定範囲を 16〜65534 から LIB 帯（`0xE000〜0xFDFF`）へ変更しました。アップグレード時は次の点に注意してください。
 
-- `bgp.locators[]` の uSID locator で `function_auto_start` と `function_auto_end` を書いていないものは、新しい function を 0xE000 から渡します。前の版が割り当てた service SID は、最初の起動で値を保ちます。graceful restart が pin された map から取り戻すものと、state file の `service_sids` が VRF や bridge domain について記録しているものです ([persistence.md](persistence.md#auto-advertise-の-service-sid))。そのため、それらの経路は撤回されず、広告し直されることもありません。locator には両方の帯の function が混ざり、log はその locator について 1 回警告します。前の範囲を保つには `function_auto_start: 16` と `function_auto_end: 65534` を書きます。このときは、起動のたびに LIB の帯より下の function が使われているという警告が log に出ます。範囲が block の uSID locator の node C-SID を含めば、その警告も出ます
-- 範囲を明示した locator と、API で作って state file に保存された locator は、範囲が変わりません。意味が変わるのは、`bgp.locators[]` に `0` と `0` を両方書いた場合だけです。前の版は書いた 0 を書いていないものとして読んだので、これは 16〜65534 になりました。これからは自動の割り当てなしを意味します。片方の境界だけに書いた 0 は、今も 16 または 65534 と読みます
-- 範囲のない uSID locator では、手で pin した 0xE000〜0xFDFF の function が、自動で渡した function とぶつかることがあります。前の版では自動の SID は 16 から始まりましたが、これからは起動時に作る service SID などが 0xE000 から先に取ります。そのため、その後に登録する pin した function は使用中として失敗します。function は、既定の帯が空けている 0xFE00 以上に pin してください
-- 範囲が 0 と 0 の locator は、自動では何も渡しません。前の版では、classic の locator と、node の bit が 0 でない REPLACE-C-SID の locator は、function 0 を 1 回だけ渡していました
-- どちらの境界も指定しない create の要求 (`LocatorCreate`、`vinbero locator create`) は、behavior の既定を受け取ります。前の版では、境界のない `LocatorCreate` の要求は 0〜0 になり、その locator は、classic の locator と、node の bit が 0 でない REPLACE-C-SID の locator の function 0 のほかには自動で何も渡しませんでした。一方、2 つの flag を省いた `vinbero locator create` は 0x10〜0xFFFE を送っていたので、そうして作る uSID locator はこれからは LIB の帯を使います。flag を 1 つだけ指定したときは、もう片方は今も 0x10 または 0xFFFE です。前の版の vinberod は 2 つの flag のない create を 0〜0 にするので、daemon をまだ upgrade していないときは 2 つとも指定します。前の proto から作った client は 0 の field を送らないので、その 0 と 0 はこれからは未指定と読まれます。自動の割り当てのない locator を作るには、field が `optional` になったこの proto から作った client で 0 と 0 を送ります。たとえば `vinbero locator create --function-auto-start 0 --function-auto-end 0` です
+- `bgp.locators[]` で両境界を省略した uSID locator は、新規割り当てが `0xE000` からになります。既存の service SID は graceful restart の pin 済み map や state file の `service_sids`（[persistence.md](persistence.md#auto-advertise-の-service-sid)）から維持されるため、経路の撤回や再広告は起きません。旧範囲の 16〜65534 を維持したい場合は `function_auto_start: 16` と `function_auto_end: 65534` を明示してください。この場合、起動時に LIB 帯未満の使用や node C-SID との重なりについて警告が出ます。
+- 範囲未指定の uSID locator で `0xE000〜0xFDFF` に手動 pin していた function は、起動時に自動割り当てされる service SID と衝突する可能性があります。手動 pin には `0xFE00` 以上を使ってください。
+- 範囲を明示した locator と、API で作成し state file に保存された locator は範囲が変わりません。ただし `bgp.locators[]` や新しいクライアントで両境界に `0` を指定した場合の意味は自動割り当てなしに変わりました。自動割り当てを無効にする場合は `vinbero locator create --function-auto-start 0 --function-auto-end 0` のように指定してください。なお片方だけ `0` を指定した場合は従来どおり 16 または 65534 とみなします。
+- 境界フラグをどちらも省略した `LocatorCreate` と `vinbero locator create` は behavior の既定範囲を受け取ります。旧版の `vinberod` に対して作成する場合は両フラグを明示してください。
 
 ### SID function の登録
 
-uN / uA / uT / uB6、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加えて `locator_ref` からも登録できます。`locator_ref` がどの形で SID を実体化するかは、action と locator の behavior で決まります。
+uN、uA、uT、uB6、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加えて `locator_ref` からも登録できます。`locator_ref` で実体化する SID の形は action と locator の behavior で決まります。
 
 | action | 受け付ける locator behavior | 実体化する `trigger_prefix` | function の払い出し | `usid_block_len` / `csid_len` |
 |---|---|---|---|---|
@@ -223,20 +223,20 @@ uN / uA / uT / uB6、LBS 系、REPLACE 系は `trigger_prefix` の明示指定�
 | `REPLACE` 系 (`END_LBS_REPLACE` / `END_XLBS_REPLACE` / `END_B6_ENCAPS_REPLACE` を含む) | `replace_csid`、または `node_len + function_len == 32` の `usid` | `block + node + function` | あり | `replace_csid` locator では `usid_block_len` と `csid_len` (16 または 32) を導出し、`usid` locator では `usid_block_len` を `block_len` から導出して 32 bit の `csid_len` だけを払い出す (`csid_len` 16 や食い違う明示値は拒否) |
 | `/128` を受け付けるその他の action (terminal の `End.DT4` などの classic action、endpoint plugin) | `classic`、`usid`、`replace_csid` | `/128` の service SID | あり | 対象外 (指定すると拒否) |
 
-`End.M.GTP4.E` と `End.M.GTP6.E` は `args_offset × 8` bit 以下の `trigger_prefix` の明示指定だけを受け付けます。`locator_ref` は `/128` を払い出しますが、この 2 つは許されるどの offset でも DA の検査で `/128` を拒否するため、作成は rollback します。
+`End.M.GTP4.E` と `End.M.GTP6.E` は `args_offset × 8` bit 以下の明示的な `trigger_prefix` のみ受け付けます。`locator_ref` は `/128` を払い出しますが、この 2 つはどの offset でも `/128` を拒否するため作成はロールバックされます。
 
-自動割り当てでは呼び出すたびに別の function を選びます。同じ prefix を更新するには `locator_ref.function` を固定します (`uN`、`uT`、`End.LBS` は function を取りません)。`uA`、`End.XLBS`、REPLACE 系は、その prefix にある operator の entry を更新できます。`/128` の場合は、operator の entry に記録した要求の identity も一致すれば、同じ要求を再送できます。hold の marker は稼働中の entry として扱いません。`usid` locator 自身の prefix を trigger にした SID が残っている間は、action にかかわらず `force` なしでは locator を削除できません。
+自動割り当てでは呼び出すたびに別の function を選びます。同じ prefix を更新するには `locator_ref.function` を固定してください。なお `uN`、`uT`、`End.LBS` は function を取りません。`uA`、`End.XLBS`、REPLACE 系はその prefix にある運用者エントリを更新できます。`/128` の場合は運用者エントリに記録した要求 identity も一致すれば再送可能です。hold マーカーは稼働中エントリとして扱いません。`usid` locator 自身の prefix を trigger とする SID が残っている間は、action にかかわらず `force` なしでは locator を削除できません。
 
-登録時の検査は次のとおりです。
+登録時の検査内容は次のとおりです。
 
-- uN / uA / uT では、`usid_block_len` と `csid_len` の組は 32/16 (F3216、既定)、48/16 (F4816)、32/32 (F3232) のみを受け付けます。NEXT-C-SID 系と REPLACE-C-SID 系 (LBS 系を含む) 以外の action に付けた場合は拒否します。Get から Create への往復でフィールドが黙って消えないようにするためです
-- prefix 長は uN が block + node (F3216 なら /48)、uA が block + node + function (F3216 なら /64) です
-- node CSID が 0 の prefix は拒否します。uA は function CSID 0 も拒否します
-- uN に nexthop を付けた場合は拒否します
-- uA の nexthop は IPv6 アドレスのみです。`netip.ParseAddr` で解析し、IPv4 リテラル、IPv4-mapped 表記、unspecified を弾きます
-- link-local の uA の nexthop には interface を指定し (`fe80::1%eth0`、または `oif`)、ほかの nexthop に付けた zone は弾きます。data plane が転送できない nexthop (interface の無い link-local、multicast、loopback) は、End.X と同じく警告を log に残して受け付けます ([adjacency への転送](forwarding_model.md#adjacency-への転送))
+- uN、uA、uT では、`usid_block_len` と `csid_len` の組として 32/16（F3216、既定）、48/16（F4816）、32/32（F3232）のみを受け付けます。Get から Create への往復でフィールドが黙って消えないよう、NEXT-C-SID 系と REPLACE-C-SID 系（LBS 系を含む）以外の action に指定した場合は拒否します。
+- prefix 長は uN が block + node（F3216 なら `/48`）、uA が block + node + function（F3216 なら `/64`）です。
+- node CSID が 0 の prefix は拒否します。uA では function CSID 0 も拒否します。
+- uN に nexthop を指定した場合は拒否します。
+- uA の nexthop は IPv6 アドレスのみを受け付け、`netip.ParseAddr` で IPv4 リテラル、IPv4-mapped 表記、unspecified を拒否します。
+- link-local の uA nexthop にはインターフェース（`fe80::1%eth0` または `oif`）を指定し、ほかの nexthop に付けた zone は拒否します。データプレーンが転送できない nexthop（インターフェースのない link-local、multicast、loopback）は End.X と同じく警告をログに出して受け付けます。詳しくは [adjacency への転送](forwarding_model.md#adjacency-への転送) を参照してください。
 
-たとえば F3216 の uA と同じ address に service SID の `/128` を割り当てると、LPM では `/128` が `/64` に優先し、終端の packet が uA に届きません。そこで、どの action でも、locator が作る address に entry があればその function を使用中とします。別の SID がその address を使っているときは、uA や REPLACE の新規登録を拒否します。すでにある同じ prefix の更新は、別の長さの entry が同じ address に残っていても、再起動の前後とも受け付けます。
+たとえば F3216 の uA と同じアドレスに service SID の `/128` を割り当てると、LPM で `/128` が `/64` に優先して終端パケットが uA に届きません。そのため、action を問わず locator が作るアドレスにエントリがあればその function を使用中とみなします。別 SID がそのアドレスを使用中なら uA や REPLACE の新規登録は拒否しますが、同じ prefix の既存エントリ更新は再起動の前後を問わず受け付けます。
 
 ### CLI
 
@@ -257,11 +257,11 @@ vinbero sid create --trigger-prefix fd00:aaaa:b002:d004::/128 --action END_DT4 -
 vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN --flavor USD
 ```
 
-`--usid-block-len` は SID 構造を明示する場合に使います。NEXT-C-SID 系 (uN/uA/uT, END_B6_ENCAPS_NEXT) では既定が 32 で、`--csid-len` (既定 16) との組が F3216 (32/16)、F4816 (48/16)、F3232 (32/32) のどれかである必要があります。REPLACE-C-SID 系 (END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_B6_ENCAPS_REPLACE) では必須で、0 でない byte 境界の長さを取り、block と C-SID の長さの和は 120 bit 以下です (`--csid-len` は 32 既定 / 16)。`--locator-ref` を使うと両方の長さを locator から取り、locator と食い違う値を明示すると拒否します。
+`--usid-block-len` は SID 構造を明示する場合に使います。NEXT-C-SID 系（uN、uA、uT、`END_B6_ENCAPS_NEXT`）では既定が 32 です。`--csid-len`（既定 16）との組が F3216（32/16）、F4816（48/16）、F3232（32/32）のいずれかである必要があります。REPLACE-C-SID 系（`END_REPLACE`、`END_X_REPLACE`、`END_T_REPLACE`、`END_B6_ENCAPS_REPLACE`）では必須で、0 でない byte 境界長を指定し、`--csid-len`（既定 32、または 16）との和を 120 bit 以下にします。`--locator-ref` を使うと両方の長さを locator から自動取得し、locator と食い違う明示値は拒否します。
 
-## 圧縮した SID 列の中で使う binding SID (uB6)
+## 圧縮 SID 列の binding SID (uB6)
 
-uB6 を使うと、指定した SR Policy を通った後で元の SID 列の続きをたどれます (RFC 9800 §4.1.4–5、§4.2.4–5)。この node は内側の DA を進め、内側の Hop Limit を 1 減らしてから packet をカプセル化します。内側の次の SID が自分の SID でも、ここでは実行しません。外側の policy の先頭が自分の SID なら、その場で実行します。
+RFC 9800 §4.1.4–5 および §4.2.4–5 の uB6 を使うと、指定した SR Policy を経由したあと元の SID 列の続きをたどれます。このノードは内側の DA を進め、内側の Hop Limit を 1 減らしてからパケットをカプセル化します。内側の次 SID が自ノードの SID でもここでは実行しませんが、外側の policy 先頭が自ノードの SID ならその場で実行します。
 
 ```bash
 vinbero sid create --action END_B6_ENCAPS_NEXT --trigger-prefix fd00:aaaa:b002:d006::/64 \
@@ -273,45 +273,46 @@ vinbero sid create --action END_B6_ENCAPS_REPLACE --trigger-prefix fd00:aaaa:b00
 - `END_B6_ENCAPS_NEXT` (105) は uA と同じく node と function をまとめて消費します。prefix 長は F3216 で /64、F4816 で /80、F3232 で /96 です。最初の例では、SRH がなくても Segments Left が 0 でも、内側の DA は `fd00:aaaa:b002:d006:b003:d004::` から `fd00:aaaa:b003:d004::` に変わります。Argument がすべて 0 なら通常の End.B6.Encaps と同じ処理に進み、次の segment がなければ packet をそのまま kernel に渡します。ただし SRH の有無にかかわらず、kernel が転送する tunnel の payload (IPv4、IPv6、Ethernet) は、classic End と同じく `DECAP_PROTO_DROP` として drop します。
 - `END_B6_ENCAPS_REPLACE` (106) の prefix 長は block 長と C-SID 長の和です。index に従って SRH から次の C-SID を読みます。終端の次に 128 bit の SID があれば、それを内側の DA に書きます。SRH がない場合と列の末尾では、packet をそのまま kernel に渡します。ただし SRH の有無にかかわらず、kernel が転送する tunnel の payload は `DECAP_PROTO_DROP` として drop します。
 
-どちらも policy の指定方法は End.B6.Encaps と同じです。送信元の IPv6 address と 1〜10 個の segment を指定します。既定の mode は `H_ENCAPS` です。`H_ENCAPS_RED` を選ぶと、segment が 1 個の場合は外側の SRH を省きます。`--flavor`、`--nexthop`、`--oif`、`--vrf-name` は指定しません。
+policy の指定方法はどちらも `End.B6.Encaps` と同じです。送信元 IPv6 アドレスと 1〜10 個の segment を指定します。既定 mode は `H_ENCAPS` で、`H_ENCAPS_RED` を選ぶと segment 1 個時に外側 SRH を省きます。`--flavor`、`--nexthop`、`--oif`、`--vrf-name` は指定しません。
 
-slot 11 の計数には通常の End.B6.Encaps と uB6 の両方が入ります。dispatch と locator の予約では、map に保存した flavor の最上位 bit で uB6 を見分けます。256 byte の aux のうち、先頭の 208 byte に policy を置き、offset 208、209、210 にそれぞれ種類、block 長、C-SID 長を入れます。長さの単位は byte です。既存の entry は種類が 0 なので、通常の End.B6.Encaps として動きます。
+slot 11 の統計には通常の `End.B6.Encaps` と uB6 の両方を計上します。dispatch と locator 予約では、map に保存した flavor の最上位 bit で uB6 を判別します。256 byte の aux の先頭 208 byte に policy を格納します。続く offset 208〜210 に種別、block 長、C-SID 長（byte 単位）を入れます。既存エントリは種別が 0 のため通常の `End.B6.Encaps` として動きます。
 
-uB6 に対応していない旧版に切り戻す場合は、現在の daemon を止める前に `END_B6_ENCAPS_NEXT` と `END_B6_ENCAPS_REPLACE` の SID をすべて削除してください。
-`pin_maps` が有効な場合、旧版は残った entry を通常の End.B6.Encaps として扱います。
-そのため、エラーを出さずに現在の container に残っている C-SID を飛ばし、SRH の次の segment に進むことがあります。
+uB6 非対応の旧版へ切り戻す場合は、現在の daemon を止める前に `END_B6_ENCAPS_NEXT` と `END_B6_ENCAPS_REPLACE` の SID をすべて削除してください。`pin_maps` 有効時は旧版が残存エントリを通常の `End.B6.Encaps` とみなし、エラーなく現在 container 内の残余 C-SID を飛ばして SRH の次 segment へ進んでしまいます。
 
 ## REPLACE-C-SID (End / End.X / End.T)
 
-RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE` (29) と `END_X_REPLACE` (30) として実装しています。NEXT-C-SID が DA の中で shift するのに対し、REPLACE は packed container を SRH の segment list に置き、DA の Argument 下位 bit (LNFL=32 なら 2 bit、16 なら 3 bit) が container 内の index を運びます。endpoint は container を歩く間も跨ぐときも DA の C-SID 部分 (bits [LBL..LBL+LNFL-1]) だけを書き換えます (跨ぎでは index を K-1 に戻すだけです)。次の 128 bit SID を丸ごとロードするのは、container が zero C-SID で早期に終わったとき (R06-R10) で、そのとき segment list の次の entry は packed container でなく完全な SID です (RFC の R01-R21)。次の entry へ跨いだとき、その entry 全体が 0 で後ろにまだ entry があれば、同じように次の SID をロードします。この全 0 の container は、128 bit の SID から再開すると従来の entry 数を超える場合や、run が 1 SID だけの場合に headend の packer が足す終端です (下の headend 側を参照)。Vinbero の拡張なので、ほかの実装の REPLACE-CSID endpoint はこれを読めません。
+RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE`（29）と `END_X_REPLACE`（30）として実装しています。DA 内で shift する NEXT-C-SID に対し、REPLACE は packed container を SRH の segment list に置きます。container 内の index は DA の Argument 下位 bit（LNFL=32 なら 2 bit、16 なら 3 bit）で運びます。
 
-- SID 構造は可変です。locator block は byte 境界の任意長、C-SID 長は 32 bit (RFC 必須) と 16 bit (任意) の 2 つをコンパイル時定数の 2 系統として実装し、aux の `csid_len_bytes` で選びます。block 長も aux (`block_len_bytes`) にあり、block + C-SID は 120 bit 以下 (index の byte 15 を prefix の外に残すため)
-- trigger prefix は block + C-SID です。C-SID 0 は container 終端の予約値なので登録を拒否します
-- terminal 条件 (S02) は「SL==0 かつ (Index==0 または SegList[0][Index-1]==0)」で、SL==0 だけでは終端になりません。列の最終 C-SID は任意の behavior でよく、DA の argument bit が変動するため /128 でなく block + C-SID の prefix で登録して受けます
-- flavor は entry.Flavor をそのまま使います。PSP は RFC 9800 Sec.4.2.8 の 2 挿入点 (R09 の後は素の SL==0、R20 の後は R20.1 の複合条件)、USP/USD は S02 terminal で既存の SL=0 handler を呼びます。SRH なし (reduced encap) の bare SID も USD で decap します (End(REP) は inner の FIB 転送、End.X(REP) は uA と同じ adjacency 転送)
-- 転送は uN と同じ `usid_forward` です。End(REP) は置換後 DA の FIB (NO_NEIGH は kernel 渡し)、End.X(REP) は aux nexthop (uA と同じく、NO_NEIGH は tc 渡し、ほかの失敗は drop。interface を指定した link-local の nexthop は毎パケット tc 渡し。[adjacency への転送](forwarding_model.md#adjacency-への転送) を参照)
-- End.X 系 (End.X / uA / End.X(REP)) の USD は SRH の有無に関わらず adjacency J へ転送します (RFC 8986 Sec.4.16.3)。SRH ありは `endpoint_handle_usd_nexthop`、SRH なしは `nosrh_decap_and_adj` で、どちらも外側パケットが残っているうちに adjacency を引きます。neighbour が未解決なら decap してから tc へ渡し、経路が無いなどほかの理由で引けなければ decap せずに drop します。露出する inner パケットの Hop Limit / TTL は redirect 前にここで 1 消費します (redirect は kernel の転送経路を通らないため)。FIB ベースの decap 経路 (End.DT4 等) も、inner パケットを redirect するときや tc へ渡すときは同じく 1 減らします ([forwarding_model.md](forwarding_model.md#decap-後の転送))
-- REPLACE には uN のような同一ノード連続 C-SID の loop 内消費はありません。代わりに End(REP) と End.T(REP) は、置換後の DA が自ノードの local SID に一致すれば、その entry の slot へ tail call で re-dispatch します (`endpoint_local_redispatch`)。その SID が hold 中なら drop し、SRH の無いパケットをその action が扱えなければ kernel へ渡します (XDP_PASS)。End.X(REP) は adjacency へ転送するので re-dispatch しません
-- End.T(REP) は API の仮想 action `END_T_REPLACE` (104) です。VRF binding が及ぶのはこの entry 自身の advance と USD decap の lookup で、advance 先が自ノードの別 local SID だったときの re-dispatch には引き継ぎません。着地した entry の挙動はその entry 自身の登録が決めます (VRF を通したければ次の C-SID も END_T_REPLACE で登録します)。これは uT の loop 内 re-dispatch と同じ意図設計で、攻撃者はその local SID を /128 で直撃できるため VRF の迂回にはなりません。また VRF 束縛の実体は uT と同じく、VRF device を ifindex にした bpf_fib_lookup で、`BPF_FIB_LOOKUP_DIRECT` によりその VRF の table だけを引きます。ip rule はたどりません ([vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト))。uT や LBS と同じ property 方式で、実体は END_REPLACE + aux 先頭 4 byte への VRF ifindex の aliasing として格納し、新しい tail-call slot を消費しません。data plane は End(REP) の 2 つの転送点と USD decap の FIB context を `aux_vrf_or_ingress_ifindex` に置き換えるだけで、素の End(REP) は先頭 word が零なので ingress に fallback します (End.X(REP) の先頭 16 byte は実 nexthop なので aliasing の対象外)。vrf_name は必須で実在の VRF device を検証し、List は先頭 word 非零の END_REPLACE entry を END_T_REPLACE + VRF 名として逆引きします (`examples/end-t-replace/` が main table blackhole で VRF lookup を構造証明します)
+endpoint は container 内を進める際も次 container へ跨ぐ際も、DA の C-SID 部分（bits `[LBL..LBL+LNFL-1]`）だけを書き換えます。跨ぎ時には index を `K-1` に戻します。RFC の R01–R21 に従い、container がゼロ C-SID で早期終了したとき（R06–R10）だけ、次の完全な 128 bit SID を丸ごと読み込みます。また次のエントリへ跨いだときにエントリ全体が 0 で後続エントリがある場合も同様に次 SID を読み込みます。この全ゼロ container は後述の headend packer が付与する Vinbero 独自の終端拡張です。他実装の REPLACE-CSID endpoint はこれを解釈できません。
 
-REPLACE の R03/R14 では引き続き不正なパケットを応答せずに drop し、segment list の上限は `MAX_SEGMENTS` とします。
+- SID 構造は可変です。locator block は byte 境界の任意長、C-SID 長は 32 bit（RFC 必須）と 16 bit（任意）の 2 系統をコンパイル時定数で実装し、aux の `csid_len_bytes` で選びます。index 用の byte 15 を残すため、aux の `block_len_bytes` と C-SID 長の和は 120 bit 以下です。
+- trigger prefix は block + C-SID です。C-SID 0 は container 終端の予約値のため登録を拒否します。
+- terminal 条件（S02）は `SL == 0` かつ `Index == 0` または `SegList[0][Index-1] == 0` であり、`SL == 0` だけでは終端になりません。最終 C-SID は DA の argument bit が変動するため、`/128` ではなく block + C-SID の prefix で登録します。
+- flavor は `entry.Flavor` をそのまま使います。PSP は RFC 9800 Sec.4.2.8 の 2 箇所（R09 後は `SL == 0`、R20 後は R20.1 の複合条件）、USP と USD は S02 terminal で既存の SL=0 ハンドラを呼びます。SRH なし（reduced encap）の裸 SID も USD で decap し、End(REP) は inner の FIB 転送、End.X(REP) は uA と同じ adjacency 転送を行います。
+- 転送処理は uN と同じ `usid_forward` です。End(REP) は置換後 DA の FIB を使い、`NO_NEIGH` はカーネルへ渡します。End.X(REP) は uA と同じく aux nexthop を使い、`NO_NEIGH` は tc へ渡し、ほかの失敗は破棄します。インターフェース指定の link-local nexthop は毎パケット tc へ渡します。詳しくは [adjacency への転送](forwarding_model.md#adjacency-への転送) を参照してください。
+- End.X 系（End.X、uA、End.X(REP)）の USD は RFC 8986 Sec.4.16.3 に従い、SRH の有無を問わず adjacency J へ転送します。SRH ありは `endpoint_handle_usd_nexthop`、SRH なしは `nosrh_decap_and_adj` が外側パケットの残るうちに adjacency を引き、neighbour 未解決なら decap 後に tc へ渡し、それ以外の失敗は decap せず破棄します。redirect はカーネル転送経路を通らないため、露出する inner パケットの Hop Limit / TTL は redirect 前に 1 減らします。End.DT4 などの FIB ベース decap 経路も同様に 1 減らします。詳しくは [forwarding_model.md](forwarding_model.md#decap-後の転送) を参照してください。
+- REPLACE には uN のようなループ内消費はありません。代わりに End(REP) と End.T(REP) は置換後 DA が自ノードの local SID に一致すると `endpoint_local_redispatch` で対応 slot へ tail call します。その SID が hold 中なら破棄し、SRH なしパケットを扱えない action なら `XDP_PASS` でカーネルへ渡します。End.X(REP) は adjacency 転送のため再 dispatch しません。
+- End.T(REP) は API の仮想 action `END_T_REPLACE`（104）です。VRF binding は自エントリの advance と USD decap の lookup にのみ効き、自ノードの別 local SID への再 dispatch には引き継ぎません。着地先で VRF を通したい場合は次の C-SID も `END_T_REPLACE` で登録してください。攻撃者は local SID を `/128` で直接叩けるため VRF 迂回にはなりません。VRF 束縛の実体は uT と同じく VRF デバイスを ifindex とする `BPF_FIB_LOOKUP_DIRECT` 付きの `bpf_fib_lookup` であり、ip rule はたどりません。詳しくは [vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト) を参照してください。
+- 格納方式は uT や LBS と同じプロパティ方式で、実体は `END_REPLACE` と aux 先頭 4 byte の VRF ifindex であり、新 slot は消費しません。データプレーンは End(REP) の転送点と USD decap の FIB context に `aux_vrf_or_ingress_ifindex` を使い、先頭ワードが 0 の素の End(REP) は ingress へ fallback します。End.X(REP) の先頭 16 byte は実 nexthop のため対象外です。`vrf_name` は必須で実在確認を行い、`List` は先頭ワード非ゼロの `END_REPLACE` を `END_T_REPLACE` と VRF 名へ逆引きします。`examples/end-t-replace/` が main table blackhole で VRF lookup を検証しています。
 
-verifier の教訓を 2 つ helper に焼き込んでいます。値の範囲チェックを clang が subtract-and-mask 形に書き換えると元 register が narrow されないので、block 長は使用直前に mask してから比較します。また可変 offset の packet pointer は、固定 offset で行った data_end チェックを引き継がないため、導出した pointer 自身を data_end と比較します。
+REPLACE の R03 と R14 では不正パケットを応答せず破棄し、segment list 上限は `MAX_SEGMENTS` とします。
+
+verifier 対策として 2 点をヘルパに組み込んでいます。clang が範囲チェックを subtract-and-mask 形へ変換してレジスタ範囲を狭めなくなる問題を防ぐため、block 長は使用直前にマスクしてから比較します。また可変 offset のパケットポインタは固定 offset の `data_end` 検査を引き継がないため、導出したポインタ自身を `data_end` と比較します。
 
 ## End.LBS / End.XLBS (Locator-Block Swap)
 
-RFC 9800 Sec.7 の Locator-Block Swap を、NEXT-C-SID (Sec.7.1.1 / 7.2.1) と REPLACE-CSID (Sec.7.1.2 / 7.2.2) の両 flavor で実装しています。routing domain の境界で、残りの C-SID 列を target block B2/m の上へ載せ替える behavior です。
+RFC 9800 Sec.7 の Locator-Block Swap を両 flavor で実装しています。対象は NEXT-C-SID（Sec.7.1.1 / 7.2.1）と REPLACE-CSID（Sec.7.1.2 / 7.2.2）です。ルーティングドメイン境界で残余 C-SID 列を target block `B2/m` 上へ載せ替える behavior です。
 
-- 新しい tail call slot は使いません。target block は aux の usid variant に追加した local property (`target_block[16]` + byte 単位の長さ) で、非ゼロなら uN / uA / End(REP) / End.X(REP) の advance が in place でなく target block 上に新 DA を合成します。API の 4 action (`END_LBS` / `END_XLBS` / `END_LBS_REPLACE` / `END_XLBS_REPLACE`、enum 値は plugin action 範囲を避けて 100 番台) は登録時に base action へ写像され、List は aux から逆写像して返します
-- NEXT 系は N05-N06 の置換です。A = B2 とし、DA の Argument を A の bits [m..m+AL-1] へ copy して DA にします。terminal (Argument ゼロ) は無変更で、swap 後は同一 entry に再 match しないため、新 block 側の local SID は既存の re-dispatch が拾います
-- REPLACE 系は R20 の置換です。A = B2 に C-SID を [m..m+LNFL-1]、index を下位 bit に書き、旧 Argument は持ち越しません。stack 上で合成して固定 offset の 16 byte copy 1 回で書くため、可変 offset の packet write は発生しません
-- m は byte 境界で、NEXT では m <= base SID の block+node(+function) 幅、REPLACE では m + LNFL/8 <= 15 (index byte を残す) を登録時に検証します。target の m より後ろの bit はゼロであることも検証します
+- 新しい tail call slot は使いません。target block は aux の usid variant に追加した `target_block[16]` と byte 長で保持し、非ゼロなら uN、uA、End(REP)、End.X(REP) の advance が target block 上に新 DA を合成します。API の 4 action（`END_LBS`、`END_XLBS`、`END_LBS_REPLACE`、`END_XLBS_REPLACE`、plugin 範囲を避けて 100 番台）は登録時に base action へ写像し、`List` で aux から逆写像します。
+- NEXT 系は N05–N06 を置き換えます。`A = B2` として DA の Argument を `A` の bits `[m..m+AL-1]` へコピーして DA にします。terminal（Argument ゼロ）は無変更で、swap 後は同一エントリに再一致しないため新 block 側の local SID は既存の再 dispatch が拾います。
+- REPLACE 系は R20 を置き換えます。`A = B2` に C-SID を `[m..m+LNFL-1]`、index を下位 bit へ書き込み、旧 Argument は持ち越しません。スタック上で合成して固定 offset の 16 byte コピー 1 回で書くため、可変 offset のパケット書き込みは発生しません。
+- `m` は byte 境界とし、登録時に NEXT では `m <= base SID の block + node (+ function) 幅`、REPLACE では `m + LNFL/8 <= 15`（index byte を残す）、さらに target の `m` より後ろの全 bit がゼロであることを検証します。
 
 ## headend 側
 
-H.Encaps.Red は segment が 1 つのとき SRH なしの encap を出すので、pre-packed の container を segment list として渡せばそのまま uSID のパケットになります。
+H.Encaps.Red は segment が 1 つのとき SRH なしの encap を出します。そのため事前パック済みの container を segment list として渡せば、そのまま uSID パケットになります。
 
-SR Policy の transport list は、segment に segment metadata (endpoint behavior と SID structure) が付いていれば C-SID の container に詰めます (`pkg/headend/csid_pack.go`、RFC 9800 Sec.6.2 に沿う)。metadata は `--segment-meta` で渡すか、BGP の Type B segment の SRv6 Endpoint Behavior and SID Structure で受け取ります。segment が run を始めるか run に加わるかは behavior で決まります。NEXT-CSID か REPLACE-CSID の codepoint、または NEXT-C-SID の structure を持つ behavior 0 です。structure の形だけでは足りません。32/16/16 の structure を持つ classic End SID は uSID と同じ形でも shift しないからです。そのため `0x0001` のような classic の behavior で並べた uN の node は詰めずに送ります。ただし NEXT の run の直後の 1 つだけは、表のとおり run に畳み込みます。NEXT-CSID の codepoint (か AL 0 の behavior 0) を付けてください。そうしないと、segment 数の上限を超える長い list は受け付けられません。classic の SID を詰めるのは、表のとおり run の最後に置くときだけです。
+SR Policy の transport list に metadata がある場合、`pkg/headend/csid_pack.go` が RFC 9800 Sec.6.2 に沿って C-SID container へ詰めます。metadata（endpoint behavior と SID structure）は `--segment-meta` や BGP Type B segment から受け取ります。run の開始・参加は NEXT-CSID や REPLACE-CSID の codepoint、または NEXT-C-SID 構造を持つ behavior 0 で判定します。32/16/16 構造の classic End SID は形が同じでも shift しません。そのため `0x0001` のような classic behavior で並べた uN ノードは詰めずに送ります。NEXT-CSID codepoint（または AL 0 の behavior 0）を付けてください。classic SID を詰めるのは、下表のとおり run 末尾に置く 1 つだけです。
 
 | segment | 詰め方 |
 |---|---|
@@ -323,63 +324,44 @@ SR Policy の transport list は、segment に segment metadata (endpoint behavi
 | REPLACE の run の直後にある segment で、behavior が argument を読まないもの (End、End.X、End.T とその PSP / USP / USD flavor、End.B6.Encaps(.Red)、End.DX6 / DX4 / DT6 / DT4 / DT46 / DX2 / DX2V / DT2U)、先頭の SID と block も structure も同じ、structure が圧縮に使える (Sec.6.1。両方とも AL = 128-LBL-LNL-FL)、argument が 0。ただし run が End.LBS か End.XLBS で終わったときは除く | run の最後の C-SID (Sec.4.2) |
 | それ以外 (metadata なし、classic の behavior、ほかの layout) | そのまま |
 
-更新後は、node 長が異なる SID や argument が 0 でない SID も NEXT の container に入ることがあります。
-広告された構造の外の bit はすべて 0 で、直前の endpoint が shift するように block より後ろの bit は少なくとも 1 つが 1 である必要があります。
-End.LBS と End.XLBS で container を閉じます。
-従来どおり、表の REPLACE の末尾の行に挙げた behavior で、node 長が一致し、node が 0 でなく、byte 境界で終わる node と function が収まる場合は、全 bit が 0 の argument を省略できます。
-SRH の index 0 にある最後の container が複数の segment を表す場合、その container の直前の endpoint に PSP が付いていれば、そこで container を読み込むときに SRH を外します ([RFC 9800 §6.3 の規則 2](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.3))。
-残りの NEXT の shift は SRH がなくても進みます。
+node 長が異なる SID や非ゼロの argument を持つ SID も、条件を満たせば NEXT container に入ります。広告された構造外の bit はすべて 0 であり、直前 endpoint が shift できるよう block より後ろに少なくとも 1 つの 1 bit が必要です。End.LBS と End.XLBS は container を閉じます。表の REPLACE 末尾行の behavior では、node 長一致・非ゼロ node・byte 境界終端の条件を満たせば全ゼロ argument を省略できます。SRH の index 0 の最終 container が複数 segment を含む場合、直前 endpoint が PSP 付きなら読み込み時に SRH を外します。これは [RFC 9800 §6.3 の規則 2](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.3) に従う動作であり、残りの NEXT shift は SRH なしで進めます。
 
-VPN 経路の service SID が 1 つなら、headend はパケットごとに SR Policy の最後の container に入るかを調べます。
-たとえば F3216 で、uN を 2 つ詰めた `fd00:1:1:2::` に service SID `fd00:1:3:4::` を続けると、宛先は `fd00:1:1:2:3:4::` になります。
-これで全体が 1 個の container に収まるので、H.Encaps.Red は SRH を付けません。
-H.Encaps は SRH を付けます。
-複数の container にまたがる場合は、service SID を含む最後の NEXT container にも上の PSP の規則が適用されます。
+VPN 経路の service SID が 1 つであれば、headend はパケットごとに SR Policy の最終 container へ畳み込めるか判定します。たとえば F3216 で uN を 2 つ詰めた `fd00:1:1:2::` に service SID `fd00:1:3:4::` を続けると、宛先は `fd00:1:1:2:3:4::` になります。全体が 1 container に収まるため H.Encaps.Red は SRH を省き、H.Encaps は SRH を付けます。複数 container にまたがる場合、service SID を含む最終 NEXT container にも上記 PSP 規則が適用されます。
 
-畳み込むには、block の長さと値、C-SID 長が一致し、コピーした container の空き領域がすべて 0 である必要があります。
-NEXT では、広告された node、function、argument が整数個の slot に収まり、その後の bit がすべて 0 なら、これらをまとめて末尾に写します。
-REPLACE では、列の先頭の完全な SID で block を照合し、次の空き slot に node と function を入れます。
-末尾が `::` なら位置 K-1 に入ります。
-対象は index を受け取れる End.DT4、End.DT6、End.DT46 で、AL が残り全体を占め、argument の値が 0 のものです。
-条件を満たさないときは従来どおり service SID を 128 bit のまま続けます。
+畳み込みには、block の長さと値および C-SID 長が一致し、コピー先 container の空き領域がすべて 0 である必要があります。NEXT では広告された node、function、argument が整数個の slot に収まり後続 bit がすべて 0 なら末尾へ写します。REPLACE では列先頭の完全 SID で block を照合し、次の空き slot（末尾が `::` なら位置 `K-1`）へ node と function を入れます。対象は index を受け取れる `End.DT4`、`End.DT6`、`End.DT46` のうち、AL が残り全体を占め argument が 0 のものです。条件を満たさなければ従来どおり 128 bit SID として続けます。
 
-REPLACE の列が 1+mK 個の SID からなるとき、最後の SID は index 0 に来ます。
-その後に 128 bit の SID を続けるには、末尾から 2 番目の SID で列を始め直し、最後の C-SID を新しい container の K-1 に入れる方法があります。
-K=4 で A から E までの 5 個なら、転送順に A、[0,0,C,B]、D、[0,0,0,E] となります。
-endpoint は 0 の slot を読むと次の entry を丸ごと宛先アドレスに写します ([RFC 9800 §4.2.1 の R06–R10](https://www.rfc-editor.org/rfc/rfc9800.html#section-4.2.1))。
-そのため D は 128 bit で置きます。
+REPLACE 列が `1 + mK` 個の SID からなるとき、最後の SID は index 0 に入ります。その後に 128 bit SID を続けるには、末尾から 2 番目の SID で列を始め直し、最後の C-SID を新 container の `K-1` に入れる方法があります。`K = 4` で A〜E の 5 個なら、転送順に `A`、`[0, 0, C, B]`、`D`、`[0, 0, 0, E]` となります。endpoint は [RFC 9800 §4.2.1 の R06–R10](https://www.rfc-editor.org/rfc/rfc9800.html#section-4.2.1) に従い、0 slot を読むと次エントリを丸ごと宛先アドレスへ写します。そのため `D` は 128 bit で置きます。
 
-列を始め直すと、従来より entry が 1 つ多く必要です。
-Vinbero は同じ list 内で NEXT の末尾に新たに SID を詰めて 1 entry 空き、元の先頭の SID と再開位置の SID の argument がどちらも 0 のときにこの方法を使います。
-条件を満たさない場合や REPLACE の SID が 1 つだけの場合は、従来どおり全 bit が 0 の終端 (`::`) を送ります。
-古い headend から届いた終端も引き続き受け付けます。
-これを「次の 128 bit のアドレスを読み込む」と解釈するのは Vinbero 独自の拡張です。
-他の実装を通る場合は、表の条件を満たす通常の SID を末尾に置くか、終端が要らない長さにしてください。
+この再開方式は従来より 1 エントリ多く消費します。Vinbero がこの方式を使う条件は、NEXT 末尾への畳み込みで 1 エントリ空き、かつ元先頭と再開位置の argument がともに 0 の場合です。条件を満たさない場合や REPLACE SID が 1 個だけの場合は、従来どおり全ゼロ終端（`::`）を送ります。古い headend からの終端も引き続き受け付けますが、全ゼロ終端を次の 128 bit アドレス読み込みと解釈するのは Vinbero 独自拡張です。他実装を通る場合は、表の条件を満たす通常 SID を末尾に置くか、終端不要な長さにしてください。
 
-REPLACE の run の最後の C-SID として詰めた SID には、argument の下位 bit に container の index が入って届きます (0 になるのは位置 0 に入ったときだけです)。そのためその SID の node は、RFC 9800 Sec.5.3 が勧めるとおり locator と function の長さ (prefix 長 LBL+LNL+FL) で SID を設置しておく必要があり、/128 の entry に一致するのは位置 0 のときだけです。AL = 128-LBL-LNL-FL の metadata は SID が argument を取ることを表すので、この形で設置した SID にだけ付けてください。Vinbero は `--locator-ref` や /128 の `--trigger-prefix` で作った classic の SID を /128 で設置し、classic の service SID を AL 0 で advertise します。metadata の AL が 0 の segment は REPLACE の run の最後の C-SID として詰めないので、こうした SID は 128 bit の entry のまま、これまでどおり届きます。
+REPLACE run の最終 C-SID として詰めた SID には、argument 下位 bit に container index が入って届きます。index が 0 になるのは位置 0 に入ったときだけです。そのため RFC 9800 Sec.5.3 の推奨どおり、対象ノードでは locator と function の長さ（prefix 長 `LBL + LNL + FL`）で SID を登録してください。`/128` エントリに一致するのは位置 0 のときだけです。`AL = 128 - LBL - LNL - FL` の metadata はこの形で登録した SID にだけ付けてください。Vinbero は `--locator-ref` や `/128` の `--trigger-prefix` で作った classic SID を `/128` で登録し AL 0 で広告します。metadata の AL が 0 の segment は REPLACE run の最終 C-SID には詰めないため、128 bit エントリのまま従来どおり届きます。
 
 ## BGP 統合
 
-L3VPN の advertise 側は、RFC 9252 の SID Structure Sub-Sub-TLV を VPNv4 / VPNv6 経路に付けます。構造は SID を払い出した locator から取るので、F3216 の uSID locator の経路は 32/16/16/0 を運びます。auto-advertise (`pkg/bgp/export`) は binding の default locator から、operator-explicit の `BgpAdvertiseVpn` は SID を含む locator の検索から構造を得ます。構造を持たない経路は従来どおり Sub-Sub-TLV なしで出るため、wire 互換は保たれます。
+L3VPN の広告側では、SID を払い出した locator から構造を取り出します。その構造を RFC 9252 の SID Structure Sub-Sub-TLV として VPNv4 / VPNv6 経路に付与します。F3216 の uSID locator なら 32/16/16/0 を運びます。auto-advertise（`pkg/bgp/export`）は binding の default locator から、`BgpAdvertiseVpn` は SID を含む locator 検索から構造を得ます。構造がない経路は Sub-Sub-TLV なしで広告し、wire 互換性を保ちます。
 
-`replace_csid` locator では、auto-advertise は End.DT4、End.DT6、End.DT46、End.DT2U、End.DT2M を function の末尾までの prefix で登録します。locator の設定で `argument_len` を 0 にしても、SID Structure には残りの bit 数を argument 長として載せます。例えば 48/16/16 なら /80 で登録し、48/16/16/48 で広告します。下位 bit に 0 以外の container index が入っていても同じ entry に一致します。範囲内に運用者や plugin が登録した長い prefix があれば、最長一致でそちらを使います。新しい entry が container index のいずれかに一致すると、SID を圧縮する peer からその index で新しい entry に届くため、`vinberod` は登録時に service SID とその VRF または bridge domain を示す警告を 1 回出します。新規割り当てではほかの所有者の SID を含む function を飛ばします。
+`replace_csid` locator の auto-advertise は、`End.DT4`、`End.DT6`、`End.DT46`、`End.DT2U`、`End.DT2M` を function 末尾までの prefix で登録します。locator 設定で `argument_len` を 0 にしても、SID Structure には残余 bit 数を argument 長として載せます。たとえば 48/16/16 なら `/80` で登録し 48/16/16/48 で広告するため、下位 bit に非ゼロの container index が入っても一致します。範囲内に運用者や plugin のより長い prefix があれば最長一致でそちらが優先されます。新規エントリが container index に一致すると圧縮 peer から新エントリへ届くため、`vinberod` は登録時に service SID と所属先を示す警告を 1 回出します。新規割り当てでは他所有者の SID を含む function をスキップします。
 
-End.DT2M の argument には RFC 9800 [§4.2.7](https://www.rfc-editor.org/rfc/rfc9800.html#section-4.2.7) が別の用途を定めています。Vinbero は split horizon に Local Bias を使います。argument 長を広告しても Arg.FE2 による filtering は行いません。
+End.DT2M の argument には RFC 9800 [§4.2.7](https://www.rfc-editor.org/rfc/rfc9800.html#section-4.2.7) が別用途を定めています。しかし Vinbero は split horizon に Local Bias を使うため、argument 長を広告しても Arg.FE2 によるフィルタリングは行いません。
 
-受信側は peer の SID Structure を decode して経路に載せ、applier は uSID 形状の経路を H.Encaps.Red として設置します (`buildHeadendEntryFrom` の `reduced`)。経路が uSID 形状かどうかは `SIDStructure.Classification` が `SIDClassNextCSID` を返すかで決まり、その条件は、endpoint behavior が REPLACE-C-SID の codepoint でない、Argument なし、function 長が 0 か node 長と同じ、block と node の長さが 32/16、48/16、32/32 のどれか、の 4 つです。ECMP member の fingerprint にもこのフラグが入るので、flavor が変わると group が reconcile されます。
+受信側は peer の SID Structure を decode して経路に載せ、applier は uSID 形状の経路を `buildHeadendEntryFrom` の `reduced` として H.Encaps.Red で設置します。uSID 形状かは `SIDStructure.Classification` が `SIDClassNextCSID` を返すかで判定します。判定条件は次の 4 点です。
 
-transposition は判定から除外しません。FRR は `format usid-f3216` でも function uSID を VPN label に転置して送るため、転置の有無を uSID の印にはできません。decoder が label を畳み戻してから applier が走るので、設置される SID は常にフルの micro-SID です。この緩和により classic の 32/16/16/0 転置経路 (FRR の classic locator も同形) も H.Encaps.Red になりますが、RFC 8986 は単一 segment の SRH 省略を SID の由来によらず許しており、FRR の End.DT4 が SRH なしの encap を decap することは interop lab で確認済みです。
+- endpoint behavior が REPLACE-C-SID codepoint でないこと
+- Argument がないこと
+- function 長が 0 または node 長と同一であること
+- block と node の長さが 32/16、48/16、32/32 のいずれかであること
 
-第三者実装との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で検証します。FRR 10.2.1 の usid-f3216 locator と Vinbero の uSID locator を iBGP で対向させ、label fold、H.Encaps.Red の設置、双方向 ping、Vinbero → FRR 方向の wire に SRH が無いことを tcpdump で確認します。
+ECMP member の fingerprint にもこのフラグを含めるため、flavor が変わると group が reconcile されます。
 
-[usid-te-3node](../../../examples/interop-clab/scenarios/usid-te-3node/README.ja.md) では SR Policy の中継点に Linux の uN を置きます。
-service SID を畳み込んだ場合と SRH に載せた場合について、uN の両側で IPv6 の宛先とパケット長を確かめます。
+transposition は判定から除外しません。FRR は `format usid-f3216` でも function uSID を VPN label に転置して送るためです。decoder が label を畳み戻してから applier が動くため、設置される SID は常にフルの micro-SID です。この条件により 32/16/16/0 の classic 転置経路（FRR の classic locator も同形）も H.Encaps.Red になります。RFC 8986 は単一 segment 時の SRH 省略を許容しています。FRR の End.DT4 が SRH なし encap を decap できることも interop lab で確認済みです。
+
+第三者実装との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で検証しています。FRR 10.2.1 の `usid-f3216` locator と Vinbero の uSID locator を iBGP で対向させて検証します。label fold、H.Encaps.Red 設置、双方向 ping に加え、Vinbero から FRR 方向の wire に SRH がないことを tcpdump で確認します。また [usid-te-3node](../../../examples/interop-clab/scenarios/usid-te-3node/README.ja.md) では SR Policy の中継点に Linux の uN を置きます。service SID を畳み込んだ場合と SRH に載せた場合の両方で、uN 両側の IPv6 宛先とパケット長を検証します。
 
 ## C-SID のパケット数
 
-`settings.enable_stats: true` にして `vinbero stats show` を実行します。tail call をまたいでも、各カウンタが同じパケットを数えるのは 1 回までです。その後に転送が失敗しても、それまでの処理は数えます。
+`settings.enable_stats: true` にして `vinbero stats show` を実行します。tail call をまたいでも各カウンタが同じパケットを数えるのは 1 回までであり、その後に転送が失敗してもそれまでの処理は計上します。
 
-shift 回数の目安には `vinbero stats slot show` の uN、uT、uA、REPLACE の実行回数を使えますが、1 回の実行で shift しないことも、複数回 shift することもあります。
+shift 回数の目安には `vinbero stats slot show` の各 C-SID action（uN、uT、uA、REPLACE）の実行回数を使えます。ただし 1 回の実行で shift しない場合も、複数回 shift する場合もあります。
 
 | カウンタ | 数える条件 |
 |---|---|
@@ -388,24 +370,24 @@ shift 回数の目安には `vinbero stats slot show` の uN、uT、uA、REPLACE
 | `CSID_FOLD_FALLBACK` | 最初の検査には通ったが、policy の版を確認できなかったか、コピーした container が検査に通らず、service SID を独立した segment として末尾に足した。 |
 | `HOP_LIMIT_PASS` | NEXT の shift または REPLACE の更新後、hop limit 切れのパケットを XDP が Linux に渡した。 |
 
-policy が無い場合や、block の不一致や空き不足が最初の検査で分かった場合は、畳み込みのカウンタはどちらも増えません。バイト数には各処理を最初に行った時点のフレーム長を使います。畳み込みの 2 項目では encap 前の長さです。
+policy がない場合や、最初の検査で block 不一致・空き不足が分かった場合は、畳み込みのカウンタはどちらも増えません。バイト数には各処理を最初に行った時点のフレーム長（畳み込みの 2 項目は encap 前の長さ）を記録します。
 
 ## 運用上の制約
 
-- trigger prefix は uSID 専用にしてください。uN の /48 と uA の /64 は wildcard なので、その prefix に入るアドレスは SID 自身を除いてすべて container とみなされ、upper-layer protocol に関係なく shift されて転送されます。classic SRv6 でよくある、locator の中にノードの loopback も採番する構成にすると、そのアドレス宛の BGP や SSH が data path 側で書き換えられて到達しなくなります
-- uN / uA / uT の SID 自身はノードのローカルアドレスとして設定してください
-- uA の nexthop は、入口の interface から経路で引ける必要があります。経路が無い、ノード自身のアドレスである、などの nexthop へのパケットは drop します。neighbour は事前に解決しておく必要はありません
-- uT で shift 後や SRH を進めたあとに転送するには、bind 先の VRF であらかじめ neighbour を解決してください。
-- flavor は単一値のみです。PSP と USP の組み合わせのような複数 flavor の同時指定は、既存の classic 実装と同じく未対応です
-- IPv6 拡張ヘッダを挟んだ NEXT-C-SID 処理は未対応です。dispatcher は IPv6 ヘッダの直後にある SRH しか認識しないので、Hop-by-Hop や Destination Options を挟んだパケットは SRH 無しの経路に入ります。uN / uA / uT はそれを container として shift して転送し、Hop-by-Hop の option は処理しません。RFC 9800 は SRH と Hop-by-Hop と Destination Options をたどった後にも NEXT-C-SID を実行するよう求めているので、ここは仕様との差です
-- shift 経路は SRH を検証しないので、壊れた routing header を持つパケットもそのまま中継します。RFC 9800 の疑似コードは Argument が非ゼロのとき SRH を見ないため、この点は仕様どおりです。変更前は kernel が受け取って落としていました
-- upper-layer checksum について、RFC 9800 Sec.6.5 は最終宛先を pseudo-header の DA として計算するよう定めています。これに従わず途中の container のアドレスで計算した送信元のパケットは、最終到達点で不一致になります。TCP と UDP に限らず ICMPv6 も同じです。実運用の uSID は H.Encaps 経由の encap トラフィックなので問題になりません
+- trigger prefix は uSID 専用にしてください。uN の `/48` や uA の `/64` はワイルドカードのため、SID 自身を除く prefix 内アドレスがすべて container として上位プロトコルを問わず shift 転送されます。locator 内にノードの loopback を採番すると、そのアドレス宛ての BGP や SSH が書き換えられて到達不能になります。
+- uN、uA、uT の SID 自身はノードのローカルアドレスとして設定してください。
+- uA の nexthop は入口インターフェースから経路で引ける必要があります。経路なしや自ノードアドレス宛てのパケットは破棄します。neighbour の事前解決は不要です。
+- uT で shift 後や SRH 進行後に転送するには、bind 先の VRF であらかじめ neighbour を解決しておいてください。
+- flavor は単一値のみ対応します。PSP と USP の併用など複数 flavor の同時指定は classic 実装と同じく未対応です。
+- IPv6 拡張ヘッダを挟んだ NEXT-C-SID 処理は未対応です。dispatcher は IPv6 ヘッダ直後の SRH しか認識しないため、Hop-by-Hop や Destination Options を挟むパケットは SRH なし経路に入り、uN、uA、uT が option を処理せず container として shift 転送します。RFC 9800 との仕様差です。
+- shift 経路は SRH を検証しないため、壊れた routing header を持つパケットもそのまま中継します。RFC 9800 の疑似コードも Argument 非ゼロ時に SRH を見ないため仕様どおりです。
+- 上位層チェックサムは RFC 9800 Sec.6.5 に従い最終宛先を疑似ヘッダの DA として計算する必要があります。途中 container のアドレスで計算した TCP、UDP、ICMPv6 パケットは最終到達点で不一致になります。実運用の uSID は H.Encaps 経由の encap トラフィックのため問題ありません。
 
 ## 検証
 
-データプレーンの単体テストは `pkg/bpf/xdp_b6_csid_test.go` (uB6), `pkg/bpf/xdp_usid_test.go` (NEXT-C-SID)、`pkg/bpf/xdp_replace_test.go` (REPLACE-C-SID)、`pkg/bpf/xdp_lbs_test.go` (End.LBS / End.XLBS) です。`BPF_PROG_TEST_RUN` の素の環境では FIB lookup が転送先を返さないため、戻り値だけでは正しい shift と guard による drop を区別できず、出力パケットの DA と hop limit を直接 assert しています。adjacency 転送の decap を実際に観測するテストだけは、veth pair と permanent neighbour entry を作って lookup を成功させ、redirect と宛先 MAC まで assert します。adjacency の neighbour が未解決のときの tc への受け渡しは、`pkg/bpf/adjacency_handoff_test.go` が metadata を、`pkg/bpf/adjacency_handoff_kernel_test.go` が veth と netns で流したパケットの到着を確かめます。
+データプレーン単体テストは `pkg/bpf/xdp_b6_csid_test.go`（uB6）、`pkg/bpf/xdp_usid_test.go`（NEXT-C-SID）、`pkg/bpf/xdp_replace_test.go`（REPLACE-C-SID）、`pkg/bpf/xdp_lbs_test.go`（End.LBS / End.XLBS）にあります。素の `BPF_PROG_TEST_RUN` 環境では FIB lookup が転送先を返さないため、戻り値だけでは判定できません。そこで出力パケットの DA と Hop Limit を直接検証します。adjacency 転送 decap テストでは veth ペアと permanent neighbour エントリを用意し、redirect と宛先 MAC まで検証します。neighbour 未解決時の tc 受け渡しは、`pkg/bpf/adjacency_handoff_test.go` で metadata を、`pkg/bpf/adjacency_handoff_kernel_test.go` で veth と netns 上のパケット到着を検証します。
 
-E2E の netns example は 7 本です。end-un / end-ua / end-udt4 は Linux kernel の seg6local を oracle にした 2 phase、end-ut と end-un-usd と end-replace と end-lbs は kernel に対応する native 実装がないため Vinbero 側で完結する検証です (uT: next-csid flavor は End / End.X のみ。USD: seg6local End は `flavors usd` を拒否します。REPLACE-CSID: seg6local に実装がありません)。
+E2E の netns example は 7 本です。`end-un`、`end-ua`、`end-udt4` は Linux カーネルの `seg6local` を oracle とする 2 フェーズ検証です。一方、`end-ut`、`end-un-usd`、`end-replace`、`end-lbs` はカーネルに対応する native 実装がないため Vinbero 単独で検証します。具体的には、`seg6local` の `next-csid` は End と End.X のみであり、End への `flavors usd` や REPLACE-CSID 実装を持たないためです。
 
 | example | 対象 | Linux 側の設定 | kernel 要件 |
 |---|---|---|---|
@@ -417,16 +399,16 @@ E2E の netns example は 7 本です。end-un / end-ua / end-udt4 は Linux ker
 | `examples/end-replace/` | End(REP) | oracle なし (2 台の Vinbero を 4 hop 往復する walk) | - |
 | `examples/end-lbs/` | End.LBS | oracle なし (block A を blackhole して swap を構造証明) | - |
 
-Linux の seg6local で 1 回の実行が消費する幅は `nflen` です。`lblen` は shift せずに残す locator block の長さで、SID の prefix 長は `lblen + nflen` になります。uA は node と function を同時に消費するので、prefix が /64 になる `nflen 32` が正しく、`nflen 16` は function CSID を DA に残す uN の形になります。
+Linux の `seg6local` では、`nflen` が 1 回の実行で消費する幅、`lblen` が shift せず残す locator block 長であり、SID prefix 長は `lblen + nflen` になります。uA は node と function を同時に消費するため、prefix が `/64` になる `nflen 32` を指定します。`nflen 16` では function CSID が DA に残る uN 動作になります。
 
-end-ua の router2 は terminal SID への経路を持たないので、uA が設定した nexthop を使わずに shift 後の DA を FIB で引いた場合は転送できません。phase 2 の疎通自体が adjacency 転送の確認になります。end-un の phase 2 は neighbour table を flush してから traffic を流すので、NO_NEIGH を drop する実装に戻ると失敗します。
+`end-ua` の router2 は terminal SID への経路を持たないため、uA が設定済み nexthop を使わず shift 後 DA を FIB で引くと転送できません。フェーズ 2 の疎通自体が adjacency 転送の確認になります。また `end-un` のフェーズ 2 は neighbour テーブルを flush してから通信するため、`NO_NEIGH` を破棄する退行を検知できます。
 
 ## 未対応
 
-- EVPN の uSID service SID は扱えます (`pkg/bgp/export/evpn.go` が SID Structure を付け、`pkg/bgp/apply/evpn.go` が NEXT-C-SID 形状の経路を H.Encaps.L2.Red で設置します)。ただし `pkg/bgp/gobgp/decode.go` の `remoteSrcOf` は、相手 PE の encap source が SID の locator base (SID Structure の locator 長、無ければ /48) と同じだと仮定しています
-- End.BM は SR-MPLS の binding SID で、Vinbero に MPLS data plane 自体が無いため対象外です (classic の End.BM も未実装)
-- NEXT-C-SID は F3216、F4816、F3232 以外の SID 構造に対応していません。shift の offset は構造ごとのコンパイル時定数なので、ほかの構造を足すには `pkg/locator/csid_format.go` の一覧だけでなく `src/endpoint/srv6_endpoint_usid.h` の定数も増やす必要があります (REPLACE-C-SID は block 可変・C-SID 32/16 に対応済みです)
-- 上記の Vinbero 独自の終端が必要な REPLACE の列では、境界の endpoint に Vinbero が必要です。
-- flavor は単一値のみで、PSP+USP のような組合せは classic と同じく未対応です
-- USP は End.X 系も classic 実装も、SRH を pop した後のパケットを kernel に渡し、次のヘッダの処理を任せます (RFC 8986 Sec.4.16.2 S03.4)。DA はまだこのノードの SID なので、XDP では FIB を引きません。kernel が次のヘッダを処理するのは、SID がノードのアドレスとして登録されているときです。登録されていなければ、kernel は経路に従って転送するか drop します
-- SRH なし終端の USD は nexthdr が直接 IPIP / IPv6 の場合だけ decap します。Hop-by-Hop や Destination Options を挟むパケットは既存 dispatcher 全体の方針どおり extension header 非対応で、kernel への local delivery に fall through します (DA は自ノードの SID なので情報漏洩にはなりません)
+- EVPN の uSID service SID 自体は扱えます。`pkg/bgp/export/evpn.go` が SID Structure を付け、`pkg/bgp/apply/evpn.go` が NEXT-C-SID 形状の経路を H.Encaps.L2.Red で設置します。ただし `pkg/bgp/gobgp/decode.go` の `remoteSrcOf` は、対向 PE の encap source が SID の locator base（SID Structure の locator 長、なければ `/48`）と一致する前提です。
+- End.BM は SR-MPLS の binding SID であり、Vinbero は MPLS データプレーンを持たないため classic 版を含め対象外です。
+- NEXT-C-SID は F3216、F4816、F3232 以外の SID 構造に未対応です。shift offset が構造ごとのコンパイル時定数のため、構造追加には `pkg/locator/csid_format.go` と `src/endpoint/srv6_endpoint_usid.h` の両方への追加が必要です。なお REPLACE-C-SID は可変 block 長と 32/16 bit C-SID に対応済みです。
+- 前述の Vinbero 独自の全ゼロ終端が必要な REPLACE 列では、境界 endpoint に Vinbero が必要です。
+- flavor は単一値のみ対応し、PSP と USP の併用などは未対応です。
+- USP は RFC 8986 Sec.4.16.2 S03.4 に従い、End.X 系も classic 実装も SRH を pop した後のパケットをカーネルへ渡して次ヘッダの処理を任せます。DA は自ノードの SID のままのため XDP では FIB を引きません。SID がノードアドレスとして登録されていればカーネルが次ヘッダを処理し、未登録なら経路に従って転送または破棄します。
+- SRH なし終端の USD は、nexthdr が直接 IPIP または IPv6 の場合のみ decap します。Hop-by-Hop や Destination Options を挟むパケットは拡張ヘッダ非対応の方針どおりカーネルへのローカル配送へ進みます。DA が自ノード SID のため情報漏洩にはなりません。

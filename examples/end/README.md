@@ -14,12 +14,13 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-**Packet walk (host1 to host2):**
-1. host1 pings 172.0.2.1
-2. router1 encapsulates with SRv6 (T.Encaps) and a segment list of [fc00:2::1, fc00:3::3]
-3. **router2 (Vinbero XDP)** runs End on fc00:2::1: decrement SL, move to the next segment
-4. router3 runs End.DX4 on fc00:3::3 and restores the IPv4 packet
-5. host2 receives the ping
+Packet walk from host1 to host2:
+
+1. host1 pings `172.0.2.1`.
+2. router1 encapsulates the packet with SRv6 (T.Encaps) using the segment list `[fc00:2::1, fc00:3::3]`.
+3. router2 (Vinbero XDP) runs End on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. router3 runs End.DX4 on `fc00:3::3` and restores the IPv4 packet.
+5. host2 receives the ping.
 
 ## Quick start
 
@@ -31,9 +32,9 @@ sudo ./teardown.sh # clean up
 
 ## Running it by hand
 
-setup.sh prefixes namespaces and veths with `end-` (namespace `end-router2`,
-veth `end-rt3rt2`, and so on). Adjust the prefix if you override
-TOPO_NS_PREFIX.
+`setup.sh` prefixes namespaces and veths with `end-` (for example, namespace
+`end-router2` and veth `end-rt3rt2`). Adjust the prefix if you override
+`TOPO_NS_PREFIX`.
 
 ### 1. Build the environment and start Vinbero
 
@@ -68,8 +69,8 @@ sudo ip netns exec end-host2 ping -c 3 172.0.1.1
 sudo ip netns exec end-router3 tcpdump -i end-rt3rt2 -n ip6
 ```
 
-The SRv6 Routing Header (RT6) shows segleft going 1 to 0 and the DA going
-fc00:2::1 to fc00:3::3.
+In the SRv6 Routing Header (RT6), `segleft` goes from `1` to `0` and DA goes
+from `fc00:2::1` to `fc00:3::3`.
 
 ### 4. Clean up
 

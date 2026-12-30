@@ -2,7 +2,7 @@
 
 Use this plugin to select a transport SID for VPN routes while Vinbero continues to install the VPN routes and append the service SID.
 Reserve color 128 across all VRFs on this node.
-Run the following commands from the repository root with BGP enabled on vinberod.
+Run the following commands from the repository root with BGP enabled on `vinberod`.
 
 ```sh
 make cplane-color-steer

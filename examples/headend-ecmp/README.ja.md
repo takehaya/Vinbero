@@ -1,8 +1,8 @@
-# headend-ecmp — Headend ECMP path group と liveness fast reroute
+# Headend ECMP path group と liveness fast reroute (headend-ecmp)
 
 *(English: [README.md](./README.md))*
 
-headend の ECMP path group データプレーンを実演します。1 つの HeadendV4 trigger prefix を per-flow の weighted hash で 2 本の SRv6 path に分散し、liveness bitmap への 1 word の書き込みだけで、group 定義に触れずに全フローを生存 path へ切り替えます。
+headend の ECMP path group データプレーンを実演します。1 つの HeadendV4 trigger prefix を per-flow の weighted hash で 2 本の SRv6 path に分散します。さらに、liveness bitmap へ 1 word 書き込むだけで、group 定義に触れずに全フローを生存 path へ切り替えます。
 
 設計は [`docs/design/ja/ecmp.md`](../../docs/design/ja/ecmp.md) を参照してください。
 
@@ -23,12 +23,12 @@ graph LR
 - `router3` は `End.DX4` で `host2` へ終端します。
 - 復路 (`host2` → `host1`) は `router2a` 経由の Linux ネイティブ encap 1 本です。
 
-## テストで検証する内容
+## テストの検証項目
 
-1. ベースライン: path A 経由の Linux ネイティブ encap が end-to-end で通ること。
-2. Vinbero 単一 path: 従来どおりの HeadendV4 エントリ (group_id 0) が変わらず動くこと。
-3. ECMP 分散: source port が異なる 100 本の UDP flow が両 path に分かれること。transit ルータのインタフェースカウンタで測定します。
-4. fast reroute: liveness bitmap に `0x2` を書く (path 0 down) と全フローが path B へ移り、エントリを消すと fail-open で分散が戻ること。
+1. ベースラインでは、path A 経由の Linux ネイティブ encap が end-to-end で通ることを確認します。
+2. Vinbero 単一 path では、従来どおりの HeadendV4 エントリ (`group_id` 0) が変わらず動作することを確認します。
+3. ECMP 分散では、source port が異なる 100 本の UDP flow が両 path に分かれることを、transit ルータのインターフェースカウンタで測定して確認します。
+4. fast reroute では、liveness bitmap に `0x2` を書き込んで path 0 を down にすると全フローが path B へ移り、エントリを消すと fail-open で分散が戻ることを確認します。
 
 ## group の設定方法
 

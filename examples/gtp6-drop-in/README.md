@@ -10,9 +10,9 @@ existing GTP-U deployment with minimal change.
 Vinbero's End.M.GTP6.D.Di is a SID-triggered endpoint that recognises GTP-U
 carried inside an SRv6 packet. In Drop-In mode it:
 
-- does **not** decrement SL or update the DA
-- passes the packet to the kernel's SRv6 stack with `XDP_PASS`, **without
-  rewriting a single byte**
+- does not decrement SL or update the DA
+- passes the packet to the kernel's SRv6 stack with `XDP_PASS`, without
+  rewriting a single byte
 
 Rewriting only the nexthdr while the GTP-U bytes stay in place would produce
 an inconsistent packet, so Vinbero deliberately hands it over untouched. That
@@ -37,15 +37,14 @@ sudo ./teardown.sh
 
 ## How it behaves
 
-1. The packet arrives as `[IPv6][SRH(nexthdr=UDP)][UDP:2152][GTP-U][Inner IP]`
-2. Vinbero XDP verifies that the SRH nexthdr is UDP and that the GTP-U header
-   is well formed
-3. The packet is handed to the kernel with `XDP_PASS`, unmodified (SL, DA and
-   nexthdr are all unchanged)
-4. The kernel SRv6 stack takes it from there
+1. The packet arrives as `[IPv6][SRH(nexthdr=UDP)][UDP:2152][GTP-U][Inner IP]`.
+2. Vinbero XDP verifies that the SRH `nexthdr` is UDP and that the GTP-U
+   header is well formed.
+3. The packet is handed to the kernel with `XDP_PASS`, leaving SL, DA, and
+   `nexthdr` unchanged.
+4. The kernel SRv6 stack handles the rest of the processing.
 
-Since nothing is converted, `test.sh` uses the per-slot invocation counter
+Because nothing is converted, `test.sh` checks the per-slot invocation counter
 (`vinbero stats slot show`) to confirm that the Di program actually ran for
-those packets. The client binary in the netns examples is `vinbero`; there is
-no `out/bin/vbctl` (that name is a symlink inside the interop-clab Docker
-image).
+those packets. The client binary in the netns examples is `vinbero`. There is
+no `out/bin/vbctl`; `vbctl` is a symlink inside the interop-clab Docker image.
