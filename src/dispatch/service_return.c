@@ -374,7 +374,7 @@ int tailcall_service_return_am(struct xdp_md *ctx)
                           xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     __u8 sl = srh->segments_left;
-    if (!srh_has_segment(srh, sl) || sl > 9)
+    if (!srh_has_segment(srh, sl) || sl >= MAX_SEGMENTS)
         TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     void *data_end = (void *)(long)ctx->data_end;

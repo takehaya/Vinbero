@@ -116,3 +116,46 @@ func TestXDPProgL2SIDTakesNoL3PayloadWithoutSRH(t *testing.T) {
 		}
 	}
 }
+
+// An incoming SRH can carry more entries than a locally configured policy.
+// The next segment must still fit both Last Entry and the received frame.
+func TestXDPProgTransitLongSRH(t *testing.T) {
+	port := slotEmptyEnv(t)
+	neighAdd(t, int(port), "fd00:5e::2")
+	h := newXDPTestHelperWithStats(t)
+	adj, _ := ParseIPv6("fd00:5e::2")
+	h.createSidFunction("fd00:1::1/128", actionEnd)
+	h.createSidFunctionWithNexthop("fd00:1::2/128", actionEndX, adj)
+	const off = ethHeaderLen + ipv6HeaderLen
+	for _, address := range []string{"fd00:1::1", "fd00:1::2"} {
+		sid := net.ParseIP(address)
+		for _, sl := range []byte{10, 11, 20} {
+			segs := make([]net.IP, sl+1)
+			for i := range segs {
+				segs[i] = net.ParseIP("fd00:5e:5e::")
+				segs[i][15] = byte(i + 1)
+			}
+			segs[sl] = sid
+			pkt, err := buildSRv6Packet(net.ParseIP("2001:db8::1"), sid, segs, sl)
+			must(t, "build long SRH", err)
+			ret, out := h.runOnIfindex(pkt, port)
+			if ret != XDP_REDIRECT || out[off+3] != sl-1 || !bytes.Equal(out[off-16:off], segs[sl-1]) {
+				t.Errorf("%s SL=%d: action %d, SL %d, DA %s, want redirect to %s with SL %d",
+					sid, sl, ret, out[off+3], net.IP(out[off-16:off]), segs[sl-1], sl-1)
+			}
+			// A reduced SRH can have SL = Last Entry + 1.
+			reduced, err := buildSRv6Packet(net.ParseIP("2001:db8::1"), sid, segs[:sl], sl)
+			must(t, "build long reduced SRH", err)
+			ret, out = h.runOnIfindex(reduced, port)
+			if ret != XDP_REDIRECT || out[off+3] != sl-1 || !bytes.Equal(out[off-16:off], segs[sl-1]) {
+				t.Errorf("%s SL=%d: reduced SRH did not advance to %s", sid, sl, segs[sl-1])
+			}
+			short := reduced[:off+srhBaseLen+int(sl)*ipv6AddrLen-1]
+			delta := statDelta(t, h)
+			ret, _ = h.runOnIfindex(short, port)
+			if ret != XDP_DROP || delta("SRH_INVALID_DROP") != 1 {
+				t.Errorf("%s SL=%d: incomplete next segment, want SRH_INVALID_DROP", sid, sl)
+			}
+		}
+	}
+}

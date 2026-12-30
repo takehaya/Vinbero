@@ -24,6 +24,10 @@ control plane (Go、in-memory) は何を install するかを決め、data plane
 
 `sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB で転送するパケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md#local-sid-と-ac))。`/48` 以上の SID を削除すると `settings.sid_hold_time_sec` のあいだ `sid_function_map` に保持状態の entry が残り (既定の `0` では保持しません)、それに一致したパケットは SID の behavior も、そのアドレスを含む headend entry も動かさずに drop します (`vinbero sid hold list` / `release` で確認・解除、[troubleshooting.md](troubleshooting.md))。保持中でなければ `sid_function_map` で behavior を引き、追加のパラメータが必要なときだけ `sid_aux_map` を引きます。decap 系 (End.DT4/DT6/DT46) は aux の `vrf_ifindex` が指す kernel VRF へ渡し、kernel の per-VRF FIB が転送します ([decap 後の転送](#decap-後の転送))。End.DT2/DT2M は bridge domain へ、End、End.X、GTP behavior は global の next hop へ向かいます。uSID の `uN`、`uA`、`uT` も同じ `sid_function_map` に `/128` ではなく locator prefix の entry として載り、DA を書き換えながら転送します。プレフィックス長は F3216、F4816、F3232 の順に、`uN` と `uT` が `/48`、`/64`、`/64`、`uA` が `/64`、`/80`、`/96` です ([usid.md](usid.md))。
 
+End、End.X、End.T、End.AN、End.B6 が受信した SRH を進めるときは、次の segment が 11 番目以降にあっても転送できます。
+次の segment の index が Last Entry 以下で、リストが Hdr Ext Len に収まり、受信フレームに次の segment が含まれることを確認します ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1))。
+この node で設定する policy、REPLACE-C-SID の container、service proxy にはそれぞれの上限があります。
+
 End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなく、`segments` を持つ End.M.GTP6.D あての GTP-U でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
 
 L3 headend の段階に進んだパケットは、front door が決めた `vrf_id` (symmetric IRB と、asymmetric IRB から切り替わった場合の IRB の L3 VRF) を使って `headend_v4/v6_map` を `{vrf_id, prefix}` で引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF を引き直しません。AC の無い入口のパケットは global VRF (`vrf_id` 0) を引きます。BGP applier は取り込んだ VPN 経路を各 import 先 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF、[vrf.md](vrf.md#headend-entry-の-vrf)) に書くため、同じ prefix でも VRF ごとに別の転送先を持てます。一致した entry が ECMP group を参照している場合は、パケットの flow hash と重みから live な path を優先して 1 本選びます。group や path を解決できなくても、headend entry 自身に segment があればそれを使って転送し、参照だけの entry で解決できなければパケットを drop します (`ECMP_DEAD_DROP`、[ecmp.md](ecmp.md))。headend の表自体に一致する entry がないパケットは kernel へ渡します。
@@ -112,6 +116,11 @@ decap した後、Vinbero は内側のパケットの宛先を `bpf_fib_lookup` 
 | lookup の error (VRF device が無いなど) | drop | 同じ |
 
 入口の interface で引いた lookup は、kernel がそのパケットを受け取って引く lookup と同じです。そのため XDP で扱わない結果は XDP_PASS で kernel へ渡し、kernel が経路を引き直して neighbour を解決するか、ICMP を返します。
+
+内側の宛先が multicast、IPv4 の limited broadcast (`255.255.255.255`)、loopback (`127.0.0.0/8`、`::1`)、未指定アドレス (`0.0.0.0`、`::`) でも、unicast の lookup が default gateway を返すことがあります。
+こうした宛先に next hop が見つかっても、Vinbero は neighbour の解決状況にかかわらず `NOT_FWDED` として扱います。
+TTL や Hop Limit は減らさず、入口で引いた場合は kernel に渡し (`DECAP_KERNEL`)、VRF device で引いた場合と FIB mode の service proxy では drop します (`DECAP_NOT_HANDED`)。
+この判定は内側の宛先で経路を引く場合に限ります。adjacency を指定した場合は、その指定に従います。
 
 VRF device で引いた lookup は、kernel には引き直せません。入口の interface は VRF に属さないので、kernel は main table を引いてしまいます。neighbour が未解決のときは、lookup が答えた出口の device と next hop を XDP の metadata に書いて XDP_PASS し、TCX ingress の `vinbero_tc_ingress` がそれを読んで `bpf_redirect_neigh` で出口へ送ります。kernel が neighbour を解決するまで、パケットは neighbour の queue で待ちます。解決した後のパケットは XDP の redirect で送ります。GRO は metadata が同じパケットだけをまとめるので、まとめた skb もそのまま出口へ送れます。
 

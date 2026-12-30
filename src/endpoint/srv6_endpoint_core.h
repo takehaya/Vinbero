@@ -62,17 +62,16 @@ static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_off
     return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
 }
 
-// A packet without an SRH that an End, End.X, End.T or End.B6 family SID
-// (classic, NEXT-C-SID or REPLACE-CSID), End.M.GTP6.D or End.M.GTP6.D.Di does
-// not decapsulate, its IPv6 Next Header nh.
+// The SID has no segment left to advance and leaves the packet intact.
+// nh is the Next Header of the spent SRH, or of IPv6 without an SRH.
 // A tunnel payload (IPv4, IPv6, Ethernet) without the USD flavor, or an
 // Ethernet frame, which USD does not take, is treated as at an L2 SID
 // (l2_nosrh_not_a_frame): the kernel gets it when it is for this node, and
 // it is dropped as DECAP_PROTO_DROP when the kernel would forward it
 // unchanged towards the route covering the SID. Any other upper-layer header
 // goes to the kernel (RFC 8986 Sec.4.1.1).
-static __always_inline int endpoint_nosrh_not_decapsulated(struct xdp_md *ctx, __u8 nh,
-                                                           __u16 l3_offset)
+static __always_inline int endpoint_not_decapsulated(struct xdp_md *ctx, __u8 nh,
+                                                      __u16 l3_offset)
 {
     if (nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET)
         return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
@@ -108,8 +107,9 @@ static __always_inline int endpoint_init(
     // Decrement SL
     ectx->new_sl = ectx->segments_left - 1;
 
-    // Verify bounds
-    if (!srh_has_segment(srh, ectx->new_sl) || ectx->new_sl > 9) {
+    // The received list is bounded by the SRH, not by the number of
+    // segments that fit in a locally configured headend policy.
+    if (!srh_has_segment(srh, ectx->new_sl)) {
         return -2;
     }
 
@@ -602,7 +602,7 @@ static __always_inline int endpoint_handle_usd_nexthop(
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // The exposed packet sits right behind the SRH: take its source for
     // the resolver, and refuse to expose a truncated inner header (the
@@ -610,10 +610,10 @@ static __always_inline int endpoint_handle_usd_nexthop(
     void *inner = (void *)srh + 8 + (srh->hdrlen * 8);
     if (inner_proto == IPPROTO_IPV6) {
         if (inner + sizeof(struct ipv6hdr) > data_end)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     } else {
         if (inner + sizeof(struct iphdr) > data_end)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     struct bpf_fib_lookup adj = {};
@@ -631,7 +631,7 @@ static __always_inline int endpoint_handle_usd_nexthop(
     data_end = (void *)(long)ctx->data_end;
     eth = data;
     if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     eth->h_proto = bpf_htons(inner_proto == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6);
     if (r == ADJ_RESOLVED)
         return xdp_redirect_dev(ctx, adj.ifindex);
@@ -809,7 +809,7 @@ static __always_inline int endpoint_common_processing(
         }
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USP)
             return endpoint_handle_usp(ctx, ip6h, srh, entry, l3_offset);
-        return XDP_PASS;
+        return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
     }
     if (ret == -2)
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);

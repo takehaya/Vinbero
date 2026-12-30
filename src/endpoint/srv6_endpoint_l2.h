@@ -327,7 +327,7 @@ static __always_inline int end_dt2_srh(
     int strip_len = calc_decap_strip_len(srh, l3_offset);
     if (bpf_xdp_adjust_head(ctx, strip_len)) {
         DEBUG_PRINT("End.DT2: bpf_xdp_adjust_head failed\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     // 5. Re-fetch pointers after adjust_head
@@ -335,7 +335,7 @@ static __always_inline int end_dt2_srh(
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *inner_eth = data;
     if ((void *)(inner_eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // 6. Remote MAC learning
     if (bd_id != 0 && dt2m_es_learns(es)) {
@@ -385,14 +385,14 @@ static __always_inline int end_dt2_nosrh(
 
     // 3. Strip outer Ethernet + IPv6 (no SRH to strip)
     if (srv6_decap_l2_nosrh(ctx, nexthdr, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // 4. Re-fetch inner Ethernet header after adjust_head
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *inner_eth = data;
     if ((void *)(inner_eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // 5. Remote MAC learning (if BD configured and peer was resolved)
     if (bd_id != 0 && peer_idx != BD_PEER_INDEX_INVALID && dt2m_es_learns(es))

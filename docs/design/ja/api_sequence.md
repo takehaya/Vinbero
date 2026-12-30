@@ -220,7 +220,7 @@ SRv6 パケットを指定した nexthop に転送するクロスコネクトで
 **Flavor一覧:**
 - PSP (Penultimate Segment Pop): SL=1 の時に SRH を除去して転送します
 - USP (Ultimate Segment Pop): SL=0 の時に SRH を除去し、次のヘッダの処理を kernel に任せます
-- USD (Ultimate Segment Decapsulation): SL=0 の時に、IPv4 か IPv6 の payload なら外部ヘッダごと除去します。それ以外の payload (SID あての ICMPv6 echo request など) は、USD の無い SID と同じく kernel へ渡します
+- USD (Ultimate Segment Decapsulation) は SL=0 で IPv4 か IPv6 の payload から外側の header を取り除きます。SID あての ICMPv6 echo request などは kernel に渡します。Ethernet フレームを包んだパケットを kernel がそのまま転送する場合は、USD がないときと同じく drop します (`DECAP_PROTO_DROP`)。
 
 global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone (`fe80::1%eth0`、ifindex なら `%2`) か `oif` で指定し、そこへのパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります ([adjacency への転送](forwarding_model.md#adjacency-への転送))。Get と List は、zone を外した `nexthop` と ifindex の `oif` を返します。uA と End.X(REP) も nexthop を同じように受け取ります。data plane が転送できない nexthop (interface の無い link-local のもの、multicast と loopback のもの) は、従来どおり警告を log に残して受け付けます。End.X と、container の最後の uSID の uA はそのパケットを kernel へ渡して DA の経路で届け、shift する uA、End.X(REP)、USD flavor は drop します。global の nexthop に付けた zone は拒否します。
 
