@@ -262,7 +262,7 @@ func (a *Applier) claimLocalMAC(bdID uint16, mac net.HardwareAddr, peer *uint16,
 	// From here the entry is not known to be the holder's any more: a retry
 	// of the holder writes it again rather than taking it as written.
 	err := a.fdbBd.DeleteFdbOwned(bdID, mac, bpf.OwnerBGPEVPN(a.localASN))
-	delete(a.evpn.fdbFrom, mk)
+	a.evpn.dropFDBSource(mk)
 	if err != nil {
 		a.logger.Error("remove the EVPN entry of a MAC seen on a local port", zap.String("mac", mk.mac), zap.Error(err))
 		a.evpn.fdbUnknown[mk] = struct{}{}
@@ -460,7 +460,7 @@ func (a *Applier) standsAside(st evpnFdbState) (aside, overLocal bool) {
 		local = m.seq
 	}
 	if a.localSegment(st.esi) || (!st.sticky && st.seq <= local) {
-		delete(a.evpn.fdbFrom, mk)
+		a.evpn.dropFDBSource(mk)
 		t.watch(mk)
 		return true, false
 	}

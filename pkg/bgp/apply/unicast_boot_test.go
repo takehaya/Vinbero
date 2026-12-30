@@ -261,3 +261,57 @@ func TestUnicastSweepRelistLetsAnnouncementIn(t *testing.T) {
 		}
 	}
 }
+
+type cleanupLockProbe struct {
+	fib.Injector
+	a                                *Applier
+	lists, deletes, locked, recorded int
+}
+
+func (f *cleanupLockProbe) check() {
+	u := f.a.unicast
+	if !u.mu.TryLock() {
+		f.locked++
+		return
+	}
+	f.recorded += len(u.paths) + len(u.installed) + len(u.pending)
+	u.mu.Unlock()
+}
+
+func (f *cleanupLockProbe) List() ([]fib.Route, error) {
+	f.lists++
+	f.check()
+	return f.Injector.List()
+}
+
+func (f *cleanupLockProbe) Delete(p netip.Prefix) error {
+	f.deletes++
+	f.check()
+	return f.Injector.Delete(p)
+}
+
+func TestCleanupFIBForgetsBeforeNetlink(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	kf.refuse[hopB] = true
+	pending := netip.MustParsePrefix("2001:db8:ff::/64")
+	a.Apply(unicastFrom(fromB, pending, hopB))
+	if _, ok := a.unicast.pending[pending]; !ok || !kf.has(sharedPrefix) {
+		t.Fatal("want a pending and an installed route")
+	}
+	probe := &cleanupLockProbe{Injector: kf, a: a}
+	a.fib = probe
+	if err := a.CleanupFIB(); err != nil {
+		t.Fatal(err)
+	}
+	if probe.lists != 2 || probe.deletes != 2 || probe.locked != 0 || probe.recorded != 0 {
+		t.Fatalf("listings %d, deletions %d, under lock %d, still recorded %d",
+			probe.lists, probe.deletes, probe.locked, probe.recorded)
+	}
+	// A pass that took its work list before shutdown rechecks the record.
+	delete(kf.refuse, hopB)
+	if err := a.retryPendingPrefix(pending); err != nil || kf.has(pending) {
+		t.Fatalf("late retry after cleanup: %v, installed %v", err, kf.has(pending))
+	}
+}
