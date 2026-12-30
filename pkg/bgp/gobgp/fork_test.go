@@ -55,24 +55,11 @@ func TestGoBGPRemoveRTKeepsValidationState(t *testing.T) {
 		t.Fatal(err)
 	}
 	const prefix = "192.0.2.0/24"
-	nlri, err := gobgppkt.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nh, err := gobgppkt.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.2"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	keep := gobgppkt.NewValidationExtended(gobgppkt.VALIDATION_STATE_VALID)
 	rt := gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, true)
 	nonTransitive := gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, false)
 	ext := gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{keep, rt, nonTransitive})
-	if _, err := s.bgpServer().AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
-		Family: gobgppkt.RF_IPv4_UC, Nlri: nlri,
-		Attrs: []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), nh, ext},
-	}}}); err != nil {
-		t.Fatal(err)
-	}
+	addImportTestPath(t, s, prefix, ext)
 	for _, attr := range getRibPath(t, s, gobgppkt.RF_IPv4_UC, prefix).Attrs {
 		if got, ok := attr.(*gobgppkt.PathAttributeExtendedCommunities); ok {
 			if len(got.Value) != 2 || got.Value[0].String() != keep.String() || got.Value[1] != nonTransitive {

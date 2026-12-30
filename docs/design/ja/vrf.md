@@ -36,7 +36,7 @@ data plane は XDP 入口で ingress front door を 1 回だけ通します。`i
 AC の基本規則は次のとおりです。
 
 - AC はちょうど 1 つの VRF に属します。map のキー衝突を防ぐため、別 VRF が持つ AC の追加は拒否されます。
-- `ingress_vrf_map` の writer は `vrf.Manager.Reconcile` だけです。
+- `ingress_vrf_map` に書き込むのは `vrf.Manager` だけです。`Reconcile` はすべての AC を、`ReconcileDevice` はこれから attach する port の AC だけを解決します。
 - default-deny を有効にすると、どの VRF にも分類されない AC のパケットを drop または pass します。underlay や control interface を通すには、`global` VRF に AC を追加します。
 - `VrfAcAdd` で追加した AC は `state.json` に記録し、再起動後に元の VRF へ戻します。不要になった記録は `vinbero vrf ac-remove --vrf <name> --interface <ifname>` で削除します。config が同じ AC を宣言している場合は config の AC として扱い (`remove_with_interface` の印も外れます)、別の VRF に宣言されていれば config の VRF に移します。
 
@@ -54,7 +54,12 @@ config の `vrfs.entries[].acs` に宣言した AC は、起動時と起動後�
 
 - 設定の誤りを見逃さないため、起動時に interface を解決できなければ起動を失敗させます。
 - 起動後に interface が削除された場合は、`VrfAcAdd` と同じく warning を 1 度出してその AC だけを飛ばし、他の AC や policy の操作を続けられます。同じ名前の interface が戻れば次の reconcile から再び効きます。戻る前にその AC を `VrfAcAdd` で指定すると、効いていないことが分かるようにエラーを返します。戻らないまま vinberod を再起動すると起動に失敗するため、使わない AC は config からも削除してください。
-- 削除ではなく改名された場合 (前の reconcile で解決した ifindex の interface が残っており、vinberod の XDP link がまだ付いている場合) や、それを確かめられない場合は飛ばさず、reconcile を失敗させて `ingress_vrf_map` を変更しません。飛ばすとその port のパケットが `vrf_id` 0 に分類されるためです。
+- 改名した port に vinberod の XDP link が残っていると確認できれば、その ifindex の entry を残して warning を出します。
+  別の port が以前の名前を引き継いだ場合は、その port にも reconcile で同じ VRF を設定します。
+  元の port の entry は、detach 後に初めて全体の reconcile を実行するまで残ります。
+  それより先に AC を削除したり、その port の同じ VLAN に別の AC を指定したり、vinberod を再起動したりすると、以前の entry は消えます。
+  entry が残っている間に、その tenant の VLAN に新しい AC を追加せずに[新しい名前で attach し直す](device_attach.md#port-の改名と-ifindex-の再利用)と、attach に失敗します。
+  config で指定した名前の interface がなく、元の port に XDP link が残っているかも確認できない場合は、reconcile が失敗し、`ingress_vrf_map` は変わりません。
 
 `VrfAcAdd` の AC に `remove_with_interface` を付ける (`vinbero vrf ac-add --remove-with-interface`) と、interface 消滅時に自動で片付けます。
 

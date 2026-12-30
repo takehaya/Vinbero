@@ -612,6 +612,10 @@ Which policies a session or the whole speaker applies, and in which direction. A
 | `policies` | list of strings | Policies applied in order; each must exist and appear once |
 | `default_action` | string | Required: `accept` or `reject` for a route no policy matched |
 
+A `global` import assignment filters routes received from neighbors.
+It leaves this node’s own routes unchanged, even with `default_action: reject`.
+Use an export assignment to control which local routes neighbors receive.
+
 Two assignments for the same target and direction prevent startup.
 A peer's assignment replaces the group's policy list for that direction.
 Repeat any group policies the peer should keep.

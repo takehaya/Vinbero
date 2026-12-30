@@ -1072,6 +1072,7 @@ func bringUpDaemonDataPlane(
 		}
 		return startLocal()
 	}, func() error {
+		vin.SetDeviceVRFs(vrfBgpMgr.VRF())
 		if err := vin.AttachConfigDevices(); err != nil {
 			return fmt.Errorf("attach devices: %w", err)
 		}

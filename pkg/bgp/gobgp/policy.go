@@ -19,6 +19,23 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
+// GoBGP sends AddPath through global import too. Accept locally originated
+// paths before any import conditions, attribute changes or default action.
+// A slash cannot occur in an operator's policy name. Keep the policy inside
+// GoBGP, including when SetPolicies rebuilds its definitions.
+const acceptLocal = "vinbero/accept-local"
+
+func acceptLocalPolicy() *gobgpapi.Policy {
+	return &gobgpapi.Policy{
+		Name: acceptLocal,
+		Statements: []*gobgpapi.Statement{{
+			Name:       gobgpStatementName(acceptLocal, "local"),
+			Conditions: &gobgpapi.Conditions{RouteType: gobgpapi.Conditions_ROUTE_TYPE_LOCAL},
+			Actions:    &gobgpapi.Actions{RouteAction: gobgpapi.RouteAction_ROUTE_ACTION_ACCEPT},
+		}},
+	}
+}
+
 func gobgpStatementName(policyName, stmtName string) string {
 	return policyName + "/" + stmtName
 }
@@ -509,7 +526,7 @@ func (s *Session) syncAllPoliciesLocked(
 		policyNames = append(policyNames, name)
 	}
 	slices.Sort(policyNames)
-	apiPolicies := make([]*gobgpapi.Policy, 0, len(policyNames))
+	apiPolicies := []*gobgpapi.Policy{acceptLocalPolicy()}
 	for _, name := range policyNames {
 		p, err := policyToAPI(policies[name])
 		if err != nil {
@@ -821,7 +838,10 @@ func assignmentToAPI(a bgp.PolicyAssignment) *gobgpapi.PolicyAssignment {
 	if name == bgp.PolicyTargetGlobal {
 		name = ""
 	}
-	pols := make([]*gobgpapi.Policy, 0, len(a.Policies))
+	pols := make([]*gobgpapi.Policy, 0, len(a.Policies)+1)
+	if a.Target == bgp.PolicyTargetGlobal && a.Direction == bgp.PolicyDirectionImport {
+		pols = append(pols, &gobgpapi.Policy{Name: acceptLocal})
+	}
 	for _, pname := range a.Policies {
 		pols = append(pols, &gobgpapi.Policy{Name: pname})
 	}

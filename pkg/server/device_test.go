@@ -9,6 +9,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/vinbero"
+	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
 type fakeAttacher struct {
@@ -74,6 +75,7 @@ func TestDeviceServer_ErrorCodes(t *testing.T) {
 		{fmt.Errorf("wrap: %w", vinbero.ErrModeConflict), connect.CodeFailedPrecondition},
 		{fmt.Errorf("wrap: %w", vinbero.ErrConfigDevice), connect.CodeFailedPrecondition},
 		{fmt.Errorf("wrap: %w", vinbero.ErrReservedDevice), connect.CodeFailedPrecondition},
+		{fmt.Errorf("wrap: %w", vrf.ErrIngressChanged), connect.CodeFailedPrecondition},
 		{fmt.Errorf("EBUSY"), connect.CodeInternal},
 	} {
 		s := NewDeviceServer(&fakeAttacher{attachErr: tc.err, detachErr: tc.err})

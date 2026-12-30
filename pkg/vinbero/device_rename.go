@@ -138,17 +138,17 @@ func (v *Vinbero) followLocked(a *deviceAttachment, f *deviceFollow) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	if cur == a.Name {
-		return true, nil
-	}
-	if named, err := f.stillNamed(a); named || err != nil {
-		return named, err
-	}
 	// Another interface may have taken a deleted one's ifindex (one moved
 	// in from another network namespace keeps its own): it is a's only
 	// while a's XDP link is on it.
 	if on, err := v.linkOnLocked(a); !on || err != nil {
 		return false, err
+	}
+	if cur == a.Name {
+		return true, nil
+	}
+	if named, err := f.stillNamed(a); named || err != nil {
+		return named, err
 	}
 	old := a.Name
 	delete(v.attached, old)
@@ -177,7 +177,15 @@ func (v *Vinbero) linkOnLocked(a *deviceAttachment) (bool, error) {
 	if a.xdp == nil {
 		return true, nil
 	}
-	return v.linkOps().xdpLinkOn(a.xdp, a.Ifindex)
+	var revision uint64
+	if v.ingress != nil {
+		revision = v.ingress.mgr.IngressRevision()
+	}
+	on, err := v.linkOps().xdpLinkOn(a.xdp, a.Ifindex)
+	if on && err == nil {
+		a.ingressRevision = revision
+	}
+	return on, err
 }
 
 // HoldsPort reports whether vinberod's XDP is on interface ifindex: an

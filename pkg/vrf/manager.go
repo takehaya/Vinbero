@@ -143,11 +143,18 @@ type VRF struct {
 // Manager owns the VRF objects, the id allocator (monotonic; 0 reserved for the
 // global VRF), the global policy, and the ingress_vrf_map programming.
 type Manager struct {
-	mu           sync.RWMutex
-	l3mdevKeeper L3mdevRuleKeeper
+	mutations         sync.Mutex
+	releasedInWrite   map[uint32]portRelease // detached or deleted during reconcile
+	changing          map[uint32]bool        // ifindexes under review for removal or affected by the write
+	ingressRevision   uint64                 // last full resolution of AC names
+	bindings          *deviceBindings        // invalidated under mu on AC or ingress changes
+	ingressIncomplete bool                   // map or policy not written, or the map has an entry no AC claims
+	mu                sync.RWMutex
+	l3mdevKeeper      L3mdevRuleKeeper
 	// mapping is the content of ingress_vrf_map, nil before the first
 	// reconcile. It is replaced, never changed; guarded by mu.
 	mapping map[bpf.IngressACKey]uint32
+	former  formerPorts // still-attached ports whose name was reused
 	byName  map[string]*VRF
 	byID    map[uint32]string
 	// byBd is the VRF whose bridge facet has each bd_id (a bd belongs to one
@@ -162,7 +169,7 @@ type Manager struct {
 	// Save persists.
 	runtimeACs map[runtimeACKey]struct{}
 	// programmed is the ifindex the data plane last got for each AC, of the
-	// config or the API, and 0 once Reconcile found that interface gone. An
+	// config or the API, and 0 once the interface was confirmed gone. An
 	// AC without an entry has never resolved, so a missing interface is an
 	// error for it. Reconcile replaces the map; guarded by mu.
 	programmed map[runtimeACKey]uint32
@@ -241,13 +248,19 @@ type runtimeACKey struct {
 
 // NewManager returns an empty manager. The global VRF (id 0) is implicit.
 func NewManager() *Manager {
+	return NewManagerWithIfindexCheck(IfindexExists)
+}
+
+// NewManagerWithIfindexCheck uses exists for the same interfaces the
+// caller resolves by name during reconciliation.
+func NewManagerWithIfindexCheck(exists func(uint32) (bool, error)) *Manager {
 	return &Manager{
 		byName: make(map[string]*VRF),
 		byID:   make(map[uint32]string),
 		nextID: 1,
 
 		runtimeACs:    make(map[runtimeACKey]struct{}),
-		ifindexExists: IfindexExists,
+		ifindexExists: exists,
 		logger:        zap.NewNop(),
 
 		unsavedDeletes: make(map[string]uint64),
@@ -548,6 +561,7 @@ func (m *Manager) AddAC(name string, ac AC) (added bool, err error) {
 		}
 	}
 	v.ACs = append(v.ACs, ac)
+	m.bindings = nil
 	return true, nil
 }
 
@@ -572,6 +586,7 @@ func (m *Manager) RemoveAC(name string, ac AC) (removed bool) {
 		}
 	}
 	v.ACs = out
+	m.bindings = nil
 	v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
 	if _, ok := m.runtimeACs[runtimeACKey{name, ac}]; ok {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
@@ -658,6 +673,7 @@ func (m *Manager) DeleteIfBare(name string, id uint32) bool {
 }
 
 func (m *Manager) deleteLocked(name string, v *VRF) {
+	m.bindings = nil
 	m.noteIRBLocked(v.IRB, -1)
 	if v.Device != nil {
 		m.noteTableLocked(v.Device.TableID, v.ID, false)
@@ -983,6 +999,7 @@ func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 			// holds the records of the ACs a VRF has.
 			return "", false
 		}
+		m.bindings = nil
 		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == ac })
 		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
 		m.dirty = true
@@ -1488,6 +1505,9 @@ func (m *Manager) List() []VRF {
 func (m *Manager) SetPolicy(p Policy) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.policy != p {
+		m.ingressIncomplete = true
+	}
 	m.policy = p
 }
 
@@ -1563,7 +1583,7 @@ func (m *Manager) SetL3mdevRuleKeeper(k L3mdevRuleKeeper) {
 // ACs a kernel device: such a change needs no ingress reconcile, but the
 // VRF now needs the l3mdev rule (or, opted out, its warning).
 func (m *Manager) KeepL3mdevRule() {
-	snaps, _ := m.reconcileSnapshot()
+	snaps, _, _ := m.reconcileSnapshot()
 	m.keepL3mdevRule(snaps, m.ingressMapping())
 }
 
@@ -1657,36 +1677,143 @@ func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programme
 // holds the removal too.
 func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Programmer) (saved func() error, err error) {
 	done := func() error { return nil }
-	snaps, pol := m.reconcileSnapshot()
-	gws, err := m.irbGatewaysSnapshot(resolve)
-	if err != nil {
-		return done, err
+	// An AC can follow its renamed port while the map is being written, after
+	// its old name resolved to another attached port. That port then has an
+	// entry without an AC, which only another run removes.
+	for range resolveTries {
+		gone, err := m.reconcileIngress(resolve, prog, nil)
+		switch {
+		case err != nil:
+			return done, err
+		case m.needsReconcile():
+			continue
+		case len(gone) > 0 && m.dropGoneACs(gone):
+			return m.SaveLater(), nil
+		}
+		return done, nil
 	}
-	res, err := m.resolveACs(snaps, resolve)
-	if err != nil {
-		return done, err
+	return done, errKeepChanging
+}
+
+func (m *Manager) needsReconcile() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ingressIncomplete
+}
+
+// ReconcileDevice resolves only this port. Resolving an unrelated port
+// renamed while detached could drop its entry before its own attach.
+// Leave IRB and removal of vanished ACs to a full reconcile.
+func (m *Manager) ReconcileDevice(index uint32, port LinkInfo, resolve func(string) (uint32, error), prog Programmer) error {
+	_, err := m.reconcileIngress(resolve, prog, &deviceTarget{index: index, port: port})
+	return err
+}
+
+type deviceTarget struct {
+	index uint32
+	port  LinkInfo
+	names map[string]uint32 // names resolved for this port's ACs
+}
+
+// Checking the former ports can take time. Verify each name used for
+// this repair once more before writing the new port's VLANs.
+func (t *deviceTarget) confirm(resolve func(string) (uint32, error)) error {
+	for name := range t.names {
+		if idx, err := resolve(name); err != nil || idx != t.index {
+			return fmt.Errorf("%w: cannot confirm %s at ifindex %d", ErrIngressChanged, name, t.index)
+		}
 	}
+	return nil
+}
+
+func (m *Manager) reconcileIngress(resolve func(string) (uint32, error), prog Programmer, target *deviceTarget) ([]runtimeACKey, error) {
+	// The watcher can report a deletion even before the first write of
+	// an AC. The old binding index cannot tell us about that AC yet.
+	m.mu.Lock()
+	m.releasedInWrite = make(map[uint32]portRelease)
+	m.changing = make(map[uint32]bool)
+	if target != nil {
+		// A replacement on this index must wait even while the AC
+		// names are being resolved, before we know the map diff.
+		m.changing[target.index] = true
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.releasedInWrite = nil
+		m.changing = nil
+		m.mu.Unlock()
+	}()
+	snaps, pol, previous := m.reconcileSnapshot()
+	var gws map[bpf.BdIrbGwKey]bpf.BdIrbGwVal
+	if target == nil {
+		var err error
+		gws, err = m.irbGatewaysSnapshot(resolve)
+		if err != nil {
+			return nil, err
+		}
+	}
+	res, err := m.resolveACs(snaps, resolve, target)
+	if err != nil {
+		return nil, err
+	}
+	// HoldsPort checks the live link after all names have resolved.
+	// Count that observation against this resolution, not the last one.
+	if target == nil {
+		m.mu.Lock()
+		m.ingressRevision++
+		m.mu.Unlock()
+	}
+	m.keepAttachedPorts(&res, previous, target)
 	enabled := pol.DefaultDeny || keepsAnAC(snaps, res.gone)
+	if target != nil {
+		if err := target.confirm(resolve); err != nil {
+			return nil, err
+		}
+	}
+	m.markChangingPorts(res.mapping)
 	if err := prog.SetIngressVrf(res.mapping); err != nil {
-		return done, err
+		return nil, err
 	}
-	m.setIngressMapping(res.mapping)
-	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
-		m.updateProgrammed(res.programmed)
-		return done, err
+	err = prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction)
+	if err == nil {
+		m.keepL3mdevRule(snaps, res.mapping)
 	}
-	m.setProgrammed(res.programmed)
-	m.keepL3mdevRule(snaps, res.mapping)
-	if err := prog.SetIrbGateways(gws); err != nil {
-		return done, err
+	if err == nil && target == nil {
+		if err = prog.SetIrbGateways(gws); err == nil {
+			err = prog.SetIrbPolicy(len(gws) > 0)
+		}
 	}
-	if err := prog.SetIrbPolicy(len(gws) > 0); err != nil {
-		return done, err
+	m.setIngressMapping(res, snaps, target, err == nil)
+	return res.gone, err
+}
+
+// A name can return after HoldsPort finds no attachment. Make the attach
+// wait for repair before deciding whether to remove the port's entry.
+func (m *Manager) markRemovalCandidate(index uint32) {
+	m.mu.Lock()
+	m.changing[index] = true
+	m.mu.Unlock()
+}
+
+// SetIngressVrf leaves unchanged entries in place. A concurrent attach
+// only needs to wait if this write changes one of the port's VLANs.
+func (m *Manager) markChangingPorts(next map[bpf.IngressACKey]uint32) {
+	old := m.ingressMapping()
+	changed := make(map[uint32]bool)
+	for port, id := range next {
+		if prev, ok := old[port]; !ok || prev != id {
+			changed[port.Ifindex] = true
+		}
 	}
-	if len(res.gone) > 0 && m.dropGoneACs(res.gone) {
-		return m.SaveLater(), nil
+	for port := range old {
+		if _, ok := next[port]; !ok {
+			changed[port.Ifindex] = true
+		}
 	}
-	return done, nil
+	m.mu.Lock()
+	m.changing = changed
+	m.mu.Unlock()
 }
 
 // keepsAnAC reports whether a VRF of the snapshot has an AC that is not in
@@ -1733,7 +1860,7 @@ type acSnapshot struct {
 // block — and holding the lock across it would stall AddAC /
 // RemoveAC / SetPolicy writers. Name order makes a duplicate-key error name
 // the same pair every time (map iteration order is otherwise random).
-func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
+func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy, formerPorts) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	names := make([]string, 0, len(m.byName))
@@ -1763,11 +1890,21 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 		}
 		snaps = append(snaps, s)
 	}
-	return snaps, m.policy
+	// Former ports must refer to AC names from the same snapshot.
+	former := maps.Clone(m.former)
+	for port, keys := range former {
+		former[port] = slices.Clone(keys)
+	}
+	return snaps, m.policy, former
 }
 
 // resolvedACs is what resolveACs found.
 type resolvedACs struct {
+	// former holds candidates for keepAttachedPorts when a name moves.
+	former formerPorts
+	// A new claim replaces former ACs. An unchanged alias on the same
+	// VLAN can move later and must not erase the others.
+	newClaims map[bpf.IngressACKey]bool
 	// mapping is the content of ingress_vrf_map.
 	mapping map[bpf.IngressACKey]uint32
 	// gone are the runtime ACs to remove with their interface.
@@ -1777,10 +1914,10 @@ type resolvedACs struct {
 	programmed map[runtimeACKey]uint32
 	// configSkipped: an AC of the config is left out.
 	configSkipped bool
-	// renamed are the runtime ACs whose name no interface has while the
+	// renamed are the ACs whose name no interface has while the
 	// interface they had is still there: they keep its ifindex.
 	renamed map[runtimeACKey]bool
-	// claimed are the runtime ACs left out because an AC of another VRF
+	// claimed are the ACs left out because an AC of another VRF
 	// (the vrf_id) resolved by name to the port they would keep.
 	claimed map[runtimeACKey]uint32
 }
@@ -1794,6 +1931,8 @@ func (r resolvedACs) equal(o resolvedACs) bool {
 // need.
 const resolveTries = 10
 
+var errKeepChanging = errors.New("vrf: the interfaces of the ACs keep changing")
+
 // resolveACs maps every AC of the snapshot to its {ifindex, vlan} key. An AC
 // whose interface is gone is left out of the mapping (mayBeGone) or fails the
 // whole reconcile. The names are looked up one after another, so while
@@ -1802,27 +1941,35 @@ const resolveTries = 10
 // config, a result counts only when the run before gave the same. One that
 // leaves out runtime ACs only counts at once, and the next reconcile has the
 // rest.
-func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (resolvedACs, error) {
+func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error), target *deviceTarget) (resolvedACs, error) {
 	prev, confirm := m.lastResolved()
 	var last *resolvedACs
 	for range resolveTries {
-		r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}}
+		r := &acResolver{target: target, resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}}
 		res, err := m.resolveACsOnce(snaps, r)
 		if err != nil {
 			return resolvedACs{}, err
 		}
 		if last == nil && !res.configSkipped || last != nil && res.equal(*last) {
-			m.setResolved(r.next)
-			m.noteSkipped(snaps, res)
+			if target == nil {
+				// Only a full reconcile refreshes every name in the cache.
+				m.setResolved(r.next)
+				m.noteSkipped(snaps, res)
+			} else {
+				target.names = r.next
+			}
 			return res, nil
 		}
 		last = &res
 	}
-	return resolvedACs{}, errors.New("vrf: the interfaces of the ACs keep changing")
+	return resolvedACs{}, errKeepChanging
 }
 
 func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs, error) {
-	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}, renamed: map[runtimeACKey]bool{}, claimed: map[runtimeACKey]uint32{}}
+	res := resolvedACs{
+		mapping: map[bpf.IngressACKey]uint32{}, former: formerPorts{}, newClaims: map[bpf.IngressACKey]bool{},
+		programmed: map[runtimeACKey]uint32{}, renamed: map[runtimeACKey]bool{}, claimed: map[runtimeACKey]uint32{},
+	}
 	var kept []keptAC
 	for _, s := range snaps {
 		for _, ac := range s.acs {
@@ -1859,7 +2006,7 @@ func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs
 	return res, nil
 }
 
-// keptAC is a runtime AC kept on the ifindex its interface had (mayBeGone).
+// keptAC is an AC kept on the ifindex its interface had (mayBeGone).
 type keptAC struct {
 	s   acSnapshot
 	ac  AC
@@ -1876,14 +2023,49 @@ func (res *resolvedACs) claim(s acSnapshot, ac AC, idx uint32) error {
 		return fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
 			s.name, idx, ac.VLAN, owner)
 	}
+	key := runtimeACKey{s.name, ac}
+	last := s.programmed[ac]
+	if last != idx {
+		res.newClaims[mk] = true
+	}
+	if last != 0 && last != idx {
+		port := bpf.IngressACKey{Ifindex: last, VlanId: ac.VLAN}
+		res.former[port] = append(res.former[port], key)
+	}
 	res.mapping[mk] = s.id
-	res.programmed[runtimeACKey{s.name, ac}] = idx
+	res.programmed[key] = idx
 	return nil
 }
 
 // resolveAC returns the ifindex of ac's interface, and false when the
 // reconcile leaves ac out, which it records in res. Caller resolves with r.
 func (m *Manager) resolveAC(r *acResolver, res *resolvedACs, s acSnapshot, ac AC) (uint32, bool, error) {
+	if t := r.target; t != nil {
+		if ac.Interface == t.port.Name || slices.Contains(t.port.AltNames, ac.Interface) {
+			// Never remove the target's remove_with_interface AC and then
+			// attach a replacement without it.
+			if idx, err := r.ifindex(ac.Interface); err != nil || idx != t.index {
+				return 0, false, fmt.Errorf("%w: cannot confirm %s at ifindex %d", ErrIngressChanged, ac.Interface, t.index)
+			}
+			return t.index, true, nil
+		}
+		// Retire an old claim on this port without chasing the name
+		// onto another port whose own ACs have not been resolved.
+		last := s.programmed[ac]
+		if last == t.index && s.id == GlobalVRFID {
+			// The kept pass restores the index only if no other AC claims
+			// this VLAN. A displaced marked AC waits for full reconciliation.
+			key := runtimeACKey{s.name, ac}
+			res.programmed[key] = 0
+			res.renamed[key] = true
+			return last, true, nil
+		}
+		if last == t.index {
+			last = 0
+		}
+		res.programmed[runtimeACKey{s.name, ac}] = last
+		return last, last != 0, nil
+	}
 	idx, err := r.ifindex(ac.Interface)
 	if !errors.Is(err, ErrInterfaceGone) {
 		return idx, err == nil, err
@@ -1944,10 +2126,9 @@ func (m *Manager) noteSkipped(snaps []acSnapshot, res resolvedACs) {
 // adding is a mistake to report. An AC whose interface is still there under
 // another name, with the data plane on it (SetPortCheck), or may be, must
 // keep its port: without its entry the port's packets would be classified
-// into the global VRF. A runtime AC keeps the
-// ifindex it had, with a warning, so that one rename does not fail every
-// AC and policy change; a config-declared one fails the reconcile, which
-// leaves ingress_vrf_map as it is.
+// into the global VRF. Keep a confirmed attachment for either kind of AC.
+// Without confirmation a runtime AC keeps its ifindex, while a config AC
+// fails the reconcile and leaves ingress_vrf_map as it is.
 func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) (uint32, error) {
 	last, ok := s.programmed[ac]
 	if !ok || last == 0 {
@@ -1956,9 +2137,13 @@ func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) (uint32, error) 
 		}
 		return 0, goneErr
 	}
+	m.markRemovalCandidate(last)
 	exists, err := m.ifindexExists(last)
 	if check := m.portChecker(); exists && err == nil && check != nil {
 		exists, err = check(last)
+		if exists && err == nil {
+			return last, nil
+		}
 	}
 	switch {
 	case s.runtime[ac] && (exists || err != nil):
@@ -1990,7 +2175,7 @@ func (m *Manager) portChecker() func(ifindex uint32) (bool, error) {
 	return m.portCheck
 }
 
-// warnRenamed warns once per rename that a runtime AC keeps the port of
+// warnRenamed warns once per rename that an AC keeps the port of
 // ifindex, which no longer has the AC's name.
 func (m *Manager) warnRenamed(key runtimeACKey, ifindex uint32) {
 	if !m.noteRenamed(key, true) {
@@ -2003,7 +2188,7 @@ func (m *Manager) warnRenamed(key runtimeACKey, ifindex uint32) {
 		zap.Uint32("ifindex", ifindex))
 }
 
-// warnClaimed warns once that a runtime AC, whose interface has another
+// warnClaimed warns once that an AC, whose interface has another
 // name now, lost its port to an AC of another VRF (owner, the vrf_id) that
 // names the interface by its new name. It counts as a disappearance, so the
 // skip that follows is not reported again.
@@ -2055,31 +2240,147 @@ func (m *Manager) ingressMapping() map[bpf.IngressACKey]uint32 {
 	return m.mapping
 }
 
-func (m *Manager) setIngressMapping(mapping map[bpf.IngressACKey]uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.mapping = mapping
-}
-
-// setProgrammed records the ACs of a reconcile that succeeded, and forgets
-// the ones no VRF had then.
-func (m *Manager) setProgrammed(programmed map[runtimeACKey]uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.programmed = programmed
-}
-
-// updateProgrammed records the ACs of a reconcile that wrote the mapping and
-// then failed. The caller may roll back: an AC it removed comes back, so its
-// entry stays, and one it added goes, so it gets none.
-func (m *Manager) updateProgrammed(programmed map[runtimeACKey]uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for key := range m.programmed {
-		if idx, ok := programmed[key]; ok {
-			m.programmed[key] = idx
+// The watcher may have renamed an AC or retired a port during the write.
+// Keep the current names of the ACs that still cover each former port.
+func (m *Manager) mergeFormerLocked(res resolvedACs) {
+	for port, moved := range res.former {
+		// The watcher can retire the original assignment before the
+		// first write that would keep this port.
+		moved = slices.DeleteFunc(moved, func(key runtimeACKey) bool {
+			return m.programmed[key] == 0
+		})
+		_, left := m.releasedInWrite[port.Ifindex]
+		keys := append(moved, m.former[port]...)
+		keep := slices.DeleteFunc(keys, func(key runtimeACKey) bool {
+			_, exists := res.programmed[key]
+			return !exists || left && key.vrf == GlobalVRFName
+		})
+		if len(keep) == 0 {
+			delete(res.former, port)
+		} else {
+			res.former[port] = keep
 		}
 	}
+}
+
+// The ingress map changed before the policy or IRB write failed. Keep
+// earlier bindings for rollback, including a port the failed RPC claimed,
+// and record the moves that reached the map. The next full reconcile
+// checks which former ports still have their links.
+func (m *Manager) recordMovesLocked(programmed map[runtimeACKey]uint32) {
+	var claimed []bpf.IngressACKey
+	for key, old := range m.programmed {
+		next := programmed[key]
+		if next == 0 || next == old {
+			continue
+		}
+		m.programmed[key] = next
+		claimed = append(claimed, bpf.IngressACKey{Ifindex: next, VlanId: key.ac.VLAN})
+		_, left := m.releasedInWrite[old]
+		if old == 0 || m.portCheck == nil || left && key.vrf == GlobalVRFName {
+			continue
+		}
+		if m.former == nil {
+			m.former = make(formerPorts)
+		}
+		port := bpf.IngressACKey{Ifindex: old, VlanId: key.ac.VLAN}
+		if !slices.Contains(m.former[port], key) {
+			m.former[port] = append(m.former[port], key)
+		}
+	}
+	// A move by an existing AC survives rollback. A new AC added by
+	// the failed RPC was absent from m.programmed and leaves no claim.
+	// Apply the claims last so the order of simultaneous moves is immaterial.
+	for _, port := range claimed {
+		delete(m.former, port)
+	}
+}
+
+func (m *Manager) setIngressMapping(res resolvedACs, snaps []acSnapshot, target *deviceTarget, success bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mapping = res.mapping
+	m.bindings = nil
+	programmed := res.programmed
+	unclaimed := m.mergeLinkChangesLocked(res, snaps, target)
+	m.ingressIncomplete = !success || unclaimed
+	if !success && target == nil {
+		m.recordMovesLocked(programmed)
+		return
+	}
+	m.mergeFormerLocked(res)
+	m.former = res.former
+	if target == nil || m.programmed == nil {
+		m.programmed = programmed
+	} else {
+		// A watcher can rename an unrelated AC during the repair. Never
+		// put its old name back from the snapshot.
+		for key, idx := range programmed {
+			if idx == target.index || m.programmed[key] == target.index {
+				m.programmed[key] = idx
+			}
+		}
+	}
+}
+
+// An index resolved by name during deletion may already belong to a
+// replacement. Keep that tenant binding for CheckDevice. A copied index
+// or an explicit global permit cannot establish the replacement's identity.
+func (m *Manager) retiredACLocked(key runtimeACKey, old uint32, res resolvedACs, target *deviceTarget) bool {
+	idx := res.programmed[key]
+	left := m.releasedInWrite[idx]
+	if !left.deleted {
+		return false
+	}
+	// Confirmation after resolution covers even the first write of an AC.
+	if key.vrf == GlobalVRFName || left.revision == m.ingressRevision {
+		return true
+	}
+	if idx != old || m.programmed[key] != 0 {
+		return false
+	}
+	return res.renamed[key] || target != nil && target.index != idx
+}
+
+// A watcher may have deleted or renamed ports while the map was being
+// written. Discard obsolete names so a new AC cannot inherit their
+// ifindexes, and keep the new names on ports still in the map. It reports
+// whether an AC went with its former port after its old name had resolved to
+// another one, whose entry no AC claims now.
+func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, target *deviceTarget) (unclaimed bool) {
+	programmed := res.programmed
+	for _, s := range snaps {
+		for ac := range s.runtime {
+			key := runtimeACKey{s.name, ac}
+			if _, current := m.runtimeACs[key]; !current {
+				idx := programmed[key]
+				unclaimed = unclaimed || idx != 0 && idx != s.programmed[ac]
+				delete(programmed, key)
+			}
+		}
+		v := m.byName[s.name]
+		if v == nil {
+			continue
+		}
+		// A chain of renames can reuse a name from the snapshot.
+		// Follow only changed assignments, leaving vanished ACs out.
+		for _, ac := range v.ACs {
+			key := runtimeACKey{s.name, ac}
+			if m.retiredACLocked(key, s.programmed[ac], res, target) {
+				programmed[key] = 0
+				continue
+			}
+			idx := m.programmed[key]
+			if _, runtime := m.runtimeACs[key]; !runtime || idx == 0 || idx == s.programmed[ac] {
+				continue
+			}
+			port := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
+			if id, mapped := m.mapping[port]; mapped && id == s.id {
+				programmed[key] = idx
+			}
+		}
+	}
+	return unclaimed
 }
 
 // dropGoneACs removes the ACs that went with their interface and reports
@@ -2092,6 +2393,7 @@ func (m *Manager) dropGoneACs(gone []runtimeACKey) (dropped bool) {
 		if !ok || !slices.Contains(v.RemoveWithInterface, key.ac) {
 			continue
 		}
+		m.bindings = nil
 		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == key.ac })
 		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == key.ac })
 		delete(m.runtimeACs, key)
@@ -2154,6 +2456,7 @@ func (m *Manager) setResolved(next map[string]uint32) {
 // unique in a namespace, so a confirmed ifindex is what resolve would
 // return now.
 type acResolver struct {
+	target  *deviceTarget
 	resolve func(string) (uint32, error)
 	prev    map[string]uint32
 	confirm func(uint32, string) bool
