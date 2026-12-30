@@ -11,6 +11,9 @@ internal:
     format: text
 
 settings:
+  # A second vinberod on the same state file refuses to start, so each
+  # example has its own and can run beside the others.
+  state_path: /tmp/vinbero_gtp6_drop_in_router1_state.json
   enable_stats: true
   entries:
     sid_function:

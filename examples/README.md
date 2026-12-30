@@ -17,10 +17,10 @@ See the [interoperability lab README](interop-clab/README.md) for containerlab s
 ## Build prerequisites
 
 The network namespace examples use `out/bin/vinberod` and `out/bin/vinbero`.
-After cloning the repository, build them from the repository root:
+After cloning the repository, install the [prerequisites](../docs/design/en/getting_started.md#prerequisites) and build them from the repository root:
 
 ```bash
-make protobuf-gen && make bpf-gen && make build
+make build
 ```
 
 Without the binaries, `setup.sh` may succeed but `test.sh` fails with `Vinbero failed to start`.
@@ -34,7 +34,7 @@ sudo ./test.sh     # Run the tests
 sudo ./teardown.sh # Clean up
 ```
 
-Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`, so different examples can run in parallel without namespace collisions.
+Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`, and its own state files (`settings.state_path`), so different examples can run in parallel.
 
 ## Add an example
 
@@ -44,7 +44,7 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
    - `setup.sh`: environment setup using the helpers in `common/`.
    - `test.sh`: test execution.
    - `teardown.sh`: cleanup.
-   - `vinbero_*.yaml`: Vinbero configuration.
+   - `vinbero_*.yaml`: Vinbero configuration. Set `settings.state_path` to a file no other example uses: a second vinberod with the same state file refuses to start.
 3. Set `TOPO_NS_PREFIX` to a prefix that does not overlap with other examples.
    Derive it from the directory name or choose a short prefix explicitly:
 

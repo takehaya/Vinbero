@@ -13,10 +13,10 @@ VinberoのSRv6機能を実際に試せるPlayground環境です。
 
 ## 前提のビルド
 
-netns example は `out/bin/vinberod` と `out/bin/vinbero` を使います。clone 直後は repo ルートで一度ビルドしてください。
+netns example は `out/bin/vinberod` と `out/bin/vinbero` を使います。clone 直後は [前提条件](../docs/design/ja/getting_started.md#前提条件) を入れてから、repo ルートで一度ビルドしてください。
 
 ```bash
-make protobuf-gen && make bpf-gen && make build
+make build
 ```
 
 ビルドしていないと `setup.sh` は通っても `test.sh` が Vinbero failed to start で落ちます。
@@ -30,7 +30,7 @@ sudo ./test.sh     # テスト実行
 sudo ./teardown.sh # クリーンアップ
 ```
 
-各 example は固有のプレフィックスで独自の namespace 空間を持つため（例: `end-host1`、`dx4-router1`）、衝突なく並列実行できます。
+各 example は固有のプレフィックスで独自の namespace 空間を持ち（例: `end-host1`、`dx4-router1`）、state file（`settings.state_path`）も別なので、並列実行できます。
 
 ## 新しいExampleの追加
 1. **ディレクトリを作成**: `examples/<name>/`
@@ -39,7 +39,7 @@ sudo ./teardown.sh # クリーンアップ
    - `setup.sh`: 環境構築（`common/`の関数を使用）
    - `test.sh`: テスト実行
    - `teardown.sh`: クリーンアップ
-   - `vinbero_*.yaml`: Vinbero設定
+   - `vinbero_*.yaml`: Vinbero設定。`settings.state_path` にはほかの example が使わないファイルを指定します。同じ state file を使う 2 つ目の vinberod は起動しません
 3. **プレフィックス設定**: 他 example と衝突しない固有のプレフィックスを `TOPO_NS_PREFIX` に設定します。ディレクトリ名から導くか、短い固有文字列を直接指定します。
    ```bash
    EXAMPLE_NAME="$(basename "$SCRIPT_DIR")"
