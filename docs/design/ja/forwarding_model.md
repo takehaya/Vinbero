@@ -28,14 +28,13 @@ default-deny (`vrfs.default_deny: true`) の下では、未分類の AC は `vrf
 
 続いて `{ifindex, vlan}` をキーとする回線の lookup が 2 段階で動きます。
 
-End、End.X、End.T、End.AN、End.B6 が受信した SRH を進めるときは、次の segment が 11 番目以降にあっても転送できます。
-次の segment の index が Last Entry 以下で、リストが Hdr Ext Len に収まり、受信フレームに次の segment が含まれることを確認します ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1))。
-この node で設定する policy、REPLACE-C-SID の container、service proxy にはそれぞれの上限があります。
-
-End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなく、`segments` を持つ End.M.GTP6.D あての GTP-U でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
 - 第 1 段階では `try_service_return` が `service_ingress_map` を調べます。service proxy の `IFACE-IN` の復路は L2 と headend の段階より優先しますが、proxy に入るのは回線の payload の種類に一致するフレームだけです。IPv4 回線の ARP や LLDP など、それ以外のフレームは kernel へ渡します。L3 回線では IPv6 の Neighbor Discovery、link-local 宛て、multicast 宛て、IPv4 の `224.0.0.0` 以上の宛先も kernel へ渡します。service proxy の仕様は [service_programming.md](service_programming.md) を参照してください。
 - 第 2 段階では `try_l2_headend` が `headend_l2_map` を調べます。`bd_id` が 0 の回線はフレームをそのまま直接 encap します。bridge domain の回線は送信元 MAC を BD の学習上限まで学習したうえで `fdb_map` を引きます。
 - bridge domain のユニキャストフレームが EVPN IRB の anycast gateway MAC 宛てのときは、IRB の方式に応じて処理が分かれます。symmetric IRB は `vrf_id` を IRB の L3 VRF に切り替えて L3 headend の段階へ直接進みます。asymmetric IRB は VRF FIB で解決して出力 SVI から転送します。ただし FIB の結果が UNREACHABLE、BLACKHOLE、PROHIBIT のいずれかである場合や出力先に SVI の対応が無い場合は、同じく IRB の L3 VRF に切り替えて L3 headend の段階へ進み、一致する RT5 で encap できます。そのため、IRB の VRF に blackhole route を置いても、一致する RT5 があればパケットはリモートの PE へ送られます。
+
+End、End.X、End.T、End.AN、End.B6 が受信した SRH を進めるときは、次の segment が 11 番目以降にあっても転送できます。
+次の segment の index が Last Entry 以下で、リストが Hdr Ext Len に収まり、受信フレームに次の segment が含まれることを確認します ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1))。
+この node で設定する policy、REPLACE-C-SID の container、service proxy にはそれぞれの上限があります。
 
 `sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB のパケットは、宛先が自ノードの local SID でも SID の表を引きません。そのまま headend の lookup へ進みます。AC と local SID の関係は [vrf.md](vrf.md#local-sid-と-ac) で解説しています。
 
@@ -159,14 +158,13 @@ decap した後、Vinbero は内側のパケットの宛先を `bpf_fib_lookup` 
 | 転送しない宛先 (local address、経路が無い、broadcast など)、IP forwarding が無効、LWT の経路 | kernel へ渡す | drop |
 | lookup の error (VRF device が無いなど) | drop | 同じ |
 
-入口の interface で引いた lookup は、kernel がそのパケットを受け取って引く lookup と同じです。そのため XDP で扱わない結果は `XDP_PASS` で kernel へ渡し、kernel が経路を引き直して neighbour を解決するか ICMP を返します。
-
 内側の宛先が multicast、IPv4 の limited broadcast (`255.255.255.255`)、loopback (`127.0.0.0/8`、`::1`)、未指定アドレス (`0.0.0.0`、`::`) でも、unicast の lookup が default gateway を返すことがあります。
 こうした宛先に next hop が見つかっても、Vinbero は neighbour の解決状況にかかわらず `NOT_FWDED` として扱います。
 TTL や Hop Limit は減らさず、入口で引いた場合は kernel に渡し (`DECAP_KERNEL`)、VRF device で引いた場合と FIB mode の service proxy では drop します (`DECAP_NOT_HANDED`)。
 この判定は内側の宛先で経路を引く場合に限ります。adjacency を指定した場合は、その指定に従います。
 
-VRF device で引いた lookup は、kernel には引き直せません。入口の interface は VRF に属さないので、kernel は main table を引いてしまいます。neighbour が未解決のときは、lookup が答えた出口の device と next hop を XDP の metadata に書いて XDP_PASS し、TCX ingress の `vinbero_tc_ingress` がそれを読んで `bpf_redirect_neigh` で出口へ送ります。kernel が neighbour を解決するまで、パケットは neighbour の queue で待ちます。解決した後のパケットは XDP の redirect で送ります。GRO は metadata が同じパケットだけをまとめるので、まとめた skb もそのまま出口へ送れます。
+入口の interface で引いた lookup は、kernel がそのパケットを受け取って引く lookup と同じです。そのため XDP で扱わない結果は `XDP_PASS` で kernel へ渡し、kernel が経路を引き直して neighbour を解決するか ICMP を返します。
+
 VRF device で引いた lookup は、kernel には引き直せません。入口の interface は VRF に属さないため、kernel にそのまま渡すと main table を引いてしまいます。そこで neighbour が未解決のときは、出口の device と next hop を XDP の metadata に書いて `XDP_PASS` します。TCX ingress の `vinbero_tc_ingress` がその metadata を読み、`bpf_redirect_neigh` で出口へ送ります。kernel が neighbour を解決するまでパケットは neighbour の queue で待ち、解決した後のパケットは XDP の redirect で送ります。GRO は metadata が同じパケットだけをまとめるため、まとめた skb もそのまま出口へ送れます。
 
 metadata の混同を防ぐため、`vinbero_main` は処理を始める前に、パケットに付いてきた metadata を自分の 4 bytes の 0 に置き換えます。これは tc が hand-over として読むには短すぎる長さです。native XDP では、これでほかの XDP program から redirect されてきたフレームの metadata が消えます。generic XDP と veth の skb 経路では、veth へ redirect されたフレームなどに付く metadata の長さを program から見られません。program が自分の metadata を残さない限り kernel はその長さを残しますが、この 4 bytes がそれを上書きします。

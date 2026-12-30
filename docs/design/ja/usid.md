@@ -270,8 +270,8 @@ vinbero sid create --action END_B6_ENCAPS_REPLACE --trigger-prefix fd00:aaaa:b00
   --usid-block-len 32 --csid-len 32 --src-addr fc00:2::1 --segments fc00:4::1
 ```
 
-- `END_B6_ENCAPS_NEXT` (105) は uA と同じく node と function をまとめて消費します。prefix 長は F3216 で /64、F4816 で /80、F3232 で /96 です。最初の例では、SRH がなくても Segments Left が 0 でも、内側の DA は `fd00:aaaa:b002:d006:b003:d004::` から `fd00:aaaa:b003:d004::` に変わります。Argument がすべて 0 なら通常の End.B6.Encaps と同じ処理に進み、次の segment がなければ packet をそのまま kernel に渡します。ただし SRH の有無にかかわらず、kernel が転送する tunnel の payload (IPv4、IPv6、Ethernet) は、classic End と同じく `DECAP_PROTO_DROP` として drop します。
-- `END_B6_ENCAPS_REPLACE` (106) の prefix 長は block 長と C-SID 長の和です。index に従って SRH から次の C-SID を読みます。終端の次に 128 bit の SID があれば、それを内側の DA に書きます。SRH がない場合と列の末尾では、packet をそのまま kernel に渡します。ただし SRH の有無にかかわらず、kernel が転送する tunnel の payload は `DECAP_PROTO_DROP` として drop します。
+- `END_B6_ENCAPS_NEXT`（105）は uA と同じく node と function をまとめて消費します。prefix 長は F3216 で `/64`、F4816 で `/80`、F3232 で `/96` です。最初の例では SRH の有無や Segments Left 0 にかかわらず、内側 DA が `fd00:aaaa:b002:d006:b003:d004::` から `fd00:aaaa:b003:d004::` へ進みます。Argument が全ゼロなら通常の `End.B6.Encaps` に進み、次 segment がなければパケットをカーネルへ渡します。ただし SRH の有無にかかわらず、カーネルが転送する tunnel payload（IPv4、IPv6、Ethernet）は classic End と同じく `DECAP_PROTO_DROP` として破棄します。
+- `END_B6_ENCAPS_REPLACE`（106）の prefix 長は block 長と C-SID 長の和です。index に従って SRH から次の C-SID を読み、終端の次に 128 bit SID があればそれを内側 DA に書きます。SRH がない場合と列末尾ではカーネルへ渡しますが、SRH の有無にかかわらず、カーネルが転送する tunnel payload は `DECAP_PROTO_DROP` として破棄します。
 
 policy の指定方法はどちらも `End.B6.Encaps` と同じです。送信元 IPv6 アドレスと 1〜10 個の segment を指定します。既定 mode は `H_ENCAPS` で、`H_ENCAPS_RED` を選ぶと segment 1 個時に外側 SRH を省きます。`--flavor`、`--nexthop`、`--oif`、`--vrf-name` は指定しません。
 

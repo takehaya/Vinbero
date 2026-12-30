@@ -217,9 +217,11 @@ SRv6 パケットを指定した nexthop に転送するクロスコネクトで
 
 たとえば link-local の隣接先を指定するときは、`SidFunctionCreate` で `trigger_prefix=fc00:1::a/128`、`action=End.X`、`nexthop=fe80::1%eth0` を渡します。`SidFunctionGet` に同じ `trigger_prefix` を指定すると、eth0 の ifindex が 2 であれば `sid_function` に `action=End.X`、ゾーンを外した `nexthop=fe80::1`、`oif=2`、既定の `flavor=UNSPECIFIED` が返ります。PSP を使う場合は、`trigger_prefix=fc00:1::b/128`、`action=End.X`、`nexthop=fc00:12::2`、`flavor=PSP` を指定します。
 
+適用できる Flavor は次の 3 種類です。
+
 - PSP（Penultimate Segment Pop）は SL=1 のときに SRH を除去して転送します。
 - USP（Ultimate Segment Pop）は SL=0 のときに SRH を除去し、次のヘッダの処理を kernel に任せます。
-- USD（Ultimate Segment Decapsulation）は SL=0 のときに payload が IPv4 または IPv6 なら外部ヘッダごと除去します。SID 宛ての ICMPv6 echo request などそれ以外の payload は、USD の無い SID と同じく kernel へ渡します。Ethernet フレームを包んだパケットを kernel がそのまま転送する場合は `DECAP_PROTO_DROP` として drop します。
+- USD (Ultimate Segment Decapsulation) は SL=0 で IPv4 か IPv6 の payload から外側の header を取り除きます。SID あての ICMPv6 echo request などは kernel に渡します。Ethernet フレームを包んだパケットを kernel がそのまま転送する場合は、USD がないときと同じく drop します (`DECAP_PROTO_DROP`)。
 
 global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone（`fe80::1%eth0` や ifindex なら `%2`）または `oif` で指定します。該当するパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります。詳細は [adjacency への転送](forwarding_model.md#adjacency-への転送) を参照してください。Get と List は zone を外した `nexthop` と ifindex の `oif` を返します。
 

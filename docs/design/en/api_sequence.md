@@ -252,9 +252,10 @@ Use the same `trigger_prefix` in `SidFunctionGet`. If eth0 has ifindex 2, `sid_f
 For PSP, register `trigger_prefix=fc00:1::b/128` with `action=End.X`, `nexthop=fc00:12::2` and `flavor=PSP`.
 
 Flavors:
+
 - PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet.
 - USP (Ultimate Segment Pop): removes the SRH at SL=0 and leaves the next header to the kernel.
-- USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header of an IPv4 or IPv6 payload; any other payload, such as an ICMPv6 echo request to the SID, goes to the kernel as without USD. Vinbero drops an encapsulated Ethernet frame if the kernel would forward the outer packet unchanged (`DECAP_PROTO_DROP`).
+- USD (Ultimate Segment Decapsulation) removes the outer headers of an IPv4 or IPv6 payload at SL=0. The kernel receives other payloads such as ICMPv6 echo requests. As without USD, Vinbero drops an encapsulated Ethernet frame if the kernel would forward the outer packet unchanged (`DECAP_PROTO_DROP`).
 
 A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop specifies its interface via a zone (`fe80::1%eth0`, or `%2` by ifindex) or via `oif`, and every packet to it is handed to tc to be sent with `bpf_redirect_neigh`; see [Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency). Get and List return `nexthop` without the zone and `oif` with the ifindex.
 
