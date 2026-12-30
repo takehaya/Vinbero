@@ -117,9 +117,8 @@ type FDBWatcher struct {
 	// events are ignored: an idle bridge entry aging out must not delete an
 	// entry the data plane keeps fresh, nor withdraw its RT2. Nil: none.
 	xdpLearned func(bdID uint16) bool
-	// deviceAddr returns a device's hardware address. Tests replace it; the
-	// zero value is the kernel.
-	deviceAddr func(ifindex int) (net.HardwareAddr, error)
+	// deviceAttrs looks up the device's MAC and master. Nil uses the kernel.
+	deviceAttrs func(ifindex int) (*netlink.LinkAttrs, error)
 	// localMu keeps a reconcile re-announcement from landing after the
 	// withdrawal of the MAC it read, and a bridge's FDB entry from being
 	// learned after the bridge domain's local MACs were flushed
@@ -139,14 +138,13 @@ type FDBWatcher struct {
 // NewFDBWatcher creates a new FDB watcher
 func NewFDBWatcher(mapOps *bpf.MapOperations, logger *zap.Logger) *FDBWatcher {
 	return &FDBWatcher{
-		mapOps:     mapOps,
-		logger:     logger,
-		allowed:    make(map[int]uint16),
-		neighList:  netlink.NeighList,
-		subscribe:  netlink.NeighSubscribeWithOptions,
-		subSt:      netlinksub.New(logger, "FDB"),
-		deviceAddr: linkHardwareAddr,
-		done:       make(chan struct{}),
+		mapOps:    mapOps,
+		logger:    logger,
+		allowed:   make(map[int]uint16),
+		neighList: netlink.NeighList,
+		subscribe: netlink.NeighSubscribeWithOptions,
+		subSt:     netlinksub.New(logger, "FDB"),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -1026,8 +1024,10 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 }
 
 // When a bridge takes a port's MAC, Linux can report its removal only
-// on the bridge. Use the recorded port only if it has disappeared.
-// DeleteLearnedFdb rechecks the port and ownership before deleting.
+// on the bridge. CNI releases the port before deleting it, so it may
+// still exist. Check its own address to spare MACs XDP learned on an
+// L2 circuit outside the bridge. DeleteLearnedFdb rechecks ownership
+// and the port before deleting.
 func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) uint32 {
 	reported := uint32(n.LinkIndex)
 	if n.LinkIndex != n.MasterIndex || n.State&netlink.NUD_PERMANENT == 0 {
@@ -1037,7 +1037,11 @@ func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) uint32 {
 	if err != nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == reported {
 		return reported
 	}
-	if _, err := w.lookupDeviceAddr(int(entry.Oif)); errors.As(err, &netlink.LinkNotFoundError{}) {
+	port, err := w.lookupDeviceAttrs(int(entry.Oif))
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return entry.Oif
+	}
+	if err == nil && port.MasterIndex != n.MasterIndex && bytes.Equal(port.HardwareAddr, n.HardwareAddr) {
 		return entry.Oif
 	}
 	return reported
@@ -1086,26 +1090,22 @@ func (w *FDBWatcher) isDeviceAddress(n *netlink.Neigh) bool {
 	if n.LinkIndex == n.MasterIndex {
 		return true
 	}
-	addr, err := w.lookupDeviceAddr(n.LinkIndex)
+	port, err := w.lookupDeviceAttrs(n.LinkIndex)
 	if err != nil {
 		return errors.As(err, &netlink.LinkNotFoundError{})
 	}
-	return bytes.Equal(addr, n.HardwareAddr)
+	return bytes.Equal(port.HardwareAddr, n.HardwareAddr)
 }
 
-func (w *FDBWatcher) lookupDeviceAddr(ifindex int) (net.HardwareAddr, error) {
-	if w.deviceAddr != nil {
-		return w.deviceAddr(ifindex)
+func (w *FDBWatcher) lookupDeviceAttrs(ifindex int) (*netlink.LinkAttrs, error) {
+	if w.deviceAttrs != nil {
+		return w.deviceAttrs(ifindex)
 	}
-	return linkHardwareAddr(ifindex)
-}
-
-func linkHardwareAddr(ifindex int) (net.HardwareAddr, error) {
 	l, err := netlink.LinkByIndex(ifindex)
 	if err != nil {
 		return nil, err
 	}
-	return l.Attrs().HardwareAddr, nil
+	return l.Attrs(), nil
 }
 
 // syncAndNotify installs a locally-learned MAC into the BPF fdb_map and, only on

@@ -25,11 +25,15 @@ func bridgeUpdate(typ uint16, mac net.HardwareAddr, state int) netlink.NeighUpda
 	return netlink.NeighUpdate{Type: typ, Neigh: bridgeEntry(mac, state)}
 }
 
+func bridgePortAttrs(index int) (*netlink.LinkAttrs, error) {
+	return &netlink.LinkAttrs{Index: index, MasterIndex: 10, HardwareAddr: ownMAC}, nil
+}
+
 func newBridgeTestWatcher(t *testing.T, neighs ...netlink.Neigh) (*FDBWatcher, *fakeFdbMapOps, *fakeMACSink) {
 	t.Helper()
 	sink := &fakeMACSink{}
 	w, ops := newSinkTestWatcher(sink)
-	w.deviceAddr = func(int) (net.HardwareAddr, error) { return ownMAC, nil }
+	w.deviceAttrs = bridgePortAttrs
 	w.neighList = func(int, int) ([]netlink.Neigh, error) { return neighs, nil }
 	return w, ops, sink
 }
@@ -86,14 +90,14 @@ func TestBridgePermanentEntries(t *testing.T) {
 // lookup failure leaves a pinned MAC advertised.
 func TestDeviceAddressLookupErrors(t *testing.T) {
 	w, _, sink := newBridgeTestWatcher(t)
-	w.deviceAddr = func(int) (net.HardwareAddr, error) { return nil, errors.New("boom") }
+	w.deviceAttrs = func(int) (*netlink.LinkAttrs, error) { return nil, errors.New("boom") }
 	w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, pinnedMAC, netlink.NUD_PERMANENT))
 	if got := addsOf(sink); len(got) != 1 {
 		t.Errorf("a failed lookup withdrew a pinned MAC: %+v", sink.events)
 	}
 
 	w, _, sink = newBridgeTestWatcher(t)
-	w.deviceAddr = func(int) (net.HardwareAddr, error) { return nil, netlink.LinkNotFoundError{} }
+	w.deviceAttrs = func(int) (*netlink.LinkAttrs, error) { return nil, netlink.LinkNotFoundError{} }
 	w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, pinnedMAC, netlink.NUD_PERMANENT))
 	if got := addsOf(sink); len(got) != 0 {
 		t.Errorf("a MAC on a device that is gone was advertised: %v", got)
