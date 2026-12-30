@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tetratelabs/wazero"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 
@@ -57,7 +58,10 @@ type Harness struct {
 	limits wasm.Limits
 	caps   wasm.Capabilities
 	grants []byte
-	now    atomic.Int64
+	// cache shares the compiled module between the instances of one
+	// harness, as the daemon does between those of one registration.
+	cache wazero.CompilationCache
+	now   atomic.Int64
 
 	mu sync.Mutex
 	// inst is replaced by Restart, so a test can check that a plugin
@@ -156,7 +160,10 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	if err != nil {
 		tb.Fatalf("grants: %v", err)
 	}
-	h := &Harness{tb: tb, module: module, config: opts.Config, limits: opts.Limits, caps: caps, grants: grants}
+	h := &Harness{tb: tb, module: module, config: opts.Config, limits: opts.Limits, caps: caps, grants: grants,
+		cache: wazero.NewCompilationCache()}
+	// Registered before any instance's cleanup, so it runs after them all.
+	tb.Cleanup(func() { _ = h.cache.Close(context.Background()) })
 	// The recorder is given the same capabilities as the instance, because
 	// the daemon checks the declaration kind against them when a
 	// transaction is opened. Without that here, a plugin granted only
@@ -194,7 +201,9 @@ func (h *Harness) instantiate() *wasm.Instance {
 		Grants:     h.grants,
 		Limits:     h.limits,
 		Ops:        h.ops,
-		Logger:     zap.NewNop(),
+		// Compiled once: a restart starts a new instance of the same code.
+		CompilationCache: h.cache,
+		Logger:           zap.NewNop(),
 	})
 	if err != nil {
 		h.tb.Fatalf("plugin was refused: %v", err)
