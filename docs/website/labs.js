@@ -200,6 +200,98 @@
         return render;
     }
 
+    function gtp(form, show) {
+        const presets = ['0x00000001', '0x12345678', '0xdeadbeef'];
+        const hexByte = b => '0x' + b.toString(16).padStart(2, '0');
+        form.innerHTML = `
+            <fieldset><legend>${t('モード', 'Mode')}</legend>
+                ${radios('mode', ['H.M.GTP4.D (IPv4)', 'H.M.GTP6.D (IPv6)'])}</fieldset>
+            <div class="controls">
+                <label>${t('IPv4 宛先（gNB / UPF）', 'IPv4 destination (gNB / UPF)')}
+                    <input type="text" name="ip" inputmode="decimal" maxlength="15" value="192.0.2.10" spellcheck="false">
+                </label>
+                <label>TEID (hex)
+                    <input type="text" name="teid" maxlength="10" value="0x12345678" spellcheck="false">
+                </label>
+            </div>
+            <div class="presets">${presets.map(val => button('teid', val, val)).join('')}</div>
+            <div class="controls">
+                ${field('qfi', 'QFI (0-63)', 9, 0, 63)}
+                ${field('offset', 'args_offset (0-12)', 6, 0, 12)}
+            </div>
+            ${check('rqi', t('RQI ビットを有効にする', 'Set RQI bit'))}`;
+        const v = form.elements;
+        function render() {
+            const mode = v.mode.value === '1' ? 'gtp6' : 'gtp4';
+            v.ip.disabled = mode === 'gtp6';
+            const rawTeid = v.teid.value.trim();
+            const teidOk = /^(?:0[xX])?[0-9a-fA-F]{1,8}$/.test(rawTeid);
+            const teid = teidOk ? parseInt(rawTeid.replace(/^0[xX]/, ''), 16) : NaN;
+            v.teid.setAttribute('aria-invalid', String(!teidOk));
+            const numsOk = v.qfi.validity.valid && v.offset.validity.valid;
+            if (!teidOk || !numsOk) {
+                v.ip.setAttribute('aria-invalid', 'false');
+                return show(error(t(
+                    'TEID は 32 ビット 16 進数、QFI は 0～63、args_offset は 0～12 の整数で指定してください。',
+                    'Enter a 32-bit hex TEID, integer QFI 0-63, and integer args_offset 0-12.',
+                )));
+            }
+            const res = models.gtpArgs(mode, v.ip.value.trim(), teid, +v.qfi.value, v.rqi.checked, +v.offset.value);
+            v.ip.setAttribute('aria-invalid', String(mode === 'gtp4' && !res));
+            if (!res) {
+                return show(error(t(
+                    '有効な IPv4 アドレスを入力してください。',
+                    'Enter a valid IPv4 address.',
+                )));
+            }
+            if (res.dropped) {
+                const behavior = mode === 'gtp4' ? 'H.M.GTP4.D' : 'H.M.GTP6.D';
+                return show(
+                    metrics([
+                        [t('結果', 'Result'), 'GTP_DROP'],
+                        [t('引数長', 'Args length'), `${res.argsLen} B`],
+                        [t('最大 args_offset', 'Max args_offset'), `${res.maxOffset}`],
+                    ]) +
+                    note(t(
+                        `<b>GTP_DROP</b>（<code>STATS_GTP_DROP</code>）。${behavior} の引数は ${res.argsLen} バイトあるため、<code>args_offset=${res.offset}</code> では 16 バイトの SID に収まりません（上限 ${res.maxOffset}）。`,
+                        `<b>GTP_DROP</b> (<code>STATS_GTP_DROP</code>). ${behavior} writes ${res.argsLen} bytes, so <code>args_offset=${res.offset}</code> exceeds the 16-byte SID (maximum ${res.maxOffset}).`,
+                    ))
+                );
+            }
+            const slots = res.words.map((word, i) => `<span class="${res.wordKinds[i]}">${word}</span>`).join('');
+            const pscHex = hexByte(res.pscByte);
+            const mobHex = hexByte(res.mobByte);
+            const gtpuLabel = res.gtpuBytes === 16 ? '16 B (PSC)' : '8 B (no PSC)';
+            const end = res.offset + res.argsLen - 1;
+            const qfiMsg = res.gtpuBytes === 16 ?
+                t(
+                    `byte ${res.offset}～${end} に ${res.argsLen} バイトの引数を書き込みます。3GPP PSC は下位 6 ビットに QFI を置きますが（${pscHex}）、RFC 9433 の Args.Mob.Session は上位 6 ビットへ左シフトします（${mobHex}）。`,
+                    `Writes ${res.argsLen} argument bytes at bytes ${res.offset}-${end}. The 3GPP PSC puts QFI in the low 6 bits (${pscHex}), whereas RFC 9433 Args.Mob.Session shifts QFI into the high 6 bits (${mobHex}).`,
+                ) :
+                t(
+                    `byte ${res.offset}～${end} に ${res.argsLen} バイトの引数を書き込みます。QFI=0 かつ RQI=0 のため、出口は拡張ヘッダーを省いた 8 バイトの GTP-U ヘッダーを生成します。`,
+                    `Writes ${res.argsLen} argument bytes at bytes ${res.offset}-${end}. With QFI=0 and RQI=0, egress emits the minimal 8-byte GTP-U header without a PDU Session Container.`,
+                );
+            const overlapMsg = res.offset < 6 ?
+                t(' args_offset が 6 未満のため、/48 locator の一部を上書きしています。',
+                    ' Because args_offset is below 6, the arguments overwrite part of the /48 locator.') : '';
+            show(`<div class="words">${slots}</div>
+                <div class="legend"><span>${t('Locator / Func', 'Locator / Func')}</span><span>Args.Mob.Session</span><span>${t('ゼロ', 'Zero')}</span></div>` +
+                metrics([
+                    [t('生成される SRv6 SID', 'Resulting SRv6 SID'), res.sid.replaceAll(':', ':<wbr>')],
+                    ['PSC (3GPP) → Args (RFC 9433)', `${pscHex} → ${mobHex}`],
+                    [t('下り GTP-U ヘッダー', 'Downlink GTP-U header'), gtpuLabel],
+                ]) +
+                note(qfiMsg + overlapMsg));
+        }
+        form.addEventListener('click', e => {
+            if (!e.target.dataset.teid) return;
+            v.teid.value = e.target.dataset.teid;
+            render();
+        });
+        return render;
+    }
+
     function pipeline(nodes) {
         return '<div class="pipeline">' + nodes.map(([label, value, state]) =>
             `<div class="${state}"><small>${label}</small><b>${value}</b></div>`).join('') + '</div>';
@@ -378,7 +470,7 @@
         };
     }
 
-    const init = {status, vrf, mac, ecmp, mtu, usid, counter, policy};
+    const init = {status, vrf, mac, ecmp, mtu, usid, gtp, counter, policy};
     for (const lab of document.querySelectorAll('[data-lab]')) {
         const kind = lab.dataset.lab;
         if (!Object.hasOwn(init, kind)) continue;

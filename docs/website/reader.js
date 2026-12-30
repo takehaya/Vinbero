@@ -3,17 +3,34 @@
 if (document.documentElement.lang === 'ja' && window.elasticlunr) {
     const index = window.elasticlunr.Index.prototype;
     const search = index.search;
+    const norm = s => (s || '').normalize('NFKC').toLowerCase();
+    const countHits = (text, word, limit) => {
+        let count = 0;
+        let pos = 0;
+        while (count < limit && (pos = text.indexOf(word, pos)) !== -1) {
+            count++;
+            pos += word.length;
+        }
+        return count;
+    };
     index.search = function (query, options) {
-        if (!/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(query)) {
+        if (!/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}！-～]/u.test(query)) {
             return search.call(this, query, options);
         }
-        const words = query.trim().toLowerCase().split(/\s+/);
+        const normQuery = norm(query).trim();
+        const words = normQuery.split(/\s+/).filter(Boolean);
+        if (!words.length) return [];
         const results = [];
         for (const [ref, doc] of Object.entries(this.documentStore.docs)) {
-            const title = doc.title.toLowerCase();
-            const text = doc.body.toLowerCase();
-            if (!words.every(word => title.includes(word) || text.includes(word))) continue;
-            const score = words.filter(word => title.includes(word)).length;
+            const normTitle = norm(doc.title);
+            const normBody = norm(doc.body);
+            if (!words.every(word => normTitle.includes(word) || normBody.includes(word))) continue;
+            const titleHits = words.filter(word => normTitle.includes(word)).length;
+            let bodyScore = 0;
+            for (const word of words) {
+                bodyScore += countHits(normBody, word, 5);
+            }
+            const score = titleHits * 10 + (normTitle.startsWith(normQuery) ? 4 : 0) + bodyScore;
             results.push({ref, doc, score});
         }
         return results.sort((a, b) => b.score - a.score);

@@ -12,12 +12,15 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 ## Part 1: 入門と使い方
 
 - [Vinbero の全体像](docs/design/ja/overview.md) | 経路を決める vinberod とパケットを転送する eBPF の役割
+- [対応機能と RFC 一覧](docs/design/ja/feature_matrix.md) | SRv6、C-SID、MUP、BGP、plugin、CNI の対応状況と参照 RFC
 - [パケットの流れを追う](docs/design/ja/packet_walk.md) | 入口と中継点と出口で IPv6 ヘッダーと SRH を比較する
 - [BGP で拠点をつなぐ](docs/design/ja/route_walk.md) | 東京と大阪の L3VPN で、経路の受信から転送までを追う
 - [クイックスタート](docs/design/ja/getting_started.md) | ビルドと起動、SID と headend の登録、統計の確認
 - [設定ファイル（vinbero.yml）](docs/design/ja/configuration.md) | vinberod の YAML の各セクションとフィールド
+- [CLI リファレンス（vinbero / vinberod）](docs/design/ja/cli.md) | 全 20 コマンド群のサブコマンド、フラグ、JSON 出力と終了コード
 - [ping の経路診断](docs/design/ja/diagnose_walk.md) | 東京と大阪の経路を往路と復路に分けて調べる
 - [トラブルシューティングと統計カウンタ](docs/design/ja/troubleshooting.md) | ドロップとカーネルへのフォールバックの原因をカウンタから切り分ける
+- [Prometheus メトリクスと可観測性](docs/design/ja/observability.md) | /metrics の全 39 メトリクス、PromQL アラート、構造化ログと bpf-ninja 追跡
 - [用語集](docs/design/ja/glossary.md) | 略語や処理名から解説と設計資料を探す
 
 ### ブラウザで転送実験
@@ -27,6 +30,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [ECMP の経路選択](docs/design/ja/lab_ecmp.md) | 経路の重み、稼働状態、送信元ポートから選択結果を求める
 - [SRH と経路 MTU](docs/design/ja/lab_mtu.md) | SID の数とパケット長を変えて、通常形式と短縮形式を比べる
 - [uSID の書き換え](docs/design/ja/lab_usid.md) | 16 ビットずつ進む IPv6 宛先と出口の /128 を追う
+- [GTP-U と Args.Mob.Session](docs/design/ja/lab_gtp.md) | IPv4 / IPv6 GTP-U の TEID と QFI を SRv6 SID へ埋め込む位置とビット配置を確かめる
 
 ## Part 2: 設計
 
@@ -46,13 +50,16 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [ECMP path group と fast reroute](docs/design/ja/ecmp.md) | headend の転送先の分散と、prober による path の切り替え
 - [uSID と REPLACE-C-SID](docs/design/ja/usid.md) | uN、uA、uT と REPLACE-C-SID のデータプレーンとコントロールプレーン
 - [SRv6 over BGP](docs/design/ja/srv6_bgp.md) | L3VPN、EVPN、SR Policy、MUP を BGP で扱う仕組み
+- [BGP ピア運用・認証・BFD・ルートポリシー](docs/design/ja/bgp_operations.md) | peer-group、unnumbered / dynamic neighbor、TCP-MD5 / TCP-AO、BFD、宣言的ルートポリシー
 - [SRv6 Service Programming](docs/design/ja/service_programming.md) | サービスを SRv6 chain に組み込む End.AS、End.AD、End.AM、End.AN
+- [モバイルユーザープレーン（GTP-U と BGP MUP）](docs/design/ja/mobile_user_plane.md) | RFC 9433 の GTP-U 変換、Args.Mob.Session、BGP MUP（SAFI 85）と VRF ごとの F-TEID 分離
 
 ### 運用と API
 
 - [永続化と再起動時の挙動](docs/design/ja/persistence.md) | 再起動の後に残る状態、消える状態、自動で戻る状態
 - [Device の実行時 attach](docs/design/ja/device_attach.md) | daemon を止めずに interface を attach、detach する
 - [API 利用シーケンス](docs/design/ja/api_sequence.md) | L2VPN、L3VPN、SR Policy などを組むときの API の呼び出し順
+- [Connect RPC / Protobuf リファレンス](docs/design/ja/rpc_reference.md) | 全 21 サービス、RPC メソッド、プロトコル規約と enum 一覧
 
 ## Part 3: 拡張
 
@@ -69,6 +76,8 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [Plugin SDK](sdk/README.ja.md) | slot の範囲、戻り値の規約、plugin aux、インストールとビルド
 - [Context route API](sdk/cplane-route-api.ja.md) | WASM plugin が経路を保持し、転送と広告を宣言する API
 - [Go の control plane plugin SDK](sdk/go/cplane/README.ja.md) | 型付きの event と desired set、guest 用のパッケージ
+- [control plane plugin のテストハーネス](sdk/go/cplaneharness/README.ja.md) | daemon や root 権限なしで WASM / native plugin を検証する cplaneharness
+- [Go の plugin aux クライアント](sdk/go/plugin/README.ja.md) | BTF 構造体レイアウトに対応する型付き PluginAux クライアント
 
 ### XDP plugin のサンプル
 
@@ -82,6 +91,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [Split-Horizon フィルタ](sdk/examples/plugin-custom-sh/README.ja.md) | EVPN multi-homing の送信側で ESI を比べる headend L2 plugin
 - [独自の endpoint behavior](sdk/examples/plugin-custom-behavior/README.ja.md) | custom-behavior の data plane 側
 - [送信元 prefix で受け付ける endpoint](sdk/examples/plugin-custom-cdplane-behavior/README.ja.md) | 許可した外側 IPv6 送信元だけを End.DT4 に渡す
+- [SID 引数のセッション検証](sdk/examples/plugin-opaque-session/README.ja.md) | 32 ビット SID 引数を negotiated session の aux で検証し End.DT4 へ渡す
 - [負の例: 読み取り専用 map への書き込み](sdk/examples/plugin-counter-evil/README.ja.md) | SDK が契約違反として拒否する plugin
 - [負の例: 共有 map の中身の宣言](sdk/examples/plugin-slot-evil/README.ja.md) | validator が拒否する ELF
 
@@ -97,6 +107,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [service chain の切り替え](sdk/examples/cplane-service-chain/README.ja.md) | 1 つの IPv4 prefix の 2 本の path を監視する
 - [Anycast](sdk/examples/cplane-anycast/README.ja.md) | link が up の間、または kernel に経路がある間だけサービスのアドレスを広告する
 - [L4 負荷分散の制御](sdk/examples/cplane-l4lb/README.ja.md) | BGP で受信した経路から転送先を選ぶ表を作る
+- [独自の BGP opaque セッション制御](sdk/examples/cplane-opaque-session/README.ja.md) | 独自 MP-BGP opaque family でバージョン交渉し parameterized SID を宣言する
 
 ## Part 4: Kubernetes
 
@@ -183,6 +194,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.ja.md) | edge 同士の SR Policy の交換と TE（Vinbero ⇄ Vinbero）
 - [evpn-2site](examples/interop-clab/scenarios/evpn-2site/README.ja.md) | BGP EVPN による SRv6 L2VPN（Vinbero ⇄ Vinbero）
 - [evpn-rt5-irb-2site](examples/interop-clab/scenarios/evpn-rt5-irb-2site/README.ja.md) | EVPN RT5 と IRB による subnet 間のルーティング（Vinbero ⇄ Vinbero）
+- [evpn-irb-usid-ha](examples/interop-clab/scenarios/evpn-irb-usid-ha/README.ja.md) | FRR RR を介した EVPN IRB・uSID・無停止再起動（Vinbero ⇄ FRR）
 - [evpn-multihoming](examples/interop-clab/scenarios/evpn-multihoming/README.ja.md) | SRv6 EVPN の multi-homing
 - [mup-2site](examples/interop-clab/scenarios/mup-2site/README.ja.md) | MUP controller、GW/PE、gNB/DN のデータ経路
 - [mup-2site-multivrf](examples/interop-clab/scenarios/mup-2site-multivrf/README.ja.md) | 1 台の GW に 2 つの VRF と重複する F-TEID

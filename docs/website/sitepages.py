@@ -1,15 +1,21 @@
 """Pages the builder writes itself: the page map, the root page of a
-version, the chapter pages and the site's 404 page."""
+version, the chapter pages, llms.txt, sitemap.xml and the site's 404 page."""
 from __future__ import annotations
 
 import html
 import json
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
-from outline import Outline
+from outline import Outline, PageEntry
 
 REPO_URL = "https://github.com/takehaya/Vinbero"
+DEFAULT_ORIGIN = "https://profile.takemio.net"
 LANG_NAMES = {"ja": "日本語", "en": "English"}
+LLMS_SECTIONS = (
+    ("en", "English Documentation"),
+    ("ja", "日本語ドキュメント"),
+)
 # Apply mdBook's palette before the first paint of the 404 page, while it
 # fetches the book's 404 page.
 EARLY_STYLES = ("css/variables.css", "css/general.css", "fonts/fonts.css")
@@ -102,6 +108,71 @@ def chapter_markdown(lang: str, title: str, pages: list[tuple[str, str, str]]) -
     contents, page, summary = CHAPTER_STRINGS[lang]
     lines = [f"# {title}", "", f"## {contents}", "", f"| {page} | {summary} |", "|---|---|"]
     lines += [f"| [{name}]({link}) | {text} |" for name, link, text in pages]
+    return "\n".join(lines) + "\n"
+
+
+def absolute_site_url(site_url: str) -> str:
+    """Return an absolute site root URL ending with a single slash."""
+    if site_url.startswith(("http://", "https://")):
+        return site_url.rstrip("/") + "/"
+    path = site_url.strip("/")
+    return f"{DEFAULT_ORIGIN}/{path}/" if path else f"{DEFAULT_ORIGIN}/"
+
+
+def _llms_page_line(base: str, lang: str, page: PageEntry) -> str:
+    url = f"{base}{lang}/{page.staged_path[:-3]}.html"
+    if page.summary:
+        return f"- [{page.title}]({url}): {page.summary}"
+    return f"- [{page.title}]({url})"
+
+
+def llms_txt(site_url: str, outlines: dict[str, Outline]) -> str:
+    """Generate llms.txt listing all documentation pages with absolute URLs."""
+    base = absolute_site_url(site_url)
+    lines = [
+        "# Vinbero Documentation",
+        "",
+        "> Vinbero is an eBPF/XDP-based SRv6 software router with an in-process "
+        "GoBGP control plane supporting L3VPN, EVPN L2VPN, uSID/C-SID, SR Policy, "
+        "MUP, GTP-U, Kubernetes CNI, and XDP/WASM plugins.",
+    ]
+    for lang, heading in LLMS_SECTIONS:
+        outline = outlines.get(lang)
+        if outline is None:
+            continue
+        lines.extend(["", f"## {heading}"])
+        if outline.intro.exists:
+            lines.extend(["", _llms_page_line(base, lang, outline.intro)])
+        for part in outline.parts:
+            lines.extend(["", f"### {part.title}"])
+            part_pages = [p for p in part.pages if p.exists]
+            if part_pages:
+                lines.append("")
+                lines.extend(_llms_page_line(base, lang, p) for p in part_pages)
+            for ch in part.chapters:
+                ch_pages = [p for p in ch.pages if p.exists]
+                if not ch_pages:
+                    continue
+                lines.extend(["", f"#### {ch.title}", ""])
+                lines.extend(_llms_page_line(base, lang, p) for p in ch_pages)
+    return "\n".join(lines) + "\n"
+
+
+def sitemap_xml(site_url: str, outlines: dict[str, Outline]) -> str:
+    """Generate sitemap.xml listing the site root, language roots, and existing pages."""
+    base = absolute_site_url(site_url)
+    urls = [base]
+    for lang, outline in outlines.items():
+        urls.append(f"{base}{lang}/")
+        for page in outline.pages():
+            if page.exists:
+                urls.append(f"{base}{lang}/{page.staged_path[:-3]}.html")
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+        *(f"  <url><loc>{xml_escape(url)}</loc></url>" for url in urls),
+        "</urlset>",
+    ]
     return "\n".join(lines) + "\n"
 
 

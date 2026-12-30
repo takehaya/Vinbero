@@ -49,6 +49,7 @@ L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プ
 - [ECMP の経路選択](../design/ja/lab_ecmp.md)
 - [SRH と経路 MTU](../design/ja/lab_mtu.md)
 - [uSID の書き換え](../design/ja/lab_usid.md)
+- [GTP-U と Args.Mob.Session](../design/ja/lab_gtp.md)
 - [XDP plugin の登録と差し替え](../design/ja/plugin_start.md)
 - [XDP と制御プレーンを組み合わせる](../design/ja/plugin_pair.md)
 - [制御プレーン plugin の状態を読む](../design/ja/plugin_status.md)
@@ -60,19 +61,30 @@ L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プ
 ### 運用
 
 - [設定ファイル（vinbero.yml）](../design/ja/configuration.md)
+- [CLI リファレンス（vinbero）](../design/ja/cli.md)
+- [RPC API リファレンス](../design/ja/rpc_reference.md)
+- [観測とメトリクス](../design/ja/observability.md)
 - [トラブルシューティングと統計カウンタ](../design/ja/troubleshooting.md)
 - [永続化と再起動時の挙動](../design/ja/persistence.md)
 - [Device の実行時 attach](../design/ja/device_attach.md)
 - [API 利用シーケンス](../design/ja/api_sequence.md)
+- [対応機能と RFC 一覧](../design/ja/feature_matrix.md)
 - [実例: Graceful restart](../../examples/graceful-restart/README.ja.md)
 - [実例: Device の実行時 attach](../../examples/device-attach/README.ja.md)
 
-### BGP と VPN
+### BGP・VPN・SRv6
 
+- [転送テーブルのメンタルモデル](../design/ja/forwarding_model.md)
 - [SRv6 over BGP](../design/ja/srv6_bgp.md)
+- [BGP の運用とポリシー](../design/ja/bgp_operations.md)
 - [VRF オブジェクト](../design/ja/vrf.md)
 - [L2VPN / L3VPN のデータプレーン](../design/ja/fdb_vrf.md)
+- [Bridge Domain](../design/ja/bridge_domain.md)
+- [BUM 複製モード](../design/ja/bum_mode.md)
 - [ECMP path group と fast reroute](../design/ja/ecmp.md)
+- [uSID と REPLACE-C-SID](../design/ja/usid.md)
+- [SRv6 Service Programming](../design/ja/service_programming.md)
+- [モバイルユーザープレーン（GTP-U / MUP）](../design/ja/mobile_user_plane.md)
 
 ### 拡張
 
@@ -80,10 +92,13 @@ L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プ
 - [Go で WASM plugin を作る](../design/ja/plugin_wasm_lab.md)
 - [plugin の登録を診断する](../design/ja/plugin_debug.md)
 - [目的別のサンプル集](../design/ja/plugin_examples.md)
+- [XDP plugin](../design/ja/plugin-sdk.md)
 - [Plugin SDK](../../sdk/README.ja.md)
 - [control plane plugin](../design/ja/cplane-plugin.md)
 - [Go の control plane plugin SDK](../../sdk/go/cplane/README.ja.md)
 - [Context route API](../../sdk/cplane-route-api.ja.md)
+- [control plane plugin のテストハーネス（cplaneharness）](../../sdk/go/cplaneharness/README.ja.md)
+- [Go の plugin aux クライアント（sdk/go/plugin）](../../sdk/go/plugin/README.ja.md)
 
 ### Kubernetes と相互接続
 
@@ -93,5 +108,6 @@ L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プ
 - [CNI plugin の L2 mode](../../examples/cni-l2/README.ja.md)
 - [相互接続ラボの使い方](../../examples/interop-clab/README.ja.md)
 - [2 拠点の SRv6 L3VPN（Vinbero ⇄ FRR）](../../examples/interop-clab/scenarios/l3vpn-2site/README.ja.md)
+- [EVPN IRB・uSID と HA（Vinbero ⇄ FRR）](../../examples/interop-clab/scenarios/evpn-irb-usid-ha/README.ja.md)
 
 </div>

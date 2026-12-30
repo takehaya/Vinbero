@@ -594,3 +594,22 @@ repository の root で次を実行します。
 make cplane-example
 go test -race ./sdk/go/cplane/... ./sdk/go/cplaneharness ./pkg/cplane/...
 ```
+
+## 再利用できる package と関連 SDK
+
+`sdk/go/cplane/` の下にある共有 controller と guest 向け helper の subpackage は次のとおりです。
+
+| package | 役割 |
+| --- | --- |
+| [`anycast`](anycast/README.ja.md) | link や kernel 経路の観測から IPv6 `/128` を広告する共有 anycast controller |
+| [`colorsteer`](colorsteer/README.ja.md) | locator 経路から SR Policy の candidate を宣言する共有 color steering controller |
+| [`observe`](observe/README.ja.md) | 適用待ちの宣言を追う `observe.View` と観測 decoder（`Decode`、`DecodeLink`、`DecodeRoute`、`DecodePeer`） |
+| [`servicechain`](servicechain/README.ja.md) | probe 付きの主系・副系 headend path を管理する共有 service chain controller |
+| [`srpce`](srpce/README.ja.md) | BGP-LS から最短経路木を求める共有 controller |
+| [`l4lb`](l4lb/README.ja.md) | private XDP map に 257 bucket の Maglev table を組み立てる共有 L4 負荷分散 controller |
+| [`guest/query`](guest/query/README.ja.md) | host の状態を読む `vinbero.query` の WASM import を加える任意の `query.Host{}` adapter |
+
+`sdk/go/` の下にある関連 Go SDK package は次のとおりです。
+
+- [`sdk/go/cplaneharness`](../cplaneharness/README.ja.md): root や `vinberod` なしで、コンパイル済み WASM control plane plugin を実際の `wazero` runtime で動かすテスト harness。
+- [`sdk/go/plugin`](../plugin/README.ja.md): XDP plugin の独立 aux を管理するための型付き Go Connect RPC client（`PluginAux[T]`）。

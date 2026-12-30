@@ -55,7 +55,7 @@ Vinbero では顧客やテナントの分離単位を VRF オブジェクトと�
 ## 対応機能と拡張
 
 Vinbero は L3VPN と L2VPN に加え、圧縮 SID（uSID / REPLACE-C-SID）、Service Programming、モバイルユーザープレーン（GTP-U / MUP）まで1つのデータプレーンで扱います。
-主な対応機能は次のとおりです。詳しい実装状況とロードマップは [loadmap.md](../../loadmap.md) にまとめています。
+主な対応機能は次のとおりです。詳しい実装状況と RFC 対応範囲は [対応機能と RFC 一覧](feature_matrix.md) にまとめています。
 
 | 分野 | 主な対応機能 | 関連ドキュメント |
 |---|---|---|
@@ -63,8 +63,9 @@ Vinbero は L3VPN と L2VPN に加え、圧縮 SID（uSID / REPLACE-C-SID）、S
 | Endpoint | `End`、`End.X`、`End.T`、`End.DX4`、`End.DX6`、`End.DT4`、`End.DT6`、`End.DT46`、`End.DX2`、`End.DX2V`、`End.DT2U`、`End.DT2M`、`End.B6.*` | [forwarding_model.md](forwarding_model.md)、[fdb_vrf.md](fdb_vrf.md) |
 | 圧縮 SID と Flavor | NEXT-C-SID（`uN`、`uA`、`uT`、`uB6`、終端 `uDT*`）、REPLACE-C-SID（`End`、`End.X`、`End.T`、`uB6`）、`End.LBS`、`End.XLBS`、Flavor（`PSP`、`USP`、`USD`） | [usid.md](usid.md) |
 | Service Programming | `End.AS`、`End.AD`、`End.AM`、`End.AN` | [service_programming.md](service_programming.md) |
-| モバイル（GTP-U / MUP） | `Args.Mob.Session`、`End.M.GTP6.D`、`End.M.GTP6.E`、`End.M.GTP4.E`、`End.M.GTP6.D.Di`、BGP MUP（SAFI 85） | [srv6_bgp.md](srv6_bgp.md)、[api_sequence.md](api_sequence.md) |
-| BGP とトラフィック制御 | VPNv4、VPNv6、EVPN（RT1〜5、対称および非対称 IRB、マルチホーム DF 選出）、SR Policy（SAFI 73）、ECMP path group と高速切り替え（prober）、Graceful Restart | [srv6_bgp.md](srv6_bgp.md)、[ecmp.md](ecmp.md)、[persistence.md](persistence.md) |
+| モバイル（GTP-U / MUP） | `Args.Mob.Session`、`End.M.GTP6.D`、`End.M.GTP6.E`、`End.M.GTP4.E`、`End.M.GTP6.D.Di`、BGP MUP（SAFI 85） | [mobile_user_plane.md](mobile_user_plane.md)、[srv6_bgp.md](srv6_bgp.md)、[api_sequence.md](api_sequence.md) |
+| BGP とトラフィック制御 | VPNv4、VPNv6、EVPN（RT1〜5、対称および非対称 IRB、マルチホーム DF 選出）、SR Policy（SAFI 73）、ECMP path group と高速切り替え（prober）、Graceful Restart | [srv6_bgp.md](srv6_bgp.md)、[bgp_operations.md](bgp_operations.md)、[ecmp.md](ecmp.md)、[persistence.md](persistence.md) |
+| 運用と API | YAML 設定、`vinbero` CLI、Connect RPC / gRPC API、Prometheus `/metrics`、統計カウンタ、map の pin、Graceful Restart | [configuration.md](configuration.md)、[cli.md](cli.md)、[rpc_reference.md](rpc_reference.md)、[observability.md](observability.md) |
 | 拡張と Kubernetes | C 言語による XDP プラグイン、WASM および native の制御プレーンプラグイン、Multus 向け CNI プラグイン（L3 モード、L2 モード） | [plugin-sdk.md](plugin-sdk.md)、[cplane-plugin.md](cplane-plugin.md)、[cni.md](cni.md) |
 
 拠点を同じ LAN としてつなぐ L2VPN では、Ethernet フレーム全体を SRv6 でカプセル化します。

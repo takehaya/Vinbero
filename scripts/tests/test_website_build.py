@@ -1247,6 +1247,220 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
         with self.assertRaises(ValueError):
             sitepages.not_found_page("/", {}, [], "x = '</script>';")
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_gtp_args_lab(self):
+        script = (WEBSITE_DIR / "lab-models.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", script + """
+const assert = require('node:assert/strict');
+const {gtpArgs} = VinberoLabs;
+// GTP4 9-byte layout: [IPv4 DA 4B][QFI(6)|R(1)|U(1) 1B][TEID 4B] at offset 6 (valid up to 7).
+const g4 = gtpArgs('gtp4', '192.0.2.10', 0x12345678, 9, 1, 6);
+assert.equal(g4.dropped, false);
+assert.equal(g4.argsLen, 9);
+assert.equal(g4.maxOffset, 7);
+// 3GPP TS 38.415 PSC: (rqi<<6)|qfi = 0x49; RFC 9433 Args.Mob.Session: (qfi<<2)|(rqi<<1) = 0x26.
+assert.equal(g4.pscByte, 0x49);
+assert.equal(g4.mobByte, 0x26);
+assert.equal(g4.gtpuBytes, 16);
+assert.deepEqual(g4.words, ['fc00', '0200', '0001', 'c000', '020a', '2612', '3456', '7800']);
+assert.equal(g4.sid, 'fc00:200:1:c000:20a:2612:3456:7800');
+// Boundary: offset 7 succeeds for GTP4, offset 8 drops (STATS_GTP_DROP).
+assert.equal(gtpArgs('gtp4', '192.0.2.10', 1, 0, 0, 7).dropped, false);
+assert.equal(gtpArgs('gtp4', '192.0.2.10', 1, 0, 0, 7).gtpuBytes, 8);
+assert.equal(gtpArgs('gtp4', '192.0.2.10', 1, 0, 0, 8).dropped, true);
+// GTP6 5-byte layout: [QFI|R|U 1B][TEID 4B] valid up to offset 11, offset 12 drops.
+const g6 = gtpArgs('gtp6', '', 0xdeadbeef, 5, 0, 11);
+assert.equal(g6.dropped, false);
+assert.equal(g6.argsLen, 5);
+assert.equal(g6.maxOffset, 11);
+assert.equal(g6.pscByte, 0x05);
+assert.equal(g6.mobByte, 0x14);
+assert.equal(g6.gtpuBytes, 16);
+assert.deepEqual(g6.words, ['fc00', '0200', '0001', '0000', '0000', '0014', 'dead', 'beef']);
+assert.equal(gtpArgs('gtp6', '', 0xdeadbeef, 5, 0, 12).dropped, true);
+// Invalid inputs return null.
+assert.equal(gtpArgs('gtp5', '192.0.2.10', 1, 0, 0, 6), null);
+assert.equal(gtpArgs('gtp4', '999.0.0.1', 1, 0, 0, 6), null);
+assert.equal(gtpArgs('gtp4', '192.0.2.10', -1, 0, 0, 6), null);
+assert.equal(gtpArgs('gtp4', '192.0.2.10', 1, 64, 0, 6), null);
+assert.equal(gtpArgs('gtp4', '192.0.2.10', 1, 0, 2, 6), null);
+assert.equal(gtpArgs('gtp4', '192.0.2.10', 1, 0, 0, -1), null);
+"""], check=True)
+
+    def test_every_example_and_sdk_example_is_in_both_outlines(self):
+        ja_pages = {p.repo_path for p in parse_outline(ROOT, "ja").pages()}
+        en_pages = {p.repo_path for p in parse_outline(ROOT, "en").pages()}
+
+        for readme in sorted((ROOT / "examples").glob("*/README.md")):
+            rel_en = readme.relative_to(ROOT).as_posix()
+            rel_ja = readme.with_name("README.ja.md").relative_to(ROOT).as_posix()
+            self.assertTrue((ROOT / rel_ja).is_file(), f"missing Japanese README: {rel_ja}")
+            self.assertIn(rel_en, en_pages, f"missing from docs/OUTLINE.en.md: {rel_en}")
+            self.assertIn(rel_ja, ja_pages, f"missing from docs/OUTLINE.md: {rel_ja}")
+
+        for readme in sorted((ROOT / "examples/interop-clab/scenarios").glob("*/README.md")):
+            rel_en = readme.relative_to(ROOT).as_posix()
+            rel_ja = readme.with_name("README.ja.md").relative_to(ROOT).as_posix()
+            self.assertTrue((ROOT / rel_ja).is_file(), f"missing Japanese README: {rel_ja}")
+            self.assertIn(rel_en, en_pages, f"missing from docs/OUTLINE.en.md: {rel_en}")
+            self.assertIn(rel_ja, ja_pages, f"missing from docs/OUTLINE.md: {rel_ja}")
+
+        for ex_dir in sorted(p for p in (ROOT / "sdk/examples").iterdir() if p.is_dir()):
+            if not ((ex_dir / "Makefile").is_file() or (ex_dir / "go.mod").is_file()):
+                continue
+            rel_en = (ex_dir / "README.md").relative_to(ROOT).as_posix()
+            rel_ja = (ex_dir / "README.ja.md").relative_to(ROOT).as_posix()
+            self.assertTrue((ROOT / rel_en).is_file(), f"missing SDK example README: {rel_en}")
+            self.assertTrue((ROOT / rel_ja).is_file(), f"missing SDK example Japanese README: {rel_ja}")
+            self.assertIn(rel_en, en_pages, f"missing from docs/OUTLINE.en.md: {rel_en}")
+            self.assertIn(rel_ja, ja_pages, f"missing from docs/OUTLINE.md: {rel_ja}")
+
+    def test_seo_alternates_llms_txt_and_sitemap(self):
+        outlines = {lang: parse_outline(ROOT, lang) for lang in ("ja", "en")}
+        llms = sitepages.llms_txt("/Vinbero/", outlines)
+        self.assertIn("# Vinbero Documentation", llms)
+        self.assertIn("## English Documentation", llms)
+        self.assertIn("## 日本語ドキュメント", llms)
+        self.assertIn("https://profile.takemio.net/Vinbero/en/cli.html", llms)
+        self.assertIn("https://profile.takemio.net/Vinbero/ja/cli.html", llms)
+
+        xml_text = sitepages.sitemap_xml("/Vinbero/", outlines)
+        tree = ET.fromstring(xml_text)
+        locs = {el.text for el in tree.iterfind(".//{http://www.sitemaps.org/schemas/sitemap/0.9}loc")}
+        self.assertIn("https://profile.takemio.net/Vinbero/", locs)
+        self.assertIn("https://profile.takemio.net/Vinbero/en/", locs)
+        self.assertIn("https://profile.takemio.net/Vinbero/ja/", locs)
+        self.assertIn("https://profile.takemio.net/Vinbero/en/cli.html", locs)
+        self.assertIn("https://profile.takemio.net/Vinbero/ja/lab_gtp.html", locs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            for lang in ("ja", "en"):
+                (vdir / lang).mkdir()
+                for name in ("index.html", "intro.html", "cli.html"):
+                    (vdir / lang / name).write_text(
+                        '<html><head><meta name="description" content=""></head><body><main></main></body></html>',
+                        encoding="utf-8",
+                    )
+            rows = sitepages.page_map(outlines)
+            build.inject_page_metadata(vdir, outlines, rows)
+            en_cli = (vdir / "en/cli.html").read_text(encoding="utf-8")
+            self.assertIn('<meta name="description" content="All 20 command groups', en_cli)
+            self.assertIn('<link rel="alternate" hreflang="en" href="cli.html">', en_cli)
+            self.assertIn('<link rel="alternate" hreflang="ja" href="../ja/cli.html">', en_cli)
+            ja_index = (vdir / "ja/index.html").read_text(encoding="utf-8")
+            self.assertIn('<link rel="alternate" hreflang="en" href="../en/index.html">', ja_index)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_reader_japanese_nfkc_and_frequency_ranking(self):
+        script = (WEBSITE_DIR / "reader.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", """
+const assert = require('node:assert/strict');
+const document = {
+    documentElement: {lang: 'ja'},
+    getElementById(id) { return id.startsWith('search') ? {setAttribute() {}} : null; },
+    querySelector() { return null; },
+};
+class Index { search(q, o) { return [q, o]; } }
+const window = {elasticlunr: {Index}};
+""" + script + """
+const book = new Index();
+book.documentStore = {docs: {
+    1: {title: '概要', body: 'VRF を一度だけ扱う。'},
+    2: {title: '詳細', body: 'VRF の経路と VRF の分離と VRF の表を比較する。'},
+    3: {title: 'VRF オブジェクト', body: '設計の説明'},
+}};
+// Full-width ASCII triggers NFKC normalization and ranks title match > high body frequency > single body mention.
+assert.deepEqual(book.search('ＶＲＦ').map(r => r.ref), ['3', '2', '1']);
+assert.deepEqual(book.search('vrf', {expand: true}), ['vrf', {expand: true}]);
+"""], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_sidebar_breadcrumb_and_github_source_footer(self):
+        script = (WEBSITE_DIR / "sidebar-fold.js").read_text(encoding="utf-8")
+        subprocess.run(["node", "-e", """
+const assert = require('node:assert/strict');
+const script = require('node:fs').readFileSync(0, 'utf8');
+function makeEl(tag, attrs = {}) {
+    const el = {
+        tag,
+        className: '',
+        textContent: attrs.textContent || '',
+        children: [],
+        attrs: {...attrs},
+        classList: {
+            set: new Set(attrs.classes || []),
+            add(c) { this.set.add(c); },
+            contains(c) { return this.set.has(c); },
+            toggle(c, f) { if (f) this.set.add(c); else this.set.delete(c); },
+        },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] ?? null; },
+        append(...nodes) { this.children.push(...nodes); },
+        prepend(...nodes) { this.children.unshift(...nodes); },
+        before(node) { this.beforeNodes = [...(this.beforeNodes || []), node]; },
+        after(node) { this.afterNodes = [...(this.afterNodes || []), node]; },
+        querySelector(sel) { return this._qs ? this._qs(sel) : null; },
+        querySelectorAll() { return []; },
+        closest(sel) { return this._closest ? this._closest(sel) : null; },
+        contains(node) { return this._contains ? this._contains(node) : false; },
+        scrollIntoView() {},
+    };
+    return el;
+}
+const partItem = makeEl('li', {classes: ['chapter-item']});
+partItem.firstElementChild = {textContent: 'Part 2: Design'};
+const chLink = makeEl('a', {href: 'part2-ch3.html', textContent: 'Routing and SRv6'});
+const chItem = makeEl('li', {classes: ['chapter-item']});
+chItem._qs = s => s === 'a[href]' ? chLink : null;
+const partOl = makeEl('ol', {classes: ['section']});
+const partWrap = {previousElementSibling: partItem};
+partOl.parentElement = partWrap;
+const chOl = makeEl('ol', {classes: ['section']});
+const chWrap = {previousElementSibling: chItem};
+chOl.parentElement = chWrap;
+chItem._closest = s => s === 'ol.section' ? partOl : null;
+partItem._closest = () => null;
+const active = makeEl('a', {href: 'bgp_operations.html', textContent: 'BGP operations'});
+active._closest = s => s === 'ol.section' ? chOl : null;
+const sidebar = makeEl('nav');
+sidebar._qs = s => s === 'a.active' ? active : null;
+sidebar._contains = node => node === chOl || node === partOl;
+const mainEl = makeEl('main');
+const h1 = makeEl('h1', {textContent: 'BGP operations'});
+h1.parentElement = mainEl;
+const document = {
+    readyState: 'complete',
+    baseURI: 'https://profile.takemio.net/Vinbero/en/bgp_operations.html',
+    documentElement: {lang: 'en'},
+    createElement: tag => makeEl(tag),
+    getElementById: id => id === 'sidebar' ? sidebar : null,
+    querySelector: sel => sel === 'main > h1' ? h1 : sel === '.menu-title' ? {textContent: 'Vinbero'} : null,
+    querySelectorAll: () => [],
+};
+const location = new URL('https://profile.takemio.net/Vinbero/en/bgp_operations.html');
+const docsBook = {
+    version: 'main',
+    commit: '1234567890abcdef1234567890abcdef12345678',
+    lang: 'en',
+    sources: {'bgp_operations.html': 'docs/design/en/bgp_operations.md'},
+};
+require('node:vm').runInNewContext(script, {
+    document, location, URL, docsBook, path_to_root: '', localStorage: {getItem() { return null; }, setItem() {}},
+});
+assert.equal(h1.beforeNodes.length, 1);
+const crumb = h1.beforeNodes[0];
+assert.equal(crumb.className, 'page-breadcrumb');
+assert.deepEqual(crumb.children.map(c => c.textContent), ['Part 2: Design', ' / ', 'Routing and SRv6']);
+assert.equal(crumb.children[2].tag, 'a');
+assert.equal(crumb.children[2].href, 'part2-ch3.html');
+assert.equal(mainEl.children.length, 1);
+const footer = mainEl.children[0];
+assert.equal(footer.className, 'page-source-footer');
+assert.equal(footer.children[0].href, 'https://github.com/takehaya/Vinbero/blob/1234567890abcdef1234567890abcdef12345678/docs/design/en/bgp_operations.md');
+assert.equal(footer.children[0].textContent, 'View page source on GitHub');
+"""], input=script, text=True, check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

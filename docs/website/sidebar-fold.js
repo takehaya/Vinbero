@@ -33,6 +33,82 @@
         title.after(contents);
     }
 
+    function pageMeta(sidebar, active) {
+        const title = document.querySelector('main > h1');
+        if (!title || document.querySelector('.docs-home') ||
+            location.pathname.endsWith('/print.html') ||
+            location.pathname.endsWith('/404.html')) {
+            return;
+        }
+
+        if (active) {
+            const ancestors = [];
+            let section = active.closest('ol.section');
+            while (section && sidebar.contains(section)) {
+                const prev = section.parentElement?.previousElementSibling;
+                if (!prev?.classList.contains('chapter-item')) break;
+                const link = prev.querySelector('a[href]');
+                const label = (link || prev.firstElementChild)?.textContent.trim();
+                if (label) {
+                    const href = link ? (link.getAttribute('href') || link.href) : null;
+                    ancestors.push({ label, href });
+                }
+                section = prev.closest('ol.section');
+            }
+            if (ancestors.length) {
+                ancestors.reverse();
+                const nav = document.createElement('nav');
+                nav.className = 'page-breadcrumb';
+                nav.setAttribute('aria-label', 'Breadcrumb');
+                ancestors.forEach(function (crumb, index) {
+                    if (index > 0) {
+                        const sep = document.createElement('span');
+                        sep.setAttribute('aria-hidden', 'true');
+                        sep.textContent = ' / ';
+                        nav.append(sep);
+                    }
+                    const el = document.createElement(crumb.href ? 'a' : 'span');
+                    if (crumb.href) el.href = crumb.href;
+                    el.textContent = crumb.label;
+                    nav.append(el);
+                });
+                title.before(nav);
+            }
+        }
+
+        if (typeof docsBook === 'object' && docsBook && docsBook.sources) {
+            const bookRoot = new URL((typeof path_to_root === 'string' && path_to_root) || '.', document.baseURI);
+            const inBook = location.pathname.startsWith(bookRoot.pathname);
+            let pagePath = inBook ? location.pathname.slice(bookRoot.pathname.length) : '';
+            try {
+                pagePath = decodeURIComponent(pagePath);
+            } catch (e) {
+                // A malformed escape names no page.
+            }
+            if (['index', '404'].includes(pagePath) || Object.hasOwn(docsBook.sources, pagePath + '.html')) {
+                pagePath += '.html';
+            }
+            if (inBook && (pagePath === '' || pagePath === 'index.html')) {
+                pagePath = 'intro.html';
+            }
+            if (pagePath !== 'intro.html' && Object.hasOwn(docsBook.sources, pagePath)) {
+                const ref = docsBook.version && docsBook.version !== 'main'
+                    ? docsBook.version
+                    : (docsBook.commit || 'main');
+                const source = docsBook.sources[pagePath];
+                const footer = document.createElement('footer');
+                footer.className = 'page-source-footer';
+                const link = document.createElement('a');
+                link.href = 'https://github.com/takehaya/Vinbero/blob/' + ref + '/' + source;
+                link.textContent = (document.documentElement.lang || docsBook.lang) === 'ja'
+                    ? 'GitHub でこのページのソースを見る'
+                    : 'View page source on GitHub';
+                footer.append(link);
+                title.parentElement.append(footer);
+            }
+        }
+    }
+
     function init() {
         pageContents();
         const sidebar = document.getElementById('sidebar');
@@ -49,11 +125,14 @@
         const closed = preferences(closedKey);
         const open = preferences(openKey);
         const active = sidebar.querySelector('a.active') ||
-            [...sidebar.querySelectorAll('.chapter a[href]')].find(a => a.pathname === location.pathname);
+            [...sidebar.querySelectorAll('.chapter a[href]')].find(
+                a => a.pathname === location.pathname || a.pathname === location.pathname + '.html'
+            );
         if (active) {
             active.classList.add('active');
             active.setAttribute('aria-current', 'page');
         }
+        pageMeta(sidebar, active);
 
         for (const toggle of sidebar.querySelectorAll('li.chapter-item > a.toggle')) {
             const item = toggle.parentElement;

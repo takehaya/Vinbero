@@ -598,3 +598,22 @@ From the repository root:
 make cplane-example
 go test -race ./sdk/go/cplane/... ./sdk/go/cplaneharness ./pkg/cplane/...
 ```
+
+## Reusable packages and companion SDKs
+
+Shared controller and guest helper subpackages under `sdk/go/cplane/`:
+
+| Package | Purpose |
+| --- | --- |
+| [`anycast`](anycast/README.md) | Shared anycast controller announcing an IPv6 `/128` from link or kernel route observations |
+| [`colorsteer`](colorsteer/README.md) | Shared color steering route-selection controller declaring SR Policy candidates from locator routes |
+| [`observe`](observe/README.md) | `observe.View` and observation decoders (`Decode`, `DecodeLink`, `DecodeRoute`, `DecodePeer`) |
+| [`servicechain`](servicechain/README.md) | Shared service-chain failover controller managing primary and backup probed headend paths |
+| [`srpce`](srpce/README.md) | Shared BGP-LS shortest-path-tree controller |
+| [`l4lb`](l4lb/README.md) | Shared L4 load-balancer controller building a 257-bucket Maglev table in a private XDP map |
+| [`guest/query`](guest/query/README.md) | Optional `query.Host{}` adapter adding the `vinbero.query` WASM import for reading host state |
+
+Companion Go SDK packages under `sdk/go/`:
+
+- [`sdk/go/cplaneharness`](../cplaneharness/README.md): test harness running compiled WASM control-plane plugins through the real `wazero` runtime without root or `vinberod`.
+- [`sdk/go/plugin`](../plugin/README.md): typed Go Connect RPC client (`PluginAux[T]`) for XDP plugin standalone aux lifecycle management.
