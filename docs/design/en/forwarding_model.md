@@ -33,7 +33,7 @@ Next come two per-circuit lookups keyed by `{ifindex, vlan}`:
 - When a unicast frame in a bridge domain is addressed to that BD's EVPN IRB anycast gateway MAC, handling depends on the IRB mode. Symmetric IRB switches `vrf_id` to the IRB L3 VRF and goes straight to the L3 headend stage. Asymmetric IRB resolves the packet in the VRF FIB and forwards it through the egress SVI; however, on an UNREACHABLE, BLACKHOLE, or PROHIBIT result, or an egress with no SVI mapping, it also switches to the IRB L3 VRF and enters the L3 headend stage so a matching RT5 can encapsulate it. A blackhole route in the IRB VRF therefore does not stop a packet that an RT5 matches.
 
 When End, End.X, End.T, End.AN or End.B6 advances an incoming SRH, the next segment can lie beyond the first ten entries.
-The SID checks the index against Last Entry, the list against Hdr Ext Len and the next segment against the received frame ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1)).
+The SID checks the index against Last Entry, the list against Hdr Ext Len and the entire SRH against both the received frame and the IPv6 Payload Length ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1)).
 The limits on locally configured policies, REPLACE-C-SID containers and service proxies still apply.
 
 Only non-IRB IPv6 packets with `vrf_id` 0 look up `sid_function_map`. An IPv6 packet from an access circuit of a tenant VRF, or one routed by symmetric IRB, skips the SID table and goes directly to the headend lookup even if its destination is a local SID of this node. See [vrf.md](vrf.md#local-sids-and-acs) for how ACs interact with local SIDs.

@@ -33,7 +33,7 @@ default-deny (`vrfs.default_deny: true`) の下では、未分類の AC は `vrf
 - bridge domain のユニキャストフレームが EVPN IRB の anycast gateway MAC 宛てのときは、IRB の方式に応じて処理が分かれます。symmetric IRB は `vrf_id` を IRB の L3 VRF に切り替えて L3 headend の段階へ直接進みます。asymmetric IRB は VRF FIB で解決して出力 SVI から転送します。ただし FIB の結果が UNREACHABLE、BLACKHOLE、PROHIBIT のいずれかである場合や出力先に SVI の対応が無い場合は、同じく IRB の L3 VRF に切り替えて L3 headend の段階へ進み、一致する RT5 で encap できます。そのため、IRB の VRF に blackhole route を置いても、一致する RT5 があればパケットはリモートの PE へ送られます。
 
 End、End.X、End.T、End.AN、End.B6 が受信した SRH を進めるときは、次の segment が 11 番目以降にあっても転送できます。
-次の segment の index が Last Entry 以下で、リストが Hdr Ext Len に収まり、受信フレームに次の segment が含まれることを確認します ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1))。
+次の segment の index が Last Entry 以下で、segment list が Hdr Ext Len に収まり、SRH 全体が受信フレームと IPv6 の Payload Length の両方に収まることを確認します ([RFC 8986 §4.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1))。
 この node で設定する policy、REPLACE-C-SID の container、service proxy にはそれぞれの上限があります。
 
 `sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB のパケットは、宛先が自ノードの local SID でも SID の表を引きません。そのまま headend の lookup へ進みます。AC と local SID の関係は [vrf.md](vrf.md#local-sid-と-ac) で解説しています。
