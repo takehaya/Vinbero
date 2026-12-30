@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+
+	"go.uber.org/zap"
 )
 
 // BgpRouteRevision identifies a normalized route set in one manager.
@@ -31,17 +33,22 @@ func (m *ResourceManager) SaveBgpRouteSnapshot(routes *ManagedBgpRoutes) (BgpRou
 }
 
 // SaveReinsertedBgpRoutes records routes still live after a failed
-// withdrawal. Keep them even if the write fails and retry once. A later
-// save of any record will also include them.
+// withdrawal. Keep them even if the write fails and retry once. An error
+// means that both writes failed. A later save of any record will also
+// include them.
 func (m *ResourceManager) SaveReinsertedBgpRoutes(routes *ManagedBgpRoutes) error {
 	next := normalizeBgpRoutes(routes)
 	err := m.saveSwapped(func(s *ManagedState) (func(), bool) {
 		s.RuntimeBgpRoutes = next
 		return func() {}, true
 	}, "reinserted BGP routes")
-	if err != nil {
-		return errors.Join(err, m.Save())
+	if err == nil {
+		return nil
 	}
+	if retryErr := m.Save(); retryErr != nil {
+		return errors.Join(err, retryErr)
+	}
+	m.logger.Warn("saved the reinserted BGP routes on the second attempt", zap.Error(err))
 	return nil
 }
 

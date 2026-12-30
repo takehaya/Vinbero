@@ -143,6 +143,7 @@ func TestBgpVpnChangeDirectorySyncFailure(t *testing.T) {
 
 // After a failed withdrawal BGP still advertises the route. The previous
 // save removed it, so restoring that save on error would lose the route.
+// A retry that succeeds has the route on disk, so the call reports no error.
 func TestBgpVpnChangeReinsertFailure(t *testing.T) {
 	for _, failure := range []error{errors.New("write refused"), errStateRenamed} {
 		t.Run(failure.Error(), func(t *testing.T) {
@@ -169,8 +170,8 @@ func TestBgpVpnChangeReinsertFailure(t *testing.T) {
 				}
 				return failure
 			})
-			if err := m.SaveReinsertedBgpRoutes(live); !errors.Is(err, failure) {
-				t.Fatalf("reinsert error: %v", err)
+			if err := m.SaveReinsertedBgpRoutes(live); err != nil {
+				t.Fatalf("reinsert saved by the retry: %v", err)
 			}
 			disk, err := loadState(m.StatePath())
 			if err != nil {
@@ -180,5 +181,23 @@ func TestBgpVpnChangeReinsertFailure(t *testing.T) {
 				t.Fatalf("live route lost: memory %+v, file %+v", m.RuntimeBgpRoutes(), disk.RuntimeBgpRoutes)
 			}
 		})
+	}
+}
+
+func TestBgpVpnChangeReinsertRetryFailure(t *testing.T) {
+	m := newCommitManager(t)
+	live := &ManagedBgpRoutes{VPN: []ManagedBgpVpnRoute{{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.0/24"}}}
+	failures := []error{errors.New("first write refused"), errors.New("retry refused")}
+	writes := 0
+	writeHook(t, func([]byte) error {
+		writes++
+		return failures[min(writes, len(failures))-1]
+	})
+	err := m.SaveReinsertedBgpRoutes(live)
+	if writes != 2 || !errors.Is(err, failures[0]) || !errors.Is(err, failures[1]) {
+		t.Fatalf("%d writes, error %v, want both failures", writes, err)
+	}
+	if !reflect.DeepEqual(m.RuntimeBgpRoutes(), live) {
+		t.Fatalf("live route lost from memory: %+v", m.RuntimeBgpRoutes())
 	}
 }
