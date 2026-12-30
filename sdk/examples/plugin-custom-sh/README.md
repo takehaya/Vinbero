@@ -1,7 +1,8 @@
 # plugin-custom-sh
 
 This EVPN multi-homing reference implements a custom Split-Horizon filter on the TX side.
-A headend L2 plugin (`headend_l2` slot, added in SDK v3; build with v5 or later headers, `VINBERO_SDK_VERSION` 8) compares the ESI of the source AC with the ESI of the destination peer, and drops the frame when both carry the same non-zero ESI.
+A headend L2 plugin in a `headend_l2` slot compares the ESI of the source AC with the ESI of the destination peer and drops the frame when both carry the same non-zero ESI.
+Build against the current headers (`VINBERO_SDK_VERSION` 8).
 It applies a stricter rule on the TX side, on top of the built-in RFC 7432 §8.3 split-horizon, which runs on the RX side in the `NON_DF_DROP` path.
 
 ## Using the SDK helpers
@@ -41,7 +42,7 @@ vinbero stats show
 
 ## Limitations
 
-- The plugin runs only at HOOK BETA (post-BD-forwarding). It is not called on the `dst==LOCAL` or BUM paths, which wait for HOOK ALPHA in Phase 3+.
+- The plugin runs only at the post-BD-forwarding HOOK BETA stage. It is not called on the `dst==LOCAL` or BUM paths, which wait for HOOK ALPHA in Phase 3+.
 - `vinbero_l2_dst_peer_esi` answers per peer, not per MAC. The dispatcher reaches the plugin only for a peer whose mode is its slot, which BGP never sets (an operator sets it with `bd-peer create --mode`), so it gets the ESI given to that peer with `bd-peer create --esi`. That ESI declares that all of the peer's ports in the BD are on that segment.
   The plugin therefore drops known unicast from an AC on that segment to every MAC behind the peer, by the same rule by which the built-in BUM path copies nothing to the peer. Give a peer an ESI only when all of its ports in the BD are on the segment.
 - `vinbero_l2_dst_peer_esi` assumes that the inner Ethernet header and an FDB entry exist.

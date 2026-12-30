@@ -1,7 +1,8 @@
 # オプションの IMET 条件付き EVPN static MAC policy
 
 この例では、native の daemon と WASM の guest が、1 つの共有の [`evpncontroller`](../../go/cplane/evpncontroller) 実装を使います。
-RT2 から得たリモートの static MAC を許すのは、host が認可した同じ context に、一致する RT3 の IMET の projection がただ 1 つある間だけです。
+RT2 から得たリモートの static MAC が有効になるのは、条件を満たす間だけです。
+具体的には、host が認可した同じ context 内に、一致する RT3 の IMET projection がただ 1 つ存在する必要があります。
 これは application の policy であり、EVPN として必須の依存関係でも、リモートの PE に到達できることの証明でもありません。
 
 RT2 と RT3 は、IPv6 の MP_REACH の next hop と Ethernet Tag で突き合わせます。
@@ -10,8 +11,11 @@ RT3 の originator address は MP_REACH の next hop ではありません。
 reflect された同等の path は 1 つにまとまります。
 異なる IMET の候補は曖昧なまま残り、MAC を出力しません。
 1 つの MAC について RT2 の出力が衝突すると、そのすべてを省きます。
-1 つのリモートの PE の RT2 の出力で SID が異なるときは、controller が最後に作った集合 (適用したもの、または `observe_only` の preview) でその PE が持っていた SID の出力を残し、ほかの出力は SID がそろうまで省きます。
-そのため、PE が新しい End.DT2U の SID で RT2 を 1 つずつ送り直す間、まだ送り直していない MAC は古い SID の entry を保ち、送り直した MAC は entry を持たず、最後の RT2 ですべてが新しい SID に移ります。
+1 つのリモート PE に対する RT2 の出力で SID が複数に分かれることがあります。
+その場合、controller は直前に作成した集合 (適用済み、または `observe_only` の preview) でその PE が持っていた SID の出力だけを残します。
+それ以外の出力は、SID がそろうまで除外します。
+そのため、PE が新しい End.DT2U の SID で RT2 を 1 つずつ送り直す間、未更新の MAC は古い SID の entry を維持します。
+すでに送り直された MAC には一時的に entry がなくなり、最後の RT2 が届いた時点ですべて新しい SID へ切り替わります。
 SID が異なる出力のなかに適用済みの SID がないリモートの PE には、MAC を出力しません。
 適用済みの SID は controller の instance が覚えているもので、再起動や reload の後の新しい instance は何も覚えていません。
 
@@ -63,15 +67,17 @@ import を制限した observer の artifact ではありません。
 ## 取り下げと再試行
 
 controller は BGP の replay が完了するのを待ち、準備のできた revision ごとに desired set の全体を出します。
-一致する IMET が無くなるか、認可が無くなるか、置き換えが曖昧になると、その MAC を集合から外します。
+一致する IMET や認可が失われた場合、または置き換え先が曖昧になった場合は、その MAC を集合から外します。
 入力が不完全な間は、replay で view が回復するまで reconcile を止めます。
 fail-closed のクリーンアップは host が行います。
 失敗した apply は、次の event か tick で、準備のできた最新の view から再試行します。
 空のまま完了した replay は、すべての出力を取り下げます。
 
-テストは、独立に求めた MAC と SID の期待値、不一致と曖昧さ、認可の除去、replay、再試行、encode した結果の native と WASM の parity を扱います。
+テストでは、独立に求めた MAC と SID の期待値に加え、不一致や曖昧な経路、認可の解除を検証します。
+あわせて、replay や再試行の動作、およびエンコード結果に関する native と WASM の parity も確認します。
 Manager の fixture は、FDB と peer の値全体と、owner のクリーンアップを検証します。
-任意で実行する特権テストは匿名の BPF map をロードし、XDP program を attach せず、パケットの相互運用性も主張せずに、同じ代表的な lifecycle を検証します。
+任意で実行できる特権テストでは、匿名の BPF map をロードして同じ代表的なライフサイクルを検証します。
+なお、このテストでは XDP プログラムの attach やパケットの相互運用性の確認は行いません。
 次のように実行します。
 
 ```sh
@@ -82,7 +88,8 @@ go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_B
 
 パケットの lifecycle のテストは、同じ Manager と匿名の BPF collection を使います。
 native、WASM、同名での backend の置き換えの両方向で試します。
-ESI が 0 で tag が 0 の MAC 1 つについて、登録後の収束、IMET の withdraw、再広告、クリーンアップを確認します。
+ESI が 0、tag が 0 の MAC 1 件を対象に、登録後の収束とクリーンアップを確認します。
+途中の IMET の withdraw と再広告の動作も含めて検証します。
 repository の root で、BPF と network namespace の権限を持って次のように実行します。
 
 ```sh
@@ -96,10 +103,10 @@ go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_E
 既知の BUM の metadata は別に検査します。
 `WireLifecycle` は自前の veth pair に generic XDP を attach し、各状態で識別できるパケットを 1 つ、1 秒の capture の窓で確認します。
 陽性の capture には、期待する IPv6 と SRH のヘッダと、元の Ethernet frame の全体が含まれていなければなりません。
-陰性の capture では、その窓の中に識別できる encapsulation が 1 つも無いことを求めます。
+陰性の capture では、その観測時間内に識別できるカプセル化パケットが 1 つも含まれないことを確認します。
 経路、neighbour、転送の設定、interface は、テストの namespace の中に閉じています。
 このテストは置き換えの間にトラフィックを送らず、BGP の session も確立しません。
-リモートでの decapsulation、EVPN 全般の相互運用性、損失の無い切り替えも検証しません。
+リモートでの decapsulation、EVPN 全般の相互運用性、および無停止での切り替えについては検証対象外です。
 kernel 6.1 の CI job は、test-run の版を既存の BPF のロード検査とは別に実行します。
 
 ## 後片付け

@@ -3,7 +3,7 @@
 `192.0.2.0/24` 宛ての通信を通常は主系の service function に通し、障害時には予備に切り替えます。
 host が probe の結果に応じて切り替えるので、次に plugin が呼ばれるまで待つ必要はありません。
 native 版の `service-chain` と WASM module は同じ [controller](../../go/cplane/servicechain/controller.go) を使います。
-両者の動作を比較する test でこの例を build している間は残してください。
+両者の動作を比較するテストでこの例をビルドしている間は、このディレクトリを残してください。
 
 ## 2 本の path を設定する
 
@@ -44,7 +44,7 @@ native plugin が有効な環境で組み込みの実装を使う場合は、`--
 input policy は指定しません。
 probe の状態に 2 本の path が表示されます。
 主系が down になると、復旧するまで host は予備を使います。
-この例では `FailClosed` を指定しているため、両方とも down の間は packet を破棄します。
+この例では `FailClosed` を指定しているため、両方とも down の間はパケットを破棄します。
 prober が無効なら host はどちらも up と見なし、主系を使い続けます。
 
 ## 後片付け

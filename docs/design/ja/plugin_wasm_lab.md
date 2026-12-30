@@ -64,10 +64,10 @@ docker exec "$pe" grep -F 'BGP family=25/70' /var/log/vinberod.log
 
 | 見る場所 | 確認すること |
 |---|---|
-| `stats` の `STATE`、`BACKEND`、`CAPABILITIES` | 順に `running`、`wasm`、`-`。ビルドしたコードが書き込み権限なしで動いている。 |
-| ログの `family=25/70` と `peer=` | 25 と 70 は EVPN の AFI と SAFI。大阪側のアドレスを探す。 |
-| `withdraw=false` の行の `nlri=` | 経路の宛先情報。タイプ 2 の経路で FDB と同じ MAC アドレスを探す。 |
-| `stats` の `QUARANTINED` | 解読できなかった経路を plugin が隔離すると増える。 |
+| `stats` の `STATE`、`BACKEND`、`CAPABILITIES` | 順に `running`、`wasm`、`-` となります。ビルドしたコードが書き込み権限なしで動いています。 |
+| ログの `family=25/70` と `peer=` | 25 と 70 は EVPN の AFI と SAFI です。大阪側のアドレスを探します。 |
+| `withdraw=false` の行の `nlri=` | 経路の宛先情報です。タイプ 2 の経路で FDB と同じ MAC アドレスを探します。 |
+| `stats` の `QUARANTINED` | 解読できなかった経路を plugin が隔離すると増えます。 |
 
 [WASM のログには出力制限](../../../pkg/cplane/wasm/host.go) があります。ログの行数から受信経路の総数は求められません。
 

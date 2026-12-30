@@ -7,8 +7,8 @@
 </nav>
 
 A plugin can still appear in `plugin cplane list` after event delivery has stopped.
-Switch between **Stopped** and **Normal** and compare the name in `list` with the `STATE` column in `stats`.
-Then select **Restore failure** to see where to look when the name disappears.
+Switch between `Stopped` and `Normal` and compare the name in `list` with the `STATE` column in `stats`.
+Then select `Restore failure` to see where to look when the name disappears.
 
 <div data-lab="status">This exercise uses JavaScript. The table below also shows the order of the checks.</div>
 
@@ -59,7 +59,7 @@ vinbero --json plugin cplane stats
 ```
 
 In the Go / WASM lab, use `docker exec "$pe" vinbero --json plugin cplane stats`.
-Select **Paste JSON** and paste the full output.
+Select `Paste JSON` and paste the full output.
 If the response has several entries, select one by name.
 This page processes the input locally in your browser without sending it anywhere.
 For large responses, use `stats --name edge-demo` to select a single registration.
@@ -87,5 +87,5 @@ vinbero --json plugin list --type endpoint |
   jq '.[] | select(.slot == 32) | {map_type, slot, program}'
 ```
 
-In terminal B of the counter lab, replace `vinbero` with `router2_cli` in the **second command**.
+In terminal B of the counter lab, replace `vinbero` with `router2_cli` in the second command.
 The counter lab runs without BGP. Its daemon returns `control-plane plugins are not enabled on this daemon` for `plugin cplane` commands.

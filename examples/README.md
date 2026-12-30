@@ -6,10 +6,10 @@ Playground environments for trying Vinbero's SRv6 features.
 
 This directory contains two kinds of examples:
 
-- **Network namespace examples** (`end-*`, `headend-*` and `gtp*-*` directly under this directory): self-contained scripts that test individual SRv6 features using Linux network namespaces.
+- Network namespace examples (`end-*`, `headend-*`, and `gtp*-*` directly under this directory): self-contained scripts that test individual SRv6 features using Linux network namespaces.
   CI runs the examples listed in the `test.yaml` matrix in parallel.
   Examples outside that matrix run locally only.
-- **Interoperability labs** ([`interop-clab/`](interop-clab/)): containerlab scenarios for testing Vinbero with third-party implementations such as FRR.
+- Interoperability labs ([`interop-clab/`](interop-clab/)): containerlab scenarios for testing Vinbero with third-party implementations such as FRR.
 
 This page covers the network namespace examples.
 See the [interoperability lab README](interop-clab/README.md) for containerlab scenarios.
@@ -58,10 +58,10 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
 
 ## Shared helpers
 
-- **`common/netns.sh`**: create and delete namespaces, enable SRv6, and configure sysctls.
-- **`common/veth.sh`**: create veth pairs and configure IP addresses, detecting IPv4 or IPv6 automatically.
-- **`common/test_utils.sh`**: check ping connectivity, start vinberod and check readiness, verify root privileges, and print colored output.
-- **`common/topologies/three_router.sh`**: create and remove a three-router topology, customized through configuration variables.
+- `common/netns.sh`: create and delete namespaces, enable SRv6, and configure sysctls.
+- `common/veth.sh`: create veth pairs and configure IP addresses, detecting IPv4 or IPv6 automatically.
+- `common/test_utils.sh`: check ping connectivity, start `vinberod` and check readiness, verify root privileges, and print colored output.
+- `common/topologies/three_router.sh`: create and remove a three-router topology, customized through configuration variables.
 
 ## Available examples
 

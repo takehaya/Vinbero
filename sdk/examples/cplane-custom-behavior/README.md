@@ -24,14 +24,13 @@ It runs both halves of the case.
 Sending: at startup it asks the daemon for a local SID from its
 locator, pointing at the eBPF slot its data-plane half occupies. The daemon
 allocates the address, installs the dispatch entry and tells the plugin
-which address it got -- the plugin names the SID, the daemon chooses the
+which address it got; the plugin names the SID, and the daemon chooses the
 value. Recreating the plugin with the same locator within the same daemon run
 preserves that name/address mapping. Changing the locator gives the SID a new
-address (with the plugin store on, the default, the old address keeps serving
-while it drains and the scope still grants the old locator, as described under
-`decap_vrf` below). A daemon restart keeps the mapping only with the plugin
-store on. It then advertises
-the configured prefix behind
+address. With the plugin store on (the default), the old address keeps serving
+while it drains as long as the scope still grants the old locator; see
+`decap_vrf` below for details. A daemon restart keeps the mapping only with
+the plugin store on. It then advertises the configured prefix behind
 that SID, naming its own behavior codepoint in the SID TLV.
 
 If a route has to wait, look for its key and reason in the daemon log.
@@ -56,7 +55,7 @@ Receiving, on every batch of events:
 - an update whose behavior no longer matches removes the old version of that path
 
 Two nodes running this plugin therefore reach each other over a behavior
-neither vinbero nor BGP knows anything about.
+neither Vinbero nor BGP knows anything about.
 
 It then declares the whole set, not a delta. The daemon diffs the
 declaration against what this plugin already owns and applies the
@@ -229,8 +228,8 @@ instance, and each entry in the first input context of the path chosen for
 its prefix. With `routing.headend_groups` it declares one group per prefix
 instead, keyed by the prefix, naming the chosen path's source handle: a route
 change declares only the prefixes it touches, so its cost does not grow with
-the number of routes (the host still restates the whole set in its full apply,
-once per full-apply interval). Nothing is declared during a replay; its end
+the number of routes. The host still restates the whole set in its full apply
+once per full-apply interval. Nothing is declared during a replay; its end
 declares every prefix that has an entry, at most 1,024 groups per commit, and
 with the last commit states the declaration complete, so the host removes the
 groups of prefixes the replay no longer holds. The plugin keeps no record of
@@ -297,7 +296,7 @@ value, leave the key out and the plugin takes it from the registration:
 | `headend_prefixes` | IPv4 receive prefixes (CIDR) | the IPv4 prefixes of the headend scope; none at all if the scope has only IPv6 prefixes |
 | `headend_source` | outer IPv6 source of the headend entries; required under an input policy | the daemon's encap source |
 | `headend_groups` | `true` declares the headends one group per prefix rather than as one composition; needs an input policy | one composition |
-| `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF (the registration must grant it with `--vrf`). The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
+| `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF, which the registration must grant with `--vrf`. The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
 | `locator` | locator to take a local SID from | the scope's locator, if it lists exactly one |
 | `slot` | eBPF endpoint slot the SID dispatches to, in [32,64) | the scope's endpoint slot, if it lists exactly one |
 | `decap_vrf` | VRF a plugin-dispatched End.DT4 decapsulates into. With the plugin store on (`settings.cplane_plugins.enabled`, the default), changing this key on a running registration hands the SID over: the daemon gives `self` a new address in the new VRF and tells the plugin, and the old SID keeps decapsulating into the old VRF while it drains. The routes naming the old SID stay too. The old SID goes once no route of the plugin has named it for 30 seconds, or after 10 minutes, when the routes still naming it are withdrawn first. This works with or without an input policy (under one, the plugin must declare the SID again within 5 seconds of the re-registration, or within `stale_seconds` when that is longer), but only while the scope grants both VRFs: register again with the new VRF added to `--vrf`, the new `decap_vrf` and, for an advertising configuration, `vrf` set explicitly (a scope with two VRFs has no default VRF), and drop the old VRF from `--vrf` once the drain has ended, at most 10 minutes later, because a scope without it removes the old SID at once. With the store off, the daemon refuses to change the decap VRF of a SID the plugin already holds (the SID would keep its address), so changing this key on a running registration without an input policy leaves the SID as it was and its declaration refused; under one, the daemon removes the SID and allocates another address when the new instance declares it. Releasing the SID does not make a move safe: unregistering, dropping the name, or a scope change that removes the VRF returns the address to the locator. The locator does not hand a returned address to the next allocation, but it can after its auto range wraps around or after a daemon restart (allocation then starts at the bottom of the range again), so a SID declared later can get the same address in another VRF while peers still route to it. With the store off, this example cannot keep the old SID while declaring one in the new VRF: it declares a single SID named `self`. Registering it again with another locator as well as the new VRF avoids the old address, with the SID down in between | no decap grant |
@@ -329,10 +328,10 @@ and logs that once; a sending configuration still starts.
 
 The configuration picks the mode:
 
-- **Receive-only.** No SID or advertisement key. The plugin originates
-  nothing and only acts on routes carrying its behavior, which is a
-  perfectly ordinary way to run it.
-- **Allocating.** Any of `locator`, `slot` or `decap_vrf`. The plugin asks
+- Receive-only mode has no SID or advertisement key. The plugin originates
+  nothing and only acts on routes carrying its behavior, which is an
+  ordinary way to run it.
+- Allocating mode sets any of `locator`, `slot` or `decap_vrf`. The plugin asks
   the host for a SID, is told the address, and points it at its slot. The
   slot is where its eBPF half lives; [`../plugin-custom-behavior`](../plugin-custom-behavior)
   is that half, and the two are exercised together by the
@@ -344,10 +343,10 @@ The configuration picks the mode:
   not withdrawn. A scope that no longer covers the old slot removes the SID
   before the plugin can declare it again. A different `locator` moves the
   SID to a new address: with the plugin store on (the default) the old SID
-  drains as under `decap_vrf` below while the scope still grants the old
+  drains as under `decap_vrf` above while the scope still grants the old
   locator (set `locator` explicitly while the scope grants two), and with
   the store off it is removed and another one allocated.
-- **Advertising.** Any of `prefix`, `next_hop` or `vrf`, which also
+- Advertising mode sets any of `prefix`, `next_hop` or `vrf`, which also
   allocates. `prefix` and `next_hop` are both required: the daemon refuses
   an advertisement with no next hop rather than guessing one.
 

@@ -9,9 +9,9 @@ loopbacks; empty namespaces stand in for pods: `pod1`, `pod1b`, `pod1x`
 and `pod3` to `pod12` on PE1, `pod2` and `pod2x` on PE2. IPAM is the
 reference `host-local` plugin.
 
-`pod1`, `pod1b` and `pod2` are in tenant-a (table 100, route target
-65000:100). `pod1x` and `pod2x` are in tenant-b (table 200, route target
-65000:200), whose network configuration has tenant-a's subnets. host-local
+`pod1`, `pod1b`, and `pod2` belong to tenant-a, using table 100 and route target
+`65000:100`. `pod1x` and `pod2x` belong to tenant-b (table 200, route target
+`65000:200`), whose network configuration reuses tenant-a's subnets. `host-local`
 keeps its leases per network name, so `pod1x` gets `pod1`'s address and
 `pod2x` gets `pod2`'s.
 
@@ -55,8 +55,9 @@ The test checks that:
   separate plugin processes, are each wired with their own address and
   leave nothing behind, and one pod's racing ADD and DEL do too
 
-The test looks for `host-local` in `$CNI_PLUGIN_DIR`, `/opt/cni/bin` and
-`/usr/lib/cni` (Debian and Ubuntu: `apt install containernetworking-plugins`).
+The test looks for `host-local` in `$CNI_PLUGIN_DIR`, `/opt/cni/bin`, and
+`/usr/lib/cni`. On Debian and Ubuntu, install it with
+`apt install containernetworking-plugins`.
 
 ```bash
 make build

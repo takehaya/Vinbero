@@ -6,7 +6,7 @@
 
 </nav>
 
-`plugin register` installs an XDP program in a numbered **slot**.
+`plugin register` installs an XDP program in a numbered slot.
 `plugin cplane register` registers a control-plane plugin by name.
 The CLI reads files passed to `--prog`, `--wasm` or `--config` on the machine running the command. `vinberod` checks the registration. Native implementations are linked into the daemon.
 
