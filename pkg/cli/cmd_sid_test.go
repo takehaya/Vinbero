@@ -219,7 +219,7 @@ func TestSidDeleteAndFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Flush leaves plugin-owned aux entries behind; the output says so.
-	wantLines(t, out, "Flushed 3 SID functions\n", "NOT freed", "`vinbero plugin aux free", "`vinbero plugin list -v`")
+	wantLines(t, out, "Flushed 3 SID functions\n", "NOT freed", "`vinbero plugin aux free", "`vinbero plugin aux list`")
 
 	checkRejected(t, flush, []rejectCase{{name: "flush needs --yes", args: []string{"sid", "flush"}, wantErr: `"yes"`}})
 }

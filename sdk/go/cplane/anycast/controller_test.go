@@ -27,9 +27,9 @@ func TestObserveLogsALinkThatIsNotUp(t *testing.T) {
 		}
 	}
 	want := []string{
-		"link svc0 is unknown, not up: 2001:db8:10::1/128 is not advertised",
-		"link svc0 is unknown, not up: 2001:db8:10::1/128 is not advertised",
-		"link svc0 is down, not up: 2001:db8:10::1/128 is not advertised",
+		"link svc0 is unknown. Advertising 2001:db8:10::1/128 requires an up link",
+		"link svc0 is unknown. Advertising 2001:db8:10::1/128 requires an up link",
+		"link svc0 is down. Advertising 2001:db8:10::1/128 requires an up link",
 	}
 	if !reflect.DeepEqual(logs, want) {
 		t.Errorf("logs = %q, want %q", logs, want)

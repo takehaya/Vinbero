@@ -77,7 +77,7 @@ func (c *Controller) logOper(oper string) {
 		oper = ""
 	}
 	if oper != "" && oper != c.oper {
-		c.log(cplane.LogInfo, "link "+c.key+" is "+oper+", not up: "+c.route.Prefix+" is not advertised")
+		c.log(cplane.LogInfo, "link "+c.key+" is "+oper+". Advertising "+c.route.Prefix+" requires an up link")
 	}
 	c.oper = oper
 }
