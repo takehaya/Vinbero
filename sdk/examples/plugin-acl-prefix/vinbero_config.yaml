@@ -16,6 +16,7 @@ settings:
   # A directory of its own: vinberod records registered plugins beside the
   # state file and loads them at the next start.
   state_path: /tmp/vinbero_plugin_acl_prefix/state.json
+  cplane_plugins: {enabled: false}
   enable_stats: true
   entries:
     sid_function:
