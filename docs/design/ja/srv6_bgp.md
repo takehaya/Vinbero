@@ -68,7 +68,7 @@ route policy の `ext_community` defined set の entry と `ext_community` actio
 
 以前の版の vinberod は、65535 を超える AS を 10 進で書いた `add` / `replace` の値 (`rt:70000:100`) を受け付けず、その値を含む `state.json` からは起動できません。また、set の entry である `rt:70000:100` もどの値にも一致しません。旧版へ戻す前に、これらの値を点区切り (`rt:1.4464:100`) に書き換えてください。
 
-`ext_community` の `remove` は、条件に合う transitive な拡張コミュニティだけを取り除きます。経路の origin validation の結果など、non-transitive な拡張コミュニティは残ります。
+`ext_community` の set による照合と `remove` による削除は、どちらも transitive な拡張コミュニティだけを対象にします。経路の origin validation の結果など、non-transitive な拡張コミュニティは残ります。
 
 ### Vinbero での実装
 

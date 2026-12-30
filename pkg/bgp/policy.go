@@ -944,19 +944,26 @@ func validateStandardCommunityValue(s string) error {
 	return fmt.Errorf("invalid community %q (want ASN:local, uint32, or well-known name)", s)
 }
 
+// CommunityPattern preserves the matching rules used by saved policies.
+// GoBGP v4.11 anchored digit groups separated by any one character and
+// left dots as wildcards. This also applies to extended community bodies
+// that do not name an exact value.
+func CommunityPattern(s string) string {
+	if reCommunityRegexp.MatchString(s) {
+		return "^" + s + "$"
+	}
+	return s
+}
+
 func validateCommunityRegexp(s string) error {
 	if _, err := strconv.ParseUint(s, 10, 32); err == nil {
 		return nil
-	}
-	if reCommunityRegexp.MatchString(s) {
-		_, err := regexp.Compile("^" + s + "$")
-		return err
 	}
 	norm := strings.ReplaceAll(strings.ToLower(s), "_", "-")
 	if _, ok := wellKnownCommunities[norm]; ok {
 		return nil
 	}
-	if _, err := regexp.Compile(s); err != nil {
+	if _, err := regexp.Compile(CommunityPattern(s)); err != nil {
 		return fmt.Errorf("invalid community regexp %q: %w", s, err)
 	}
 	return nil

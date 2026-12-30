@@ -68,7 +68,7 @@ In a route policy, an `ext_community` defined set entry and the value of an `ext
 
 An earlier version of `vinberod` rejects an `add` or `replace` value with a decimal AS above 65535 such as `rt:70000:100` and fails to start from a `state.json` that holds one, and a set entry `rt:70000:100` matches nothing there. Before downgrading to such a version, rewrite these values in dotted form (`rt:1.4464:100`).
 
-An `ext_community` action with `remove` removes only matching transitive extended communities. Non-transitive communities such as the route origin validation state stay on the route.
+An `ext_community` set condition and a `remove` action both consider only transitive extended communities. Non-transitive communities such as the route origin validation state stay on the route.
 
 ### Implementation in Vinbero
 
