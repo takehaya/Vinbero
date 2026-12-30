@@ -166,7 +166,8 @@ static __always_inline int gtp6d_restore_outer_headers(
 // Produces: [Eth][tags?][IPv6(DA=next SID)][SRH(SL--)][Inner IP]
 //
 // The SRv6 packet carries GTP-U payload. This endpoint:
-// 1. Verifies SL > 0 and the payload is GTP-U
+// 1. Verifies the UDP payload is GTP-U. The tail-call target has already
+//    taken out SL=0 and any other payload (endpoint_not_decapsulated)
 // 2. Extracts TEID/QFI from GTP-U headers
 // 3. Strips UDP + GTP-U portion, advances SRv6 (decrement SL, update DA)
 //    and spends a hop of the Hop Limit
@@ -178,7 +179,8 @@ static __always_inline int gtp6d_restore_outer_headers(
 //    them for the VLAN device the frame arrived on.
 //
 // Note: This function processes the GTP-U tunnel carried WITHIN the SRv6 packet,
-// NOT a GTP-U outer tunnel. The SRH nexthdr must be IPPROTO_UDP (17).
+// NOT a GTP-U outer tunnel. The caller has checked that the SRH fits the
+// packet, SL > 0 and the SRH nexthdr is IPPROTO_UDP (17).
 static __always_inline int process_end_m_gtp6_d(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -188,10 +190,6 @@ static __always_inline int process_end_m_gtp6_d(
     __u16 l3_offset)
 {
     void *data_end = (void *)(long)ctx->data_end;
-
-    // The tail-call target handled SL=0 before splitting by VLAN depth.
-    if (srh->nexthdr != IPPROTO_UDP)
-        return XDP_PASS;
 
     // Parse GTP-U from the payload after SRH
     int srh_total_len = 8 + (srh->hdrlen * 8);
@@ -371,6 +369,8 @@ static __always_inline int process_end_m_gtp6_d_nosrh(
 // - Does NOT decrement SL or update DA
 // - Simply strips GTP-U tunnel and updates SRH nexthdr
 // - Passes to kernel for further SRv6 processing
+// - A tunnel payload the kernel would forward unchanged is dropped, as at
+//   End.M.GTP6.D (endpoint_not_decapsulated)
 //
 // This allows deploying SRv6 with minimal changes to the existing GTP-U infrastructure.
 // The kernel SRv6 stack handles the subsequent segment processing.
@@ -386,10 +386,8 @@ static __always_inline int process_end_m_gtp6_d_di(
     if (!gtp6d_srh_fits_packet(ip6h, srh, data_end))
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
-    if (srh->segments_left == 0)
+    if (srh->segments_left == 0 || srh->nexthdr != IPPROTO_UDP)
         return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
-    if (srh->nexthdr != IPPROTO_UDP)
-        return XDP_PASS;
 
     // Parse GTP-U to determine header size
     int srh_total_len = 8 + (srh->hdrlen * 8);
