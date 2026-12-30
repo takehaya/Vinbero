@@ -240,6 +240,9 @@ static __always_inline int b6_advance(struct xdp_md *ctx, struct ipv6hdr *ip6h,
 {
     __u8 kind = aux->b6_csid.kind;
     if (kind) {
+        void *data_end = (void *)(long)ctx->data_end;
+        if (!srh_packet_fits(ip6h, srh, data_end))
+            return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
         if (kind == B6_REPLACE)
             return b6_replace(ctx, ip6h, srh, aux);
         if (kind != B6_NEXT)

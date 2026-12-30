@@ -194,11 +194,14 @@ func TestXDPProgTransitSRHBounds(t *testing.T) {
 		pkt[off+1], pkt[off+4], pkt[off+3] = c.hdrLen, c.last, c.sl
 		check(c.name, pkt)
 	}
+	pkt := bytes.Clone(frame)
+	pkt[off+1], pkt[off+4], pkt[off+3] = 32, 1, 0
+	check("SL=0 declared SRH past frame", pkt)
 
 	// Include eight bytes of Pad1 TLVs after the list. Test each bound
 	// independently, then admit the exact fit.
 	const size = srhBaseLen + 3*ipv6AddrLen + 8
-	pkt := frame[:off+size]
+	pkt = frame[:off+size]
 	pkt[off], pkt[off+1] = 59, 7 // No Next Header
 	clear(pkt[off+size-8:])
 	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], size-1)

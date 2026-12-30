@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 
@@ -441,15 +442,22 @@ func TestDropReasonStatsDecapHeaders(t *testing.T) {
 				}
 				check(c.name+form.name+" short inner", pkt[:innerOffset(t, pkt)+12], "PKT_PARSE_DROP")
 				if !form.noSRH {
-					check(c.name+" short SRH", pkt[:innerOffset(t, pkt)-1], "PKT_PARSE_DROP")
+					shortReason := "PKT_PARSE_DROP"
+					if c.aux != nil || (c.action == actionEnd && c.flavor == flavorUSD) {
+						shortReason = "SRH_INVALID_DROP"
+					}
+					check(c.name+" short SRH", pkt[:innerOffset(t, pkt)-1], shortReason)
 					// Keep a valid inner packet at the declared offset, but
 					// claim a second segment that would overlap it.
 					pkt[ethHeaderLen+ipv6HeaderLen+4] = 1
 					reason := "PKT_PARSE_DROP"
-					if c.aux != nil {
+					if c.aux != nil || (c.action == actionEnd && c.flavor == flavorUSD) {
 						reason = "SRH_INVALID_DROP" // checked before adjacency resolution
 					}
 					check(c.name+" Last Entry past SRH", pkt, reason)
+					badPayload := append([]byte(nil), pkt...)
+					binary.BigEndian.PutUint16(badPayload[ethHeaderLen+4:], srhBaseLen+ipv6AddrLen-1)
+					check(c.name+" SRH past IPv6 Payload Length", badPayload, reason)
 				}
 			}
 		}

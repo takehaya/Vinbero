@@ -62,16 +62,6 @@ static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_off
     return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
 }
 
-// The SRH starts at the IPv6 payload. Even if the next segment is
-// readable, the rest of the SRH (including TLVs) must fit both bounds.
-static __always_inline int srh_fits_packet(const struct ipv6hdr *ip6h,
-                                           const struct ipv6_sr_hdr *srh,
-                                           const void *data_end)
-{
-    __u32 len = sizeof(*srh) + ((__u32)srh->hdrlen << 3);
-    return len <= bpf_ntohs(ip6h->payload_len) && (const void *)srh + len <= data_end;
-}
-
 // The SID has no segment left to advance and leaves the packet intact.
 // nh is the Next Header of the spent SRH, or of IPv6 without an SRH.
 // A tunnel payload (IPv4, IPv6, Ethernet) without the USD flavor, or an
@@ -109,6 +99,10 @@ static __always_inline int endpoint_init(
     ectx->segments_left = srh->segments_left;
     ectx->l3_offset = l3_offset;
 
+    if (!srh_packet_fits(ip6h, srh, ectx->data_end)) {
+        return -2;
+    }
+
     // RFC 8986: If SL=0, pass to upper layer
     if (ectx->segments_left == 0) {
         return -1;
@@ -119,7 +113,7 @@ static __always_inline int endpoint_init(
 
     // The received list is bounded by the SRH, not by the number of
     // segments that fit in a locally configured headend policy.
-    if (!srh_has_segment(srh, ectx->new_sl) || !srh_fits_packet(ip6h, srh, ectx->data_end)) {
+    if (!srh_has_segment(srh, ectx->new_sl)) {
         return -2;
     }
 
@@ -354,10 +348,14 @@ static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(
         return 0;
     if (action == SRV6_LOCAL_ACTION_END_B6_ENCAPS && (entry->flavor & B6_CSID_FLAG))
         return 0;
+    if (!srh_packet_fits(ip6h, srh, data_end))
+        return -1;
     __u32 len = 8 + ((__u32)srh->hdrlen << 3);
     struct ipv6_sr_hdr *next = (void *)srh + len;
     if ((void *)next + 8 > data_end || next->type != IPV6_SRCRT_TYPE_4)
         return 0;
+    if (!srh_fits_packet_after(ip6h, next, data_end, len))
+        return -1;
     // One call per offset (0, 1 or 2 VLAN tags), as CALL_WITH_CONST_L3 does:
     // a caller may hold l3_offset as a variable (End.AM's return path), and
     // the verifier cannot follow the strip with one.
@@ -601,15 +599,10 @@ static __always_inline int endpoint_handle_usd_nexthop(
         return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     if (want_proto != ADJ_DECAP_ANY && inner_proto != want_proto)
         return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
-    // The inner offset below comes from hdrlen alone, so a malformed SRH
-    // whose Last Entry exceeds the declared length must be refused here
-    // (endpoint_init does not cross-check them at SL=0), or segment list
-    // bytes would be exposed as the inner packet.
-    if (!srh_list_fits(srh))
-        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
-
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
+    if (!srh_packet_fits(ip6h, srh, data_end))
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);

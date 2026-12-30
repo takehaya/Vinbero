@@ -9,6 +9,33 @@
 
 #include "core/srv6.h"
 
+// The SRH starts at the IPv6 payload. Its declared bytes must fit both the
+// IPv6 payload and the received frame; the segment list must also fit the
+// declared extension header length (Last Entry is an index, not a length).
+static __always_inline int srh_fits_packet_after(const struct ipv6hdr *ip6h,
+                                                 const struct ipv6_sr_hdr *srh,
+                                                 const void *data_end,
+                                                 __u32 preceding_len)
+{
+    __u32 len = sizeof(*srh) + ((__u32)srh->hdrlen << 3);
+    return preceding_len + len <= bpf_ntohs(ip6h->payload_len) &&
+           (const void *)srh + len <= data_end;
+}
+
+static __always_inline int srh_fits_packet(const struct ipv6hdr *ip6h,
+                                           const struct ipv6_sr_hdr *srh,
+                                           const void *data_end)
+{
+    return srh_fits_packet_after(ip6h, srh, data_end, 0);
+}
+
+static __always_inline int srh_packet_fits(const struct ipv6hdr *ip6h,
+                                           const struct ipv6_sr_hdr *srh,
+                                           const void *data_end)
+{
+    return srh_list_fits(srh) && srh_fits_packet(ip6h, srh, data_end);
+}
+
 // Strip the outer Ethernet (including tags), IPv6 and SRH headers.
 // At SL=0 no segment was read. Check Last Entry before using Hdr Ext
 // Len as the payload offset, or the inner packet could start in the list.
@@ -16,7 +43,10 @@ static __always_inline int srv6_strip_outer(struct xdp_md *ctx,
                                             const struct ipv6_sr_hdr *srh,
                                             __u16 l3_offset)
 {
-    if (!srh_list_fits(srh))
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ipv6hdr *ip6h = data + l3_offset;
+    if ((void *)(ip6h + 1) > data_end || !srh_packet_fits(ip6h, srh, data_end))
         return 1;
     int len = l3_offset + sizeof(struct ipv6hdr) + sizeof(*srh) + (srh->hdrlen * 8);
     return bpf_xdp_adjust_head(ctx, len) ? 1 : 0;

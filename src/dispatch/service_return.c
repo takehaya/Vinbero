@@ -374,10 +374,11 @@ int tailcall_service_return_am(struct xdp_md *ctx)
                           xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     __u8 sl = srh->segments_left;
-    if (!srh_has_segment(srh, sl) || sl >= MAX_SEGMENTS)
+    void *data_end = (void *)(long)ctx->data_end;
+    if (!srh_packet_fits(ip6h, srh, data_end) ||
+        !srh_has_segment(srh, sl) || sl >= MAX_SEGMENTS)
         TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
-    void *data_end = (void *)(long)ctx->data_end;
     void *seg_base = (void *)srh + 8;
 
     // De-masquerade only frames in the masqueraded form. Forward
