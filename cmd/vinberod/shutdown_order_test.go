@@ -69,6 +69,22 @@ func TestDaemonWatchersTieTheACsToTheDevices(t *testing.T) {
 	}
 }
 
+// The VRF manager is set before the first attach: without it a device is
+// attached without a look at its ACs.
+func TestDevicesAttachWithTheVRFs(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, ok := strings.Cut(string(body), "vin.AttachConfigDevices()")
+	if !ok {
+		t.Fatal("main.go does not attach the config's devices")
+	}
+	if !strings.Contains(before, "\n\t\tvin.SetDeviceVRFs(vrfBgpMgr.VRF())\n") {
+		t.Error("vin.SetDeviceVRFs(vrfBgpMgr.VRF()) does not come before vin.AttachConfigDevices()")
+	}
+}
+
 // The members the start dropped leave the state file only when nothing can
 // fail the start any more.
 func TestStartIsCompleteAfterTheListener(t *testing.T) {

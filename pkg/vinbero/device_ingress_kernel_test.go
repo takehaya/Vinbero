@@ -135,7 +135,12 @@ func testAttachKeepsMaster(t *testing.T, kind, now string) {
 	v, m := newKernelIngress(t)
 	master := joinTenantA(t, v, m, kind)
 	want := addKernelAC(t, v, m, "tenant-a", "tap0")
+	core, logs := observer.New(zap.WarnLevel)
+	m.SetLogger(zap.New(core))
 	old := attachKeepingMasters(t, v, "tap0")
+	if logs.Len() != 0 {
+		t.Fatalf("attaching a port that has its master warned: %v", logs.All())
+	}
 
 	if now != "same tenant" {
 		if err := v.DetachDevice("tap0"); err != nil {
@@ -159,8 +164,7 @@ func testAttachKeepsMaster(t *testing.T, kind, now string) {
 		want = addKernelAC(t, v, m, "tenant-b", "tap0")
 	}
 
-	core, logs := observer.New(zap.WarnLevel)
-	m.SetLogger(zap.New(core))
+	_ = logs.TakeAll()
 	d := attachKeepingMasters(t, v, "tap0")
 	if xdp, _ := attachedPrograms(t, "tap0"); !xdp {
 		t.Fatal("XDP is not on tap0")

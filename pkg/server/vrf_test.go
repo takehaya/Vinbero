@@ -34,10 +34,14 @@ type fakeProgrammer struct {
 	irbEnabled  bool
 	irbErr      error
 	calls       int
+	onIngress   func() // runs during SetIngressVrf
 }
 
 func (f *fakeProgrammer) SetIngressVrf(mapping map[bpf.IngressACKey]uint32) error {
 	f.mapping = mapping
+	if f.onIngress != nil {
+		f.onIngress()
+	}
 	return nil
 }
 
