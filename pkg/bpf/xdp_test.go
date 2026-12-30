@@ -3132,15 +3132,19 @@ func TestXDPProgEndMGtp6DPayloadLengthInsideHeaders(t *testing.T) {
 			if c.frame > 0 {
 				pkt = pkt[:innerOff+c.frame]
 			}
-			before := readStatPackets(t, h)["GTP_DROP"]
+			before := readStatPackets(t, h)
 			ret, out := h.run(pkt)
 			if !c.accept {
 				if ret != XDP_DROP {
 					t.Errorf("got action %d, want XDP_DROP; Payload Length out %d",
 						ret, binary.BigEndian.Uint16(out[ethHeaderLen+4:]))
 				}
-				if d := readStatPackets(t, h)["GTP_DROP"] - before; d != 1 {
-					t.Errorf("GTP_DROP rose by %d, want 1", d)
+				counter := "GTP_DROP"
+				if c.payloadLen < srhLen {
+					counter = "SRH_INVALID_DROP"
+				}
+				if d := readStatPackets(t, h)[counter] - before[counter]; d != 1 {
+					t.Errorf("%s rose by %d, want 1", counter, d)
 				}
 				return
 			}

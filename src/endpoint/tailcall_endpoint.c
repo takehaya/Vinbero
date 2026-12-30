@@ -323,6 +323,8 @@ int tailcall_endpoint_end_m_gtp6_d(struct xdp_md *ctx)
     struct ethhdr *eth;
     struct ipv6_sr_hdr *srh;
     TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
+    if (!gtp6d_srh_fits_packet(ip6h, srh, (void *)(long)ctx->data_end))
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP));
     if (srh->segments_left == 0)
         TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, srh->nexthdr, l3_off));
 

@@ -35,6 +35,17 @@ enum {
     GTP6D_MAX_CHUNKS = (SCRATCH_BUF_SIZE - GTP6D_HEAD_LEN) / GTP6D_CHUNK,
 };
 
+// Keep the SRH bounds check out of the large GTP conversion frame. The
+// endpoint also re-dispatches to a local next SID, whose spent-SRH helper is
+// noinline; inlining this check there would put that call chain over the
+// 480-byte stack budget on the verifier's 512-byte limit.
+static __noinline int gtp6d_srh_fits_packet(const struct ipv6hdr *ip6h,
+                                            const struct ipv6_sr_hdr *srh,
+                                            const void *data_end)
+{
+    return srh_packet_fits(ip6h, srh, data_end);
+}
+
 // Copy the nchunks * 8 bytes of IPv6 + SRH at l3_offset, and the head before
 // them, from data to scratch. Returns 0, or -1 when the packet is shorter.
 static __always_inline int gtp6d_save_outer_headers(
@@ -177,9 +188,6 @@ static __always_inline int process_end_m_gtp6_d(
     __u16 l3_offset)
 {
     void *data_end = (void *)(long)ctx->data_end;
-
-    if (!srh_packet_fits(ip6h, srh, data_end))
-        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     // The tail-call target handled SL=0 before splitting by VLAN depth.
     if (srh->nexthdr != IPPROTO_UDP)
@@ -375,7 +383,7 @@ static __always_inline int process_end_m_gtp6_d_di(
 {
     void *data_end = (void *)(long)ctx->data_end;
 
-    if (!srh_packet_fits(ip6h, srh, data_end))
+    if (!gtp6d_srh_fits_packet(ip6h, srh, data_end))
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (srh->segments_left == 0)
