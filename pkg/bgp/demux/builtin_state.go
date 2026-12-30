@@ -43,9 +43,11 @@ type builtinGroup struct {
 // function may change its answers without a new epoch.
 type builtinDeliveryState struct {
 	groups map[string]*builtinGroup
-	key    func(bgp.RouteEvent) string
-	scans  map[*builtinScanState]struct{}
-	vrfs   func(bgp.RouteEvent) ([]uint32, bool)
+	// large records that groups held many keys since it was last made.
+	large bool
+	key   func(bgp.RouteEvent) string
+	scans map[*builtinScanState]struct{}
+	vrfs  func(bgp.RouteEvent) ([]uint32, bool)
 	// epoch names the claims the claim function answers from, and reports
 	// whether that function's answers change only with the epoch. A plain
 	// group planned under another epoch, or while they may change at any
@@ -255,6 +257,22 @@ func (s *builtinDeliveryState) group(key string) *builtinGroup {
 	return g
 }
 
+// dropGroup forgets a group whose last path is gone. Deleting the last key
+// leaves the map's storage allocated, so a map that was large is replaced once
+// it is empty; a small one is kept for the next route. The caller holds the
+// view lock, as for every transition.
+func (s *builtinDeliveryState) dropGroup(key string) {
+	const keep = 1024
+	delete(s.groups, key)
+	switch {
+	case len(s.groups) >= keep:
+		s.large = true
+	case len(s.groups) == 0 && s.large:
+		s.groups = make(map[string]*builtinGroup)
+		s.large = false
+	}
+}
+
 func (s *builtinDeliveryState) update(ev bgp.RouteEvent, key string, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	// Read the epoch before the claims the group is decided from: a change
 	// after this read is then a new epoch at the next event.
@@ -264,7 +282,7 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, key string, claimedWith
 	if g.plain && g.epoch == epoch && (ev.IsWithdraw || !isClaimed(ev)) {
 		actions := g.updatePlain(ev, path, claimedWithdraw)
 		if len(g.routes) == 0 {
-			delete(s.groups, key)
+			s.dropGroup(key)
 		}
 		return actions
 	}
@@ -317,7 +335,7 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, key string, claimedWith
 		g.delivered[current] = route
 	}
 	if len(g.routes) == 0 {
-		delete(s.groups, key)
+		s.dropGroup(key)
 	}
 	return actions
 }
