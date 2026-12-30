@@ -1,4 +1,4 @@
-# plugin の登録に失敗したときの調べ方
+# plugin の登録に失敗した原因を調べる
 
 <nav class="lab-nav" aria-label="plugin 実習">
 
@@ -6,10 +6,10 @@
 
 </nav>
 
-`plugin register` は XDP プログラムを番号付きの **slot** に登録します。
+`plugin register` は XDP プログラムを番号付きの slot に登録します。
 `plugin cplane register` は制御プレーンの plugin を名前で登録します。
 `--prog`、`--wasm`、`--config` のファイルは CLI を実行した環境で読み、登録内容は `vinberod` が検査します。
-native の実装は daemon に組み込まれています。
+native の実装はデーモンに組み込まれています。
 
 以下のコマンドは [CLI をビルド](getting_started.md)したリポジトリのルートから実行します。
 いずれも登録内容を変更しません。
