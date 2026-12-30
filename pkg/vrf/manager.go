@@ -2345,8 +2345,9 @@ func (m *Manager) retiredACLocked(key runtimeACKey, old uint32, res resolvedACs,
 // A watcher may have deleted or renamed ports while the map was being
 // written. Discard obsolete names so a new AC cannot inherit their
 // ifindexes, and keep the new names on ports still in the map. It reports
-// whether an AC went with its former port after its old name had resolved to
-// another one, whose entry no AC claims now.
+// whether an AC went with its former port after its name had resolved to
+// another one, whose entry no AC may claim now. The AC's name can be another
+// AC's new one (two ports swapped names).
 func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, target *deviceTarget) (unclaimed bool) {
 	programmed := res.programmed
 	for _, s := range snaps {
@@ -2376,6 +2377,8 @@ func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, ta
 			}
 			port := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
 			if id, mapped := m.mapping[port]; mapped && id == s.id {
+				was := programmed[key]
+				unclaimed = unclaimed || was != 0 && was != idx && was != s.programmed[ac]
 				programmed[key] = idx
 			}
 		}

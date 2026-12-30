@@ -285,3 +285,48 @@ func TestReconcileClearsPortWhoseACFollowedRename(t *testing.T) {
 		t.Errorf("kold4 (%d) is in VRF %d, want %d", first.Ifindex, got, tenant)
 	}
 }
+
+func renameLinks(t *testing.T, renames ...[2]string) {
+	t.Helper()
+	for _, r := range renames {
+		if err := netlink.LinkSetName(kernelLink(t, r[0]), r[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// follow has the watcher read the names there are now.
+func follow(v *Vinbero) {
+	present, _ := v.linkOps().links()
+	v.pruneDevices(present, v.linkOps())
+}
+
+// Two ports of one VRF swap names during the map write, after a reconcile
+// resolved one of the names to a third port that had it for a moment. Both
+// ACs keep a port, and neither is the third one.
+func TestReconcileClearsPortWhoseNameWasSwappedAway(t *testing.T) {
+	withKernelNetns(t)
+	for _, name := range []string{"kp4", "kp5", "ku0"} {
+		addTap(t, name)
+	}
+	v, m := newKernelIngress(t)
+	tenant := addKernelAC(t, v, m, "tenant", "kp4")
+	addKernelAC(t, v, m, "tenant", "kp5")
+	first, second, third := attachIngress(t, v, "kp4"), attachIngress(t, v, "kp5"), attachIngress(t, v, "ku0")
+	renameLinks(t, [2]string{"kp4", "ktmp"}, [2]string{"ku0", "kp4"})
+	prog := &hookedProgrammer{Programmer: v.mapOps, afterMap: func() {
+		renameLinks(t, [2]string{"kp4", "ku0"}, [2]string{"kp5", "kp4"}, [2]string{"ktmp", "kp5"})
+		follow(v)
+	}}
+	if err := m.Reconcile(vrf.ResolveByName, prog); err != nil {
+		t.Fatal(err)
+	}
+	if got, mapped := ingressOf(t, v, third.Ifindex); mapped {
+		t.Errorf("ku0 (%d) has no AC but is in VRF %d: %+v", third.Ifindex, got, m.List())
+	}
+	for _, d := range []Device{first, second} {
+		if got, _ := ingressOf(t, v, d.Ifindex); got != tenant {
+			t.Errorf("%s (%d) is in VRF %d, want %d", d.Name, d.Ifindex, got, tenant)
+		}
+	}
+}
