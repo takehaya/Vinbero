@@ -574,8 +574,11 @@ func (d *Demux) ReplayBuiltin(name string, families []bgp.Family) error {
 
 // ReplayBuiltinScoped is ReplayBuiltin with the delivery run inside scope,
 // which holds off live delivery of the tracked families throughout (see
-// apply.ReplayScope). Ordinary unicast can proceed between callbacks unless
-// the replay includes unicast. A nil scope delivers directly.
+// apply.ReplayScope). A replay without unicast leaves the unicast view open,
+// so live unicast proceeds between its callbacks unless a live VPN, EVPN or
+// other tracked update is queued ahead of it: the subscription delivers in
+// order, so that update waits for the replay and all later ones wait behind
+// it. A nil scope delivers directly.
 func (d *Demux) ReplayBuiltinScoped(name string, families []bgp.Family, scope func(deliver func() error) error) error {
 	if d == nil {
 		return nil

@@ -174,6 +174,91 @@ func TestUnicastReplayClaimRollback(t *testing.T) {
 	}
 }
 
+// A unicast route that is still announced must return when the claim on it is
+// rolled back: the peer does not send it again.
+func TestUnicastRefreshRedelivers(t *testing.T) {
+	ev := unicastEvent(bgp.FamilyIPv6Unicast)
+	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{ev.Family: {ev}}}
+	d := New(src, src, nil)
+	var got collector
+	if _, err := d.RegisterBuiltin("applier", nil, got.handle); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	src.emit(ev)
+	d.SetDelegation("operator", func(e bgp.RouteEvent) bool { return e.Family == ev.Family })
+	d.RetractClaimedFromBuiltins()
+	d.SetDelegation("operator", nil)
+	d.RefreshBuiltinClaims()
+	if got.len() != 3 || got.got[0].IsWithdraw || !got.got[1].IsWithdraw || got.got[2].IsWithdraw {
+		t.Fatalf("want advertisement, retraction, advertisement, got %+v", got.got)
+	}
+}
+
+// The two views of a consumer progress independently, but its handler must
+// never run twice at once. Hold it in a call from one view and deliver a
+// route through the other.
+func TestBuiltinHandlerSerialAcrossViews(t *testing.T) {
+	vpn := vpnEvent("65000:1", "10.0.0.0/24", 0x0013)
+	uni := unicastEvent(bgp.FamilyIPv6Unicast)
+	for _, order := range [][2]bgp.Family{{vpn.Family, uni.Family}, {uni.Family, vpn.Family}} {
+		t.Run(string(order[0])+" first", func(t *testing.T) {
+			src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{vpn.Family: {vpn}}}
+			d := New(src, src, nil)
+			entered, resume := make(chan bgp.Family, 2), make(chan struct{})
+			if _, err := d.RegisterBuiltin("applier", nil, func(ev bgp.RouteEvent) {
+				entered <- ev.Family
+				<-resume
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer d.Stop()
+			done := make(chan error, 2)
+			deliver := func(f bgp.Family) {
+				if f == uni.Family {
+					src.emit(uni)
+					done <- nil
+					return
+				}
+				done <- d.ReplayBuiltin("applier", []bgp.Family{f})
+			}
+			go deliver(order[0])
+			if f := <-entered; f != order[0] {
+				t.Fatalf("handler got %s, want %s", f, order[0])
+			}
+			go deliver(order[1])
+			// The second delivery holds its own view from just before it
+			// calls the handler until the handler returns.
+			second := d.consumers[0].viewFor(order[1])
+			for second.mu.TryLock() {
+				second.mu.Unlock()
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case f := <-entered:
+				t.Errorf("handler entered for %s during its call for %s", f, order[0])
+				entered <- f
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(resume)
+			for range order {
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}
+			if f := <-entered; f != order[1] {
+				t.Errorf("handler got %s second, want %s", f, order[1])
+			}
+		})
+	}
+}
+
 // A callback can reuse the caller's slice, but the snapshot must keep
 // reading the families whose views it locked.
 func TestBuiltinReplayKeepsSelectedFamilies(t *testing.T) {
