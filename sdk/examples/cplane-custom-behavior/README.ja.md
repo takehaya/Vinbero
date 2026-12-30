@@ -3,13 +3,14 @@
 operator 独自の SRv6 endpoint behavior を control plane から動かす例です。
 
 実装は共有の [`customcontroller`](../../go/cplane/customcontroller) package にあります。
-この example は WASM の entry point と host transport を提供します。
+ここでは WASM のエントリーポイントと host transport を提供します。
 daemon の native adapter は同じ controller を呼びます。
 
 plugin の仕組みが目的とする用途のうち、この example は cplane half にあたります。
 独自の behavior を定義し、IANA の Private Use 範囲 (0x8000–0x87FF) から番号を付けます。
 その転送は data plane plugin として eBPF の slot に実装します。
-plugin のこの half は、その codepoint を claim し、codepoint を載せた経路を監視し、各広告が示す SID へトラフィックを誘導する headend entry を書き込みます。
+control plane 側の plugin は、その codepoint を claim して対象経路を監視します。
+そして、各広告が示す SID へトラフィックを誘導する headend entry を書き込みます。
 
 Vinbero 自身の applier はこれらの経路を見ません。
 applier は service SID を、その behavior codepoint を見ずに読みます。
@@ -20,11 +21,15 @@ applier は service SID を、その behavior codepoint を見ずに読みます
 
 この用途の送る側と受ける側の両方を動かします。
 
-送る側では、起動時に daemon へ自分の locator から local SID を要求し、その SID が data plane half の入っている eBPF slot を指すようにします。
-daemon は address を確保し、dispatch entry を install し、どの address を確保したかを plugin に伝えます。
+送信側では、起動時に daemon へ自分の locator から local SID を要求します。
+この SID は、data plane 側が登録された eBPF スロットを指すように設定します。
+daemon はアドレスを確保し、dispatch entry をインストールし、確保したアドレスを plugin に伝えます。
 SID の名前は plugin が付け、値は daemon が選びます。
-同じ daemon の稼働中に同じ locator で plugin を作り直すと、名前と address の対応は保たれます。
-locator を変えると SID は新しい address になります (plugin store が有効な既定の設定では、scope が古い locator を許可している間、古い address は drain する間使われ続けます。下の `decap_vrf` を参照してください)。daemon を再起動したときに対応を保つのは、plugin store が有効なときだけです。
+同じ daemon の稼働中に同じ locator で plugin を作り直すと、名前とアドレスの対応は保たれます。
+locator を変更すると、SID には新しいアドレスが割り当てられます。
+plugin store が有効な既定の設定では、scope が古い locator を許可している間、古いアドレスは drain 完了まで引き続き使われます。
+詳しくは後述の `decap_vrf` を参照してください。
+daemon を再起動しても対応関係を維持できるのは、plugin store が有効な場合のみです。
 続けて、設定した prefix をその SID の背後にある prefix として広告し、SID TLV には自分の behavior codepoint を載せます。
 
 経路が広告を待っているときは、daemon のログで key と理由を確認できます。
@@ -49,7 +54,7 @@ binding を戻すと、host は再び経路を広告できます。
 
 そのため、この plugin を動かす 2 つのノードは、vinbero も BGP も何も知らない behavior で互いに到達します。
 
-その後、差分ではなく集合の全体を宣言します。
+その後、差分更新の代わりに集合全体を宣言します。
 daemon は宣言を、この plugin がすでに所有しているものと比べて差分を適用します。
 再起動が問題なく済むのはこのためです。
 新しい instance は何も覚えていない状態で戻り、daemon が経路を replay し、同じ宣言が同じ状態に収束します。
@@ -59,7 +64,9 @@ input policy が prefix も RD もなしで path を withdraw したときは、
 BGP の withdraw は behavior の属性を持ちません。
 1 つの prefix の複数の path は、選択までは別々に保持します。
 この example は、segment を宣言できる path のうち、最小の RD を選び、次に peer、次に数値の path ID で選びます。
-SID が SRv6 の node address でない path (link-local、IPv4-mapped) と、SID Structure に `headend_argument_len` の argument を入れる余地のない path は外します (各 batch の最初の数件は 1 件ずつ warning を出し、残りは件数だけを出します)。
+SID が SRv6 のノードアドレスではない link-local や IPv4-mapped の path は除外します。
+SID Structure に `headend_argument_len` 分の argument を格納する余地がない path も同様に除外します。
+各 batch の最初の数件は 1 件ずつ warning を出力し、残りは件数のみを記録します。
 そのため、こうした path が同じ prefix のほかの path を隠すことも、host が宣言の全体を拒否することもありません。
 
 SDK は BGP の replay の開始から終了まで、batch と tick をまたいで headend の宣言を保留します。
@@ -82,7 +89,8 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
 ```
 
 既定は標準の Go で、このリポジトリでは Go 1.25.5 に固定しています。
-reactor 形式のビルドは `_initialize` と SDK の callback を export し、daemon は wazero を使って WASI preview 1 でそれらを呼び出します。
+reactor 形式のビルドは `_initialize` と SDK のコールバックを export します。
+daemon は wazero を用いて、WASI preview 1 経由でそれらを呼び出します。
 `-trimpath`、`-buildvcs=false`、debug 情報の除去により、commit した artifact を再現可能に保ちます。
 
 host は clock と乱数を与えますが、host の filesystem、環境変数、network への access は与えません。
@@ -116,7 +124,7 @@ VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane/native
 VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane -run 'TestExample|TestNativeCustomBehaviorIntegration'
 ```
 
-差分テストは、configure の時点の transaction、encode した出力、event の status、log、再試行を比べます。
+差分テストでは、configure 時のトランザクションとエンコード結果に加え、イベントの status、ログ、再試行の動作を比較します。
 Manager の統合テストは、両方の backend で、期待する転送 map と認可の検査に同じものを使います。
 
 ## 動かす
@@ -138,7 +146,8 @@ daemon を動かし、CLI をビルドした (`make build`) 状態で、リポ�
 ```
 
 受信側には `--config` は要りません。
-plugin は起動時に自分の登録を読み、claim した behavior (`--behavior`) を steering の対象にし、headend scope の prefix (`--headend-prefix`) を受け付けます。
+plugin は起動時に自身の登録情報を読み込みます。
+そして、claim した behavior (`--behavior`) を steering の対象とし、headend scope の prefix (`--headend-prefix`) を受け付けます。
 
 送信側はさらに SID を確保し、その背後の prefix を広告します。
 locator、VRF、endpoint slot は登録が与え、plugin だけが知っているものを設定に書きます。
@@ -209,7 +218,8 @@ group の key は prefix で、group は選んだ path の source handle を示�
 経路が変わったときは影響する prefix だけを宣言するので、その費用は経路の数とともに増えません。
 ただし host は、全量 apply の間隔ごとに 1 回、全量 apply で集合の全体を書き直します。
 replay の間は何も宣言しません。
-replay の終わりに、entry を持つすべての prefix を 1 回の commit あたり最大 1,024 group ずつ宣言し、最後の commit で宣言の完了を述べます。
+replay の終わりには、entry を持つすべての prefix を 1 回の commit あたり最大 1,024 group ずつ宣言します。
+最後の commit で宣言完了を通知します。
 これにより host は、replay にもう含まれない prefix の group を消します。
 plugin は host が受け取ったものを記録せず、group を宣言し直すこともしません。
 host は、受け取ったものの適用できない group を保持して再試行し、受け取らなかった commit の後には plugin の入力を replay します。
@@ -226,7 +236,7 @@ context は許可された context を示すだけで entry を変えないの�
 policy が同じ prefix の経路を許す 2 つの登録はどちらもその prefix を宣言し、host は 2 つ目を拒否します。
 policy がないときに別の owner の宣言を拒否するのと同じです。
 入力が不完全な間、host は宣言を開くことを拒否します。
-plugin はそれを 1 回 log に出し、event や tick のたびではなく、次の replay が終わったときに宣言し直します。
+plugin はその旨を 1 回だけログに記録し、イベントや tick ごとの再試行は行わず、次の replay 完了時に宣言し直します。
 host がほかの理由で拒否した composition は、log に出し、次に経路が変わったときに宣言し直します。
 
 ## 設定
@@ -280,10 +290,13 @@ key があれば書いたとおりに使うので、`"slot": 0`、`"locator": ""
 key は上の名前と完全に一致し、1 回だけ現れる必要があります。
 
 設定が与えた値は、登録と一致していなければなりません。
-登録が claim していない behavior、headend scope の外の受信 prefix、scope の外の locator、VRF、slot を与えると、登録は両方の値を示す error で失敗します。
+登録で claim していない behavior や、headend scope 外の受信 prefix を指定すると登録が失敗します。
+scope 外の locator、VRF、スロットを指定した場合も同様で、いずれの場合も設定値と登録値の両方を示すエラーが返ります。
 登録が複数の候補を挙げていて設定がどれも指定しないときは、登録が失敗し、1 つを指定するよう求めます。
-登録が何も許可していない軸は検査しませんが、host は scope の外の宣言をすべて拒否します。
-登録が、その key を使う capability (`local_sid`、`advertise`、`headend`) を許可していて VRF を 1 つも許可していないときに、`decap_vrf` か `vrf`、または global VRF 以外の `headend_vrf` を設定すると、起動時に warning を log に出します。host はその VRF のものをすべて拒否するためです。
+登録時に許可が未指定の軸については起動時に検査しません。ただし、host は scope 外の宣言をすべて拒否します。
+`local_sid`、`advertise`、`headend` のいずれかの capability が許可されている一方で、VRF が 1 つも許可されていない場合があります。
+この状態で `decap_vrf`、`vrf`、または global 以外の `headend_vrf` を設定すると、起動時に warning がログへ出力されます。
+host がその VRF に対する操作をすべて拒否するためです。
 広告する設定の behavior は、登録が何も claim していなくても検査します。
 host が広告するのは、登録が claim した codepoint か、VPNv4 の既定値の End.DT4 だけです。
 そのため、claim していない behavior を持つ送信の設定は、`0x8001` の fallback も含めて登録に失敗し、`--behavior` を求められます。
@@ -303,10 +316,11 @@ desired set を組み立てる前にそれらを除くことで、拒否され�
 
 plugin が広告できるのは、自分に確保された SID だけです。
 plugin が確保していない SID は別の VRF のものかもしれないので、daemon はほかの SID を指す経路を拒否します。
-operator が plugin の外で用意した SID を plugin が広告するには、scope の model がまだ持っていない、operator による明示的な grant が要ります。
+operator が plugin の外で用意した SID を plugin から広告するには、operator による明示的な grant が必要です。
+現在の scope モデルはこの仕組みを持っていません。
 そのため、指定した SID を広告する mode はありません。
 
-route distinguisher と route target は、この設定ではなく VRF の binding から取ります。
+route distinguisher と route target は、この設定ファイルからは指定せず VRF の binding から取得します。
 plugin はそれらを指定できません。
 peer がどの VPN に経路を import するかを決めるのがそれらだからです。
 

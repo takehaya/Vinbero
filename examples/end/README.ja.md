@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-Vinbero XDPによるSRv6 End操作のデモ環境です。
+Vinbero XDP による SRv6 End 操作のデモ環境です。
 
 ## トポロジー
 
@@ -14,12 +14,13 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-**パケットの流れ（host1→host2の例）:**
-1. host1が172.0.2.1にpingを送信
-2. router1がSRv6カプセル化（T.Encaps）してSegment List: [fc00:2::1, fc00:3::3]を付与
-3. **router2 (Vinbero XDP)** がfc00:2::1でEnd操作を実行（SL減少、次のセグメントへ）
-4. router3がfc00:3::3でEnd.DX4を実行（IPv4に戻す）
-5. host2がpingを受信
+host1 から host2 へのパケットの流れは次のとおりです。
+
+1. host1 が `172.0.2.1` に ping を送信します。
+2. router1 が SRv6 カプセル化（T.Encaps）を行い、Segment List `[fc00:2::1, fc00:3::3]` を付与します。
+3. router2（Vinbero XDP）が `fc00:2::1` で End 操作を実行し、SL を減算して次のセグメントへ転送します。
+4. router3 が `fc00:3::3` で End.DX4 を実行し、IPv4 パケットに戻します。
+5. host2 が ping を受信します。
 
 ## クイックスタート
 
@@ -31,7 +32,7 @@ sudo ./teardown.sh # クリーンアップ（環境削除）
 
 ## 手動実行
 
-namespace と veth は setup.sh が `end-` を前置します (例: namespace `end-router2`、veth `end-rt3rt2`)。TOPO_NS_PREFIX を変えた場合はこの prefix も読み替えてください。
+`setup.sh` は namespace `end-router2` や veth `end-rt3rt2` のように、namespace と veth の名前に `end-` を前置します。`TOPO_NS_PREFIX` を変更した場合は、この prefix も読み替えてください。
 
 ### 1. 環境構築とVinbero起動
 
@@ -66,7 +67,7 @@ sudo ip netns exec end-host2 ping -c 3 172.0.1.1
 sudo ip netns exec end-router3 tcpdump -i end-rt3rt2 -n ip6
 ```
 
-SRv6 Routing Header (RT6) でsegleft: 1→0、DA: fc00:2::1→fc00:3::3の変化が確認できます。
+SRv6 Routing Header（RT6）で `segleft` が `1` から `0` へ、DA が `fc00:2::1` から `fc00:3::3` へ変化することを確認できます。
 
 ### 4. 環境のクリーンアップ
 ```bash

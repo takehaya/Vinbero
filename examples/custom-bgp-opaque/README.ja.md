@@ -1,6 +1,6 @@
 # 双方向の独自 BGP opaque family と argument 付き SID の例
 
-2 台の Vinbero PE (`PE1` と `PE2`) が、同じ WASM の control plane plugin ([cplane-opaque-session](../../sdk/examples/cplane-opaque-session)) を使って、独自の MP-BGP `(AFI=1, SAFI=220)` opaque family (`slice_session`) を交換します。そして、交渉で決めた 32 bit の SRv6 SID の argument (`LOC:FUNC:ARG::`) を XDP ([plugin-opaque-session](../../sdk/examples/plugin-opaque-session)) で検証してから、`vrf-cust` へ decap します。
+2 台の Vinbero PE (`PE1` と `PE2`) が、独自の MP-BGP `(AFI=1, SAFI=220)` opaque family (`slice_session`) を交換します。両 PE では同じ WASM プラグイン ([cplane-opaque-session](../../sdk/examples/cplane-opaque-session)) を使います。交渉で決めた 32 bit の SRv6 SID argument (`LOC:FUNC:ARG::`) は、XDP プラグイン ([plugin-opaque-session](../../sdk/examples/plugin-opaque-session)) が検証します。検証を通過したパケットを `vrf-cust` へデカプセル化します。
 
 ```text
 host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.10)
@@ -51,4 +51,4 @@ sudo ./test.sh
 sudo ./teardown.sh
 ```
 
-XDP plugin と controller は aux の payload の並びを共有します (`sdk/examples/plugin-opaque-session/plugin.c` の `struct plugin_opaque_session_aux` と、`sdk/examples/cplane-opaque-session/controller.go` の `EncodeAux`)。どちらも schema version 2 を持ちます。片方を変えたら、もう片方も同じ version で作り直してください。endpoint はその version だけを受け付けます。
+XDP プラグイン (`sdk/examples/plugin-opaque-session/plugin.c` の `struct plugin_opaque_session_aux`) と controller (`sdk/examples/cplane-opaque-session/controller.go` の `EncodeAux`) は、aux payload のレイアウトを共有しています。いずれも schema version 2 を使います。片方を変更した場合は、もう片方も同じバージョンでビルドし直してください。endpoint はそのバージョンのみを受け付けます。

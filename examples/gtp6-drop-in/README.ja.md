@@ -2,13 +2,14 @@
 
 *(English: [README.md](./README.md))*
 
-RFC 9433のDrop-Inモード: 既存のGTP-Uインフラに最小限の変更でSRv6を導入するデモ環境です。
+RFC 9433 の Drop-In モードを用いて、既存の GTP-U インフラに最小限の変更で SRv6 を導入するデモ環境です。
 
 ## 概要
 
-Vinbero の End.M.GTP6.D.Di は SRv6 パケットの中に載った GTP-U を認識する SID-triggered endpoint です。Drop-In モードでは:
-- SL の減算も DA の更新も**行わない**
-- パケットを**一切書き換えず** `XDP_PASS` でカーネルの SRv6 スタックに委譲する
+Vinbero の `End.M.GTP6.D.Di` は、SRv6 パケットに載った GTP-U を認識する SID-triggered endpoint です。Drop-In モードでは次のように動作します。
+
+- SL の減算も DA の更新も行いません。
+- パケットを一切書き換えず、`XDP_PASS` でカーネルの SRv6 スタックに委譲します。
 
 GTP-U のバイトが残ったまま nexthdr だけ書き換えると不整合なパケットになるため、Vinbero は意図的に無改変で渡します。これにより既存の GTP-U 転送インフラをほぼそのまま維持しつつ SRv6 ドメインと統合できます。
 
@@ -30,9 +31,9 @@ sudo ./teardown.sh
 
 ## 動作
 
-1. パケット受信: `[IPv6][SRH(nexthdr=UDP)][UDP:2152][GTP-U][Inner IP]`
-2. Vinbero XDP: SRH nexthdr が UDP かつ GTP-U が妥当であることを検証
-3. パケットを書き換えずに `XDP_PASS` でカーネルに委譲 (SL/DA/nexthdr は不変)
-4. カーネル SRv6 スタックがそのまま処理
+1. `[IPv6][SRH(nexthdr=UDP)][UDP:2152][GTP-U][Inner IP]` の形式でパケットを受信します。
+2. Vinbero XDP が、SRH の `nexthdr` が UDP であり GTP-U ヘッダが妥当であることを検証します。
+3. SL、DA、`nexthdr` を変更せずに、`XDP_PASS` でカーネルへ委譲します。
+4. カーネルの SRv6 スタックがそのまま後続処理を行います。
 
-変換が無いため、`test.sh` は per-slot 呼び出しカウンタ (`vinbero stats slot show`) で Di プログラムが当該パケットに対して実行されたことを確認します。netns example のクライアントバイナリは `vinbero` です (`out/bin/vbctl` はありません。`vbctl` は interop-clab の Docker image 内の symlink です)。
+変換を行わないため、`test.sh` は per-slot 呼び出しカウンタ (`vinbero stats slot show`) を見て、Di プログラムが対象パケットに対して実行されたことを確認します。netns example のクライアントバイナリは `vinbero` です。`out/bin/vbctl` は存在せず、`vbctl` は interop-clab の Docker イメージ内にあるシンボリックリンクです。

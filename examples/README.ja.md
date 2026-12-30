@@ -2,14 +2,14 @@
 
 *(English: [README.md](./README.md))*
 
-VinberoのSRv6機能を実際に試せるPlayground環境です。
+Vinbero の SRv6 機能を実際に試せる Playground 環境です。
 
-ここには2系統のサンプルがあります。
+ここには 2 系統のサンプルがあります。
 
-- netns example（このディレクトリ直下の `end-*` / `headend-*` / `gtp*-*`）。各 SRv6 機能を単独の Linux network namespace 上で検証する自己完結スクリプト。`test.yaml` の matrix に登録した example を CI で並列実行します。matrix 未登録の example はローカル実行のみです。
-- interop ラボ（[`interop-clab/`](interop-clab/README.ja.md)）。Vinbero を FRR など第三者実装と相互運用させる containerlab シナリオ群。
+- netns example は、このディレクトリ直下の `end-*` / `headend-*` / `gtp*-*` に置かれた自己完結型のスクリプトです。各 SRv6 機能を単独の Linux network namespace 上で検証します。`test.yaml` の matrix に登録した example を CI で並列実行し、matrix 未登録の example はローカルのみで実行します。
+- interop ラボは、[`interop-clab/`](interop-clab/README.ja.md) に置かれた containerlab シナリオ群です。Vinbero を FRR などの第三者実装と相互運用させて検証します。
 
-このページは netns example を説明します。interop ラボは [`interop-clab/README.ja.md`](interop-clab/README.ja.md) を参照してください。
+このページでは netns example を説明します。interop ラボについては [`interop-clab/README.ja.md`](interop-clab/README.ja.md) を参照してください。
 
 ## 前提のビルド
 
@@ -32,30 +32,31 @@ sudo ./teardown.sh # クリーンアップ
 
 各 example は固有のプレフィックスで独自の namespace 空間を持つため（例: `end-host1`、`dx4-router1`）、衝突なく並列実行できます。
 
-## 新しいExampleの追加
-1. **ディレクトリを作成**: `examples/<name>/`
-2. **必要なファイル**:
+## 新しい example を追加する
+
+1. `examples/<name>/` ディレクトリを作成します。
+2. 次のファイルを配置します。
    - `README.md`: シナリオの説明
-   - `setup.sh`: 環境構築（`common/`の関数を使用）
-   - `test.sh`: テスト実行
-   - `teardown.sh`: クリーンアップ
-   - `vinbero_*.yaml`: Vinbero設定
-3. **プレフィックス設定**: 他 example と衝突しない固有のプレフィックスを `TOPO_NS_PREFIX` に設定します。ディレクトリ名から導くか、短い固有文字列を直接指定します。
+   - `setup.sh`: `common/` の関数を使った環境構築スクリプト
+   - `test.sh`: テスト実行スクリプト
+   - `teardown.sh`: クリーンアップスクリプト
+   - `vinbero_*.yaml`: Vinbero の設定ファイル
+3. 他の example と衝突しない固有のプレフィックスを `TOPO_NS_PREFIX` に設定します。ディレクトリ名から導くか、短い固有文字列を直接指定します。
    ```bash
    EXAMPLE_NAME="$(basename "$SCRIPT_DIR")"
    export TOPO_NS_PREFIX="${TOPO_NS_PREFIX:-${EXAMPLE_NAME}-}"
    # または短い固有プレフィックス: export TOPO_NS_PREFIX="${TOPO_NS_PREFIX:-dx4-}"
    ```
-4. **ワークフローに追加**: `.github/workflows/test.yaml`の`Integration Test`ジョブの`matrix.example`に追加
+4. `.github/workflows/test.yaml` の `Integration Test` ジョブにある `matrix.example` に追加します。
 
 ## 共通機能
 
-各exampleで使える共通ユーティリティ：
+各 example で使える共通ユーティリティは次のとおりです。
 
-- **`common/netns.sh`**: namespace操作（create/delete/srv6有効化/sysctl設定）
-- **`common/veth.sh`**: vethペア作成とIP設定（IPv4/IPv6自動判定）
-- **`common/test_utils.sh`**: テストヘルパー（ping疎通確認、vinberodデーモン起動/readyチェック、root権限チェック、カラー出力）
-- **`common/topologies/three_router.sh`**: 3ルータートポロジーの構築/削除（設定変数でカスタマイズ可能）
+- `common/netns.sh`: namespace の作成や削除、SRv6 の有効化、sysctl の設定
+- `common/veth.sh`: veth ペアの作成と IP 設定（IPv4 / IPv6 自動判定）
+- `common/test_utils.sh`: ping 疎通確認、`vinberod` デーモン起動と ready チェック、root 権限チェック、カラー出力などのテストヘルパー
+- `common/topologies/three_router.sh`: 設定変数でカスタマイズ可能な 3 ルータートポロジーの構築と削除
 
 ## Example一覧
 
@@ -113,15 +114,15 @@ sudo ./teardown.sh # クリーンアップ
 | ディレクトリ | 機能 | 説明 |
 |---|---|---|
 | `device-attach/` | DeviceService | device の実行時 attach と detach、再起動後の再 attach、bridge member の実行時追加 |
-| `cni-l3/` | CNI plugin | `vinbero` CNI plugin で 2 PE の pod を VRF に接続する。ADD / CHECK / DEL、VPNv4 /32 の広告と withdraw |
-| `cni-l2/` | CNI plugin | `vinbero` CNI plugin で 2 PE の pod を EVPN bridge domain に接続する。ADD / CHECK / DEL、node をまたぐ ARP / ping、bridge domain の分離、bridge の host stack hardening |
-| `graceful-restart/` | settings.graceful_restart | 2 PE の pod の間に ping を流しながら vinberod を SIGTERM と SIGKILL で再起動する。ping の損失 0、device の引き継ぎ、End-of-RIB の後の掃除 |
+| `cni-l3/` | CNI plugin | `vinbero` CNI plugin による 2 PE の pod の VRF 接続（ADD / CHECK / DEL、VPNv4 /32 の広告と withdraw） |
+| `cni-l2/` | CNI plugin | `vinbero` CNI plugin による 2 PE の pod の EVPN bridge domain 接続（ADD / CHECK / DEL、node をまたぐ ARP / ping、bridge domain の分離、bridge の host stack hardening） |
+| `graceful-restart/` | settings.graceful_restart | 2 PE の pod 間に ping を流しながらの `vinberod` の SIGTERM / SIGKILL 再起動（ping 損失 0、device の引き継ぎ、End-of-RIB 後の掃除） |
 
 ### Plugin Extension
 
 | ディレクトリ | 機能 | 説明 |
 |---|---|---|
-| [`custom-cdplane-behavior/`](custom-cdplane-behavior/README.ja.md) | Cplane + Dplane | JSON設定による送信元prefixの許可、BGPによるSID広告とVRFへのデカプセル化、Native／WASMの動的交換 |
+| [`custom-cdplane-behavior/`](custom-cdplane-behavior/README.ja.md) | Cplane + Dplane | JSON 設定による送信元 prefix の許可、BGP による SID 広告と VRF へのデカプセル化、Native／WASM の動的交換 |
 | [`custom-bgp-opaque/`](custom-bgp-opaque/README.ja.md) | Cplane + Dplane | 独自の MP-BGP opaque family `(AFI=1, SAFI=220)` による双方向の交渉と、argument 付き SID の XDP 検証 |
 
-plugin による拡張は SDK で行います。サンプル (ビルド確認 + E2E デモ) は [`../sdk/examples/`](../sdk/examples/) 参照、plugin の書き方は [Plugin SDK ドキュメント](../docs/design/ja/plugin-sdk.md) 参照。
+plugin による拡張は SDK で行います。ビルド確認と E2E デモを含むサンプルは [`../sdk/examples/`](../sdk/examples/) を、plugin の書き方は [Plugin SDK ドキュメント](../docs/design/ja/plugin-sdk.md) を参照してください。

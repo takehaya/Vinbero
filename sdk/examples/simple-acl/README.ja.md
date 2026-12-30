@@ -3,7 +3,7 @@
 外側の IPv6 の送信元アドレスが、userspace から書き込む deny-list にあるパケットを drop します。
 この deny-list は BPF の hash map である `acl_deny_map` です。
 それ以外のパケットは `bpf_tail_call` で vinbero の built-in の End に渡すので、SID は ACL の付いた End として働きます。
-`XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡り、その SID を持たないカーネルは処理しません。
+`XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡ります。カーネル側にその SID は存在しないため、パケットはそのまま破棄されます。
 
 この example は次のことを示します。
 
