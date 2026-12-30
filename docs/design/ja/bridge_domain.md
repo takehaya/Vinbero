@@ -241,6 +241,7 @@ tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写�
   次の ageing でその MAC を広告しないよう、vinberod は `fdb_map` に記録した port を確認します。
   port がすでに存在しなければ、該当する動的なローカルエントリを削除します。
   port がこの bridge から外れ、今もその MAC を自身のアドレスに使っている場合も同様です。
+  ただし、同じ BD に登録した新しい bridge に port が移っていれば、古い bridge からの削除通知を無視し、エントリを残します。
   bridge に属さない port で XDP が学習した MAC は、port が存在し、port 自身の MAC と異なれば残します。
 - どちらの ageing 処理でも、bridge が `fdb_map` と同じポートに持つローカル MAC は残します。ホストが別の bridge ポートへ移ると、XDP が移動先ポートを監視していなくても古いエントリは通常どおり ageing で消え、RT2 も取り下げます。その後 bridge が再学習するか、vinberod が FDB を replay すると再び RT2 を広告できます。
 - bridge が MAC の期限切れを通知しても、直近 30 秒以内に `fdb_map` のエントリが更新されていれば、エントリと RT2 を残します。XDP 経由でリモートとだけ通信するホストは bridge から見えないためです。bridge の FDB を replay したときも更新時刻を更新します。以降に更新がなければ ageing で消えます。
