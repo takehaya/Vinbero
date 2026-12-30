@@ -77,14 +77,6 @@ C-SID 固有のパケット数計測については、[C-SID のパケット数]
 | `HOP_LIMIT_DROP` | Hop Limit / TTL が 1 以下だった。対象は、kernel に渡せなかった C-SID のパケット、トランジット SID (End / End.X / End.T / End.B6.Insert / End.B6.Encaps / End.AD / End.AM / End.M.GTP6.D)、End.X USD の内側パケット、End.DT4/DT6/DT46、End.DX4/DX6、USD が SID を結び付けた device (VRF device など) で引いた内側パケット、End.AS や End.AD の復路の回線で service が返したパケット、L3 headend が encap するパケットのうち、入口の kernel の table での経路が blackhole、unreachable、prohibit (VRF の unreachable default など) か encap する経路のもの、XDP で EVPN IRB がルーティングしたパケット | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認する |
 | `SLOT_EMPTY_DROP` | SID または L3 の headend entry が program の無い plugin の slot を指しており (plugin が未登録、または起動時の load し直しに失敗した)、kernel が届いたままのパケットを転送するところだった。headend entry ならトンネルの外へ、SID ならその SID を覆う経路へ出て行く。kernel が転送しないパケット (この node のアドレスあて、kernel 自身の seg6local や seg6 encap の経路、経路の無い宛先、転送しないポート) はこれまでどおり進む。kernel へ渡し、SID のパケットならその前に global VRF の覆う headend entry にかかる。tenant の VRF の headend entry のパケットも kernel へ渡し、kernel がその VRF で経路を引く | `vinbero plugin list` で slot を、起動時の log で load に失敗した plugin を確認し、`vinbero plugin register` で登録し直す |
 | `SEGMENTS_LEFT_DROP` | segment list を終える SID (End.DX4 / DX6 / DT4 / DT6 / DT46 / DX2 / DX2V / DT2 / DT2M) に、SRH の Segments Left が 0 より大きいパケットが届き、RFC 8986 のとおり破棄した。kernel へ渡すと、kernel が変更の無いまま転送するか、SID が End であるかのように segment list を進める | 送信側の headend が作る segment list を確認する。service SID は最後の segment でなければならない |
-| `VRF_DENY_DROP` | `vrfs.default_deny: true` の環境で、どの VRF の AC にも属さないポートや VLAN のパケットを破棄した | `vinbero vrf show` で AC 設定を確認します。アンダーレイポートは `global` VRF の AC に登録してください。 |
-| `VLAN_UNMAPPED_DROP` | テナント VRF に属するポートへ未登録の VLAN タグが届いた、または `End.DX2V` で内側フレームが非タグまたは VLAN テーブル未登録だった | 必要な VLAN を `vinbero vrf ac-add`、`vinbero hl2 create`、または `vinbero vt create` で登録します。 |
-| `PKT_PARSE_DROP` | パケット長不足、必須 aux 欠落、`bpf_xdp_adjust_head` 失敗、セグメント数不正、または EVPN IRB 転送先の headend slot にプログラムが無く破棄した | 入力フレームの MTU と VLAN タグ長、および対象 SID / Headend エントリの aux と slot 設定を確認します。 |
-| `SRH_INVALID_DROP` | SRH の `Segments Left` 範囲超過、`Hdr Ext Len` 不足、PSP / USP の SRH 除去失敗、または GTP-U endpoint（`End.M.GTP6.E` / `End.M.GTP4.E`）が受け付けない `Segments Left` だった | 送信元ノードが生成した SRH の `Hdr Ext Len`、`Last Entry`、`Segments Left` を確認します。 |
-| `HOP_LIMIT_PASS` | [NEXT-C-SID の shift または REPLACE-C-SID の更新](usid.md) 後に Hop Limit が切れたパケットを、ICMPv6 Time Exceeded 応答のため Linux へ渡した | IPv6 フォワーディングと更新後の宛先への経路を確認します。`traceroute` に `*` が残る場合は ICMPv6 フィルタやレート制限を確認してください。classic SID と `uB6` は応答せず破棄します。 |
-| `HOP_LIMIT_DROP` | 転送対象のパケットで Hop Limit または TTL が 1 以下だった。中継 SID、デカプセル化後の内側パケット、Service Proxy 復路、EVPN IRB、および入口のカーネル経路表で `blackhole` / `unreachable` / `prohibit` / `encap` 経路に一致する L3 Headend パケットなどが該当する | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認します。詳細な判定条件は [forwarding_model.md](forwarding_model.md) を参照してください。 |
-| `SLOT_EMPTY_DROP` | SID または L3 Headend エントリが未登録のプラグイン slot（または起動時の再ロードに失敗した slot）を指しており、そのままカーネルへ渡すとカプセル化や SID 処理なしで転送されてしまうため破棄した | `vinbero plugin list` で slot 状態を確認し、起動ログで失敗理由を調べたうえで `vinbero plugin register` で登録し直します。 |
-| `SEGMENTS_LEFT_DROP` | セグメント列を終端する SID（`End.DX4` / `DX6` / `DT4` / `DT6` / `DT46` / `DX2` / `DX2V` / `DT2` / `DT2M`）に `Segments Left > 0` の SRH が届いたため、RFC 8986 に従って破棄した | 送信側 Headend のセグメントリストを確認します。サービス SID はセグメント列の末尾に配置してください。 |
 
 ### Headend 外側カプセル化 / ECMP
 
@@ -117,24 +109,6 @@ C-SID 固有のパケット数計測については、[C-SID のパケット数]
 | `REDIRECT_TC_META_FAIL` | driver が XDP の metadata を書かせず、そうした redirect を tc へ渡せなかった。native XDP では破棄される | NIC driver が XDP の metadata に対応しているか確認する |
 | `L2_HAIRPIN_DROP` | XDP モード BD で学習済み出力ポートが入力ポートと一致したためヘアピン防止で破棄した | `vinbero fdb list` で MAC 学習先インターフェースを確認する |
 | `L2_NO_FLOOD_DROP` | End.DT2 / End.DT2M が、bridge (`bridge_name`) も xdp モードの port の map も無い BD でフレームを flood するところだった (宛先 MAC が FDB に無いか、remote PE の向こうにある) ので破棄した。kernel へ渡すと、tenant のフレームが受信した uplink の stack に入る | SID に `bridge_name` を設定するか、BD を xdp モードにして port を入れ、flood 先の port を用意する。local の FDB entry あての既知のユニキャストには影響しない |
-| `DECAP_REDIRECT` | `End.DT4` / `DT6` / `DT46` や nexthop 指定なしの `End.DX4` / `DX6` で、デカプセル化後の FIB 転送に成功した | 正常系のカウンタです。 |
-| `DECAP_FIB_DROP` | デカプセル化後の内側 FIB 検索で `blackhole`、`unreachable`、`prohibit` が返り破棄した | `ip route show table <vrf_table>` で VRF 内の経路を確認します。 |
-| `DECAP_KERNEL` | デカプセル化後のパケットをカーネルへ渡した（同一ポート折り返しや TC 経由の隣接解決待ちを含む） | 一時的な ARP / NDP 解決で増えます。増え続ける場合は隣接到達性を確認します。 |
-| `DECAP_NOT_HANDED` | VRF テーブルでのデカプセル化後 lookup が転送不可（`NOT_FWDED` など）またはエラーとなり破棄した | VRF デバイスの `forwarding` sysctl と経路種別を確認します。 |
-| `DECAP_META_FAIL` | VRF 内の隣接未解決パケットを TC へ引き継ぐ際に、XDP metadata 領域を確保できず破棄した | NIC ドライバの XDP headroom と metadata 対応状況を確認します。 |
-| `DECAP_TC_NEIGH` | TC へ引き継いだデカプセル化パケットや GTP-U パケットを `bpf_redirect_neigh` で送信した | 正常な隣接解決フォールバックです。 |
-| `DECAP_PROTO_DROP` | L2 デカプセル化や `End.DT46` / `End.DX4` / `End.DX6` で未対応の内側プロトコル（`nexthdr`）を受信した、または SRH の無いトンネルペイロードをデカプセル化しない SID が転送防止のため破棄した | 送信側 Headend のカプセル化モードと、受信側 SID の action や flavor（USD の有無）の組み合わせを確認します。 |
-| `ADJ_HANDED` / `ADJ_TC_NEIGH` | `uA`、`End.X(REP)`、`End.X` USD、nexthop 付き `End.DX4` / `DX6` で隣接未解決のパケットを TC の `bpf_redirect_neigh` へ引き継いだ（link-local の nexthop では `End.X` を含め毎パケット引き継ぐ） | 一時的な NDP 解決で増えます。link-local の adjacency ではパケットごとに加算されます。 |
-| `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決できない、データプレーンで転送できない nexthop だった、または XDP metadata 確保に失敗して破棄した | SID に設定した `nexthop` への経路、SID 作成時の警告ログ、NIC の metadata 対応を確認します。 |
-| `USID_DROP` | `uN` / `uA` / `uT` で aux のブロック長不正、LBS 変換失敗、保留中 SID への一致、`uT` の FIB 未解決、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID プレフィックス、ブロック長、VRF 紐付けを確認します。 |
-| `REPLACE_CSID_DROP` | REPLACE-C-SID で aux 設定不正、コンテナ境界超過、または FIB 未解決により破棄した | C-SID 長（16 / 32 bit）と SRH のコンテナ構成を確認します。 |
-| `LOCAL_HANDOFF_DROP` | 次のセグメントが自ノードの local SID だったが、その SID が保留中だった、または tail call 引き渡しに失敗した（1パケットあたり 33 回の tail call 上限超過、または空 slot） | `vinbero sid get --trigger-prefix <SID>` で対象 SID を確認し、セグメント列に自ノードの SID が過剰に連続していないか調べます。 |
-| `GTP_DROP` | GTP-U 系 behavior（`H.M.GTP4.D` / `GTP6.D` / `End.M.GTP6.D` / `GTP4.E` / `GTP6.E`）で GTP-U 長さ不正、外側 IPv6 Payload Length 不足、`args_offset` 範囲外、内側プロトコル異常、または TC 引き継ぎ時の metadata 書き込み失敗により破棄した | GTP-U パケット形式、外側 IPv6 の Payload Length、SID / Headend の `args_offset`、および NIC の metadata 対応を確認します。 |
-| `SERVICE_PROXY_DROP` | `End.AS` / `End.AD` / `End.AM` の往路または復路（`service_return`）で、キャッシュ未学習、プロトコル不一致、または aux 不正により破棄した（復路の外側 FIB 失敗は `ENCAP_FIB_DROP` / `ENCAP_NO_NEIGH_PASS` に計上） | `vinbero sid list` の `IFACE_IN`、`OIF`、`INNER` とサービス側インターフェース設定を確認します。 |
-| `REDIRECT_TC_HANDED` / `REDIRECT_TC_TX` | native XDP の redirect を受けないデバイス（bridge や VLAN デバイスなど）への転送を TC へ引き継ぎ、TC が送信した（[forwarding_model.md](forwarding_model.md#xdp-の-redirect-を受けない-device-への転送)） | 正常動作です。GRO で複数フレームがまとまるため `TX` が `HANDED` より少なくなることがあります。`HANDED` だけが増えて `TX` が 0 のままなら、入口ポートの TCX 動作やドライバの metadata 引き継ぎを確認します。 |
-| `REDIRECT_TC_META_FAIL` | ドライバが XDP metadata を書き込めず、仮想デバイス向け redirect を TC へ引き継げなかった（native XDP では破棄される） | NIC ドライバの XDP metadata 対応状況を確認します。 |
-| `L2_HAIRPIN_DROP` | XDP モードの BD で、学習済み出力ポートが入力ポートと一致したためヘアピン防止で破棄した | `vinbero fdb list` で MAC アドレスの学習先インターフェースを確認します。 |
-| `L2_NO_FLOOD_DROP` | `End.DT2` / `End.DT2M` でフレームを flood する際に、`bridge_name` も XDP モードのポートマップも設定されていなかったため破棄した | SID に `bridge_name` を指定するか、BD を XDP モードにしてポートを登録し、flood 先を用意します。 |
 
 ### L2VPN BUM / Multi-homing
 
