@@ -492,10 +492,11 @@ ECMP group から Ethernet Segment 用と分かる peer は、従来どおり EV
 不要な peer を削除する前に、BD 全体を確認してください。`vinbero peer delete --bd-id 100` は、BD 100 の flood peer のうち、operator が登録したものと owner の記録がないものをすべて削除します。
 
 以前の版が trigger を復旧したときに、headend の owner を記録する key に prefix の外の host bit が残った場合があります。
-転送用の entry と key が全バイト一致すれば、vinberod は host bit をゼロにした key に記録を写してから、元の記録を消します。
-host bit が違う古い記録だけでは、書き換え後の entry の owner は分かりません。
+entry の書き換えで host bit が変わっていれば、古い記録を消します。
+書き換え後に host bit をゼロにした key で記録された owner はそのまま残します。
+元の key が転送用の entry と全バイト一致すれば、vinberod は host bit をゼロにした key に記録を写してから、元の記録を消します。
 コピー先の key がまだなければ、owner の map に 1 件分の空きが必要です。
-空きが足りない場合や、転送中の同じ prefix に異なる owner が記録されている場合は、起動を中止します。
+空きが足りない場合や、転送用の entry と一致する key とその host bit をゼロにした key で owner が異なる場合は、起動を中止します。
 
 aux index は、データを書き込む前に owner を記録し、データをゼロで消去してから解放します。
 どの SID も参照していない built-in の aux は起動時に回収します。

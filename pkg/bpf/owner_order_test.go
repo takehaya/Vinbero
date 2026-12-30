@@ -402,6 +402,34 @@ func TestOwnerRecoveryDoesNotAdoptReplacedTrigger(t *testing.T) {
 	}
 }
 
+func TestOwnerRecoveryCompletedTriggerReplacement(t *testing.T) {
+	m := newXDPTestHelper(t).mapOps
+	const prefix = "192.0.2.0/25"
+	k, _ := BuildHeadendV4Key(1, prefix)
+	raw := *k
+	raw.Addr[3] = 9
+	if err := m.objs.HeadendV4Map.Put(&raw, &HeadendEntry{GroupId: 77}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.headendV4Owners.Put(&raw, OwnerPluginBundle("old")); err != nil {
+		t.Fatal(err)
+	}
+	// Replacing the trie node rewrites its key bytes, but the owner
+	// hash still has the old repair's record under the unmasked key.
+	if err := m.CreateHeadendV4In(1, prefix, &HeadendEntry{Mode: 2}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RecoverEntryOwners(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := m.headendV4Owners.Lookup(k); err != nil || !ok || got != OwnerRPC {
+		t.Errorf("replacement owner = %q, %v, %v", got, ok, err)
+	}
+	if _, ok, err := m.headendV4Owners.Lookup(&raw); err != nil || ok {
+		t.Errorf("stale owner under host bits: %v, %v", ok, err)
+	}
+}
+
 func TestOwnerRecoveryPartialGroupsAndPeers(t *testing.T) {
 	h := newXDPTestHelper(t)
 	before := ownerRows(t, h.mapOps)

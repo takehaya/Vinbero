@@ -51,15 +51,11 @@ func recoverLPMOwners[K comparable](main *ebpf.Map, owners *entryOwnerMap, log *
 		return nil
 	}
 	stale := make(map[K]bool)
-	aliases := make(map[K][]K)
 	var key K
 	var tag [auxOwnerTagBytes]byte
 	it := owners.m.Iterate()
 	for it.Next(&key, &tag) {
 		stale[key] = tag[0] != 0 // an empty tag is no owner
-		if k := canonicalControlKey(key); k != key && stale[key] {
-			aliases[k] = append(aliases[k], key)
-		}
 	}
 	if err := it.Err(); err != nil {
 		return err
@@ -80,11 +76,9 @@ func recoverLPMOwners[K comparable](main *ebpf.Map, owners *entryOwnerMap, log *
 			return true
 		}
 		delete(stale, k)
-		if old := aliases[k]; len(old) > 0 {
-			migrate = append(migrate, k)
-			for _, raw := range old {
-				delete(stale, raw)
-			}
+		if *key != k && stale[*key] {
+			migrate = append(migrate, *key)
+			delete(stale, *key)
 		}
 		return true
 	}); err != nil {
@@ -96,9 +90,9 @@ func recoverLPMOwners[K comparable](main *ebpf.Map, owners *entryOwnerMap, log *
 		}
 		log.lpm("removed stale headend reservation", &key)
 	}
-	for _, k := range migrate {
-		if err := migrateControlOwner(owners, k, aliases[k], log); err != nil {
-			return fmt.Errorf("normalize owner key for %s: %w", describeOwnerKey(&k), err)
+	for _, raw := range migrate {
+		if err := migrateControlOwner(owners, raw, log); err != nil {
+			return fmt.Errorf("normalize owner key for %s: %w", describeOwnerKey(&raw), err)
 		}
 	}
 	owners.untagged = untagged
@@ -106,35 +100,31 @@ func recoverLPMOwners[K comparable](main *ebpf.Map, owners *entryOwnerMap, log *
 }
 
 // Unlike the trie, the owner hash compares every bit. An earlier
-// trigger repair could copy host bits into that hash. Check all tags
-// before choosing one, then publish the canonical tag before removing
-// any old copy. If interrupted, the next start finds equal tags.
-func migrateControlOwner[K comparable](owners *entryOwnerMap, key K, aliases []K, log *recoveryLog) error {
+// trigger repair could copy host bits into that hash. Publish the
+// canonical tag before removing the record matching the stored key.
+// If interrupted, the next start finds equal tags.
+func migrateControlOwner[K comparable](owners *entryOwnerMap, raw K, log *recoveryLog) error {
+	key := canonicalControlKey(raw)
 	tag, canonical, err := owners.Lookup(&key)
 	if err != nil {
 		return err
 	}
-	for _, old := range aliases {
-		found, ok, err := owners.Lookup(&old)
-		if err != nil {
-			return err
-		}
-		if !ok || (tag != "" && tag != found) {
-			return fmt.Errorf("%w: conflicting tags %q and %q", ErrEntryOwnerMismatch, tag, found)
-		}
-		tag = found
+	found, ok, err := owners.Lookup(&raw)
+	if err != nil {
+		return err
+	}
+	if !ok || (canonical && tag != found) {
+		return fmt.Errorf("%w: conflicting tags %q and %q", ErrEntryOwnerMismatch, tag, found)
 	}
 	if !canonical {
-		if err := owners.Put(&key, tag); err != nil {
+		if err := owners.Put(&key, found); err != nil {
 			return err
 		}
 	}
-	for _, old := range aliases {
-		if err := owners.Delete(&old); err != nil {
-			return err
-		}
-		log.lpm("removed old headend owner key after masking host bits", &old)
+	if err := owners.Delete(&raw); err != nil {
+		return err
 	}
+	log.lpm("removed old headend owner key after masking host bits", &raw)
 	return nil
 }
 

@@ -490,10 +490,10 @@ EVPN cannot take its slot or reverse entry. A synthetic Ethernet Segment peer id
 To clear obsolete operator peers, check the whole BD first. `vinbero peer delete --bd-id 100` removes all operator and unowned flood peers in BD 100.
 
 A headend owner key written during an earlier trigger repair may contain host bits outside the prefix.
-If the owner key still matches the stored entry byte for byte, vinberod copies the owner to the masked key before removing the old copy.
-An old key with different host bits cannot establish who wrote a replacement entry.
+If a replacement changed the host bits, vinberod discards the old unmasked record and keeps the replacement's masked record if present.
+If the unmasked key still matches the stored entry byte for byte, vinberod copies the owner to the masked key before removing the old copy.
 If the masked key is missing, the owner map needs one free slot for the copy.
-Startup stops if the map is full or two records name different owners for the same live prefix.
+Startup stops if there is no room for the copy or if the stored unmasked key and its masked form name different owners.
 
 Vinberod records the owner of an aux index before writing the data and zeroes the data before releasing the index.
 Startup reclaims built-in aux that no SID references.
