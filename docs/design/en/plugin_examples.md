@@ -137,7 +137,7 @@ out/bin/vinbero plugin validate --type endpoint \
   --prog sdk/examples/plugin-opaque-session/plugin.o --program plugin_opaque_session
 ```
 
-[Usage](../../../examples/custom-bgp-opaque/README.md) | [plugin.c](../../../sdk/examples/plugin-opaque-session/plugin.c)
+[Usage](../../../sdk/examples/plugin-opaque-session/README.md) | [plugin.c](../../../sdk/examples/plugin-opaque-session/plugin.c)
 
 </details>
 
@@ -255,7 +255,7 @@ make cplane-opaque-session
 test -s out/cplane-opaque-session.wasm
 ```
 
-[Usage](../../../examples/custom-bgp-opaque/README.md) | [main.go](../../../sdk/examples/cplane-opaque-session/main.go)
+[Usage](../../../sdk/examples/cplane-opaque-session/README.md) | [main.go](../../../sdk/examples/cplane-opaque-session/main.go)
 
 </details>
 

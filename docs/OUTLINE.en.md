@@ -13,12 +13,15 @@ exist yet; the site then shows a page that links to the Japanese page.
 ## Part 1: Getting started
 
 - [How Vinbero works](docs/design/en/overview.md) | How vinberod selects routes and eBPF forwards packets
+- [Supported features and RFC matrix](docs/design/en/feature_matrix.md) | Implementation status and RFC references across SRv6, C-SID, MUP, BGP, plugins and CNI
 - [Follow a packet](docs/design/en/packet_walk.md) | Compare the IPv6 header and SRH at ingress, transit and egress
 - [Connect sites with BGP](docs/design/en/route_walk.md) | Trace a VPN route from Osaka to Tokyo and a packet in the other direction
 - [Build and run Vinbero](docs/design/en/getting_started.md) | Build and start Vinbero, register SIDs and headends, and read the statistics
 - [Configuration (vinbero.yml)](docs/design/en/configuration.md) | Sections and fields of the vinberod YAML file
+- [CLI reference (vinbero and vinberod)](docs/design/en/cli.md) | All 20 command groups, subcommands, flags, JSON output and exit status
 - [Trace a missing ping reply](docs/design/en/diagnose_walk.md) | Check both directions of a two-site L3VPN
 - [Troubleshooting and statistics counters](docs/design/en/troubleshooting.md) | Find from the counters why packets were dropped or passed to the kernel
+- [Prometheus metrics and observability](docs/design/en/observability.md) | All 39 /metrics series, PromQL alerts, structured logging and bpf-ninja tracing
 - [Glossary](docs/design/en/glossary.md) | Find definitions, examples and design references
 
 ### Interactive forwarding labs
@@ -28,6 +31,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [ECMP path selection](docs/design/en/lab_ecmp.md) | Choose a path by weight, availability and source port
 - [SRH and path MTU](docs/design/en/lab_mtu.md) | Compare full and reduced encapsulation for different packet sizes
 - [Shifting uSIDs](docs/design/en/lab_usid.md) | Advance the IPv6 destination by 16 bits and match the final /128
+- [GTP-U and Args.Mob.Session](docs/design/en/lab_gtp.md) | Encode GTP-U/IPv4 and GTP-U/IPv6 TEID and QFI into an SRv6 SID and inspect byte offsets
 
 ## Part 2: Design
 
@@ -47,13 +51,16 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [ECMP path groups and fast reroute](docs/design/en/ecmp.md) | Spread headend traffic over several paths and switch paths with the prober
 - [uSID and REPLACE-C-SID](docs/design/en/usid.md) | Data plane and control plane of uN, uA, uT and REPLACE-C-SID
 - [SRv6 over BGP](docs/design/en/srv6_bgp.md) | How L3VPN, EVPN, SR Policy and MUP work over BGP
+- [BGP peering, authentication, BFD and route policies](docs/design/en/bgp_operations.md) | Peer groups, unnumbered and dynamic neighbors, TCP-MD5/TCP-AO, BFD and declarative route policies
 - [SRv6 service programming](docs/design/en/service_programming.md) | End.AS, End.AD, End.AM and End.AN put services into an SRv6 chain
+- [Mobile user plane (GTP-U and BGP MUP)](docs/design/en/mobile_user_plane.md) | RFC 9433 GTP-U translation, Args.Mob.Session, BGP MUP (SAFI 85) and per-VRF F-TEID scoping
 
 ### Operations and APIs
 
 - [Persistence and restart behavior](docs/design/en/persistence.md) | What survives a restart, what is lost and what comes back by itself
 - [Runtime device attach](docs/design/en/device_attach.md) | Attach and detach interfaces without stopping the daemon
 - [API call sequences](docs/design/en/api_sequence.md) | The order of API calls that sets up L2VPN, L3VPN, SR Policy and more
+- [Connect RPC and Protobuf reference](docs/design/en/rpc_reference.md) | All 21 services, RPC methods, wire conventions and enum tables
 
 ## Part 3: Extensibility
 
@@ -70,6 +77,8 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [Plugin SDK](sdk/README.md) | Slot ranges, the return contract, plugin aux, installation and build
 - [Context route API](sdk/cplane-route-api.md) | The API that lets a WASM plugin retain routes and declare forwarding and advertisements
 - [Go control-plane plugin SDK](sdk/go/cplane/README.md) | Typed events and desired sets, and the packages for guests
+- [Testing control-plane plugins (cplaneharness)](sdk/go/cplaneharness/README.md) | Unit-test WASM and native control-plane plugins in Go without root or a running daemon
+- [Go plugin aux client](sdk/go/plugin/README.md) | Typed Connect RPC client for BTF-backed XDP plugin aux entries
 
 ### XDP plugin examples
 
@@ -83,6 +92,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [Split-horizon filter](sdk/examples/plugin-custom-sh/README.md) | A headend L2 plugin that compares ESIs on the sending side of EVPN multi-homing
 - [Custom endpoint behavior](sdk/examples/plugin-custom-behavior/README.md) | The data-plane half of the custom-behavior example
 - [Endpoint that accepts a source prefix](sdk/examples/plugin-custom-cdplane-behavior/README.md) | Hand only permitted outer IPv6 sources to End.DT4
+- [SID argument session validation](sdk/examples/plugin-opaque-session/README.md) | Validate a 32-bit SID argument against negotiated session aux before handing off to End.DT4
 - [Negative example: write to a read-only map](sdk/examples/plugin-counter-evil/README.md) | A plugin the SDK rejects for breaking its contract
 - [Negative example: contents for a shared map](sdk/examples/plugin-slot-evil/README.md) | An ELF the validator rejects
 
@@ -98,6 +108,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [Service chain failover](sdk/examples/cplane-service-chain/README.md) | Probe two paths for one IPv4 prefix
 - [Anycast](sdk/examples/cplane-anycast/README.md) | Announce a service address while a link is up or a kernel route exists
 - [L4 load balancing controller](sdk/examples/cplane-l4lb/README.md) | Build a backend table from BGP routes
+- [Custom BGP opaque session controller](sdk/examples/cplane-opaque-session/README.md) | Negotiate session versions over a custom MP-BGP opaque family and declare a parameterized SID
 
 ## Part 4: Kubernetes
 
@@ -184,6 +195,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.md) | Edge-to-edge SR Policy exchange and TE (Vinbero ⇄ Vinbero)
 - [evpn-2site](examples/interop-clab/scenarios/evpn-2site/README.md) | SRv6 EVPN L2VPN over BGP (Vinbero ⇄ Vinbero)
 - [evpn-rt5-irb-2site](examples/interop-clab/scenarios/evpn-rt5-irb-2site/README.md) | Routing between subnets with EVPN RT5 and IRB (Vinbero ⇄ Vinbero)
+- [evpn-irb-usid-ha](examples/interop-clab/scenarios/evpn-irb-usid-ha/README.md) | EVPN IRB and uSID high availability through an FRR route reflector (Vinbero ⇄ FRR)
 - [evpn-multihoming](examples/interop-clab/scenarios/evpn-multihoming/README.md) | SRv6 EVPN multi-homing
 - [mup-2site](examples/interop-clab/scenarios/mup-2site/README.md) | BGP MUP controller, GW/PE and gNB/DN data path
 - [mup-2site-multivrf](examples/interop-clab/scenarios/mup-2site-multivrf/README.md) | Two VRFs on one GW with overlapping F-TEIDs
