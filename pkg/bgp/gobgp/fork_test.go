@@ -64,7 +64,8 @@ func TestGoBGPRemoveRTKeepsValidationState(t *testing.T) {
 	}
 	keep := gobgppkt.NewValidationExtended(gobgppkt.VALIDATION_STATE_VALID)
 	rt := gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, true)
-	ext := gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{keep, rt})
+	nonTransitive := gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, false)
+	ext := gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{keep, rt, nonTransitive})
 	if _, err := s.bgpServer().AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
 		Family: gobgppkt.RF_IPv4_UC, Nlri: nlri,
 		Attrs: []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), nh, ext},
@@ -73,8 +74,8 @@ func TestGoBGPRemoveRTKeepsValidationState(t *testing.T) {
 	}
 	for _, attr := range getRibPath(t, s, gobgppkt.RF_IPv4_UC, prefix).Attrs {
 		if got, ok := attr.(*gobgppkt.PathAttributeExtendedCommunities); ok {
-			if len(got.Value) != 1 || got.Value[0].String() != keep.String() {
-				t.Fatalf("extended communities = %v, want only %v", got.Value, keep)
+			if len(got.Value) != 2 || got.Value[0].String() != keep.String() || got.Value[1] != nonTransitive {
+				t.Fatalf("extended communities = %v, want validation and non-transitive RT", got.Value)
 			}
 			return
 		}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -597,19 +598,30 @@ func definedSetToAPI(d bgp.DefinedSet) *gobgpapi.DefinedSet {
 	return out
 }
 
-// extCommunityPatternToAPI is the pattern GoBGP gets for an ext_community set
-// entry or removal value. GoBGP matches a pattern as a regular expression
-// against the text it prints a value in, which spells a 4-octet AS dotted, so
-// rt:70000:100 would never match and the dot of rt:1.1:200 would also match
-// 101:200. A pattern naming one value (bgp.ExactExtCommunityValue) is sent as
-// the anchored, escaped text of that value: rt:^1\.4464:100$. Any other
-// pattern is a regular expression the operator wrote and goes unchanged.
+// GoBGP v4.11 anchored these patterns, with a wildcard between digit
+// groups. Keep that wildcard even for an invalid dotted AS or IPv4 value.
+var legacyCommunityPattern = regexp.MustCompile(`^(\d+.)*\d+:\d+$`)
+
+// extCommunityPatternToAPI translates set entries and removal patterns.
+// Only a single valid RT or SoO is a literal. Newer GoBGP versions also
+// parse other numeric-looking patterns as values, which can reject saved
+// policies or turn leading zeros into a match.
 func extCommunityPatternToAPI(p string) string {
-	sub, text, ok := gobgpExtCommunityText(bgp.ExactExtCommunityValue(p))
-	if !ok {
-		return p
+	if sub, text, ok := gobgpExtCommunityText(bgp.ExactExtCommunityValue(p)); ok {
+		return sub + ":^" + regexp.QuoteMeta(text) + "$"
 	}
-	return sub + ":^" + regexp.QuoteMeta(text) + "$"
+	sub, body, _ := strings.Cut(p, ":")
+	if legacyCommunityPattern.MatchString(body) {
+		return sub + ":^" + body + "$"
+	}
+	// IPv6 patterns were unanchored. Group a literal-looking address
+	// to keep it a regexp without normalizing the address or its suffix.
+	if i := strings.LastIndexByte(body, ':'); i > 0 && i+1 < len(body) && strings.Trim(body[i+1:], "0123456789") == "" {
+		if addr, err := netip.ParseAddr(body[:i]); err == nil && addr.Is6() && addr.Zone() == "" {
+			return sub + ":(?:" + body + ")"
+		}
+	}
+	return p
 }
 
 // extCommunityValueToAPI is the value GoBGP gets for an ext_community add or

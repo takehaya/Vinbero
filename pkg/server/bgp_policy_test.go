@@ -13,6 +13,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
@@ -428,7 +429,12 @@ func TestBgpPolicyServer_RollsBackGoBGPOnPersistFailure(t *testing.T) {
 
 func TestBgpPolicyServer_RefusesExtCommunityThatMatchesNoRoute(t *testing.T) {
 	ctx := context.Background()
-	srv := NewBgpPolicyServer(newFakePolicyController(), nil, zap.NewNop())
+	sess := gobgp.NewSession(zap.NewNop())
+	if err := sess.Start(ctx, bgp.GlobalConfig{LocalASN: 65001, RouterID: "192.0.2.1", ListenPort: -1}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Stop(ctx) }()
+	srv := NewBgpPolicyServer(sess, nil, zap.NewNop())
 	putSet := func(list ...string) error {
 		_, err := srv.BgpDefinedSetPut(ctx, connect.NewRequest(&v1.BgpDefinedSetPutRequest{
 			DefinedSet: &v1.BgpDefinedSet{Type: v1.BgpDefinedSetType_BGP_DEFINED_SET_TYPE_EXT_COMMUNITY, Name: "ec", List: list},
@@ -449,11 +455,16 @@ func TestBgpPolicyServer_RefusesExtCommunityThatMatchesNoRoute(t *testing.T) {
 	}
 	// rt:1.4464:70000 is no valid value, but its dot is a wildcard of the
 	// regular expression GoBGP makes of it, and it is not refused.
-	if err := putSet("rt:70000:100", "rt:1.4464:200", `rt:^1\.4464:.*$`, "rt:1.4464:70000"); err != nil {
-		t.Fatalf("put set of 4-octet AS route targets: %v", err)
-	}
-	if err := putRemove("rt:70000:100"); err != nil {
-		t.Fatalf("put policy removing rt:70000:100: %v", err)
+	for _, prefix := range []string{"rt:", "soo:"} {
+		for _, body := range []string{"70000:100", "1.4464:200", `^1\.4464:.*$`, "1.4464:70000", "1.2.3:100", "65.00:100", "192.0.2.1:100", "192.0.2.1:70000", "2001:db8::1:100", "2001:db8::1:70000"} {
+			pattern := prefix + body
+			if err := putSet(pattern); err != nil {
+				t.Errorf("put set %q: %v", pattern, err)
+			}
+			if err := putRemove(pattern); err != nil {
+				t.Errorf("put removal %q: %v", pattern, err)
+			}
+		}
 	}
 	for _, e := range []string{"rt:70000:70000", "rt:4294967296:1", "rt:4294967296", "rt:065000:1"} {
 		if err := putSet("rt:65000:1", e); connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "matches no route") {
