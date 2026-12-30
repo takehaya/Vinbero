@@ -326,9 +326,24 @@ XDP データプレーンの tail call dispatch を利用して、ユーザー�
 
 plugin 作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLUGIN_AUX_TYPE` マクロでアンカーすると、コンパイル後の BTF に型情報が残ります。サーバは SID 作成時に BTF を使って JSON をバイト列へ encode し、`sid_aux_entry.plugin_raw` に書き込みます。
 
-たとえば `my_plugin_aux` 型を BTF に持つ `my_plugin` を登録します。`PluginRegister` で `map_type=endpoint`、`index=32`、`program=my_plugin` を指定し、`bpf_elf` に ELF バイナリを渡します。続いて `SidFunctionCreate` で `trigger_prefix=fc00:1::100/128` と `action=32` を指定し、`plugin_aux_json` に `{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}` を文字列として渡します。サーバは map type と slot から型を引きますが、BTF に型がない場合や構造体が 256 byte を超える場合はその項目を失敗させます。`plugin_aux_json`、`plugin_aux_raw`、`plugin_aux_index` はいずれか 1 つだけを指定します。
+`SidFunctionCreate` で plugin に設定値を渡すときは、次の 3 つから 1 つを選びます。
 
-well-known typedef (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`) を使うと、encoder が文字列形式 (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` 等) を自動でパースします。生の 16 進文字列を渡す `plugin_aux_raw` とは併用できません。
+| RPC のフィールド | 型と値 | `vinbero sid create` のオプション |
+|---|---|---|
+| `plugin_aux_json` | string（JSON をサーバーが BTF に従って変換） | `--plugin-aux-json` または `--plugin-aux-json-file` |
+| `plugin_aux_raw` | bytes (256B 以内) | `--plugin-aux-hex` |
+| `plugin_aux_index` | uint32（`PluginAuxAlloc` が返した独立 aux の index） | `--plugin-aux-index` |
+
+`--plugin-aux-hex` を使うと、CLI が 16 進文字列をバイト列に変換してから RPC を呼びます。
+上限は変換後の長さに適用されます。
+
+たとえば `my_plugin_aux` 型を BTF に持つ `my_plugin` を登録します。
+`PluginRegister` で `map_type=endpoint`、`index=32`、`program=my_plugin` を指定し、`bpf_elf` に ELF バイナリを渡します。
+続いて `SidFunctionCreate` で `trigger_prefix=fc00:1::100/128` と `action=32` を指定し、`plugin_aux_json` に `{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}` を文字列として渡します。
+サーバーは map type と slot から型を引きます。
+BTF に型がない場合や構造体が `plugin_aux_raw` の上限を超える場合は、その SID の作成に失敗します。
+
+well-known typedef (`vinbero_mac_t` / `vinbero_ipv4_t` / `vinbero_ipv6_t` / `vinbero_ipv4_prefix_t` / `vinbero_ipv6_prefix_t`) を使うと、encoder が文字列形式 (`"aa:bb:cc:dd:ee:ff"` / `"10.0.0.0/24"` 等) を自動でパースします。
 
 ---
 

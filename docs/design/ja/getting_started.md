@@ -32,7 +32,7 @@ internal:
   bpf:
     device_mode: generic
   server:
-    bind: "0.0.0.0:8080"
+    bind: "127.0.0.1:8080"
   logger:
     level: info
 
@@ -59,7 +59,10 @@ sudo ./out/bin/vinberod -c vinbero.yml
 
 同じ flag の短縮形と長い名前はどちらか一方を使ってください。たとえば `-s` と `--server` を両方指定すると、Tab を押しても CLI は補完候補を返さず、実行時に指定の誤りを知らせます。
 
+別の端末でリポジトリのルートを開き、ビルドした CLI をこの端末で使えるようにします。
+
 ```bash
+export PATH="$PWD/out/bin:$PATH"
 export VINBERO_SERVER=http://localhost:8080
 # あるいは vinbero -s http://localhost:8080 ... と毎回指定
 ```
@@ -251,27 +254,67 @@ vinbero fdb list
 
 ## plugin: カスタム XDP 機能の追加
 
-plugin は `sid_endpoint_progs` の slot 32-63 と、`headend_v{4,6}_progs` および `headend_l2_progs` の slot 16-31 に実行時ロードできます。ビルドとコンテキストの詳細は [plugin-sdk.md](plugin-sdk.md) を参照してください。
+[ブラウザで登録と差し替えを試す](plugin_start.md)と、パケットを 3 個送ったときに slot の統計が 3、plugin のカウンタが 30 になる理由を確認できます。
+ここでは同じ [カウンタ](../../../sdk/examples/plugin-counter/README.ja.md) をビルドし、実験用の `vinberod` に登録してから取り外します。
+
+### 手元でビルドして検査する
+
+リポジトリのルートで、CLI をビルドした一般ユーザーとして実行します。
+Clang 18 と BPF の開発用ヘッダーを使います。
 
 ```bash
-# ローカル検証 (サーバ不要 / CI 向き)
-vinbero plugin validate --prog plugin.o --program plugin_counter
-
-# サーバへ登録
-vinbero plugin register \
-  --type endpoint --index 32 \
-  --prog plugin.o --program plugin_counter
-
-# その slot に紐付く SID を作成
-# aux は JSON で (サーバが plugin BTF を使って byte に変換)
-vinbero sid create \
-  --trigger-prefix fc00:2::32/128 \
-  --action 32 \
-  --plugin-aux-json '{"increment": 10}'
-
-# 取り外し
-vinbero plugin unregister --type endpoint --index 32
+make -C sdk/examples/plugin-counter BPF_CLANG=clang-18 plugin.o
+vinbero plugin validate --type endpoint \
+  --prog sdk/examples/plugin-counter/plugin.o --program plugin_counter
 ```
+
+`passes plugin contract` と出れば静的検査は成功です。
+ここまでは `vinberod` が停止していても試せます。
+カーネルの verifier がプログラムを検査するのは、次の登録時です。
+
+### slot を選んで SID に結び付ける
+
+実験用の VM で `vinberod` を起動し、登録済みのプログラムと SID を確認します。
+
+```bash
+vinbero plugin list --type endpoint
+vinbero sid list
+```
+
+同じ slot に登録すると既存のプログラムが置き換わります。
+`endpoint` の slot 32 と `fc00:2::32/128` が空いていて、ほかの SID も slot 32 を参照していない場合にだけ進みます。
+[plugin に割り当てられる slot](plugin-sdk.md) は `sid_endpoint_progs` が 32〜63、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs` が 16〜31 です。
+
+```bash
+vinbero plugin register --type endpoint --index 32 \
+  --prog sdk/examples/plugin-counter/plugin.o --program plugin_counter &&
+vinbero sid create --trigger-prefix fc00:2::32/128 \
+  --action 32 --plugin-aux-json '{"increment": 10}'
+
+vinbero plugin list --type endpoint
+vinbero sid list
+```
+
+`plugin list` に `endpoint`、`32`、`plugin_counter` が並び、`sid list` に `fc00:2::32/128` が出ることを確認します。
+`--action 32` がこの SID を slot 32 に結び付け、`increment` がパケット 1 個あたりの加算量を 10 に設定します。
+サーバーは plugin の BTF を使って JSON を aux のバイト列に変換します。
+
+### 登録を解除する
+
+`plugin unregister` だけでは SID が残ります。
+この例で作成した SID を先に削除し、成功したら slot を空けます。
+登録だけが成功し、SID を作成できなかったときは、自分が登録したプログラムだけを `vinbero plugin unregister --type endpoint --index 32` で外します。
+
+```bash
+vinbero sid delete --trigger-prefix fc00:2::32/128 &&
+  vinbero plugin unregister --type endpoint --index 32
+
+vinbero sid list
+vinbero plugin list --type endpoint
+```
+
+両方の一覧から今回の項目が消えたことを確認します。
+次は [C の実習](plugin_xdp_lab.md) で 3 台のルーターにパケットを通し、加算量の上限を変えてカウンタを読み比べます。
 
 ## 動作確認
 

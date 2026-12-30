@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import functools
 import os
+import subprocess
+import tempfile
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,18 +52,52 @@ class PagesHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
 
 
+def serve(directory: str, bind: str, port: int, prefix: str) -> None:
+    prefix = "/" + prefix.strip("/") + "/" if prefix.strip("/") else "/"
+    handler = functools.partial(PagesHandler, directory=directory, prefix=prefix)
+    with ThreadingHTTPServer((bind, port), handler) as server:
+        url = f"http://{bind}:{server.server_port}{prefix}"
+        print(f"Serving {directory} at {url}", flush=True)
+        print(f"日本語  {url}ja/\nEnglish {url}en/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+def preview(run: int, attempt: int, port: int) -> None:
+    """Serve a single Actions artifact without replacing the local build."""
+    with tempfile.TemporaryDirectory(prefix="vinbero-preview-") as directory:
+        try:
+            subprocess.run(["gh", "run", "download", str(run), "--name", f"docs-preview-{attempt}",
+                            "--dir", directory], check=True)
+        except FileNotFoundError:
+            raise SystemExit("Install the GitHub CLI (gh) or extract the preview ZIP manually.") from None
+        except subprocess.CalledProcessError:
+            raise SystemExit("Check gh auth status, the run and attempt numbers, and artifact expiry.") from None
+        for path in ("versions.json", "ja/index.html", "en/index.html"):
+            if not (Path(directory) / path).is_file():
+                raise SystemExit(f"Preview is missing {path}")
+        serve(directory, "127.0.0.1", port, "/Vinbero/")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("directory", nargs="?", default="build/site")
+    parser.add_argument("directory", nargs="?", help="local site directory (default: build/site)")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--bind", default="127.0.0.1")
-    parser.add_argument("--prefix", default="/", help="URL path of the site, such as /Vinbero/")
+    parser.add_argument("--bind", help="local server address (default: 127.0.0.1)")
+    parser.add_argument("--prefix", help="URL path of the site, such as /Vinbero/")
+    parser.add_argument("--preview", type=int, nargs=2, metavar=("RUN_ID", "ATTEMPT"),
+                        help="download a Pages preview with gh and serve it on localhost")
     args = parser.parse_args()
-    prefix = "/" + args.prefix.strip("/") + "/" if args.prefix.strip("/") else "/"
-    handler = functools.partial(PagesHandler, directory=args.directory, prefix=prefix)
-    with ThreadingHTTPServer((args.bind, args.port), handler) as server:
-        print(f"Serving {args.directory} at http://{args.bind}:{args.port}{prefix}", flush=True)
-        server.serve_forever()
+    if args.preview:
+        if args.directory or args.bind or args.prefix:
+            parser.error("--preview uses a temporary directory on 127.0.0.1 under /Vinbero/")
+        if min(args.preview) < 1:
+            parser.error("RUN_ID and ATTEMPT must be positive")
+        preview(*args.preview, port=args.port)
+    else:
+        serve(args.directory or "build/site", args.bind or "127.0.0.1", args.port, args.prefix or "/")
 
 
 if __name__ == "__main__":
