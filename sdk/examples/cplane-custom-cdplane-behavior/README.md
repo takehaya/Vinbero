@@ -29,7 +29,7 @@ Receiver, registered with `--behavior 0x8001 --headend-prefix 10.2.0.0/24 --vrf 
 }
 ```
 
-Advertiser and local endpoint, registered with `--behavior 0x8001 --locator LOC2 --vrf vrf-cust --endpoint-slot 32` (the host advertises only a behavior the registration claims, so an advertiser needs `--behavior`):
+Advertiser and local endpoint, registered with `--behavior 0x8001 --locator LOC2 --vrf vrf-cust --endpoint-slot 32`. Because the host advertises only a behavior the registration claims, an advertiser needs `--behavior`:
 
 ```json
 {

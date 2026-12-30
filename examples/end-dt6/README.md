@@ -15,16 +15,17 @@ graph LR
     router3 -->|IPv6| host2[host2<br/>172.0.2.1<br/>2001:2::1]
 ```
 
-**Packet walk (host1 to host2):**
-1. host1 pings 2001:2::1 over IPv6
+Packet walk from host1 to host2:
+
+1. host1 pings `2001:2::1` over IPv6.
 2. router1 runs Linux native H.Encaps and wraps the IPv6 packet in an outer
-   IPv6 + SRH
-3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
-4. router3 (Vinbero XDP) runs End.DT6 on fc00:3::3:
-   - strips the outer IPv6 + SRH headers
-   - resolves the inner packet in VRF vrf100's routing table and forwards it
-     to host2
-5. host2 receives the ping
+   IPv6 + SRH.
+3. router2 runs End on `fc00:2::1`, decrementing SL and forwarding to the next segment.
+4. router3 (Vinbero XDP) runs End.DT6 on `fc00:3::3`:
+   - Strips the outer IPv6 + SRH headers.
+   - Resolves the inner packet in VRF `vrf100`'s routing table and forwards it
+     to host2.
+5. host2 receives the ping.
 
 The difference from End.DT4 is that the inner packet is IPv6. End.DT46
 handles both IPv4 and IPv6 under a single SID.

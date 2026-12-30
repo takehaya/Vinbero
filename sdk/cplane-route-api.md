@@ -2,7 +2,7 @@
 
 The context route API lets a WASM plugin retain authorized paths, join projected fields, and declare forwarding and advertisements.
 The host owns input grants, internal IDs, map ownership, and cleanup.
-The SDK exposes the pinned GoBGP **packet model**; it does not expose the GoBGP server or an unrestricted AddPath operation.
+The SDK exposes the pinned GoBGP packet model; it does not expose the GoBGP server or an unrestricted AddPath operation.
 
 ## Input and View
 
@@ -27,7 +27,13 @@ Omit prefixes to receive opaque routes or EVPN routes other than RT5. They have 
 
 Each grant combines its restrictions with AND; multiple grants combine with OR.
 A path may belong to several contexts, but the View stores it once.
-The configure envelope contains only context names and families, each context's MUP output scope, the most paths the host delivers at once, the call timeout of a WASM instance, plus the operator's original payload and codec identifier.
+The configure envelope contains only the following fields:
+
+- context names and families
+- each context's MUP output scope
+- the maximum paths the host delivers at once and the call timeout of a WASM instance
+- the operator's original payload and codec identifier
+
 The guest cannot enlarge that catalog.
 
 ```go
@@ -43,8 +49,8 @@ A MUP controller with more than 4,096 sessions also needs `settings.cplane_plugi
 | Limit | Default | Maximum | Where it comes from |
 | --- | --- | --- | --- |
 | Paths delivered (`InputConfig.MaxPaths`) | 4,096 | 65,536 | the policy's `max_paths` |
-| `routes.Limits.MaxBytes` | 2 KiB per path, at least 8 MiB | — | a zero field follows `MaxPaths` |
-| `resolve.Limits.MaxWork` | 2^18 units per second of the call timeout (2^19 for 2 s) | — | the envelope's `InputConfig.CallTimeoutMs`, or the field; a derived bound stops at 2^31 - 1 |
+| `routes.Limits.MaxBytes` | 2 KiB per path, at least 8 MiB | none | a zero field follows `MaxPaths` |
+| `resolve.Limits.MaxWork` | 2^18 units per second of the call timeout (2^19 for 2 s) | none | the envelope's `InputConfig.CallTimeoutMs`, or the field; a derived bound stops at 2^31 - 1 |
 | Entries in one declaration | 4,096 | 131,072 | the quota it is charged against |
 
 A unit is one path a rule selects, one index bucket it probes, one candidate it matches, or, when the envelope carries a call timeout, one supporting path it copies into a result.
@@ -70,7 +76,9 @@ If the memory limit is too small for that many paths, the guest runs out of memo
 It keys paths by host-supplied identity, including peer and ADD-PATH ID, independently of attributes.
 An attribute replacement removes the old value before decoding the replacement.
 Malformed attributes quarantine that path; missing identity or exceeded budgets invalidate the whole input until a new complete replay, which the host starts itself after a wait.
-A path the host decoded but cannot encode again keeps its identity when the host can derive it from the decoded fields; it is in no context, so a path the plugin was shown gets the key-only withdrawal below; one whose identity cannot be derived either is not delivered and does not invalidate the input, and the host logs it and counts it (`UnnamedRoutes` in the plugin's stats in `Manager.StatsFor`, which the API does not carry).
+A path the host decoded but cannot encode again keeps its identity when the host can derive it from the decoded fields.
+Because it belongs to no context, a path the plugin was shown gets the key-only withdrawal below.
+A path whose identity cannot be derived either is not delivered and does not invalidate the input; the host logs it and increments `UnnamedRoutes` in the `Manager.StatsFor` plugin stats, which the API does not carry.
 The host sends a key-only withdrawal when an update takes a path out of its last authorized context, without disclosing its new attributes or NLRI: it carries the family, peer, path ID, `BGPPath.RouteKey` and, for an opaque family, `OpaqueRouteKey`. A BGP withdrawal of a path the plugin still holds carries the same and, for an opaque family, the `OpaqueNLRI` of the withdrawal: the one the peer sent in it (for an update GoBGP treats as a withdrawal, that update's), or, when GoBGP withdraws the path itself, as when the session ends, the one it held.
 Every withdrawal a plugin with an input policy receives has no `BGPPath.NLRI`, so identify it with `Route.BGPKey()` rather than `gobgppath.Decode`, which refuses a path without NLRI.
 `Range` yields packet models borrowed read-only for that callback; `gobgppath.Encode` copies them before serialization.
@@ -90,7 +98,8 @@ Non-blocking live queue and replay-hold drop limits continue to count original l
 Events retain their order and sequence numbers, including successive replacements of the same path.
 A controller that reconciles once per callback may install only the final desired state of that group, so enable grouping when intermediate forwarding states are unnecessary.
 Input preparation is also performed on the group: if one route fails validation, the group is withheld from the controller and the host marks input incomplete and starts output cleanup.
-There is no guarantee that a valid prefix of that group will be delivered before the failure; a complete valid replay is required to recover, and the host starts one after a wait (the intervals are in [cplane-plugin.md](../docs/design/en/cplane-plugin.md#input-loss-and-t_stale)).
+There is no guarantee that a valid prefix of that group will be delivered before the failure; a complete valid replay is required to recover, and the host starts one after a wait.
+See [cplane-plugin.md](../docs/design/en/cplane-plugin.md#input-loss-and-t_stale) for the retry intervals.
 Per-event status still refers to the original sequence number; a handler failure applies to the combined call and uses the existing restart/replay recovery.
 This host setting is preserved in input policy and stats and does not alter the guest configure envelope.
 
@@ -142,18 +151,30 @@ The capabilities, the headend prefixes and the VRFs are in the grants (`guest.Gr
 The rest of a MUP uplink's scope is in the envelope: `InputContext.MUPOutput` holds the context's delegated MUP route types, `endpoint_prefixes` and `teid_prefixes`, and `MUPOutputScope.Uplink` reports why the host would refuse an uplink.
 `MUPOutput` is nil when the host does not send it: a host older than the field, or an envelope that would pass `max_buffer_bytes` with it, from which the host leaves it out before the call timeout.
 A guest built with an SDK older than the field ignores it.
-The shared `mupcontroller` takes the grants in `New` and leaves out what either does not allow (see the [route composition example](examples/cplane-route-composition/README.md#updates-and-recovery)).
+The shared `mupcontroller` takes the grants in `New` and leaves out what either does not allow.
+See the [route composition example](examples/cplane-route-composition/README.md#updates-and-recovery) for details.
 
 MUP sessions are handed away from built-ins only by explicit delegation matching the context grants and host-resolved target VRF.
 EVPN delegation similarly checks the bridge domain.
 Delegations stay reserved when a plugin fails or cannot restore, and cannot be taken by a different plugin while cleanup is outstanding.
 Changing input policy requires unregistering and finishing cleanup first.
-A registration writes the highest store manifest version its features need: 2 for a legacy registration, 3 with an input policy, 4 for a native backend, 5 for SR Policy, 6 for probe destinations, 7 for advertise prefixes or observe, 8 for maps, 9 for publish and 10 for reading a map.
+A registration writes the highest store manifest version its features need:
+
+- `2`: legacy registration
+- `3`: input policy
+- `4`: native backend
+- `5`: SR Policy
+- `6`: probe destinations
+- `7`: advertise prefixes or observe
+- `8`: maps
+- `9`: publish
+- `10`: reading a map
+
 An older daemon refuses a version it does not know, so it never restores a registration while ignoring what that version added.
 
 The initial MUP builders support GTP4 ST1+ISD and ST2+DSD.
 The downlink requires an explicit IPv6 source and a compatible SID argument layout; the uplink leaves the DSD SID unchanged.
-The layout rule is `mup.ArgsOffset`, which the built-in MUP applier also uses to derive its downlink offset (7 when the ISD carries no SID Structure).
+The layout rule is `mup.ArgsOffset`, which the built-in MUP applier also uses to derive its downlink offset; the offset is 7 when the ISD carries no SID Structure.
 ST2+ISD and GTP6 outputs are rejected by this profile.
 The EVPN helpers support single-homed RT2/RT3 with zero ESI, Ethernet tag zero, an IPv6 next hop, and a DT2U/DT2M service SID.
 On receipt, the SDK's SID reader (`gobgppath.ReadServiceSID`) uses the first SRv6 SID Information Sub-TLV of the first Service TLV and ignores the SID Flags, as RFC 9252 Section 3.1 says of a receiver; a later Information Sub-TLV does not replace a first one it refuses.
