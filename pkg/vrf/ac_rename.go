@@ -118,9 +118,11 @@ func (m *Manager) moveACsLocked(moves []acMove) {
 		renameEach(v.RemoveWithInterface, to)
 	}
 	// Former ports follow the AC that still protects them.
-	for port, key := range m.former {
-		if ac, ok := byVRF[key.vrf][key.ac]; ok {
-			m.former[port] = runtimeACKey{key.vrf, ac}
+	for _, keys := range m.former {
+		for i, key := range keys {
+			if ac, ok := byVRF[key.vrf][key.ac]; ok {
+				keys[i] = runtimeACKey{key.vrf, ac}
+			}
 		}
 	}
 	idx := make(map[runtimeACKey]uint32, len(moves))

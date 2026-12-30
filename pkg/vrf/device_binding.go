@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -66,8 +67,8 @@ func (m *Manager) bindingsLocked() *deviceBindings {
 			}
 		}
 	}
-	for port, key := range m.former {
-		b.last[port.Ifindex] = append(b.last[port.Ifindex], key)
+	for port, keys := range m.former {
+		b.last[port.Ifindex] = append(b.last[port.Ifindex], keys...)
 	}
 	for key := range m.mapping {
 		b.count[key.Ifindex]++
@@ -183,7 +184,9 @@ func (m *Manager) CheckDevice(index uint32, port LinkInfo) (DeviceRepair, error)
 	return repair, nil
 }
 
-type formerPorts map[bpf.IngressACKey]runtimeACKey
+// A primary name and an altname can both classify one VLAN into the
+// same VRF. Keep the former port while any of those ACs survive.
+type formerPorts map[bpf.IngressACKey][]runtimeACKey
 
 // When a name moves, program its new port without stripping the VLAN
 // from a still-attached port. A direct claim wins. Recheck only former
@@ -199,12 +202,20 @@ func (m *Manager) keepAttachedPorts(res *resolvedACs, previous formerPorts, targ
 		return
 	}
 	maps.Copy(res.former, previous)
-	for port, key := range res.former {
+	for port, keys := range res.former {
 		// A failed RPC may have overwritten the map before rollback.
-		id, mapped := m.IDForName(key.vrf)
 		_, claimed := res.mapping[port]
-		_, exists := res.programmed[key]
-		if !mapped || claimed || !exists {
+		i := slices.IndexFunc(keys, func(key runtimeACKey) bool {
+			_, exists := res.programmed[key]
+			return exists
+		})
+		if claimed || i < 0 {
+			delete(res.former, port)
+			continue
+		}
+		key := keys[i]
+		id, mapped := m.IDForName(key.vrf)
+		if !mapped {
 			delete(res.former, port)
 			continue
 		}
