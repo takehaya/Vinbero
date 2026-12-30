@@ -794,6 +794,10 @@ input policy を持たない plugin では、遅れを悪化させないため�
 
 headend では書き込み前に key ごとに所有権を確認します。BPF map の per-entry owner map が最終的な強制機構であり、lease は競合相手の名前を添えて早期に弾く前線です。他人の key に触れずにより強い key を作る問題は [scope](#scope) で防ぎます。
 
+pin された headend に owner の記録がない場合、prefix に lease がなくても差し替えを拒否することがあります。
+host は元の group を残し、保護した prefix を起動時の log に出します。
+operator が削除する手順は [map の更新が途中で止まったときの復旧](persistence.md#map-の更新が途中で止まったときの復旧) を参照してください。
+
 ### group 単位の宣言
 
 input policy を持つ plugin は、headend を `PLUGIN_APPLY_KIND_GROUPS` により group 単位で宣言できます。group は plugin が選んだ UTF-8 の key を付けた headend 集合です。IP や VPN、opaque family の byte 列 key は RD と prefix や 16 進文字列へ変換して使います。1 transaction に載せるのは変わった group だけで、各 group の全量 (`PluginGroupReplace`) を書きます。host は前回との差分だけを reconciler に渡し、名前を挙げない group には触れません。headend が空の group は削除されます。空 key (composition 用) や NUL 始まりの key (host 予約) は拒否します。同一 transaction 内の重複 key や非 UTF-8 文字列も拒否します。

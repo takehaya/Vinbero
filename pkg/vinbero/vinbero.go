@@ -251,6 +251,9 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 		}
 		return nil, nil, fmt.Errorf("recover the aux index owners: %w", err)
 	}
+	if err := mapOps.RecoverEntryOwners(logger); err != nil {
+		return nil, nil, fmt.Errorf("recover entry owners: %w", err)
+	}
 	if err := openSidIdentities(cfg, mapOps, logger); err != nil {
 		return nil, nil, err
 	}

@@ -28,6 +28,9 @@ func scanVRF[K comparable, PK headendKey[K]](m *ebpf.Map) func(uint32, func(any,
 			}
 			_, ok := PK(key).prefix()
 			k := *key
+			if m.Type() == ebpf.LPMTrie {
+				k = canonicalControlKey(k)
+			}
 			return fn(&k, ok)
 		})
 	}
@@ -245,7 +248,11 @@ func purgeHeadendVRFs[K comparable, PK headendKey[K]](main *ebpf.Map, owners *en
 		return eachKey(walked, func(key *K) bool {
 			headendVRFScanStepHook(walked, key)
 			if drop(key) {
-				doomed[*key] = struct{}{}
+				k := *key
+				if walked == main {
+					k = canonicalControlKey(k)
+				}
+				doomed[k] = struct{}{}
 			}
 			return true
 		})

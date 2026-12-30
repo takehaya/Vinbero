@@ -385,7 +385,7 @@ func checkSetOwnership(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag,
 					return &ownership.LeaseError{Kind: x.af.leaseKind(), Key: leaseKey(key), Holder: holder}
 				}
 			}
-			holder, found, err := getOwner(ops, x.af, key)
+			holder, found, err := ownerForWrite(ops, x.af, key, owner)
 			if err != nil {
 				return fmt.Errorf("read %s owner of %q: %w", x.af, key, err)
 			}
@@ -938,6 +938,17 @@ func ownedIDs(ops MapOps, owner bpf.OwnerTag, af Family) (map[ID]struct{}, error
 		}
 	}
 	return out, nil
+}
+
+// A pinned map can contain an entry without a recorded owner. Use the
+// same protection as the writer before pruning a previous declaration.
+func ownerForWrite(ops MapOps, af Family, key ID, requester bpf.OwnerTag) (bpf.OwnerTag, bool, error) {
+	if m, ok := ops.(interface {
+		HeadendOwnerForWrite(ID, bpf.OwnerTag) (bpf.OwnerTag, bool, error)
+	}); ok {
+		return m.HeadendOwnerForWrite(key, requester)
+	}
+	return getOwner(ops, af, key)
 }
 
 // getOwner reads the owner recorded for one entry.

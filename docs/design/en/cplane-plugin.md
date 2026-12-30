@@ -793,6 +793,10 @@ For plugins without an input policy, snapshot replay after queue overflow uses n
 
 Headend writes verify per-key ownership up front: BPF per-entry owner maps are final enforcement, while leases reject conflicts early with the conflicting owner's name. Preventing creation of stronger overlapping keys is handled by [Scope](#scope).
 
+A pinned headend with no recorded owner can block a replacement even when no lease covers the prefix.
+The host keeps the previous group and reports the protected prefix at startup.
+See [Recovery after an interrupted map update](persistence.md#recovery-after-an-interrupted-map-update) for the operator's removal procedure.
+
 ### Per-group declarations
 
 Plugins with an input policy can declare headends by group via `PLUGIN_APPLY_KIND_GROUPS`. A group is a headend set tagged with a plugin-chosen UTF-8 key; byte-string route keys for IP, VPN, or opaque families are formatted as RD plus prefix or hex. A transaction includes only changed groups, each given in full (`PluginGroupReplace`). The host passes only diffs to the reconciler and leaves unnamed groups untouched. Empty headend sets delete the group. Empty keys (reserved for composition), NUL-prefixed keys (host-reserved), duplicate keys in one transaction, and invalid UTF-8 are rejected.

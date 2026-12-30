@@ -438,23 +438,24 @@ func TestXDPProgHeadendKeyVRF(t *testing.T) {
 				t.Errorf("vrf 0 owner of %s after the prune = %q %v %v", f.cover, owner, ok, err)
 			}
 
-			// The flushes empty every VRF under the rules they apply to vrf
-			// 0: the scoped one takes the scope's entries and unowned ones.
+			// A plugin flush takes only its own entries across VRFs.
+			// The untagged tenant prefix must still forward afterwards.
 			// A malformed key is skipped and reported; the rest still goes.
 			dropMalformed := f.putMalformed(t)
 			if entries, err := f.list(); err != nil || len(entries) != 3 {
 				t.Errorf("list with a malformed key = %v %v, want the 3 vrf 0 entries", keysOf(entries), err)
 			}
 			n, err := f.flush(OwnerPluginBundle("tenant"))
-			if n != 2 || !errors.Is(err, ErrMalformedHeadendKey) {
-				t.Errorf("scoped flush = %d %v, want 2 and ErrMalformedHeadendKey", n, err)
+			if n != 1 || !errors.Is(err, ErrMalformedHeadendKey) {
+				t.Errorf("scoped flush = %d %v, want 1 and ErrMalformedHeadendKey", n, err)
 			}
-			if n := f.rawCount(t); n != 4 {
-				t.Errorf("raw map holds %d entries after the scoped flush, want 4", n)
+			if n := f.rawCount(t); n != 5 {
+				t.Errorf("raw map holds %d entries after the scoped flush, want 5", n)
 			}
+			expectEncap(t, f.toLonger, 7, segTenant)
 			n, err = f.forceFlush()
-			if n != 3 || !errors.Is(err, ErrMalformedHeadendKey) {
-				t.Errorf("force flush = %d %v, want 3 and ErrMalformedHeadendKey", n, err)
+			if n != 4 || !errors.Is(err, ErrMalformedHeadendKey) {
+				t.Errorf("force flush = %d %v, want 4 and ErrMalformedHeadendKey", n, err)
 			}
 			dropMalformed()
 			if n, err := f.forceFlush(); n != 0 || err != nil {

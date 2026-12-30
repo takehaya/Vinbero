@@ -3630,15 +3630,15 @@ func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEnt
 // traffic by design -- there is nothing to fall back to -- and this layer
 // does not track back-references.
 func (m *MapOperations) DeleteEcmpGroup(groupID uint32, requester OwnerTag) error {
-	return m.deleteEcmpGroupInternal(groupID, requester, false)
+	return m.deleteEcmpGroupInternal(groupID, requester, false, nil)
 }
 
 // ForceDeleteEcmpGroup removes a group regardless of recorded owner.
 func (m *MapOperations) ForceDeleteEcmpGroup(groupID uint32) error {
-	return m.deleteEcmpGroupInternal(groupID, "", true)
+	return m.deleteEcmpGroupInternal(groupID, "", true, nil)
 }
 
-func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerTag, force bool) error {
+func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerTag, force bool, log *recoveryLog) error {
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}
@@ -3654,15 +3654,19 @@ func (m *MapOperations) deleteEcmpGroupInternal(groupID uint32, requester OwnerT
 	}
 	for i := range EcmpMaxPaths {
 		pk := EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)}
-		if err := deleteMapKey(m.objs.EcmpPathMap, pk); err != nil {
+		removed, err := deleteMapKeyExisted(m.objs.EcmpPathMap, pk)
+		if err != nil {
 			return fmt.Errorf("delete ecmp_path_map[%d,%d]: %w", groupID, i, err)
+		}
+		if removed && log != nil {
+			log.warn("removed stale ECMP path", zap.Uint32("group_id", groupID), zap.Int("path_index", i))
 		}
 	}
 	if err := deleteMapKey(m.objs.EcmpLiveMap, groupID); err != nil {
 		return fmt.Errorf("delete ecmp_live_map[%d]: %w", groupID, err)
 	}
 	if err := m.ecmpGroupOwners.Delete(groupID); err != nil {
-		return fmt.Errorf("delete ecmp group owner: %w", err)
+		return fmt.Errorf("delete owner of ecmp group %d: %w", groupID, err)
 	}
 	return nil
 }
@@ -4975,7 +4979,7 @@ func (m *MapOperations) ForceFlushSidFunctions() (uint32, error) {
 }
 
 // FlushHeadendV4AllVRFs removes the headend_v4 entries of every VRF whose
-// owner matches scope (and those with no owner recorded), and the owner
+// owner matches scope (also untagged entries for OwnerRPC), and the owner
 // records of scope left without an entry. scope must be non-empty; use
 // ForceFlushHeadendV4 to drop every entry.
 func (m *MapOperations) FlushHeadendV4AllVRFs(scope OwnerTag) (uint32, error) {
@@ -5006,7 +5010,7 @@ func (m *MapOperations) ForceFlushHeadendV4() (uint32, error) {
 }
 
 // FlushHeadendV6AllVRFs removes the headend_v6 entries of every VRF whose
-// owner matches scope (and those with no owner recorded), and the owner
+// owner matches scope (also untagged entries for OwnerRPC), and the owner
 // records of scope left without an entry. scope must be non-empty; use
 // ForceFlushHeadendV6 to drop every entry.
 func (m *MapOperations) FlushHeadendV6AllVRFs(scope OwnerTag) (uint32, error) {

@@ -449,7 +449,7 @@ SRv6 の制御状態 (`sid_function_map`、`sid_aux_map`、`headend_*_map`、`fd
 
 - daemon 起動時: pin dir に map がなければ新規作成して pin し、既にあれば [互換条件](#pin-の互換条件) を確認したうえで再利用します。
 - daemon 終了時: ユーザ側の FD は閉じますが、bpffs の pin が FD を保持するため kernel 上の map は残ります。
-- daemon 再起動時: 同じ pin dir を指定すれば、前回書き込んだエントリがすべて残っています。
+- 同じ pin dir で再起動すると、vinberod は map を開き直し、書き込みを受け付ける前に owner の記録を調べます。
 
 ```yaml
 settings:
@@ -459,6 +459,51 @@ settings:
 ```
 
 前提として、`mount -t bpf bpf /sys/fs/bpf/` などで `/sys/fs/bpf` が bpffs としてマウントされている必要があります。netns 内で動かす場合は、その netns の mount namespace でも同様にマウントしてください。
+
+### map の更新が途中で止まったときの復旧
+
+owner 用の map がある場合、vinberod は転送用の entry を書く前に owner を記録します。
+削除するときは、entry を消してから owner の記録を消します。
+この途中で vinberod が止まって owner の記録だけが残ると、前の owner が戻らなくても次の起動時にその記録を消します。
+map を調べられない場合や、残った記録を消せない場合は、起動を中止します。
+
+- L3 headend、MUP uplink、local SID は、LPM trie で prefix が完全に一致するかどうかを調べます。たとえば、ある VRF に IPv6 の /48 があり、その中の /64 に予約だけが残っていれば、/48 の owner はそのままで /64 の予約を解除します。
+- BD peer が消えていれば、その peer の逆引きと ESI の entry を消してから index を解放します。
+- ECMP group が消えていれば、その group の path を消してから ID を解放します。
+- FDB に RPC や経路の設定で入る entry は静的です。登録前や削除直後に同じ MAC を学習すると、学習した entry に以前の owner の記録が残ることがあります。起動時には、owner が RPC でも記録だけを消します。
+
+以前の版が trigger を復旧したときに、headend の owner を記録する key に prefix の外の host bit が残った場合があります。
+転送用の entry と key が全バイト一致すれば、vinberod は host bit をゼロにした key に記録を写してから、元の記録を消します。
+host bit が違う古い記録だけでは、書き換え後の entry の owner は分かりません。
+コピー先の key がまだなければ、owner の map に 1 件分の空きが必要です。
+空きが足りない場合や、転送中の同じ prefix に異なる owner が記録されている場合は、起動を中止します。
+
+aux index は、データを書き込む前に owner を記録し、データをゼロで消去してから解放します。
+どの SID も参照していない built-in の aux は起動時に回収します。
+plugin は SID に結び付けずに aux index を予約できるため、独立 aux は残します。
+
+vinberod v0.2.0 と v0.2.1 では、IPv4 または IPv6 の headend を書いてから owner を記録するまでに停止すると、転送用の entry だけが残ります。
+この entry は引き続き転送に使われますが、owner ごとの掃除では見つかりません。
+operator が登録した可能性があるため、vinberod は entry を残し、VRF ID と prefix を添えて警告を出します。
+ただし、すでに存在しない VRF の entry は起動時の掃除で削除します。
+また、plugin 専用の ECMP group を参照する trigger なら、plugin はその group から owner を復元できます。
+
+owner の記録がない間、この entry を書き換えたり削除したりできるのは、headend の RPC を使う operator だけです。
+BGP や plugin に prefix を使わせるには、警告に出た VRF の entry を確認し、不要なら削除します。
+たとえば、`tenant-a` の IPv4 の entry は次のコマンドで削除できます。
+
+```sh
+vinbero headend-v4 delete --trigger-prefix 192.0.2.0/24 --vrf tenant-a
+```
+
+IPv6 には `headend-v6` を使います。
+global VRF では `--vrf` を省きます。
+plugin が保護された prefix に headend group を移そうとすると、vinberod は元の group を撤去する前に変更を拒否します。
+pin された plugin の MUP uplink がこの prefix に gate を必要とする場合、vinberod は gate への参照を保持し、VRF ID と prefix を添えて警告を出します。
+prefix が空けば、plugin は gate を設置できます。
+
+起動時の log には、owner の記録がなくて残した headend、設置できなかった gate、解除した予約、削除した ECMP path と BD peer の逆引き entry の key が 1 行ずつ残ります。
+種類ごとに 32 件まで記録し、残りは省略した件数を示します。
 
 ### pin 対象外の map
 

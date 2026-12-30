@@ -10,15 +10,17 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// checkControlOwner also protects untagged entries left by older daemons.
-// LPM Lookup returns covering entries, so an untagged prefix of an LPM map
-// is looked for with NextKey (headendKeyPresent), which matches the key
-// exactly in a few lookups whatever the size of the map. The caller holds
-// the lock of the map's writers.
+// Older daemons could leave an L3 headend without an owner. Only
+// the operator can take it over. Other maps keep their existing rule:
+// a plugin may not claim an entry without proof of ownership.
 func checkControlOwner[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap, key *K, owner OwnerTag, lpm bool) (bool, error) {
 	owned, err := checkEntryOwner(owners, key, owner)
 	if err != nil || owned {
 		return owned, err
+	}
+	switch any(key).(type) {
+	case *HeadendV4Key, *HeadendV6Key:
+		return false, checkUnownedHeadend(main, owners, key, owner)
 	}
 	if !strings.HasPrefix(string(owner), "plugin:") {
 		return false, nil
@@ -67,6 +69,10 @@ func putControlEntry[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap,
 	case lpm:
 		var lost bool
 		if lost, err = m.putLPM(main, key, value, true); lost {
+			// The full-trie fallback lost the old entry too.
+			if owners != nil {
+				delete(owners.untagged, *key)
+			}
 			err = fmt.Errorf("%w (the entry it replaced is gone: it could not be put back)", err)
 		}
 	case !owned && strings.HasPrefix(string(owner), "plugin:"):

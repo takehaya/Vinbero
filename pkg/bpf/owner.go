@@ -196,6 +196,10 @@ func decodeOwnerTag(v []byte) (string, bool) {
 // so the two stay separate.
 type entryOwnerMap struct {
 	m *ebpf.Map
+	// Exact keys of untagged headends found at startup.
+	// Only the operator may replace or remove them. Guarded by the
+	// corresponding writer lock. Nil until RecoverEntryOwners runs.
+	untagged map[any]struct{}
 	// Tests observe the owner check and can interrupt a create or delete
 	// while only the reservation exists.
 	testHook func(operation string)

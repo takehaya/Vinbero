@@ -73,7 +73,9 @@ double buffer は使わず、書き込み順序の規約で更新中の不整合
 - `DeleteEcmpGroup` は owner を検証したうえで group info、path、liveness、owner を順に削除します。`ForceDeleteEcmpGroup` は owner を無視して削除します。
 - `GetEcmpGroup` と `ListEcmpGroups` は状態参照用です。
 
-owner tag はほかの headend map と同じ仕組みで `group_id` 単位に記録します。
+vinberod は最初の path を書く前に、group_id ごとに owner を記録します。
+再起動時に owner の記録があって group info がなければ、残った path を消してから ID を解放します。
+起動時の log には、削除した path のうち最初の 32 本は group ID と path index を、残りは本数を記録します。
 
 ## 容量設定
 

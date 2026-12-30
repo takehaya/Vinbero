@@ -449,7 +449,7 @@ Behavior:
 
 - On daemon startup: if a map is missing from the pin directory, it is created and pinned; if it exists, `vinberod` checks the [pin compatibility conditions](#pin-compatibility-conditions) and reuses it.
 - On daemon exit: user-space FDs close, while the bpffs pin retains a reference so the kernel map survives.
-- On daemon restart: using the same pin directory exposes every entry written in the previous run.
+- On restart with the same pin directory, vinberod reopens the maps and checks the owner records before accepting writes.
 
 ```yaml
 settings:
@@ -459,6 +459,49 @@ settings:
 ```
 
 Prerequisite: `/sys/fs/bpf` must be mounted as bpffs, for example with `mount -t bpf bpf /sys/fs/bpf/`. When running inside a netns, mount bpffs the same way in that netns's mount namespace.
+
+### Recovery after an interrupted map update
+
+For entries with an owner map, vinberod records the owner before publishing the entry and deletes the entry before removing the record.
+If vinberod stops between those writes, the next start removes the unused reservation, even if the previous owner never returns.
+If vinberod cannot check the maps or remove a stale entry owner, startup fails.
+
+- For L3 headends, MUP uplinks and local SIDs, only an exact prefix match in the LPM trie counts. For example, an IPv6 /48 in one VRF keeps its owner even if startup removes a stale reservation for a /64 inside it.
+- If a BD peer is missing, vinberod removes its reverse and ESI entries before releasing the index.
+- If an ECMP group is missing, vinberod removes its paths before releasing the ID.
+- The FDB RPC and route writers install static entries. A MAC learned before a create or just after a delete can share a key with a stale owner record. Startup keeps the learned entry and removes the record, even for an RPC owner.
+
+A headend owner key written during an earlier trigger repair may contain host bits outside the prefix.
+If the owner key still matches the stored entry byte for byte, vinberod copies the owner to the masked key before removing the old copy.
+An old key with different host bits cannot establish who wrote a replacement entry.
+If the masked key is missing, the owner map needs one free slot for the copy.
+Startup stops if the map is full or two records name different owners for the same live prefix.
+
+Vinberod records the owner of an aux index before writing the data and zeroes the data before releasing the index.
+Startup reclaims built-in aux that no SID references.
+A plugin can reserve an index without binding it to a SID, so startup keeps standalone plugin aux.
+
+Vinberod v0.2.0 and v0.2.1 could stop after writing an IPv4 or IPv6 headend and before recording its owner.
+The entry can still forward traffic, but a sweep by owner cannot find it.
+Since the operator may have installed it, vinberod keeps it and warns with the VRF ID and prefix.
+The startup purge still removes entries of VRFs that no longer exist.
+If a trigger points to a plugin's private ECMP group, the plugin can recover the owner from the group.
+
+While the entry has no recorded owner, only the operator can replace or delete it through the headend RPC.
+To free the prefix for BGP or a plugin, check the entry in the indicated VRF and delete it if it is obsolete.
+For example, to remove an IPv4 entry in `tenant-a`, run the following command.
+
+```sh
+vinbero headend-v4 delete --trigger-prefix 192.0.2.0/24 --vrf tenant-a
+```
+
+Use `headend-v6` for IPv6 and omit `--vrf` for the global VRF.
+If a plugin tries to move a headend group to a protected prefix, vinberod rejects the change before withdrawing the previous group.
+If a pinned plugin MUP uplink needs a gate at that prefix, vinberod keeps the reference and warns with the VRF ID and prefix.
+The plugin can install the gate once the prefix is free.
+
+Startup logs each headend kept without an owner, each blocked gate and each reservation, ECMP path and BD peer reverse entry it removes.
+For each kind of event it logs up to 32 keys, then reports how many it omitted.
 
 ### Maps that are not pinned
 
