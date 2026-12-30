@@ -26,7 +26,7 @@ Configuration enters `vinberod` either directly through the `vinbero` CLI and Co
 
 When a packet arrives, an XDP eBPF program runs early in the NIC receive path. It reads the eBPF maps to encapsulate packets, update the SRH, or decapsulate them. To resolve the next hop, XDP queries the Linux routing table with `bpf_fib_lookup` and transmits directly to the egress interface with `XDP_REDIRECT`. Individual packets do not consult `vinberod`.
 
-Work that XDP cannot finish on its own moves to TC or the standard Linux kernel stack. The TC eBPF program attached at TCX ingress handles L2VPN BUM frame replication and uses `bpf_redirect_neigh` when neighbor resolution is still pending after VRF decapsulation or adjacency forwarding. TC also transmits to virtual devices that do not support native XDP redirect, such as bridges and VLAN interfaces. Control traffic addressed to the local node and packets that match no forwarding entry pass to the standard Linux network stack through `XDP_PASS`.
+Work that XDP cannot finish on its own moves to TC or the standard Linux kernel stack. The TC eBPF program attached at TCX ingress handles L2VPN BUM frame replication and uses `bpf_redirect_neigh` when neighbour resolution is still pending after VRF decapsulation or adjacency forwarding. TC also transmits to virtual devices that do not support native XDP redirect, such as bridges and VLAN interfaces. Control traffic addressed to the local node and packets that match no forwarding entry pass to the standard Linux network stack through `XDP_PASS`.
 
 ## Lookups at ingress and egress
 
@@ -42,7 +42,7 @@ Vinbero manages customer and tenant isolation centrally through the VRF object. 
 
 ## Supported functions and extensions
 
-Beyond L3VPN and L2VPN, a single Vinbero data plane handles compressed SIDs (uSID and REPLACE-C-SID), Service Programming, and GTP-U / MUP mobile user-plane forwarding. The table below summarizes supported capabilities. For detailed implementation status and roadmap items, see [loadmap.md](../../loadmap.md).
+Beyond L3VPN and L2VPN, a single Vinbero data plane handles compressed SIDs (uSID and REPLACE-C-SID), Service Programming, and GTP-U / MUP mobile user-plane forwarding. The table below summarizes supported capabilities. For the full implementation status and RFC coverage, see [Supported features and RFC matrix](feature_matrix.md).
 
 | Area | Key capabilities | Related docs |
 |---|---|---|
@@ -50,8 +50,9 @@ Beyond L3VPN and L2VPN, a single Vinbero data plane handles compressed SIDs (uSI
 | Endpoint | `End`, `End.X`, `End.T`, `End.DX4`, `End.DX6`, `End.DT4`, `End.DT6`, `End.DT46`, `End.DX2`, `End.DX2V`, `End.DT2U`, `End.DT2M`, `End.B6.*` | [forwarding_model.md](forwarding_model.md), [fdb_vrf.md](fdb_vrf.md) |
 | Compressed SIDs and flavors | NEXT-C-SID (`uN`, `uA`, `uT`, `uB6`, terminating `uDT*`), REPLACE-C-SID (`End`, `End.X`, `End.T`, `uB6`), `End.LBS`, `End.XLBS`, flavors (`PSP`, `USP`, `USD`) | [usid.md](usid.md) |
 | Service Programming | `End.AS`, `End.AD`, `End.AM`, `End.AN` | [service_programming.md](service_programming.md) |
-| Mobile (GTP-U / MUP) | `Args.Mob.Session`, `End.M.GTP6.D`, `End.M.GTP6.E`, `End.M.GTP4.E`, `End.M.GTP6.D.Di`, BGP MUP (SAFI 85) | [srv6_bgp.md](srv6_bgp.md), [api_sequence.md](api_sequence.md) |
-| BGP and traffic engineering | VPNv4, VPNv6, EVPN (RT1-5, symmetric and asymmetric IRB, multihoming DF election), SR Policy (SAFI 73), ECMP path groups with fast failover prober, Graceful Restart | [srv6_bgp.md](srv6_bgp.md), [ecmp.md](ecmp.md), [persistence.md](persistence.md) |
+| Mobile (GTP-U / MUP) | `Args.Mob.Session`, `End.M.GTP6.D`, `End.M.GTP6.E`, `End.M.GTP4.E`, `End.M.GTP6.D.Di`, BGP MUP (SAFI 85) | [mobile_user_plane.md](mobile_user_plane.md), [srv6_bgp.md](srv6_bgp.md), [api_sequence.md](api_sequence.md) |
+| BGP and traffic engineering | VPNv4, VPNv6, EVPN (RT1-5, symmetric and asymmetric IRB, multihoming DF election), SR Policy (SAFI 73), ECMP path groups with fast failover prober, Graceful Restart | [srv6_bgp.md](srv6_bgp.md), [bgp_operations.md](bgp_operations.md), [ecmp.md](ecmp.md), [persistence.md](persistence.md) |
+| Operations and APIs | YAML configuration, `vinbero` CLI, Connect RPC and gRPC API, Prometheus `/metrics`, statistics counters, map pinning, Graceful Restart | [configuration.md](configuration.md), [cli.md](cli.md), [rpc_reference.md](rpc_reference.md), [observability.md](observability.md) |
 | Extensions and Kubernetes | C XDP plugins, WASM and native control-plane plugins, Multus CNI plugin (L3 and L2 modes) | [plugin-sdk.md](plugin-sdk.md), [cplane-plugin.md](cplane-plugin.md), [cni.md](cni.md) |
 
 To join sites into a single LAN, L2VPN encapsulates entire Ethernet frames in SRv6. When multiple sites share a LAN, Vinbero learns MAC addresses per bridge domain and delivers broadcast, unknown unicast, and multicast (BUM) traffic to remote PEs using TC replication or XDP devmap broadcast.

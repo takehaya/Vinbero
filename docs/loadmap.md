@@ -1,6 +1,8 @@
 
 ## List of SRv6 functions of interest and status (Road Map)
 
+> For the full bilingual feature and RFC reference covering SRv6 data-plane behaviors, compressed SIDs, BGP control-plane families and operations, plugins, Kubernetes CNI, observability, and out-of-scope specifications, see [Supported features and RFC matrix (English)](design/en/feature_matrix.md) and [対応機能と RFC マトリクス（日本語）](design/ja/feature_matrix.md).
+
 ### Reference list
 
 - [RFC 8986: Segment Routing over IPv6 (SRv6) Network Programming](https://datatracker.ietf.org/doc/rfc8986/)
@@ -78,11 +80,11 @@ NEXT-C-SID の実装範囲は次のとおりです。設計と運用上の注意
 - SID 構造は F3216 (block 32 bit、uSID 16 bit)、F4816 (block 48 bit、uSID 16 bit)、F3232 (block 32 bit、uSID 32 bit) に対応します。どれを使うかは aux の block 長と C-SID 長で決まります
 - trigger prefix は uSID 専用にしてください。prefix 内のアドレスは uN / uA / uT SID 自身を除いてすべて container とみなされ、upper-layer protocol に関係なく shift されて転送されます
 - 登録は trigger prefix の明示指定に加えて locator_ref にも対応しています。uN/uT は locator prefix、uA と 32 bit REPLACE-CSID は function CSID を mint した prefix になります (F3216 なら /64)
-- L3VPN の BGP 統合を実装しています。uSID locator の経路は RFC 9252 SID Structure 32/16/16/0 付きで advertise され、受信側は uSID 形状の経路を H.Encaps.Red で設置します。FRR 10.2.1 の usid-f3216 との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で検証しています。EVPN の uSID service SID は未着手です
+- L3VPN と EVPN の BGP 統合を実装しています。L3VPN の uSID locator 経路は RFC 9252 SID Structure（F3216 は 32/16/16/0、F4816 は 48/16/16/0 など）付きで advertise され、受信側は uSID 形状の経路を `H.Encaps.Red` で設置します。FRR 10.2.1 の `usid-f3216` との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で、Linux の `uN` を経由する SR Policy は `examples/interop-clab/scenarios/usid-te-3node/` で検証しています。EVPN の uSID service SID（RT2、RT3、RT5、IRB）にも対応しており、受信側は NEXT-C-SID 形状の L2 経路を `H.Encaps.L2.Red` で、L3 経路を `H.Encaps.Red` で設置します。F4816 uSID locator による EVPN 対称 IRB と Graceful Restart は `examples/interop-clab/scenarios/evpn-irb-usid-ha/` で検証しています
 
 End.LBS / End.XLBS は NEXT-C-SID と REPLACE-CSID の両 flavor で実装しています。API では専用 action として登録し、実体は uN / uA / End(REP) / End.X(REP) の slot に target block を local property として持たせる形で動きます (`examples/end-lbs/` 参照)。
 
-REPLACE-CSID は End / End.X / End.T を実装しています (`SRV6_LOCAL_ACTION_END_REPLACE` / `END_X_REPLACE`、End.T は仮想 action `END_T_REPLACE` を END_REPLACE + aux の VRF binding として格納)。C-SID 長は 32 bit (必須) と 16 bit (任意)、locator block は byte 境界の任意長で、trigger prefix は block + C-SID です。列の最終 C-SID は任意の behavior を block + C-SID の prefix で登録して受けます (`examples/end-replace/`、VRF 束縛は `examples/end-t-replace/` 参照)。End.B6.Encaps(.Red) は `END_B6_ENCAPS_REPLACE` で登録します。End.BM は MPLS data plane が無いため対象外です。BGP 統合は未着手です (locator_ref 登録は対応済み)。
+REPLACE-CSID は End / End.X / End.T を実装しています (`SRV6_LOCAL_ACTION_END_REPLACE` / `END_X_REPLACE`、End.T は仮想 action `END_T_REPLACE` を END_REPLACE + aux の VRF binding として格納)。C-SID 長は 32 bit (必須) と 16 bit (任意)、locator block は byte 境界の任意長で、trigger prefix は block + C-SID です。列の最終 C-SID は任意の behavior を block + C-SID の prefix で登録して受けます (`examples/end-replace/`、VRF 束縛は `examples/end-t-replace/` 参照)。End.B6.Encaps(.Red) は `END_B6_ENCAPS_REPLACE` で登録します。End.BM は MPLS data plane が無いため対象外です。`replace_csid` locator と `locator_ref` 登録に加え、VPNv4 / VPNv6 / EVPN / MUP DSD の自動広告（`LBL+LNL+FL` service prefix と argument 長の付与）および SR Policy の headend C-SID packing と service SID 折り畳みに対応しています。
 
 ### Service programming (draft)
 
@@ -118,4 +120,4 @@ status.
 | SR Policy (SAFI 73)        | Supported | Color-based steering (control + data plane)              | RFC 9256 |
 | BGP MUP (SAFI 85)          | Supported | MUP route exchange (ISD/DSD/T1ST/T2ST, IPv4/IPv6) + apply: GTP4/GTP6 downlink H.Encaps + uplink F-TEID (H.M.GTP4.D_TEID / H.M.GTP6.D_TEID) | draft-mpmz-bess-mup-safi |
 | Automatic advertise        | Partial   | VRF-export driven (config-time bindings and runtime VrfBgpBind RPC): connected/static prefixes auto-advertised as VPNv4/v6 or EVPN RT5, and EVPN RT2/RT3 (local bridge MAC/BUM) and RT4 (local Ethernet Segment) driven by the bridge-device and binding lifecycles. A local SR Policy with `advertise=true` is originated into SAFI 73, and local MUP routes (ISD/DSD/T1ST/T2ST) are originated into SAFI 85 via MupService CRUD | RFC 9252 / 7432 / 9256 / draft-mpmz-bess-mup-safi |
-| EVPN (RT1–5)               | Supported | RT1 Ethernet A-D, RT2 MAC/IP, RT3 Inclusive Multicast, RT4 Ethernet Segment + DF election (legacy lowest next hop per segment by default, or RFC 7432 §8.5 per bridge domain with `--df-election rfc7432`) / Local-Bias split-horizon (multi-homing). [Symmetric and asymmetric IRB and RT5 IP Prefix routes](design/en/srv6_bgp.md#routing-between-subnets-with-rt5-and-irb) | RFC 9252 / 7432 / 8584 / 9136 |
+| EVPN (RT1-5)               | Supported | RT1 Ethernet A-D, RT2 MAC/IP, RT3 Inclusive Multicast, RT4 Ethernet Segment + DF election (legacy lowest next hop per segment by default, or RFC 7432 §8.5 per bridge domain with `--df-election rfc7432`) / Local-Bias split-horizon (multi-homing) + uSID / REPLACE-C-SID service SIDs. [Symmetric and asymmetric IRB and RT5 IP Prefix routes](design/en/srv6_bgp.md#routing-between-subnets-with-rt5-and-irb) | RFC 9252 / 7432 / 8584 / 9136 / 9800 |

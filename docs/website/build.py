@@ -953,6 +953,68 @@ limit-results = 30
     return fig_index, referenced_svgs
 
 
+META_DESCRIPTION_RE = re.compile(r'<meta\s+name="description"\s+content="[^"]*"\s*/?>')
+HEAD_CLOSE_RE = re.compile(r'([ \t]*)</head>')
+
+
+def inject_page_metadata(
+    version_dir: Path, outlines: dict[str, Outline], page_map: list[dict]
+) -> None:
+    """Inject per-page meta description and hreflang alternate links into built HTML."""
+    for lang, outline in outlines.items():
+        other_langs = [other for other in outlines if other != lang]
+        other_lang = other_langs[0] if other_langs else ""
+        targets: dict[str, str] = {}
+        if other_lang:
+            for row in page_map:
+                if lang in row and other_lang in row:
+                    targets[row[lang]] = row[other_lang]
+
+        entries: list[tuple[str, str, str]] = []
+        for page in outline.pages():
+            current_html = html_path(page.staged_path)
+            description = page.summary or outline.title
+            entries.append((current_html, description, targets.get(current_html, "")))
+            if current_html == "intro.html":
+                other_index = "index.html" if current_html in targets else ""
+                entries.append(("index.html", description, other_index))
+        for ch in outline.chapters():
+            current_html = html_path(ch.staged_path)
+            description = ch.title or outline.title
+            entries.append((current_html, description, targets.get(current_html, "")))
+
+        book_dir = version_dir / lang
+        for current_html, description, other_html in entries:
+            file_path = book_dir / current_html
+            if not file_path.is_file():
+                continue
+            content = file_path.read_text(encoding="utf-8")
+            head_match = HEAD_CLOSE_RE.search(content)
+            if not head_match:
+                continue
+            head = content[:head_match.start()]
+            tail = content[head_match.start():]
+            meta_tag = f'<meta name="description" content="{html.escape(description, quote=True)}">'
+            head_tags: list[str] = []
+            if META_DESCRIPTION_RE.search(head):
+                head = META_DESCRIPTION_RE.sub(lambda _: meta_tag, head, count=1)
+            else:
+                head_tags.append(meta_tag)
+            if other_lang and other_html:
+                self_href = html.escape(posixpath.basename(current_html), quote=True)
+                rel_other = html.escape(
+                    cross_book_relpath(other_lang, other_html, lang, current_html),
+                    quote=True,
+                )
+                head_tags.append(f'<link rel="alternate" hreflang="{lang}" href="{self_href}">')
+                head_tags.append(f'<link rel="alternate" hreflang="{other_lang}" href="{rel_other}">')
+            if head_tags:
+                base_indent = head_match.group(1)
+                tag_indent = base_indent + "    " if base_indent else ""
+                head += "".join(f"{tag_indent}{tag}\n" for tag in head_tags)
+            file_path.write_text(head + tail, encoding="utf-8")
+
+
 def build_version(
     src: Source, version_dir: Path, work_dir: Path, site_url: str, site_root_rel: str,
     strict: bool,
@@ -989,6 +1051,7 @@ def build_version(
             src, outline, other, version_dir / lang, work_dir / lang,
             f"{site_url}{lang}/", config,
         )
+    inject_page_metadata(version_dir, outlines, page_map)
     normalize_and_verify_built_site(version_dir, books)
     for lang, (_, svgs) in books.items():
         adapt_searcher(version_dir / lang / "searcher.js")
@@ -1029,7 +1092,8 @@ def main() -> None:
     except (ValueError, FileNotFoundError) as exc:
         sys.exit(str(exc))
     versions = [{"version": "main", "commit": head, "label": MAIN_LABEL, "path": "", "languages": languages}]
-    sources = {lang: page_sources(parse_outline(ROOT, lang)) for lang in languages}
+    main_outlines = {lang: parse_outline(ROOT, lang) for lang in languages}
+    sources = {lang: page_sources(outline) for lang, outline in main_outlines.items()}
     shutil.copy2(vendored_mermaid(), site_dir / MERMAID)
 
     if versions_dir.exists():
@@ -1063,7 +1127,16 @@ def main() -> None:
     (site_dir / "versions.json").write_text(
         json.dumps(versions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    (site_dir / "robots.txt").write_text("User-agent: *\nAllow: /\n", encoding="utf-8")
+    abs_url = sitepages.absolute_site_url(site_url)
+    (site_dir / "llms.txt").write_text(
+        sitepages.llms_txt(site_url, main_outlines), encoding="utf-8"
+    )
+    (site_dir / "sitemap.xml").write_text(
+        sitepages.sitemap_xml(site_url, main_outlines), encoding="utf-8"
+    )
+    (site_dir / "robots.txt").write_text(
+        f"User-agent: *\nAllow: /\nSitemap: {abs_url}sitemap.xml\n", encoding="utf-8"
+    )
     (site_dir / ".nojekyll").write_text("", encoding="utf-8")
     print(f"Versions: {', '.join(v['version'] for v in versions)}")
 

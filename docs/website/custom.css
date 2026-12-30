@@ -165,6 +165,29 @@ main table code { font-size: 0.94em; }
     main table td:last-child { min-width: 11em; }
 }
 
+.page-breadcrumb {
+    margin: 0.4rem 0 0;
+    font-size: 1.35rem;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+.page-breadcrumb a { color: var(--muted); }
+.page-breadcrumb a:hover { color: var(--links); }
+.page-breadcrumb span[aria-hidden="true"] { opacity: 0.6; }
+.page-breadcrumb + h1 { margin-top: 0.25em; }
+
+.page-source-footer {
+    margin-top: 3.2rem;
+    padding-top: 1.2rem;
+    border-top: 1px solid var(--line);
+    font-size: 1.35rem;
+    color: var(--muted);
+}
+
+.page-source-footer a { color: var(--muted); }
+.page-source-footer a:hover { color: var(--links); }
+
 .page-contents {
     padding-block: .15em .5em;
     font-size: 1.4rem;
@@ -545,7 +568,7 @@ body:has(.figure-viewer[open]) { overflow: hidden; }
 .figure-scroll img { display: block; height: auto; }
 
 @media print {
-    .figure-zoom, .page-contents { display: none; }
+    .figure-zoom, .page-contents, .page-breadcrumb, .page-source-footer { display: none; }
     .book-figure, main pre, main .table-wrapper { overflow: visible; }
     main table { overflow-wrap: anywhere; }
 }

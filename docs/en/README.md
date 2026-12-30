@@ -47,6 +47,7 @@ Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (X
 - [ECMP path selection](../design/en/lab_ecmp.md)
 - [SRH and path MTU](../design/en/lab_mtu.md)
 - [Shifting uSIDs](../design/en/lab_usid.md)
+- [GTP-U and Args.Mob.Session](../design/en/lab_gtp.md)
 - [Register and replace an XDP plugin](../design/en/plugin_start.md)
 - [Combine XDP and control-plane plugins](../design/en/plugin_pair.md)
 - [Read control-plane plugin stats](../design/en/plugin_status.md)
@@ -58,19 +59,30 @@ Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (X
 ### Operations
 
 - [Configuration (vinbero.yml)](../design/en/configuration.md)
+- [CLI reference (vinbero)](../design/en/cli.md)
+- [RPC API reference](../design/en/rpc_reference.md)
+- [Observability and metrics](../design/en/observability.md)
 - [Troubleshooting and statistics counters](../design/en/troubleshooting.md)
 - [Persistence and restart behavior](../design/en/persistence.md)
 - [Runtime device attach](../design/en/device_attach.md)
 - [API call sequences](../design/en/api_sequence.md)
+- [Supported features and RFC matrix](../design/en/feature_matrix.md)
 - [Example: graceful restart](../../examples/graceful-restart/README.md)
 - [Example: runtime device attach](../../examples/device-attach/README.md)
 
-### BGP and VPNs
+### BGP, VPNs and SRv6
 
+- [Forwarding tables](../design/en/forwarding_model.md)
 - [SRv6 over BGP](../design/en/srv6_bgp.md)
+- [BGP operations and policies](../design/en/bgp_operations.md)
 - [The VRF object](../design/en/vrf.md)
 - [L2VPN and L3VPN data plane](../design/en/fdb_vrf.md)
+- [Bridge domains](../design/en/bridge_domain.md)
+- [BUM replication modes](../design/en/bum_mode.md)
 - [ECMP path groups and fast reroute](../design/en/ecmp.md)
+- [uSID and REPLACE-C-SID](../design/en/usid.md)
+- [SRv6 service programming](../design/en/service_programming.md)
+- [Mobile user plane (GTP-U / MUP)](../design/en/mobile_user_plane.md)
 
 ### Extensibility
 
@@ -78,10 +90,13 @@ Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (X
 - [Write a WASM plugin in Go](../design/en/plugin_wasm_lab.md)
 - [Troubleshoot registration](../design/en/plugin_debug.md)
 - [Examples by task](../design/en/plugin_examples.md)
+- [XDP plugins](../design/en/plugin-sdk.md)
 - [Plugin SDK](../../sdk/README.md)
 - [Control-plane plugins](../design/en/cplane-plugin.md)
 - [Go control-plane plugin SDK](../../sdk/go/cplane/README.md)
 - [Context route API](../../sdk/cplane-route-api.md)
+- [Control-plane plugin test harness (cplaneharness)](../../sdk/go/cplaneharness/README.md)
+- [Go plugin aux client (sdk/go/plugin)](../../sdk/go/plugin/README.md)
 
 ### Kubernetes and interoperability
 
@@ -91,5 +106,6 @@ Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (X
 - [CNI plugin, L2 mode](../../examples/cni-l2/README.md)
 - [Using the interop labs](../../examples/interop-clab/README.md)
 - [Two-site SRv6 L3VPN (Vinbero ⇄ FRR)](../../examples/interop-clab/scenarios/l3vpn-2site/README.md)
+- [EVPN IRB, uSID and HA over RR (Vinbero ⇄ FRR)](../../examples/interop-clab/scenarios/evpn-irb-usid-ha/README.md)
 
 </div>

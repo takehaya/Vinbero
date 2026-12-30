@@ -101,6 +101,74 @@ const VinberoLabs = (() => {
         };
     }
 
+    function formatIpv6(words) {
+        const short = words.map(w => w.replace(/^0+/, '') || '0');
+        let bestStart = -1, bestLen = 0, runStart = -1;
+        for (let i = 0; i <= words.length; i++) {
+            if (words[i] === '0000') {
+                if (runStart < 0) runStart = i;
+            } else if (runStart >= 0) {
+                const len = i - runStart;
+                if (len > bestLen) {
+                    bestStart = runStart;
+                    bestLen = len;
+                }
+                runStart = -1;
+            }
+        }
+        if (bestLen < 2) return short.join(':');
+        return short.slice(0, bestStart).join(':') + '::' + short.slice(bestStart + bestLen).join(':');
+    }
+
+    // src/core/srv6_gtp.h and src/headend/srv6_gtp{,6}_headend.h:
+    // RFC 9433 Section 6.1 Args.Mob.Session encoding into base SID fc00:0200:0001::.
+    function gtpArgs(mode, ipv4Address, teid, qfi, rqi, offset) {
+        let argsLen, maxOffset;
+        if (mode === 'gtp4') {
+            argsLen = 9;
+            maxOffset = 7;
+        } else if (mode === 'gtp6') {
+            argsLen = 5;
+            maxOffset = 11;
+        } else {
+            return null;
+        }
+        if (!Number.isInteger(teid) || teid < 0 || teid > 0xffffffff) return null;
+        if (!Number.isInteger(qfi) || qfi < 0 || qfi > 63) return null;
+        if (typeof rqi !== 'boolean' && rqi !== 0 && rqi !== 1) return null;
+        if (!Number.isInteger(offset) || offset < 0) return null;
+        let ip = null;
+        if (mode === 'gtp4') {
+            if (typeof ipv4Address !== 'string') return null;
+            ip = ipv4(ipv4Address);
+            if (ip === null) return null;
+        }
+        if (offset > maxOffset) return {dropped: true, mode, argsLen, maxOffset, offset};
+
+        const buf = [0xfc, 0x00, 0x02, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        const rqiBit = Number(Boolean(rqi));
+        const pscByte = (qfi & 0x3f) | (rqiBit << 6);
+        const mobByte = ((qfi & 0x3f) << 2) | (rqiBit << 1);
+        const gtpuBytes = (qfi > 0 || rqiBit > 0) ? 16 : 8;
+        const args = mode === 'gtp4' ?
+            [ip >>> 24 & 255, ip >>> 16 & 255, ip >>> 8 & 255, ip & 255,
+                mobByte, teid >>> 24 & 255, teid >>> 16 & 255, teid >>> 8 & 255, teid & 255] :
+            [mobByte, teid >>> 24 & 255, teid >>> 16 & 255, teid >>> 8 & 255, teid & 255];
+        for (let i = 0; i < args.length; i++) buf[offset + i] = args[i];
+
+        const words = [];
+        const wordKinds = [];
+        for (let i = 0; i < 8; i++) {
+            words.push(((buf[2 * i] << 8) | buf[2 * i + 1]).toString(16).padStart(4, '0'));
+            const overlaps = 2 * i < offset + argsLen && 2 * i + 1 >= offset;
+            wordKinds.push(overlaps ? 'active' : i < 3 ? 'block' : 'empty');
+        }
+        return {
+            dropped: false, mode, argsLen, maxOffset, offset,
+            pscByte, mobByte, gtpuBytes, words, wordKinds, sid: formatIpv6(words),
+        };
+    }
+
     // Two runs of plugin-counter in the same endpoint slot. Replacing the
     // object creates a new private map but keeps slot stats and the SID's aux.
     function counter(stage, increment, requests) {
@@ -161,5 +229,5 @@ const VinberoLabs = (() => {
         ];
     }
 
-    return {pluginRows, lookup, send, flowHash, pick, encapsulate, container, counter, prefixes, sourcePolicy};
+    return {pluginRows, lookup, send, flowHash, pick, encapsulate, container, gtpArgs, counter, prefixes, sourcePolicy};
 })();
