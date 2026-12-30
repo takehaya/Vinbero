@@ -103,6 +103,8 @@ VRF オブジェクトは `vrf_objects` に保存します。`next_vrf_id` は�
 
 pin した map に state.json が記録していない vrf_id の状態が残っている場合 (state.json を失った、保存できなかった、などで)、起動時はその id より上から割り当て、その id の headend entry を消します。起動時の順序と、interface が消えた AC の扱いは [vrf.md](vrf.md#永続化と-boot) を参照してください。
 
+`state.json` の最上位で既知の項目が重複すると、vinberod は読み込み時にその項目名を 1 回だけ警告に出し、Go の JSON decoder の規則に従います (配列は後の配列の長さに合わせて同じ位置の要素を更新し、`sr_policy_ids` では key ごとに最後の値を残します)。
+
 state.json フォーマットは内部実装扱いで、手編集は非推奨です。`vinbero` CLI 経由で操作してください (例外は上記の修復手順と、bridge record の owning VRF 付け替え)。
 
 ### VRF の BGP binding

@@ -7,7 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
+
+	"go.uber.org/zap"
 )
 
 type ManagedState struct {
@@ -317,7 +321,7 @@ type ManagedIRB struct {
 	OriginalMAC      string `json:"original_mac,omitempty"`
 }
 
-func loadState(path string) (*ManagedState, error) {
+func loadState(path string, logger *zap.Logger) (*ManagedState, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -331,7 +335,50 @@ func loadState(path string) (*ManagedState, error) {
 		// an empty state would silently abandon every managed VRF / bridge.
 		return nil, fmt.Errorf("parse state: %w (repair the file or move it aside and restart)", err)
 	}
+	if logger != nil && logger.Core().Enabled(zap.WarnLevel) {
+		warnRepeatedSections(data, logger)
+	}
 	return &state, nil
+}
+
+// Unmarshal above decides what loads, including how repeated values combine.
+// Only inspect top-level keys for warnings after the whole file has loaded.
+func warnRepeatedSections(data []byte, logger *zap.Logger) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return
+	}
+	counts := make(map[string]int)
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok {
+			return
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return
+		}
+		name := stateSectionName(key)
+		if name == "" {
+			continue
+		}
+		counts[name]++
+		if counts[name] == 2 {
+			logger.Warn("repeated section in state file", zap.String("section", name))
+		}
+	}
+}
+
+func stateSectionName(key string) string {
+	t := reflect.TypeFor[ManagedState]()
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if strings.EqualFold(key, name) {
+			return name
+		}
+	}
+	return ""
 }
 
 // WriteFileAtomic is writeFileAtomic for the daemon's other files kept next
