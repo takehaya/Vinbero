@@ -366,6 +366,9 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan mem
 	return
 }
 
+// vrfLinkAdd is replaced in tests that need a kernel without the vrf module.
+var vrfLinkAdd = netlink.LinkAdd
+
 // vrfAddError names the likely cause when the kernel does not know the link
 // type: Ubuntu cloud images, for example, have no vrf module.
 func vrfAddError(name string, err error) error {
@@ -394,7 +397,7 @@ func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, ta
 		LinkAttrs: netlink.LinkAttrs{Name: name},
 		Table:     tableID,
 	}
-	if err := netlink.LinkAdd(vrf); err != nil {
+	if err := vrfLinkAdd(vrf); err != nil {
 		return 0, nil, vrfAddError(name, err)
 	}
 

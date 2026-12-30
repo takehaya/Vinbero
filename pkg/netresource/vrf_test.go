@@ -143,15 +143,21 @@ func TestDeleteVrfLeavesTheL3mdevRule(t *testing.T) {
 	}
 }
 
-// A kernel without the vrf module answers EOPNOTSUPP: the error names the
-// module and still wraps the errno. Another errno gets no hint.
-func TestVrfAddErrorNamesTheMissingModule(t *testing.T) {
-	err := vrfAddError("vrf100", unix.EOPNOTSUPP)
-	if !errors.Is(err, unix.EOPNOTSUPP) || !strings.Contains(err.Error(), "vrf kernel module") {
-		t.Errorf("vrfAddError(EOPNOTSUPP) = %v, want the errno and a hint at the vrf module", err)
-	}
-	if err := vrfAddError("vrf100", unix.EEXIST); !errors.Is(err, unix.EEXIST) || strings.Contains(err.Error(), "module") {
-		t.Errorf("vrfAddError(EEXIST) = %v, want the errno and no hint", err)
+// A kernel without the vrf module answers EOPNOTSUPP: the error of the create
+// names the module and still wraps the errno. Another errno gets no hint.
+func TestCreateVrfNamesTheMissingModule(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	t.Cleanup(func() { vrfLinkAdd = netlink.LinkAdd })
+	for _, tc := range []struct {
+		errno unix.Errno
+		hint  bool
+	}{{unix.EOPNOTSUPP, true}, {unix.EPERM, false}} {
+		vrfLinkAdd = func(netlink.Link) error { return tc.errno }
+		_, err := m.CreateVrf("vrf-m", 100, nil, l3mdevOn(), false)
+		if !errors.Is(err, tc.errno) || strings.Contains(err.Error(), "vrf kernel module") != tc.hint {
+			t.Errorf("CreateVrf with %v = %v, want the errno and hint = %t", tc.errno, err, tc.hint)
+		}
 	}
 }
 
