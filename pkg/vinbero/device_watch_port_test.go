@@ -16,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 )
 
@@ -519,5 +520,34 @@ func TestDFPollStaleSample(t *testing.T) {
 	v.pollDFPorts(linkState(nil))
 	if len(m.entries) != 0 || len(f.calls) != 1 || v.l2.pollTick() != nil || e.DFLinkStatus(esi1).Total != 0 {
 		t.Fatalf("confirmed deletion left circuits %v, MAC flushes %v", m.entries, f.calls)
+	}
+}
+
+func TestDFPollDeleteBackoff(t *testing.T) {
+	v, m, f := newPortLossVinbero(t)
+	core, logs := observer.New(zap.WarnLevel)
+	v.logger = zap.New(core)
+	m.esi[circuitKey{7, 10}] = esi1
+	m.esi[circuitKey{7, 20}] = esi1
+	h := linkState(map[int]uint32{7: portUp})
+	if err := v.l2.setCircuitSink(&bootCircuitSink{}, h.LinkList, h.LinkByIndex); err != nil {
+		t.Fatal(err)
+	}
+	gone := linkState(nil)
+	m.failWhere = true
+	for range 5 {
+		v.pollDFPorts(gone)
+	}
+	if logs.Len() != 1 || len(f.calls) != 1 {
+		t.Fatalf("repeated cleanup of missing port: warnings=%d scans=%v", logs.Len(), f.calls)
+	}
+	m.failWhere = false
+	v.pollDFPorts(gone)
+	if len(m.entries) != 2 {
+		t.Fatal("poll retried before the sweep")
+	}
+	v.pruneHeadendL2(gone, nil)
+	if len(m.entries) != 0 || v.l2.pollTick() != nil {
+		t.Fatal("sweep did not finish the deletion")
 	}
 }

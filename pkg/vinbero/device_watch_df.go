@@ -22,9 +22,10 @@ type dfPollPorts struct {
 // Immutable. Replacing the pointer invalidates a lookup that was in flight
 // when a circuit was replaced, even on the same device and VLAN.
 type dfPort struct {
-	index     uint32
-	refs      int
-	name, mac string
+	index        uint32
+	refs         int
+	name, mac    string
+	pruneOnSweep bool
 }
 
 func (p *dfPollPorts) reset() {
@@ -61,6 +62,7 @@ func (p *dfPollPorts) change(index uint32, delta int, link LinkID) {
 	next.refs += delta
 	if link.Ifindex == index {
 		next.name, next.mac = link.Name, string(link.MAC)
+		next.pruneOnSweep = false
 	}
 	switch {
 	case next.refs == 0:
@@ -113,8 +115,8 @@ func (c *L2Circuits) applyPortSample(port *dfPort, a *netlink.LinkAttrs) bool {
 	if port.name != "" && (a.Name != port.name || string(a.HardwareAddr) != port.mac) {
 		return false
 	}
-	if port.name == "" {
-		// First good lookup after an inconclusive boot snapshot.
+	if port.name == "" || port.pruneOnSweep {
+		// First good lookup after an inconclusive boot snapshot or absence.
 		c.poll.change(port.index, 0, LinkID{Ifindex: port.index, Name: a.Name, MAC: a.HardwareAddr})
 	}
 	c.sink.CircuitPortChanged(port.index, portRunning(a))
@@ -130,6 +132,9 @@ func (v *Vinbero) pollDFPorts(h linkLookup) {
 		v.devMu.Unlock()
 		link, err := h.LinkByIndex(index)
 		if errors.As(err, &netlink.LinkNotFoundError{}) {
+			if p.pruneOnSweep {
+				continue
+			}
 			if _, confirm := h.LinkByIndex(index); errors.As(confirm, &netlink.LinkNotFoundError{}) {
 				gone[p.index] = p
 			}
@@ -145,7 +150,16 @@ func (v *Vinbero) pollDFPorts(h linkLookup) {
 		// Batch confirmed deletions. deleteWhere holds the book lock
 		// while checking that no circuit was replaced during the reads.
 		v.deleteHeadendL2(func(i uint32) bool {
-			return gone[i] != nil && v.l2.currentPortLocked(gone[i])
+			p := gone[i]
+			if p == nil || !v.l2.currentPortLocked(p) {
+				return false
+			}
+			// recordMatches remembers this decision for all VLANs. If any
+			// survive a map error, leave further cleanup to the minute sweep.
+			next := *p
+			next.pruneOnSweep = true
+			v.l2.poll.ports[i].Value = &next
+			return true
 		})
 	}
 	v.flushLostPorts(h, false)
