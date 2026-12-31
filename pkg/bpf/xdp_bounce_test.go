@@ -269,3 +269,66 @@ func TestXDPProgNotDecapsulatedDropsOnlyBounces(t *testing.T) {
 		t.Errorf("GTP-U at End.M.GTP6.D: DECAP_PROTO_DROP +%d, want 0", got)
 	}
 }
+
+// Even on a BD that would discard every Ethernet frame, an IP payload
+// without an SRH only goes through the bounce check. A tag prevents a
+// bounce. An Ethernet payload still has to pass the ES filter.
+func TestXDPProgEndDT2MNoSRHFilter(t *testing.T) {
+	_, places := bounceEnv(t)
+	at := places[0] // routed back to the sender
+	h := newXDPTestHelperWithStats(t)
+	const bd = 100
+	h.createSidFunctionWithBD(at.sid()+"/128", actionEndDT2M, bd)
+	esi, _ := ParseESI("aa:aa:aa:aa:aa:aa:aa:aa:aa:01")
+	local, _ := ParseIPv6("fd00:a::1")
+	df, _ := ParseIPv6("fd00:b::1")
+	peer, _ := ParseIPv6("fd00:1:1::1")
+	must(t, "non-DF", h.mapOps.CreateEsi(esi, NewEsiEntry(EsiConfig{LocalAttached: true, LocalPeSrcAddr: local, DfPeSrcAddr: df})))
+	const mode = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+	ac := &HeadendEntry{Mode: mode, NumSegments: 1, SrcAddr: local, BdId: bd}
+	must(t, "local port", h.mapOps.CreateHeadendL2(1, 100, ac, esi))
+	remote := &HeadendEntry{Mode: mode, NumSegments: 1, SrcAddr: peer}
+	must(t, "remote peer", h.mapOps.CreateBdPeer(bd, 0, remote, [ESILen]byte{}, peer, true))
+
+	check := func(pkt []byte, tags int, reason string) {
+		t.Helper()
+		in := at.frame(t, pkt, tags)
+		delta := statDelta(t, h)
+		ret, out := h.runOnIfindex(in, at.in)
+		want, action := uint32(XDP_PASS), "PASS"
+		if reason != "" {
+			want, action = XDP_DROP, "DROP"
+		}
+		if ret != want || !bytes.Equal(in, out) {
+			t.Errorf("NH %d, tags %d: action %d, changed %v, want %s unchanged", pkt[ethHeaderLen+6], tags, ret, !bytes.Equal(in, out), action)
+		}
+		for _, name := range []string{"DROP", "PASS", "DECAP_PROTO_DROP", "SPLIT_HORIZON_RX", "NON_DF_DROP", "L2_NO_FLOOD_DROP"} {
+			var count uint64
+			if name == reason || name == action {
+				count = 1
+			}
+			if got := delta(name); got != count {
+				t.Errorf("NH %d, tags %d: %s +%d, want +%d", pkt[ethHeaderLen+6], tags, name, got, count)
+			}
+		}
+	}
+	dst := net.ParseIP(at.sid())
+	frame, err := buildL2EncapsulatedPacketNoSRH(peer[:], dst, 100, net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), true)
+	must(t, "build Ethernet payload", err)
+	for _, reason := range []string{"NON_DF_DROP", "SPLIT_HORIZON_RX"} {
+		if reason == "SPLIT_HORIZON_RX" {
+			must(t, "shared ES", h.mapOps.CreateEsiPeer(esi, peer))
+		}
+		for _, v4 := range []bool{true, false} {
+			ip, _, _ := decapPacket(t, dst, v4, true)
+			check(ip, 0, "DECAP_PROTO_DROP")
+			check(ip, 1, "")
+		}
+		check(frame, 0, reason)
+	}
+	fdb, err := h.mapOps.ListFdb()
+	must(t, "read FDB", err)
+	if len(fdb) != 0 {
+		t.Errorf("learned from a rejected frame or an IP payload: %v", fdb)
+	}
+}
