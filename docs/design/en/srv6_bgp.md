@@ -425,7 +425,7 @@ The routes written carry protocol `bgp` and metric 986. `ip -6 route show proto 
   The next time `vinberod` starts with BGP enabled, it tries to remove any routes left behind by an incomplete listing, a crash or a failed removal before receiving new routes.
   How `graceful_restart` handles them is described in [persistence.md](persistence.md#graceful-restart).
 - IPv6 routes written by versions from before metric 986 was added have metric 1024. They cannot be told apart from other programs' routes, so this version does not delete them. If they remain, they are used after the BGP route for the same prefix is withdrawn. Earlier versions leave routes behind when they crash, when the removal at stop does not finish, and when `graceful_restart` was in use. An unfinished removal is not always logged, so after upgrading from an earlier version, always check with `ip -6 route show proto bgp metric 1024` and delete by hand the routes the earlier version wrote.
-- Running another BGP-enabled `vinberod` in the same netns as a `vinberod` that receives `ipv4_unicast` or `ipv6_unicast` is not supported. Nothing tells which `vinberod` a route belongs to, so starting or stopping one deletes the other's routes. This holds even if the other `vinberod` does not receive `ipv6_unicast`.
+- Running another BGP-enabled `vinberod` in the same netns as a `vinberod` that receives `ipv4_unicast` or `ipv6_unicast` is not supported. Nothing tells which `vinberod` a route belongs to, so starting or stopping one deletes the other's routes. This holds even if the other `vinberod` receives neither `ipv4_unicast` nor `ipv6_unicast`.
 
 ## Attaching path intent with color
 
