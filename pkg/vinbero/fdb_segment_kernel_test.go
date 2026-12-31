@@ -219,7 +219,11 @@ func (p *segmentPE) row(t *testing.T, remote, static bool) *bpf.FdbEntry {
 	return e
 }
 
+// Apply the watcher's reconciliation callbacks in order for this host.
 func (p *segmentPE) pass() {
+	if p.ops.LocalFdbSeen(100, sharedMAC, 0) {
+		p.ex.OnLocalMAC(100, sharedMAC, true)
+	}
 	p.ex.WithdrawGoneMACs()
 	p.a.ReleaseGoneLocalMACs()
 }
