@@ -401,3 +401,54 @@ main .recipe > summary code { font-size: .85em; background: none; padding: 0; ov
     background-repeat: no-repeat;
     background-size: .38em .38em;
 }
+
+/* One received route, two independent outputs. */
+[data-lab="observer"] .options {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: .5rem;
+}
+[data-lab="observer"] .options label {
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    justify-content: center;
+    padding: .55em .25em;
+    text-align: center;
+}
+[data-lab="observer"] label:has(:checked) {
+    background: var(--tint);
+    border-color: var(--links);
+}
+.observer-output {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    gap: 1.6rem;
+    font-size: 1.5rem;
+}
+.observer-output > div {
+    padding-left: 1.2rem;
+    border-left: .3rem solid var(--links);
+}
+.observer-output > div + div { border-color: var(--green); }
+.observer-output b { display: block; margin-bottom: .4em; }
+.content .observer-output code {
+    background: none;
+    padding: 0;
+    font-size: 1.4rem;
+    color: var(--fg);
+}
+.observer-output strong { color: var(--links); white-space: nowrap; }
+.observer-output mark {
+    color: var(--bg);
+    background: var(--green);
+    padding: .1em .25em;
+    font-weight: bold;
+}
+@media (max-width: 740px) {
+    [data-lab="observer"] .options { grid-template-columns: 1fr 1fr; }
+    [data-lab="observer"] { margin-block: 1.2rem; padding-block: .8rem; }
+    [data-lab="observer"] form { padding-block: .8rem 1.2rem; }
+    [data-lab="observer"] .lab-result { padding: 1.2rem; }
+    .observer-output { grid-template-columns: 1fr; gap: 1.2rem; }
+    .observer-output b { margin-bottom: .2rem; }
+}

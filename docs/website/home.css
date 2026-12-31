@@ -126,6 +126,31 @@
 .guide-index a::before { position: absolute; inset: 0; content: ""; }
 .guide-index li:hover a { text-decoration: underline; text-underline-offset: .2em; }
 .guide-index span { font-size: 1.5rem; }
+/* Keep the four starting points together, ahead of the packet walkthrough. */
+.content .entry-guides ul {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 32rem), 1fr));
+    column-gap: 3.2rem;
+    margin-top: 2.4rem;
+    border-top: 1px solid var(--line);
+}
+.entry-guides li {
+    display: block;
+    padding: 1.25rem 2rem 1.25rem 0;
+    line-height: 1.55;
+}
+.entry-guides a::after {
+    position: absolute;
+    right: 0;
+    content: "→";
+}
+.entry-guides span {
+    display: block;
+    margin-top: .25rem;
+    font-size: 1.4rem;
+    color: var(--muted);
+}
+
 .content .lab-directory ul { margin-block: 0; }
 
 .content main .walk { margin: 2.2em 0 1.8em; }
@@ -167,6 +192,7 @@
     .content .docs-hero > p:last-child { gap: .55em 1.2em; font-size: 1.4rem; }
     .guide-index li { display: block; }
     .guide-index span { display: block; margin-top: .2em; font-size: 1.43rem; }
+    .entry-guides li { padding-block: .9rem; }
     .docs-home > h2 { font-size: 2.1rem; }
     .docs-hero h1:lang(en) span { font-size: .45em; }
     .route-plate figcaption { text-wrap: balance; }

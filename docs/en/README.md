@@ -5,11 +5,21 @@
 
 # Vinbero <span>documentation</span>
 
-Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (XDP and TC) data plane with an in-process GoBGP v4 engine and a Connect RPC API. Beyond L3VPN and EVPN L2VPN, it supports uSID, SR Policy, GTP-U / MUP, XDP and WASM plugins, and a CNI plugin for Kubernetes.
+Vinbero is an SRv6 router for Linux.
+It connects sites over IPv6 and exchanges routes over BGP.
+You can add routing logic in Go or packet processing in C while the router is running.
 
 [Quick start](../design/en/getting_started.md)
 [Examples](../../examples/README.md)
 [Glossary](../design/en/glossary.md)
+
+</div>
+<div class="guide-index entry-guides">
+
+- [Connect Tokyo and Osaka over a VPN](../design/en/route_walk.md) <span>Exchange L3VPN routes between Vinbero and FRR</span>
+- [Extend a LAN across sites](../../examples/interop-clab/scenarios/evpn-2site/README.md) <span>Exchange host MAC addresses over EVPN</span>
+- [Connect pods on different nodes](../design/en/cni_walk.md) <span>Add a per-tenant network to Kubernetes</span>
+- [Log routes in Go](../design/en/plugin_wasm_lab.md) <span>Replace a WASM plugin on a running router</span>
 
 </div>
 <figure class="route-plate">
@@ -30,10 +40,9 @@ Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (X
 
 <div class="guide-index">
 
-- [How Vinbero works](../design/en/overview.md) <span>Control plane and data plane roles</span>
+- [How Vinbero works](../design/en/overview.md) <span>How GoBGP v4 selects routes and eBPF (XDP / TC) forwards packets</span>
 - [Follow a packet](../design/en/packet_walk.md) <span>Inspect the headers at each of the three routers</span>
-- [BGP and L3VPN](../design/en/route_walk.md) <span>Connect Tokyo and Osaka using Vinbero and FRR</span>
-- [Writing plugins](../design/en/plugin_walk.md) <span>Count packets in C and log routes in Go</span>
+- [Writing plugins](../design/en/plugin_walk.md) <span>Choose XDP for packets or WASM for route updates</span>
 - [Troubleshooting](../design/en/diagnose_walk.md) <span>Find where a ping request or reply gets lost</span>
 
 </div>
@@ -49,6 +58,7 @@ Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (X
 - [Shifting uSIDs](../design/en/lab_usid.md)
 - [GTP-U and Args.Mob.Session](../design/en/lab_gtp.md)
 - [Register and replace an XDP plugin](../design/en/plugin_start.md)
+- [Log EVPN routes with a WASM plugin](../design/en/plugin_wasm_lab.md)
 - [Combine XDP and control-plane plugins](../design/en/plugin_pair.md)
 - [Read control-plane plugin stats](../design/en/plugin_status.md)
 
@@ -60,7 +70,7 @@ Vinbero is a high-speed SRv6 router and VPN stack for Linux. It pairs an eBPF (X
 
 - [Configuration (vinbero.yml)](../design/en/configuration.md)
 - [CLI reference (vinbero)](../design/en/cli.md)
-- [RPC API reference](../design/en/rpc_reference.md)
+- [Connect RPC API reference](../design/en/rpc_reference.md)
 - [Observability and metrics](../design/en/observability.md)
 - [Troubleshooting and statistics counters](../design/en/troubleshooting.md)
 - [Persistence and restart behavior](../design/en/persistence.md)
