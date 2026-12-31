@@ -148,3 +148,23 @@ func logRegInvariants(t *testing.T, spec *ebpf.CollectionSpec, refused error) {
 		}
 	}
 }
+
+// Verify both overrides with counters enabled on every kernel in the load matrix.
+func TestBpfLoadEmptyPluginSlots(t *testing.T) {
+	// The kernel load VMs have the embedded object only.
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStackChain(t, "vinbero_main", spec.Programs["vinbero_main"].Instructions)
+	objs, err := ReadCollection(map[string]any{
+		"enable_stats":           uint8(1),
+		"empty_endpoint_slots":   uint64(1<<62 | 2),
+		"empty_headend_v4_slots": uint64(1<<30 | 2),
+		"empty_headend_v6_slots": uint64(2<<30 | 1),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+}

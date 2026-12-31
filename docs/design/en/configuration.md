@@ -18,6 +18,7 @@ Use `settings` for runtime behavior and map capacities, `vrfs` for startup VRF d
 The in-process `bgp` speaker starts only with `--bgp-enabled`, but `vinberod` always validates keys, peer timers, and `vrf_bindings` at startup.
 
 Unknown keys, type mismatches, empty list items, fractional values in integer fields, duplicate keys, and trailing non-empty YAML documents stop startup and print the offending line number and error.
+Records in [`settings.empty_plugin_slots`](#settingsempty_plugin_slots) are checked individually. The daemon warns and skips an invalid record.
 Only top-level keys starting with `x-` are skipped, so you can use them to define YAML anchors referenced later in the file.
 
 ```yaml
@@ -116,6 +117,27 @@ settings:
 ```
 
 Without it, `vinbero stats show` and `stats slot show` return all zeros. For what each counter means, how to narrow down a problem, and per-packet tracing with `bpf-ninja`, see [troubleshooting.md](troubleshooting.md).
+
+### `settings.empty_plugin_slots`
+
+```yaml
+settings:
+  empty_plugin_slots:
+    - {map_type: endpoint, slot: 32, action: drop}
+    - {map_type: headend_v4, slot: 16, action: linux}
+    - {map_type: headend_v6, slot: 16, action: auto}
+```
+
+At startup, `vinberod` reads one action per program array and slot. It applies to every VRF sharing the slot and survives plugin removal. Use slots 32–63 for `endpoint` and 16–31 for each of `headend_v4` and `headend_v6`. The first valid record for each pair wins. The daemon warns with the zero-based index of each invalid or duplicate record and skips it.
+
+- `auto` (the default) checks the ingress port’s FIB for an initial SID or global L3 headend. It drops traffic the port would forward as received. Other packets continue to the headend stage after a SID or pass to Linux after a headend. Tenant L3 headends pass directly to Linux.
+- `drop` skips the FIB lookup and drops the packet. With statistics enabled it increments `SLOT_EMPTY_DROP`.
+- `linux` passes directly to Linux, skipping both the FIB lookup and any covering headend. Linux may forward without the tunnel, so the daemon warns once per slot at startup.
+
+`auto` cannot see a VRF behind a VLAN device, bridge or macvlan. Choose `drop` or `linux` to make the decision independent of the port’s FIB. L2, IRB and handoffs to another local SID still drop on an empty slot. See [VRF routing](vrf.md).
+
+Replace a live plugin by registering it again in the same slot without unregistering first.
+Choose `drop` if the plugin must run, and choose `linux` only if every entry sharing the slot can safely use the host’s routes.
 
 ### `settings.pin_maps.*`
 

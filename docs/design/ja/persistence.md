@@ -915,7 +915,7 @@ EVPN と plugin local SID の graceful restart には次の限界があります
 - 再起動後の初回宣言で aux または slot を変えた plugin local SID は削除後に作り直すため一時中断します。locator、引数長、`csid_flavor`、decap VRF の変更は [SID の復元条件](#永続化層-statejson) に従い、記録と一致しなくなった古い entry は即座に消します。詳細は [cplane-plugin.md](cplane-plugin.md#data-plane-境界と-aux) を参照してください。
 - input policy を持つ plugin は key 付き group 宣言の有無にかかわらず scope 内の local SID を残して引き継ぎます。広告は登録時に消すため、SID を使う経路は replay 後の宣言で戻ります。詳細は [cplane-plugin.md](cplane-plugin.md#local-sid-と-daemon-再起動) を参照してください。
 - plugin の初回宣言が 5 秒に間に合わないと、その SID を使う VRF 経路は自ノードの End-of-RIB より後に BGP へ入り、対向はその間経路を消します。
-- XDP plugin の再ロードに失敗した slot は、RPC server の起動と差し替えを終えて再登録するまで空のままです。XDP はその slot を選んだ L2 headend と IRB のパケットを `SLOT_EMPTY_DROP` で破棄します。SID と global VRF の L3 headend では、受信 port の FIB で転送先が決まるパケットだけをこのカウンタに数えます。転送しない場合、SID 宛てのパケットは headend の検索に進み、L3 headend のパケットは kernel へ渡します。IRB 以外の tenant VRF の L3 headend では、経路を調べずに kernel へ渡します。該当 SID を使う VRF 経路は広報しません。
+- XDP plugin の再 load に失敗した slot は再登録まで空のままです。パケットの扱いは [`settings.empty_plugin_slots`](configuration.md#settingsempty_plugin_slots) に従います。L2 headend と IRB は常に `SLOT_EMPTY_DROP` で破棄します。その slot の SID を使う VRF 経路は広報しません。
 - controller へ割り当てていない XDP plugin の map (counter など) は再起動で空から始まります。
 
 対向にも経路を消させて完全に停止したい場合は、`graceful_restart.enabled` と `graceful_restart.long_lived.enabled` を両方 `false` にして再起動してから停止してください。
