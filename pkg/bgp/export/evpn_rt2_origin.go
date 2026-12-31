@@ -172,12 +172,12 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 		delete(st.unsettled, mac)
 		return d
 	}
-	failed, withheld := st.unsettled[mac]
-	d.changed = failed || withheld == d.advertise || d.esi != st.seen.byMAC[mac].esi
+	_, unsettled := st.unsettled[mac]
+	d.changed = unsettled == d.advertise || d.esi != st.seen.byMAC[mac].esi
 	if d.advertise {
 		delete(st.unsettled, mac)
 	} else {
-		st.unsettled[mac] = false
+		st.unsettled[mac] = struct{}{}
 	}
 	if f.at != atUnseen {
 		st.seen.set(mac, lastCircuit{at: at, segment: f.at != atPlain, rowGone: !f.row.local(), esi: d.esi})
@@ -316,14 +316,14 @@ func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d rt2Decisi
 func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
 	d := e.decideLocked(bd, st, key.MAC)
 	if d.changed {
-		_ = e.putAllLocked(bd, st, key.MAC, d) // another route may have failed
+		e.putAllLocked(bd, st, key.MAC, d)
 	}
 	return e.putLocked(bd, st, key, d, force)
 }
 
 // putAllLocked gives every route of mac the decision d. When that fails for a
-// changed one, the next decision counts as a change again.
-func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDecision) error {
+// changed one, the next decision to advertise counts as a change again.
+func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDecision) {
 	var errs []error
 	if key := st.macKey(mac); st.isLocal(key) {
 		errs = append(errs, e.putLocked(bd, st, key, d, false))
@@ -333,11 +333,9 @@ func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDe
 			errs = append(errs, e.putLocked(bd, st, key, d, false))
 		}
 	}
-	err := errors.Join(errs...)
-	if err != nil && d.changed {
-		st.unsettled[mac] = true
+	if d.changed && errors.Join(errs...) != nil {
+		st.unsettled[mac] = struct{}{}
 	}
-	return err
 }
 
 func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision, force bool) error {
@@ -357,7 +355,7 @@ func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d h
 func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) {
 	d := e.decideLocked(bd, st, key.MAC)
 	if d.changed {
-		_ = e.putAllLocked(bd, st, key.MAC, d)
+		e.putAllLocked(bd, st, key.MAC, d)
 	}
 	host, stale := key.IPAddr != "", st.sentESI(key) != d.esi
 	gone := d.row == rowRemote || !host && !d.row.local() || !st.isLocal(key) && (stale || e.usesSegmentsLocked(bd, st))
@@ -380,7 +378,7 @@ func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
 		if !st.present(mac) {
 			delete(st.unsettled, mac)
 		} else if d := e.decideLocked(bd, st, mac); d.changed {
-			_ = e.putAllLocked(bd, st, mac, d)
+			e.putAllLocked(bd, st, mac, d)
 		}
 	}
 }

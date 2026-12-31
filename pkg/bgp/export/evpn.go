@@ -74,9 +74,9 @@ type bdState struct {
 	// seen passes to the state that replaces this one at a re-enable.
 	seen *seenHosts
 	// unsettled holds the MACs the periodic pass decides again without an
-	// event: false for one whose routes the last decision held back, true
-	// for one that did not get all its routes changed.
-	unsettled map[string]bool
+	// event: those whose routes the last decision held back, and those that
+	// did not get all their routes changed.
+	unsettled map[string]struct{}
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
 	waiting *waitingSet[bgp.EVPNMACKey]
@@ -629,7 +629,7 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 		seen:            seen,
-		unsettled:       make(map[string]bool),
+		unsettled:       make(map[string]struct{}),
 	}
 	if seen == nil {
 		st.seen = &seenHosts{byMAC: make(map[string]lastCircuit)}
@@ -894,7 +894,7 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 		st.local[key] = struct{}{}
 		before := st.rt2Count()
 		// The hosts withdrawn while the MAC was remote come back with it.
-		_ = e.putAllLocked(bdID, st, key.MAC, e.decideLocked(bdID, st, key.MAC))
+		e.putAllLocked(bdID, st, key.MAC, e.decideLocked(bdID, st, key.MAC))
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)
 		}
