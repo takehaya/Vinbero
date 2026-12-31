@@ -145,6 +145,27 @@ func TestAutoESIDelayedRepair(t *testing.T) {
 	}
 }
 
+// The repair restores the route of a host pinned on a segment with the option.
+// The operator owns the entry then.
+func TestAutoESIRepairPin(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		e, r, ops := repairSetup(t)
+		attachAD(t, e)
+		e.OnLocalMAC(100, adMAC, true)
+		row := ops.entries[adMAC.String()]
+		row.IsStatic, ops.owned = 1, true
+		e.WithdrawGoneMACs()
+		if moved {
+			row.Oif = 9
+		}
+		st, keys := e.repairKeys(100)
+		e.repairMissing(100, st, keys[0], uuid.UUID{1}, r)
+		if (r.attempts == 0) != moved {
+			t.Fatalf("pin moved %t: %d attempts", moved, r.attempts)
+		}
+	}
+}
+
 func TestAutoESIRepairHostFanout(t *testing.T) {
 	e, r, _ := repairSetup(t)
 	e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})

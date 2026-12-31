@@ -73,8 +73,10 @@ type bdState struct {
 	draining   bool
 	// seen passes to the state that replaces this one at a re-enable.
 	seen *seenHosts
-	// withheld are the MACs whose routes the last decision held back.
-	withheld map[string]struct{}
+	// unsettled holds the MACs the periodic pass decides again without an
+	// event: false for one whose routes the last decision held back, true
+	// for one that did not get all its routes changed.
+	unsettled map[string]bool
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
 	waiting *waitingSet[bgp.EVPNMACKey]
@@ -627,7 +629,7 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 		seen:            seen,
-		withheld:        make(map[string]struct{}),
+		unsettled:       make(map[string]bool),
 	}
 	if seen == nil {
 		st.seen = &seenHosts{byMAC: make(map[string]lastCircuit)}
@@ -941,7 +943,7 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
 			e.recheckLocked(bdID, st, key)
 		}
-		e.recheckWithheldLocked(bdID, st)
+		e.recheckUnsettledLocked(bdID, st)
 		st.trimSeen()
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)

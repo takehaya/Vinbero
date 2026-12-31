@@ -127,6 +127,9 @@ func TestRT2Facts(t *testing.T) {
 	off := func(oif uint32, vlan uint16) *lastCircuit {
 		return &lastCircuit{at: bpf.HeadendL2Key{Ifindex: oif, VlanId: vlan}}
 	}
+	gone := func(oif uint32, vlan uint16) *lastCircuit {
+		return &lastCircuit{at: bpf.HeadendL2Key{Ifindex: oif, VlanId: vlan}, segment: true, rowGone: true}
+	}
 	other := esiID{0, 7}
 	up := rt2Facts{auto: true, at: atUp, segment: adID, covered: true}
 	with := func(row fdbRow, f rt2Facts) rt2Facts { f.row = row; return f }
@@ -156,6 +159,7 @@ func TestRT2Facts(t *testing.T) {
 		{"learned on a VLAN, only the port remembered", learned(7, 20), on(7, 0), steps{circ(7, 20, 100, esiID{})}, with(rowLearned, at(atPlain)), true},
 		{"learned on a plain port", learned(6, 0), on(7, 10), nil, with(rowLearned, at(atPlain)), false},
 		{"learned, circuit removed", learned(7, 10), on(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atLost)), false},
+		{"learned on a VLAN without a circuit, last on another one", learned(7, 20), on(7, 10), nil, with(rowLearned, at(atPlain)), false},
 		{"learned, circuit in another domain", learned(7, 10), on(7, 10), steps{circ(7, 10, 101, adID)}, with(rowLearned, alone(atLost)), false},
 		{"learned on a removed circuit, last on another port", learned(7, 10), on(8, 10), steps{detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
 		{"learned on a removed circuit, last on no segment", learned(7, 10), off(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
@@ -174,6 +178,10 @@ func TestRT2Facts(t *testing.T) {
 		{"port only, no circuit on a segment", learned(8, 0), nil, steps{circ(8, 10, 100, esiID{}), circ(8, 20, 100, esiID{})}, with(rowLearned, at(atPlain)), true},
 		{"port only, segments without the option", learned(8, 0), nil, steps{circ(8, 10, 100, esiID{}), circ(8, 20, 100, other)}, with(rowLearned, at(atPlain)), false},
 		{"port only, all circuits down", learned(7, 0), nil, steps{circ(7, 20, 100, adID), down}, with(rowLearned, at(atDown)), true},
+		{"learned, circuit removed, row gone since", learned(7, 0), gone(7, 0), steps{circ(7, 0, 100, adID), detach(7, 0), detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
+		{"learned, opted out, row gone since", learned(7, 10), gone(7, 10), steps{optOut}, with(rowLearned, alone(atPlain)), true},
+		{"absent, circuit removed, row gone since", nil, gone(7, 10), steps{detach(7, 10)}, alone(atLost), false},
+		{"port only, learned after its circuit was removed", learned(7, 0), on(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
 		{"port only, circuits differ, down", learned(7, 0), nil, steps{circ(7, 20, 100, esiID{}), down}, with(rowLearned, at(atDown)), false},
 
 		{"static", static(7, 10), nil, nil, with(rowStatic, up), true},
@@ -450,7 +458,8 @@ func TestAutoESIPassSkipsForgottenKeys(t *testing.T) {
 // a circuit on a segment with the option. The MAC-only route always does.
 func TestAutoESISequence(t *testing.T) {
 	h := newADHost(t, true)
-	h.mobility = fakeMobility{adMAC.String(): 5}
+	seqs := fakeMobility{adMAC.String(): 4}
+	h.mobility = seqs
 	h.learn()
 	want := func(when string, mac, host rt2Origin) {
 		t.Helper()
@@ -459,7 +468,10 @@ func TestAutoESISequence(t *testing.T) {
 			t.Fatalf("%s: MAC %+v, MAC+IP %+v", when, st.advertised[h.mac], st.advertisedHosts[h.kv])
 		}
 	}
-	want("on the segment", rt2Origin{esi: adID, seq: 5}, rt2Origin{esi: adID, seq: 5})
+	want("on the segment", rt2Origin{esi: adID, seq: 4}, rt2Origin{esi: adID, seq: 4})
+	seqs[adMAC.String()] = 5
+	h.WithdrawGoneMACs()
+	want("raised by a repair", rt2Origin{esi: adID, seq: 5}, rt2Origin{esi: adID, seq: 5})
 	h.row.IsStatic = 1
 	h.WithdrawGoneMACs()
 	want("pinned on the circuit", rt2Origin{esi: adID, seq: 5}, rt2Origin{esi: adID, seq: 5})
@@ -518,6 +530,16 @@ func TestAutoESIOffPassOnlyWithdraws(t *testing.T) {
 	h.WithdrawGoneMACs()
 	if len(h.a.pushed) != pushed || len(h.a.withdrawn) != 0 {
 		t.Fatalf("the pass sent %v", h.a.events)
+	}
+	h.CircuitPortChanged(7, false)
+	h.CircuitChanged(7, 10, 100, esiID{}, true)
+	if len(h.a.pushed) != pushed || len(h.a.withdrawn) != 0 {
+		t.Fatalf("a circuit change sent %v", h.a.events)
+	}
+	h.row.Oif = 6
+	h.learn()
+	if h.bds[100].warnedAC {
+		t.Fatal("warned about a circuit that matters to no segment")
 	}
 }
 
@@ -580,8 +602,50 @@ func TestAutoESIPinOfUnseenHost(t *testing.T) {
 		t.Fatalf("pinned: %+v (%t)", o, ok)
 	}
 	h.OnLocalNeigh(100, adMAC, h.ip, false)
-	if len(st.withheld) != 0 || st.rt2Count() != 0 {
-		t.Fatalf("withheld %v, %d routes", st.withheld, st.rt2Count())
+	if len(st.unsettled) != 0 || st.rt2Count() != 0 || st.warnedAC {
+		t.Fatalf("withheld %v, %d routes, warned %t", st.unsettled, st.rt2Count(), st.warnedAC)
+	}
+}
+
+// A new IRB configuration reaches a host whose withdrawal failed and that is
+// up again by then, although its ESI and sequence are the same.
+func TestAutoESIForcedPushOnChange(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitChanged(8, 10, 100, adID, true)
+	h.learn()
+	h.a.stuckMAC = adMAC.String()
+	h.CircuitPortChanged(7, false)
+	h.want(t, "withdrawal failed", adID)
+	h.a.stuckMAC, h.row.Oif = "", 8
+	pushed := len(h.a.pushed)
+	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:01"})
+	if len(h.a.pushed) != pushed+1 {
+		t.Fatalf("pushed %+v", h.a.pushed[pushed:])
+	}
+}
+
+// A host held back that leaves is forgotten by the next pass.
+func TestAutoESIWithheldHostLeaves(t *testing.T) {
+	h := newADHost(t, true)
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.OnLocalNeigh(100, adMAC, h.ip, false)
+	h.WithdrawGoneMACs()
+	if n := len(h.bds[100].unsettled); n != 0 {
+		t.Fatalf("%d MACs held back", n)
+	}
+}
+
+// A push that fails while a pass or an event brings the routes in line is
+// reported, so that a refill stops for the retry.
+func TestAutoESIReportsFailedChange(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	h.row.Oif, h.a.pushErr = 8, errors.New("busy")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.advertiseLocked(100, h.bds[100], h.kv, false); err == nil {
+		t.Fatal("no error")
 	}
 }
 
@@ -657,20 +721,209 @@ func TestAutoESIEnabledOverSilentHosts(t *testing.T) {
 	}
 }
 
+// none requires that neither route of the host is advertised.
+func (h *adHost) none(t *testing.T, when string) {
+	t.Helper()
+	if st := h.bds[100]; len(st.advertised)+len(st.advertisedHosts) != 0 {
+		t.Fatalf("%s: advertised %v and %v", when, st.advertised, st.advertisedHosts)
+	}
+}
+
+// The port stays in the bridge after its circuit on the segment is removed,
+// or its circuit leaves the segment. A host that is learned there again is an
+// ordinary one.
+func TestAutoESINextRowEndsMemory(t *testing.T) {
+	age := func(h *adHost) {
+		delete(h.entries, adMAC.String())
+		h.OnLocalMAC(100, adMAC, false)
+		h.WithdrawGoneMACs()
+	}
+	t.Run("tagged circuit removed", func(t *testing.T) {
+		h := newADHost(t, true)
+		h.learn()
+		h.CircuitChanged(7, 10, 0, esiID{}, false)
+		h.learn()
+		h.none(t, "the row still names the circuit")
+		h.row.PeerIndex = 0
+		h.learn()
+		h.want(t, "learned on the plain port", esiID{})
+		h.WithdrawGoneMACs()
+		h.want(t, "pass", esiID{})
+	})
+	t.Run("untagged circuit removed", func(t *testing.T) {
+		h := newADHost(t, true)
+		h.CircuitChanged(7, 10, 0, esiID{}, false)
+		h.CircuitChanged(7, 0, 100, adID, true)
+		h.row.PeerIndex = 0
+		h.learn()
+		h.want(t, "on the segment", adID)
+		h.CircuitChanged(7, 0, 0, esiID{}, false)
+		h.learn()
+		h.none(t, "the row can be an old one")
+		age(h)
+		h.none(t, "aged")
+		h.entries[adMAC.String()] = h.row
+		h.learn()
+		h.want(t, "learned again", esiID{})
+	})
+	t.Run("untagged circuit removed, fdb delete", func(t *testing.T) {
+		h := newADHost(t, true)
+		h.CircuitChanged(7, 10, 0, esiID{}, false)
+		h.CircuitChanged(7, 0, 100, adID, true)
+		h.row.PeerIndex = 0
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.CircuitChanged(7, 0, 0, esiID{}, false)
+		delete(h.entries, adMAC.String())
+		h.WithdrawGoneMACs()
+		h.none(t, "deleted")
+		h.entries[adMAC.String()] = h.row
+		h.learn()
+		h.want(t, "learned again", esiID{})
+	})
+	t.Run("untagged circuit removed, remote in between", func(t *testing.T) {
+		h := newADHost(t, true)
+		h.CircuitChanged(7, 10, 0, esiID{}, false)
+		h.CircuitChanged(7, 0, 100, adID, true)
+		h.row.PeerIndex = 0
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.CircuitChanged(7, 0, 0, esiID{}, false)
+		h.entries[adMAC.String()] = h.row
+		h.learn()
+		h.want(t, "learned again", esiID{})
+	})
+	t.Run("circuit leaves the segment", func(t *testing.T) {
+		h := newADHost(t, true)
+		h.learn()
+		h.CircuitChanged(7, 10, 100, esiID{}, true)
+		h.want(t, "old row", esiID{})
+		h.CircuitPortChanged(7, false)
+		h.none(t, "old row, circuit down")
+		h.CircuitPortChanged(7, true)
+		age(h)
+		h.entries[adMAC.String()] = h.row
+		h.learn()
+		h.CircuitPortChanged(7, false)
+		h.want(t, "new row, circuit down", esiID{})
+	})
+}
+
+// The host was withdrawn for a circuit that is down, and then moved to
+// another PE. The pass must not bring it back when the remote entry goes.
+func TestAutoESIRemoteRowEndsHold(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	h.CircuitPortChanged(7, false)
+	h.none(t, "circuit down")
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.WithdrawGoneMACs()
+	h.CircuitPortChanged(7, true)
+	delete(h.entries, adMAC.String())
+	h.WithdrawGoneMACs()
+	h.none(t, "remote entry gone")
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	if got := h.bds[100].advertisedHosts[h.kv].esi; got != adID {
+		t.Fatalf("neighbour event: ESI %x", got)
+	}
+}
+
+// A remote entry or a lost one says nothing of where in the domain a host is
+// that had no local one here.
+func TestAutoESIRemoteRowIsNoSight(t *testing.T) {
+	h := newADHost(t, true)
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.WithdrawGoneMACs()
+	delete(h.entries, adMAC.String())
+	h.OnLocalMAC(100, adMAC, false)
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.none(t, "never seen")
+}
+
+// A neighbour that was never seen is held back as soon as the domain has a
+// circuit on a segment, running or not.
+func TestAutoESISegmentCircuitArrives(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitChanged(7, 10, 0, esiID{}, false)
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	if o, ok := h.bds[100].advertisedHosts[h.kv]; !ok || o.esi != (esiID{}) {
+		t.Fatalf("no circuit: %+v (%t)", o, ok)
+	}
+	h.CircuitChanged(7, 10, 100, adID, false)
+	h.none(t, "circuit on the segment, down")
+}
+
+// Without the option the pass does not repeat a failed push. The next event
+// of the host does.
+func TestAutoESIOffPassRepeatsNoPush(t *testing.T) {
+	h := newADHost(t, false)
+	h.a.pushErr = errors.New("write failed")
+	h.learn()
+	h.a.pushErr = nil
+	h.WithdrawGoneMACs()
+	h.none(t, "pass")
+	h.learn()
+	h.want(t, "event", esiID{})
+}
+
+// A host without an FDB row gets no further event when its circuit is up
+// again, so the pass repeats a push that failed.
+func TestAutoESIRetriesFailedRecovery(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	delete(h.entries, adMAC.String())
+	h.OnLocalMAC(100, adMAC, false)
+	h.CircuitPortChanged(7, false)
+	h.none(t, "circuit down")
+	h.a.macErr = errors.New("write failed")
+	h.CircuitPortChanged(7, true)
+	h.WithdrawGoneMACs()
+	h.none(t, "failed push")
+	h.a.macErr = nil
+	h.WithdrawGoneMACs()
+	if got := h.bds[100].advertisedHosts[h.kv].esi; got != adID {
+		t.Fatalf("pass: ESI %x", got)
+	}
+	if n := len(h.bds[100].unsettled); n != 0 {
+		t.Fatalf("%d hosts still wait for a retry", n)
+	}
+}
+
+// A reconcile frees the place of a host that is at another PE, without the
+// option too.
+func TestAutoESIOffReconcileDropsRemoteHost(t *testing.T) {
+	h := newADHost(t, false)
+	h.learn()
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
+	if n := len(h.bds[100].advertisedHosts); n != 0 {
+		t.Fatalf("%d MAC+IP routes for a remote host", n)
+	}
+}
+
 // The memory of departed MACs is bounded, and present ones are never dropped.
 func TestAutoESIBoundsDepartedHosts(t *testing.T) {
 	h := newADHost(t, true)
-	h.learn()
 	st := h.bds[100]
-	for i := range maxDeparted + 10 {
+	const present = 500
+	for i := range maxDeparted + 500 {
 		st.seen.set(fmt.Sprintf("departed %d", i), lastCircuit{segment: true})
 	}
+	for i := range present {
+		mac := fmt.Sprintf("present %d", i)
+		st.seen.set(mac, lastCircuit{segment: true})
+		st.hostsByMAC[mac] = map[bgp.EVPNMACKey]struct{}{{MAC: mac}: {}}
+	}
 	h.WithdrawGoneMACs()
-	if n := len(st.seen.byMAC); n > maxDeparted+2 || n < maxDeparted || st.seen.segments != n {
+	if n := len(st.seen.byMAC); n != maxDeparted+present || st.seen.segments != n {
 		t.Fatalf("%d circuits remembered, %d on a segment", n, st.seen.segments)
 	}
-	if _, ok := st.seen.byMAC[adMAC.String()]; !ok {
-		t.Fatal("dropped a present host")
+	for mac := range st.hostsByMAC {
+		if _, ok := st.seen.byMAC[mac]; !ok {
+			t.Fatal("dropped a present host")
+		}
 	}
 }
 
@@ -703,6 +956,15 @@ func TestAutoESISecondCircuitOnPort(t *testing.T) {
 	h.learn()
 	h.WithdrawGoneMACs()
 	h.want(t, "learned again", esiID{})
+	h.a.stuckMAC = adMAC.String()
+	h.CircuitPortChanged(7, false)
+	h.a.stuckMAC = ""
+	h.WithdrawGoneMACs()
+	if n := h.bds[100].rt2Count(); n != 0 {
+		t.Fatalf("%d routes on a lost circuit that may be the host's", n)
+	}
+	h.CircuitPortChanged(7, true)
+	h.want(t, "up again", esiID{})
 	h.CircuitChanged(7, 20, 101, esiID{}, true)
 	h.want(t, "second circuit in another domain", adID)
 	h.CircuitChanged(7, 20, 100, adID, true)
@@ -749,11 +1011,11 @@ func TestAutoESIPinAfterCircuitLoss(t *testing.T) {
 // does not raise it.
 func TestAutoESINoWarningWhenWithheld(t *testing.T) {
 	h := newADHost(t, true)
+	h.CircuitChanged(8, 10, 100, adID, true)
 	h.learn()
-	delete(h.entries, adMAC.String())
 	h.CircuitChanged(7, 10, 0, esiID{}, false)
-	st := h.bds[100]
-	if _, ok := st.advertisedHosts[h.kv]; ok || st.warnedAC {
-		t.Fatalf("advertised %t, warned %t", ok, st.warnedAC)
+	h.OnLocalMAC(100, adMAC, true)
+	if st := h.bds[100]; st.rt2Count() != 0 || st.warnedAC {
+		t.Fatalf("%d routes, warned %t", st.rt2Count(), st.warnedAC)
 	}
 }

@@ -81,10 +81,10 @@ type rt2Decision struct {
 // cover the domain. A host on no segment gets what it gets without the
 // option. "Perhaps" is a row that names only its port while the port's
 // circuits differ (bpf.PortSegment) and one is on a segment, and a circuit
-// whose segment gave up the option after the host was seen on it. A pin
-// states where the host is, so what the domain remembers does not count for
-// it: on a circuit that left, or whose segment gave up the option, it is on
-// no segment. "Never seen" is a neighbour whose MAC had no local row since
+// that was on a segment when the host's row appeared, and is no longer. What
+// the domain remembers ends with the next row of the host, and does not count
+// for a pin, which states where the host is: on a circuit that left, both are
+// on no segment. "Never seen" is a neighbour whose MAC had no local row since
 // the domain was enabled. It may be on the segment, so it waits for a row.
 //
 // The MAC-only route ends with its row (forgetGoneMACLocked), so for that
@@ -108,6 +108,7 @@ func decideRT2(f rt2Facts) rt2Decision {
 type lastCircuit struct {
 	at      bpf.HeadendL2Key
 	segment bool // the circuit was, or perhaps was, on a segment
+	rowGone bool // the row went, so a local row is a new one
 	esi     esiID
 }
 
@@ -139,6 +140,14 @@ func (h *seenHosts) remove(mac string) {
 	delete(h.byMAC, mac)
 }
 
+// lostRow records that the row that named mac's last circuit is gone.
+func (h *seenHosts) lostRow(mac string) {
+	if last, seen := h.byMAC[mac]; seen {
+		last.rowGone = true
+		h.byMAC[mac] = last
+	}
+}
+
 func (h *seenHosts) count(c lastCircuit, n int) {
 	if c.segment {
 		h.segments += n
@@ -153,22 +162,25 @@ type hostDecision struct {
 }
 
 // decideLocked gathers the facts for mac, decides, and remembers the circuit
-// a local row names. A remote row leaves the memory alone.
+// a local row names. After a remote row the host stays on its last circuit,
+// but waits for an event to be advertised again, as without the option.
 func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDecision {
 	f, at, clear := e.rt2FactsLocked(bd, st, mac)
 	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
 	if f.row == rowRemote {
+		st.seen.lostRow(mac)
+		delete(st.unsettled, mac)
 		return d
 	}
-	_, withheld := st.withheld[mac]
-	d.changed = withheld == d.advertise || d.esi != st.seen.byMAC[mac].esi
+	failed, withheld := st.unsettled[mac]
+	d.changed = failed || withheld == d.advertise || d.esi != st.seen.byMAC[mac].esi
 	if d.advertise {
-		delete(st.withheld, mac)
+		delete(st.unsettled, mac)
 	} else {
-		st.withheld[mac] = struct{}{}
+		st.unsettled[mac] = false
 	}
 	if f.at != atUnseen {
-		st.seen.set(mac, lastCircuit{at: at, segment: f.at != atPlain, esi: d.esi})
+		st.seen.set(mac, lastCircuit{at: at, segment: f.at != atPlain, rowGone: !f.row.local(), esi: d.esi})
 	}
 	if d.advertise && f.auto && f.row == rowLearned && !clear && !st.warnedAC {
 		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
@@ -191,8 +203,7 @@ func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2
 	}
 	c, found, clear := e.circuitLocked(bd, at)
 	s := e.ad.segments[c.esi]
-	perhaps := s != nil || !clear && e.portOnSegmentLocked(bd, at.Ifindex) ||
-		f.row != rowStatic && last.segment && (at == last.at || !found && samePort(at, last.at))
+	perhaps := s != nil || !clear && e.portOnSegmentLocked(bd, at.Ifindex) || last.segment && last.still(f.row, at, found)
 	switch {
 	case !perhaps:
 		f.at = atPlain
@@ -208,10 +219,19 @@ func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2
 	return f, at, found && clear
 }
 
-// samePort reports whether a and b can be the same circuit. VLAN zero may
-// stand for any circuit of the port.
-func samePort(a, b bpf.HeadendL2Key) bool {
-	return a.Ifindex == b.Ifindex && (a.VlanId == b.VlanId || a.VlanId == 0 || b.VlanId == 0)
+// still reports whether a row names the circuit the host was last on, which
+// need not be in the domain any more (found). A MAC learned after that has
+// VLAN zero in its row, so a VLAN that is not found is an older row. It can
+// have replaced one that named only the port.
+func (l lastCircuit) still(row fdbRow, at bpf.HeadendL2Key, found bool) bool {
+	switch {
+	case !row.local():
+		return true
+	case row == rowStatic || l.rowGone:
+		return false
+	default:
+		return at == l.at || !found && l.at == bpf.HeadendL2Key{Ifindex: at.Ifindex}
+	}
 }
 
 // circuitLocked returns circuit k of domain bd, and whether the domain has
@@ -302,7 +322,8 @@ func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 	return e.putLocked(bd, st, key, d, force)
 }
 
-// putAllLocked gives every route of mac the decision d.
+// putAllLocked gives every route of mac the decision d. When that fails for a
+// changed one, the next decision counts as a change again.
 func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDecision) error {
 	var errs []error
 	if key := st.macKey(mac); st.isLocal(key) {
@@ -313,7 +334,11 @@ func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDe
 			errs = append(errs, e.putLocked(bd, st, key, d, false))
 		}
 	}
-	return errors.Join(errs...)
+	err := errors.Join(errs...)
+	if err != nil && d.changed {
+		st.unsettled[mac] = true
+	}
+	return err
 }
 
 func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision, force bool) error {
@@ -340,17 +365,18 @@ func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey)
 		_ = e.withdrawMACLocked(bd, st, key)
 	case host && (d.row == rowRemote || !st.isLocal(key) && e.usesSegmentsLocked(bd, st)):
 		_ = e.withdrawHostLocked(bd, st, key)
-	case !d.changed && st.isLocal(key) && (!d.advertise || d.segment || st.sentOrigin(key).esi != d.esi):
+	case d.segment && !d.changed && st.isLocal(key):
 		_ = e.putLocked(bd, st, key, d, false)
 	}
 }
 
-// recheckWithheldLocked decides the hosts again whose routes the option holds
-// back. A pin can appear for one without an event.
-func (e *EVPNExporter) recheckWithheldLocked(bd uint16, st *bdState) {
-	for _, mac := range slices.Sorted(maps.Keys(st.withheld)) {
+// recheckUnsettledLocked decides the hosts again whose routes the option
+// holds back, as a pin can appear for one without an event, and those whose
+// last change failed.
+func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
+	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
 		if !st.present(mac) {
-			delete(st.withheld, mac)
+			delete(st.unsettled, mac)
 		} else if d := e.decideLocked(bd, st, mac); d.changed {
 			_ = e.putAllLocked(bd, st, mac, d)
 		}
@@ -361,7 +387,7 @@ func (e *EVPNExporter) recheckWithheldLocked(bd uint16, st *bdState) {
 // a segment with the option. Any other domain keeps the timing it has
 // without the option.
 func (e *EVPNExporter) usesSegmentsLocked(bd uint16, st *bdState) bool {
-	return e.ad.enabled[bd] > 0 || st.seen.segments > 0 || len(st.withheld) > 0
+	return e.ad.enabled[bd] > 0 || st.seen.segments > 0 || len(st.unsettled) > 0
 }
 
 func (st *bdState) macKey(mac string) bgp.EVPNMACKey {
@@ -379,13 +405,6 @@ func (st *bdState) isLocal(key bgp.EVPNMACKey) bool {
 	return ok
 }
 
-func (st *bdState) sentOrigin(key bgp.EVPNMACKey) rt2Origin {
-	if key.IPAddr != "" {
-		return st.advertisedHosts[key]
-	}
-	return st.advertised[key]
-}
-
 // present reports whether mac has a route to advertise or to hold back.
 func (st *bdState) present(mac string) bool {
 	return st.isLocal(st.macKey(mac)) || len(st.hostsByMAC[mac]) > 0
@@ -394,6 +413,7 @@ func (st *bdState) present(mac string) bool {
 // forgetMAC drops what the exporter follows of a MAC the bridge no longer
 // holds. Its last circuit stays for the MAC+IP routes.
 func (st *bdState) forgetMAC(key bgp.EVPNMACKey) {
+	st.seen.lostRow(key.MAC)
 	delete(st.local, key)
 	st.waiting.remove(key)
 	delete(st.refused, key)
@@ -401,17 +421,16 @@ func (st *bdState) forgetMAC(key bgp.EVPNMACKey) {
 
 // trimSeen keeps the memory of departed MACs within maxDeparted.
 func (st *bdState) trimSeen() {
-	excess := len(st.seen.byMAC) - len(st.local) - len(st.hostsByMAC) - maxDeparted
-	if excess <= 0 {
+	if len(st.seen.byMAC) <= maxDeparted {
 		return
 	}
+	departed := 0
 	for mac := range st.seen.byMAC {
 		if st.present(mac) {
 			continue
 		}
-		st.seen.remove(mac)
-		if excess--; excess == 0 {
-			return
+		if departed++; departed > maxDeparted {
+			st.seen.remove(mac)
 		}
 	}
 }

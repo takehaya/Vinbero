@@ -33,6 +33,7 @@ type adRecorder struct {
 	events                []string
 	refused, failWithdraw bool
 	refuseEVI             bool
+	macErr                error // fails the RT2 pushes and withdrawals only
 }
 
 func (a *adRecorder) PushEVPNEthernetAD(_ context.Context, r bgp.EVPNRoute) error {
@@ -56,8 +57,17 @@ func (a *adRecorder) PushEVPNEthernetSegment(ctx context.Context, r bgp.EVPNRout
 	return a.fakeEVPNAdv.PushEVPNEthernetSegment(ctx, r)
 }
 func (a *adRecorder) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
+	if a.macErr != nil {
+		return a.macErr
+	}
 	a.events = append(a.events, "MAC")
 	return a.fakeEVPNAdv.PushEVPNMac(ctx, r)
+}
+func (a *adRecorder) WithdrawEVPNMac(ctx context.Context, k bgp.EVPNMACKey) error {
+	if a.macErr != nil {
+		return a.macErr
+	}
+	return a.fakeEVPNAdv.WithdrawEVPNMac(ctx, k)
 }
 
 func newADExporter(t *testing.T) (*EVPNExporter, *adRecorder, *bpf.FdbEntry) {
@@ -434,7 +444,7 @@ func TestAutoESIOperatorRestore(t *testing.T) {
 	b := evpnTestBinding()
 	saved := &netresource.ManagedBgpRoutes{
 		EvpnAd:  []netresource.ManagedBgpEvpnAd{{RD: b.RD, ESI: bpf.FormatESI(adID)}},
-		EvpnMac: []netresource.ManagedBgpEvpnMac{{RD: b.RD, MAC: adMAC.String()}, {RD: b.RD, MAC: "02:00:00:00:00:0A"}},
+		EvpnMac: []netresource.ManagedBgpEvpnMac{{RD: b.RD, MAC: adMAC.String()}, {RD: b.RD, MAC: "02:00:00:00:00:0A"}, {RD: b.RD, MAC: "02:00:00:00:00:0A", IPAddr: "192.0.2.10"}},
 	}
 	e.sidOps.(*fdbEntrySidOps).entries["02:00:00:00:00:0a"] = &bpf.FdbEntry{Oif: 8}
 	release := e.ReserveSegmentRoutes(saved)
@@ -444,31 +454,36 @@ func TestAutoESIOperatorRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.OnLocalMAC(100, adMAC, true)
-	e.OnLocalMAC(100, net.HardwareAddr{2, 0, 0, 0, 0, 10}, true)
-	if len(a.ads) != 1 || !a.ads[0].IsPerES() || len(a.pushed) != 1 || a.pushed[0].MAC != "02:00:00:00:00:0a" || saved.Empty() {
+	plain := net.HardwareAddr{2, 0, 0, 0, 0, 10}
+	e.OnLocalMAC(100, plain, true)
+	e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
+	e.OnLocalNeigh(100, plain, netip.MustParseAddr("192.0.2.10"), true)
+	if len(a.ads) != 1 || !a.ads[0].IsPerES() || len(a.pushed) != 2 || a.pushed[0].MAC != plain.String() || a.pushed[1].MAC != plain.String() || saved.Empty() {
 		t.Fatalf("changed restore priority: %+v", a)
 	}
 	release()
-	if len(a.ads) != 2 || len(a.pushed) != 2 || a.pushed[1].ESI != adID {
+	if len(a.ads) != 2 || len(a.pushed) != 3 || a.pushed[2].ESI != adID {
 		t.Fatalf("unused keys left reserved: %v", a.events)
 	}
 
 	// Releasing a MAC-only reservation with no retrying RT1 must still advertise unused MACs.
 	e2, a2, _ := newADExporter(t)
 	releaseMACOnly := e2.ReserveSegmentRoutes(&netresource.ManagedBgpRoutes{
-		EvpnMac: []netresource.ManagedBgpEvpnMac{{RD: b.RD, MAC: adMAC.String()}},
+		EvpnMac: []netresource.ManagedBgpEvpnMac{{RD: b.RD, MAC: adMAC.String()}, {RD: b.RD, MAC: adMAC.String(), IPAddr: "192.0.2.9"}},
 	})
+	e2.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
 	e2.CircuitChanged(7, 10, 100, adID, true)
 	attachAD(t, e2)
 	if err := e2.EnableBD(b, 100, 10); err != nil {
 		t.Fatal(err)
 	}
 	e2.OnLocalMAC(100, adMAC, true)
+	e2.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.9"), true)
 	if len(a2.ads) != 2 || len(a2.pushed) != 0 {
 		t.Fatalf("before release: ads=%d pushed=%d", len(a2.ads), len(a2.pushed))
 	}
 	releaseMACOnly()
-	if len(a2.pushed) != 1 || a2.pushed[0].ESI != adID {
+	if len(a2.pushed) != 2 || a2.pushed[0].ESI != adID || a2.pushed[1].ESI != adID {
 		t.Fatalf("MAC-only reservation left unadvertised after release: %+v", a2.pushed)
 	}
 }
@@ -1009,6 +1024,11 @@ func TestAutoESIPreflightStaticPin(t *testing.T) {
 		if len(check.keys) != 1 {
 			t.Fatalf("static=%d: conflicting segment keys %v", static, check.keys)
 		}
+	}
+	// A host at another PE needs no key.
+	row.IsStatic, row.IsRemote = 0, 1
+	if err := e.CheckAutoESI(adID, adRD); err != nil || len(check.keys) != 0 {
+		t.Fatalf("remote: conflicting segment keys %v: %v", check.keys, err)
 	}
 }
 
