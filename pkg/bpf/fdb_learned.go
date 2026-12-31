@@ -73,7 +73,7 @@ func (m *MapOperations) segmentReportLocked(ev FdbEvent) (uint64, error) {
 	if err := m.objs.FdbHeldEventMap.Lookup(buildFdbKey(ev.BdID, ev.MAC), &last); err != nil {
 		return 0, err
 	}
-	if !ev.matches(last) || !ev.CoreHeld && last.Esi != ev.RT2ESI {
+	if !ev.matches(last) {
 		return 0, nil
 	}
 	ext, err := m.GetHeadendL2Ext(ev.Oif, ev.VLAN)

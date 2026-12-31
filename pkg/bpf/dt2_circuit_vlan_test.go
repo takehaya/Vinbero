@@ -649,11 +649,6 @@ func TestTCHeldSegmentChanged(t *testing.T) {
 		t.Fatalf("missing tc report: %+v", ev)
 	}
 	must(t, "release", f.h.objs.FdbMap.Delete(key))
-	ev.RT2ESI = other
-	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
-		t.Errorf("claimed another segment's RT2 on the same peer: %t %v", ok, err)
-	}
-	ev.RT2ESI = id
 	es.SetAutoESIRoutes(false)
 	must(t, "opt out", m.CreateEsi(id, es))
 	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
@@ -662,5 +657,37 @@ func TestTCHeldSegmentChanged(t *testing.T) {
 	must(t, "rebind", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), other))
 	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
 		t.Errorf("installed on another segment: %t %v", ok, err)
+	}
+}
+
+// A replacement can keep its peer index when the host moves to another
+// segment on the same PE, even between bridge admission and RT2 release.
+func TestTCHeldRouteReplacement(t *testing.T) {
+	f := newFdbAtomicFixture(t)
+	m := f.h.mapOps
+	rd := drainFdbEvents(t, f.h.objs)
+	id := [ESILen]byte{0, 1}
+	es := &EsiEntry{LocalAttached: 1}
+	es.SetAutoESIRoutes(true)
+	must(t, "segment", m.CreateEsi(id, es))
+	must(t, "circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
+	owner := OwnerBGPEVPN(65000)
+	row := FdbEntry{IsRemote: 1, PeerIndex: 64, BdId: 100, Esi: id}
+	must(t, "RT2", m.CreateFdbOwned(100, f.mac, &row, owner))
+	f.h.run(f.local)
+	ev, ok := nextFdbEvent(t, rd)
+	if !ok || !ev.Segment || ev.Kind != FdbEventTCHeld {
+		t.Fatalf("missing tc segment report: %+v", ev)
+	}
+	row.Esi[1]++
+	must(t, "move", m.CreateFdbOwned(100, f.mac, &row, owner))
+	must(t, "release", m.DeleteFdbOwned(100, f.mac, owner))
+	var last BpfFdbHeldReport
+	must(t, "retain throttle", f.h.objs.FdbHeldEventMap.Lookup(buildFdbKey(100, f.mac), &last))
+	if last.At == 0 {
+		t.Fatal("release reset the held budget")
+	}
+	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
+		t.Fatalf("took over a replacement RT2: %t %v", ok, err)
 	}
 }

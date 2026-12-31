@@ -42,12 +42,11 @@ type FdbEvent struct {
 	MAC       net.HardwareAddr
 	Oif       uint32
 	Kind      uint8
-	PeerIndex uint8        // TC or CoreHeld
-	VLAN      uint16       // TC or CoreHeld
-	Dot1AD    bool         // TC held only
-	Segment   bool         // return on an automatic segment
-	CoreHeld  bool         // automatic segment, dynamic remote entry in either mode
-	RT2ESI    [ESILen]byte // read by the tc watcher before the route is released
+	PeerIndex uint8  // TC or CoreHeld
+	VLAN      uint16 // TC or CoreHeld
+	Dot1AD    bool   // TC held only
+	Segment   bool   // return on an automatic segment
+	CoreHeld  bool   // automatic segment, dynamic remote entry in either mode
 }
 
 // A queued event can use the last report time only if that report saw

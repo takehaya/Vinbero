@@ -73,15 +73,6 @@ func (w *FDBWatcher) learnTCHeld(ev bpf.FdbEvent, lookup func(bpf.FdbEvent) int)
 	if err != nil || ac.BdId != ev.BdID {
 		return
 	}
-	// The peer index can survive an RT2 change to another segment.
-	// Compare the current ESI with the report when recording the learn.
-	if ev.Segment {
-		row, err := w.mapOps.GetFdb(ev.BdID, ev.MAC)
-		if err != nil || row == nil || row.IsStatic == 0 || row.IsRemote == 0 || row.PeerIndex != peer {
-			return
-		}
-		ev.RT2ESI = row.Esi
-	}
 	if c.ClaimHeldMAC(ev.BdID, ev.MAC, peer, func() bool {
 		local, err := w.mapOps.LearnHeldFdb(ev)
 		if err != nil {
