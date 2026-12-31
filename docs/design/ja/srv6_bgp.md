@@ -752,7 +752,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   自 PE が接続する segment の RT2 を受けても local MAC を上書きせず、同じ segment での引き継ぎは移動に数えません。
 - 重複 MAC の検出: RFC 7432 §15.1 に従い、180 秒間に local port と別 PE の間を 5 回移動した MAC は重複とみなして警告を記録します。移動は FDB エントリ書き込み成功時だけ数えます。5 回目の移動となる local 観測時は引き継がずに重複へ遷移し、local エントリが消えるか同 MAC の RT2 が 0 本になるまで受信 RT2 が FDB エントリを保持し続けます。RT2 が別 SID で届き直しても解除されません。解除後も直近 180 秒の移動履歴は残るため、期間内に再移動すると直ちに重複へ戻ります。
 - core 学習エントリの置換と再起動: core からのフレームで data plane が学習した remote エントリは、bridge が port 学習を通知した MAC で置き換えます。bridge FDB 再読み込み時は置き換えません。applier が bd_peer 削除時に配下の学習 MAC を消す際も、一覧取得後に local MAC へ置き換わったエントリは残します。sequence number は vinberod 再起動をまたいで保存しないため、再起動後の local MAC は未引き継ぎと同様に sequence number なしで広告し、受信 RT2 は sequence number が 0 より大きいか sticky の場合にその MAC を取得します。
-  再起動後、bridge domain に segment の回線がまだなければ、その回線が追加されるまで、古い SVI neighbour が ESI 0 で広告されることがあります。通信は回線が追加されてから戻してください。
+  再起動後、bridge domain に segment の回線がまだなければ、その回線が追加されるまで、segment のホストが ESI 0 で広告されることがあります。通信は回線が追加されてから戻してください。
 
 ### multi-homing (RT4 / DF election / split-horizon)
 
@@ -782,7 +782,7 @@ per-ES RT1 が対象に含めていない domain では ESI を 0 にします�
 広告に失敗すると、vinberod は 1 度だけ警告し、`vinbero es list` の最終列 (`AUTO_ESI_ROUTES`) に理由を表示します。
 RT1、RT4 の広告や RT2 の書き換えに失敗した場合は、回線の状態が変わったときか次の FDB 照合時に再試行します。
 照合間隔は既定で 300 秒、aging を 0 に設定すると 30 秒です。
-5 秒おきの UUID の確認で復旧するのは、消えた MAC 経路だけです。
+5 秒おきの確認で行うのは、消えた MAC 経路の復旧と、再起動後にほかの PE へ譲る処理 (後述) だけです。
 回線が稼働するまでは同じ欄に `no running circuit` と表示します。
 segment を作成できた場合、`es create` は標準エラー出力に警告を出して正常終了します。ただし `rfc7432` で RT4 の広告に失敗した場合はエラー終了します。
 無効にするときや ESI を 0 に戻すときは、有効な RT2 の ESI を同じ key のまま 0 に書き換えてから、per-ES RT1、per-EVI RT1 の順に取り下げます。
@@ -800,20 +800,21 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 | この設定が有効な segment | segment の ESI。per-ES RT1 が domain を含まなければ 0 | 広告しない |
 | そのような segment にいる可能性がある port (後述) | ESI 0 | 広告しない |
 | そのような segment ではない場所 | ESI 0 | ESI 0 |
-| 不明 (domain を有効にしてから local entry がない) | 広告しない | 広告しない |
+| 不明 (local entry がなく、最後にそのような segment で学習したホストでもない) | ESI 0。ほかの PE がその MAC を広告していれば広告しない | 同じ |
 
 - FDB entry が port しか示さないことがあります。domain 内で同じ port に複数の回線があると、`fdb create`、bridge 経由の学習、ほかの PE からの MAC の引き継ぎでは、どの回線かを記録できません。この場合、その port が domain 内に持つすべての回線が同じ 1 つの segment にあるときに限り、ホストはその segment にいるとみなします。それ以外では、その port の該当ホストすべての ESI を 0 にします。MAC を引き継ぐかどうかの判断と、後述の再広告も同じ規則に従います。学習した entry には XDP が次に受け取ったフレームで回線が記録され、ESI は次の FDB 照合で反映されます。static entry は port だけを示したままです。
 - port の回線の構成は、同じ segment のすべての PE で揃えてください。1 台だけ異なる回線を混在させると、その PE の ESI 0 の経路がホストを引き取り、その PE を経由しなければ到達できなくなることがあります。
 - static entry (`fdb create`) も表に従うので、segment の回線に固定したホストは segment の ESI を保ちます。回線を削除したり別の domain に移したりすると、固定したホストは segment にいないものとして扱います。`fdb create` と `fdb delete` は次の FDB 照合で反映されます。
-- 位置が不明な SVI の neighbour は segment にいる可能性があるため、最初のフレームが届くまで広告しません。再起動した後、binding を外して付け直した後、`fdb_map` に空きがなく登録できなかった MAC が該当します。single-homed のホストも対象です。一度学習したホストの経路は、この設定がない場合と同じように残ります。このような segment の回線がない domain では、広告を待つことはありません。
+- SVI の neighbour の位置が不明になるのは、再起動、binding の付け直し、この設定の有効化より前に FDB entry が期限切れになっていた場合と、`fdb_map` に空きがなく MAC を登録できなかった場合です。通信していない single-homed のホストかもしれないので、この設定がない場合と同じように広告します。segment にいる可能性もあるため、そのような segment を持つ PE は、ほかの PE が広告しているホストを引き取りません。その PE がまだ広告しているかどうかは、FDB 照合のたびに確認します。最初のフレームが届くと、ホストの位置が決まります。
+- 再起動した PE は、BGP セッションが確立する前に SVI の neighbour を読み込みます。そのため、位置が不明なホストを同じ segment のほかの PE が広告していても、この時点ではわかりません。その間、ほかの PE がこのホスト宛ての転送先に、再起動した PE を選ぶことがあります。再起動した PE はフレームを自分の回線に flooding するので、segment へのリンクが停止していればフレームは失われます。ほかの PE の経路を書き込んでから約 5 秒以内に、自分の経路を取り下げます。
 - PE 内で移動したホストの MAC+IP 経路は、最初のフレームが届くまで元の回線に従います。回線が停止して復旧したときは、フレームがなくても経路が戻ります。
-- FDB entry が remote になると、ホストの経路を取り下げます。再学習の前に remote entry が消えた場合は、次の neighbour の通知で、最後の回線にいるホストとして広告します。`fdb create` で remote entry を置き換えた場合も、広告はその通知を待ちます。
+- FDB entry が remote になると、ホストの経路を取り下げます。再学習の前に remote entry が消えた場合は、次の neighbour の通知で、最後の回線にいるホストとして広告します。`fdb create` で remote entry を置き換えた場合も、広告はその通知を待ちます。したがって、通信していないホストの entry がこの PE で期限切れになり、そのホストを広告している PE のリンクが停止すると、次のフレームか neighbour の通知まで経路がありません。この設定がない場合も同じです。
 - 設定を無効にしたときや、回線が segment から外れたときは、ESI が 0 になります。ただし、変更前にその回線で学習したホストの経路は、回線が停止するか domain から外れると取り下げます。FDB entry が期限切れになり、ホストを学習し直すと、この扱いは終わります。
-- 回線を削除しても port が bridge に残る場合、その後に学習したホストは segment にいないものとして扱います。タグなしの回線や、複数の回線がある port のように、entry が port しか示していなかった場合は、削除の前後の entry を区別できません。そのようなホストの経路は、entry が期限切れになり、ホストを学習し直すまで、取り下げたままにします。
-- `fdb delete` でこれらの状態が終わるのは、ホストを学習し直す前に FDB 照合があった場合だけです。
+- 回線を削除しても port が bridge に残る場合、その後に学習したホストは segment にいないものとして扱います。タグなしの回線や、複数の回線がある port のように、entry が port しか示していなかった場合は、削除の前後の entry を区別できません。そのようなホストの経路は、entry が期限切れになり、ホストを学習し直すまで、取り下げたままにします。tc モードでは、bridge が MAC を保持している間、つまりホストがフレームを送っている間は、entry が期限切れになりません。
+- これらの状態をすぐに終わらせるには、port を停止してから再び稼働させます。tc モードでは、`bridge fdb del <mac> dev <port> master` を使えばホスト 1 台だけを対象にできます。`vinbero fdb delete` では足りません。bridge の entry は残るのでホストが再び通知されず、また、entry が消えたことを FDB 照合で検出する前に XDP がホストを学習し直すことがあるためです。
 
 学習した entry から回線を特定できない場合は、bridge domain ごとに 1 度だけ警告します。
-FDB entry も neighbour もない MAC の記録は、domain ごとに 16,384 件までです。
+回線を記録するのは、最後にそのような segment で学習したホストだけです。そのうち FDB entry も neighbour もないものの記録は、domain ごとに 16,384 件までです。この設定がなければ何も記録しません。
 
 異なる ESI で sequence number が同じ場合、GoBGP は自 PE の経路を残します。
 受信側の Vinbero は異なる segment の受信経路から選ぶときに、next hop のアドレスが小さい PE を優先します。

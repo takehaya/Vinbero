@@ -769,7 +769,7 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
   A received RT2 on a locally attached segment leaves the local MAC in place, and a takeover on the same segment does not count as a move.
 - Duplicate MAC detection: under RFC 7432 §15.1, a MAC that moves between a local port and another PE 5 times within 180 seconds is marked duplicate with a warning. A move counts only when its FDB write succeeds. A local observation that would be the fifth move is refused, counted, and marks the MAC duplicate so the received RT2 keeps the FDB entry until the local entry disappears or no RT2 remains; a re-advertised RT2 with another SID does not clear duplicate status. Moves within the last 180 seconds stay in history afterward, so moving again within that window re-triggers duplicate status immediately.
 - Core-learned entries and restarts: a remote entry learned by the data plane from the core is replaced by a live bridge port learn, but not by a bridge FDB replay. When the applier sweeps learned MACs behind a removed bd_peer, any entry replaced by a local MAC after the listing stays intact. Sequence numbers are not saved across a `vinberod` restart, so after restart a local MAC is advertised with no sequence number and can be taken over by a received RT2 with a sequence number above 0 or marked sticky.
-  If a restarted PE has no circuit on the segment in the bridge domain yet, a stale SVI neighbour can be advertised with ESI zero until that circuit is added. Restore traffic only after that.
+  If a restarted PE has no circuit on the segment in the bridge domain yet, hosts of the segment can be advertised with ESI zero until that circuit is added. Restore traffic only after that.
 
 ### multi-homing (RT4 / DF election / split-horizon)
 
@@ -798,7 +798,7 @@ A missing per-EVI RT1 prevents aliasing through this PE, but the direct RT2 can 
 A domain without per-ES coverage uses ESI zero.
 When publication fails, vinberod warns once, shows the reason in the last column (`AUTO_ESI_ROUTES`) of `vinbero es list` and retries on a circuit change or at the next FDB pass.
 The same retry schedule applies to RT1, RT4 and failed RT2 rewrites, normally every 300 seconds or 30 seconds with zero ageing.
-The five-second UUID check only repairs missing MAC routes.
+The check every five seconds only repairs missing MAC routes and gives way to other PEs after a restart (see below).
 The column also reports `no running circuit` until a circuit runs.
 `es create` prints the warning on stderr and succeeds if the segment was created. Failure to advertise RT4 in `rfc7432` mode remains an error.
 On opt-out or fallback, the PE replaces live RT2s with zero in place before retiring per-ES and then per-EVI RT1.
@@ -816,20 +816,21 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 | A segment with this option | Segment ESI, or zero without per-ES coverage | Not advertised |
 | A port that may be on such a segment (see below) | ESI zero | Not advertised |
 | No such segment | ESI zero | ESI zero |
-| Unknown: no local entry since the domain was enabled | Not advertised | Not advertised |
+| Unknown: no local entry, and not last seen on such a segment | ESI zero, unless another PE advertises the MAC | Same |
 
 - Some FDB entries name only the port: when the port has several circuits in the domain, `fdb create`, learning through the bridge and the takeover of a MAC from another member do not record which one. Such an entry puts the host on a segment if and only if every circuit of that port in the domain is on that same segment. Otherwise every such host on the port uses ESI zero. The decision to take a MAC over and the repair described below follow the same rule. The next frame that XDP sees adds the circuit to a learned entry, and the ESI follows at the next FDB pass. A static entry keeps naming the port only.
 - Give the port the same circuits on every member. If one member mixes circuits, its ESI-zero routes can take the hosts over, and they are then reachable only through that member.
 - A static entry (`fdb create`) follows the table too, so a host pinned on the segment keeps the segment ESI. Once its circuit is deleted or moved to another domain, the pinned host counts as being on no segment. `fdb create` and `fdb delete` take effect at the next FDB pass.
-- An SVI neighbour that is unknown may be on the segment, so it waits for its first frame. This applies after a restart, after the binding is removed and added again, and to a MAC that `fdb_map` had no room for. It applies to a single-homed host as well. A host seen once keeps its routes as it does without the option. In a domain without a circuit on such a segment, nothing waits.
+- An SVI neighbour is unknown when its FDB entry aged out before a restart, before the binding was removed and added again or before the option was enabled, and when `fdb_map` had no room for its MAC. It is advertised as without the option, because it may be a silent single-homed host. It may also be on the segment, so a PE with such a segment does not take it over from another PE that advertises it. Every FDB pass checks again whether that PE still does. The first frame settles where the host is.
+- After a restart, the PE reads the SVI neighbours before its BGP sessions are up, so it cannot know yet that another member advertises an unknown host. The other PEs can then choose the restarted PE for that host. It floods the frames to its circuits, and they are lost if its link to the segment is down. The PE withdraws the route within about five seconds of installing the other member's route.
 - After a move within the PE, the MAC+IP route keeps the old circuit until the first frame. After a link flap it returns without one.
-- A remote FDB entry withdraws the host. If that entry disappears before the host is learned again, the next neighbour event advertises the host on its last circuit. If `fdb create` replaces it, the host waits for that event too.
+- A remote FDB entry withdraws the host. If that entry disappears before the host is learned again, the next neighbour event advertises the host on its last circuit. If `fdb create` replaces it, the host waits for that event too. So when the entry of a silent host has aged out here and the link of the member that advertises it fails, the host has no route until its next frame or neighbour event, as without the option.
 - After opt-out, or when a circuit leaves the segment, the ESI is zero. A host seen on the circuit before the change is still withdrawn when the circuit goes down or leaves the domain. This ends when its FDB entry ages out and the host is learned again.
-- If a circuit is removed but its port stays in the bridge, a host learned there afterwards is on no segment. An entry that named only the port, for an untagged circuit or a port with several circuits, looks the same before and after the removal. Such a host stays withdrawn until its entry ages out and it is learned again.
-- `fdb delete` ends either state only if an FDB pass runs before the host is learned again.
+- If a circuit is removed but its port stays in the bridge, a host learned there afterwards is on no segment. An entry that named only the port, for an untagged circuit or a port with several circuits, looks the same before and after the removal. Such a host stays withdrawn until its entry ages out and it is learned again. In tc mode the entry does not age out while the bridge keeps the MAC, that is, while the host sends frames.
+- To end either state at once, take the port down and up. In tc mode, `bridge fdb del <mac> dev <port> master` does the same for one host. `vinbero fdb delete` is not enough. The bridge keeps its own entry and does not report the host again, and XDP can learn the host again before an FDB pass sees that the entry was gone.
 
 The exporter warns once per bridge domain if a learned entry does not identify a circuit.
-It remembers at most 16,384 MACs per domain that have neither an FDB entry nor a neighbour.
+It remembers the circuit only of hosts last seen on such a segment, and at most 16,384 per domain that have neither an FDB entry nor a neighbour. Without the option it remembers nothing.
 
 On equal sequences across different ESIs, GoBGP keeps the local route.
 A Vinbero receiver choosing between remote segments prefers the lower next hop.
