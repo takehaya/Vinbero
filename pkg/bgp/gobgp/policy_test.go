@@ -84,6 +84,9 @@ func TestPolicy_StatementNameIsolationAndDAGGuards(t *testing.T) {
 	// Verify GoBGP's internal statementMap holds namespaced names ("pol-a/10", "pol-b/10") without collision.
 	var gotInternal []string
 	if err := s.bgpServer().ListPolicy(ctx, &gobgpapi.ListPolicyRequest{}, func(p *gobgpapi.Policy) {
+		if p.GetName() == acceptLocal {
+			return
+		}
 		for _, st := range p.GetStatements() {
 			gotInternal = append(gotInternal, st.GetName())
 			stripped := stripGobgpStatementName(p.GetName(), st.GetName())
@@ -245,7 +248,7 @@ func TestPolicy_DeleteDefinedSetCrossTypeNameCollision(t *testing.T) {
 		Name:      bgp.PolicyTargetGlobal,
 		Direction: gobgpapi.PolicyDirection_POLICY_DIRECTION_IMPORT,
 	}, func(a *gobgpapi.PolicyAssignment) {
-		if len(a.GetPolicies()) == 1 && a.GetPolicies()[0].GetName() == "match-comm" {
+		if len(a.GetPolicies()) == 2 && a.GetPolicies()[0].GetName() == acceptLocal && a.GetPolicies()[1].GetName() == "match-comm" {
 			gotAssigns++
 		}
 	}); err != nil {
@@ -675,6 +678,10 @@ func TestLivePolicyFilterAndAttrRewrite(t *testing.T) {
 	waitCond(t, "global import reject drops routes", 10*time.Second, func() bool {
 		return !hasRibPrefix(s2, gobgppkt.RF_IPv4_UC, "10.10.0.0/24")
 	})
+	addTestIPv4Path(t, s2, "10.30.0.0/24", "192.0.2.2", nil)
+	waitCond(t, "neighbor receives the local route under global import reject", 10*time.Second, func() bool {
+		return hasRibPrefix(s1, gobgppkt.RF_IPv4_UC, "10.30.0.0/24")
+	})
 	must(s2.DeletePolicyAssignment(ctx, bgp.PolicyTargetGlobal, bgp.PolicyDirectionImport, true))
 	waitCond(t, "deleting global import policy restores accept-all", 10*time.Second, func() bool {
 		return hasRibPrefix(s2, gobgppkt.RF_IPv4_UC, "10.10.0.0/24")
@@ -903,6 +910,73 @@ func assertPathAttrs(t *testing.T, p *apiutil.Path, wantLP, wantMED uint32, want
 	}
 }
 
+// A global import assignment must filter received routes (see
+// TestLivePolicyFilterAndAttrRewrite) without filtering our own paths,
+// including after SetPolicies rebuilds the routing policy.
+func TestGlobalImportKeepsLocalAdvertisements(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+	a := bgp.PolicyAssignment{Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionImport, DefaultAction: bgp.RouteDispositionReject}
+	if err := s.SetPolicyAssignment(ctx, a, false); err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T) {
+		t.Helper()
+		r := bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.0.0.0/24", RD: "65000:100",
+			RTs: []string{"65000:100"}, SRv6SID: "fd00:1:1:a::", NextHop: "2001:db8::1"}
+		if err := s.Advertise(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if got := localPathCount(t, s, r.Family); got != 1 {
+			t.Fatalf("local VPN paths after Advertise = %d, want 1", got)
+		}
+		if err := s.Withdraw(ctx, r.Key()); err != nil {
+			t.Fatal(err)
+		}
+		if got := localPathCount(t, s, r.Family); got != 0 {
+			t.Fatalf("local VPN paths after Withdraw = %d, want 0", got)
+		}
+	}
+	t.Run("default reject", check)
+	p := bgp.RoutePolicy{Name: "deny", Statements: []bgp.PolicyStatement{{
+		Name: "all", Actions: bgp.PolicyActions{Disposition: bgp.RouteDispositionReject},
+	}}}
+	if err := s.PutPolicy(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	a.Policies = []string{p.Name}
+	a.DefaultAction = bgp.RouteDispositionAccept
+	if err := s.SetPolicyAssignment(ctx, a, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPolicy(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("explicit reject after rebuild", check)
+}
+
+// Give the path a peer so the global import policy sees its communities.
+func addImportTestPath(t *testing.T, s *Session, prefix string, communities gobgppkt.PathAttributeInterface) {
+	t.Helper()
+	peer := netip.MustParseAddr("192.0.2.2")
+	nlri, err := gobgppkt.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nh, err := gobgppkt.NewPathAttributeNextHop(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.bgpServer().AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
+		PeerASN: 65002, PeerAddress: peer, PeerID: peer,
+		Family: gobgppkt.RF_IPv4_UC, Nlri: nlri,
+		Attrs: []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), nh, communities},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPolicyStandardCommunityWildcard(t *testing.T) {
 	ctx := t.Context()
 	s := startPolicyTestSession(t, 65001, "192.0.2.1", -1, false)
@@ -932,7 +1006,7 @@ func TestPolicyStandardCommunityWildcard(t *testing.T) {
 	}
 	const prefix = "192.0.2.0/24"
 	const keep = 65000<<16 | 101
-	addTestIPv4Path(t, s, prefix, "192.0.2.2", []uint32{65000<<16 | 100, keep})
+	addImportTestPath(t, s, prefix, gobgppkt.NewPathAttributeCommunities([]uint32{65000<<16 | 100, keep}))
 	for _, attr := range getRibPath(t, s, gobgppkt.RF_IPv4_UC, prefix).Attrs {
 		if comms, ok := attr.(*gobgppkt.PathAttributeCommunities); ok {
 			if !slices.Equal(comms.Value, []uint32{keep}) {

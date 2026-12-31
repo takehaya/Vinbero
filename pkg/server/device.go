@@ -9,6 +9,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/vinbero"
+	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
 // DeviceAttacher is the data-plane surface DeviceService drives.
@@ -129,7 +130,7 @@ func deviceError(err error) error {
 	case errors.Is(err, vinbero.ErrNoInterface), errors.Is(err, vinbero.ErrNotAttached):
 		code = connect.CodeNotFound
 	case errors.Is(err, vinbero.ErrModeConflict), errors.Is(err, vinbero.ErrConfigDevice),
-		errors.Is(err, vinbero.ErrReservedDevice):
+		errors.Is(err, vinbero.ErrReservedDevice), errors.Is(err, vrf.ErrIngressChanged):
 		code = connect.CodeFailedPrecondition
 	}
 	return connect.NewError(code, err)

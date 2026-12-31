@@ -392,7 +392,7 @@ func (s *Server) Setup() {
 	// VrfBgp service (VRF <-> BGP route-target bindings).
 	// One mutation mutex shared by VrfBgpService and VrfService: their
 	// facet<->binding cross-checks are check-then-act across two managers.
-	vrfMu := &sync.Mutex{}
+	vrfMu := s.vrfBgpMgr.VRF().MutationLock()
 	evpnReplay := s.evpnReplayRequest()
 	vrfBgpServer := NewVrfBgpServer(s.vrfBgpMgr, s.vrfExporter, s.evpnCoord, s.mupSrc, vrfMu)
 	// One replayer, and so one retry, serves every trigger: binding changes,

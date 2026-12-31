@@ -6,7 +6,7 @@ RFC 9433 の Drop-In モードを用いて、既存の GTP-U インフラに最�
 
 ## 概要
 
-Vinbero の `End.M.GTP6.D.Di` は、SRv6 パケットに載った GTP-U を認識する SID-triggered endpoint です。Drop-In モードでは次のように動作します。
+Vinbero の `End.M.GTP6.D.Di` は、SRv6 パケットに載った GTP-U のための SID-triggered endpoint です。Drop-In モードでは次のように動作します。
 
 - SL の減算も DA の更新も行いません。
 - パケットを一切書き換えず、`XDP_PASS` でカーネルの SRv6 スタックに委譲します。
@@ -32,8 +32,8 @@ sudo ./teardown.sh
 ## 動作
 
 1. `[IPv6][SRH(nexthdr=UDP)][UDP:2152][GTP-U][Inner IP]` の形式でパケットを受信します。
-2. Vinbero XDP が、SRH の `nexthdr` が UDP であり GTP-U ヘッダが妥当であることを検証します。
+2. Vinbero XDP が、SRH がパケットに収まり、SL が 1 以上であることを検証します。
 3. SL、DA、`nexthdr` を変更せずに、`XDP_PASS` でカーネルへ委譲します。
-4. カーネルの SRv6 スタックがそのまま後続処理を行います。
+4. カーネルの SRv6 スタックがそのまま後続処理を行います。`fc00:1::1` が router1 のアドレスで、`seg6_enabled` が有効になっているためです。そうでない構成では、カーネルは宛先を変えずに通常の IPv6 として転送します。
 
 変換を行わないため、`test.sh` は per-slot 呼び出しカウンタ (`vinbero stats slot show`) を見て、Di プログラムが対象パケットに対して実行されたことを確認します。netns example のクライアントバイナリは `vinbero` です。`out/bin/vbctl` は存在せず、`vbctl` は interop-clab の Docker イメージ内にあるシンボリックリンクです。

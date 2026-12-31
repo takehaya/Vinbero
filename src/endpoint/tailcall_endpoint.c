@@ -299,9 +299,10 @@ DEFINE_ENDPOINT_DUAL_WITH(tailcall_endpoint_end_dt2m,
                           process_end_dt2m, process_end_dt2m_nosrh, CALL_DT2)
 #undef CALL_DT2
 
-// End.M.GTP6.D handles the spent SRH once, before CALL_WITH_CONST_L3.
-// Duplicating the lookup across the three VLAN depths in the GTP-U
-// conversion pushes its stack chain over the 480-byte budget.
+// End.M.GTP6.D converts GTP-U with a segment left. Any other packet is
+// handled here, once, and not in the conversion, which CALL_WITH_CONST_L3
+// copies for the three VLAN depths: the lookup in there pushes the stack
+// chain over the 480-byte budget.
 SEC("xdp")
 int tailcall_endpoint_end_m_gtp6_d(struct xdp_md *ctx)
 {
@@ -328,8 +329,12 @@ int tailcall_endpoint_end_m_gtp6_d(struct xdp_md *ctx)
     if (srh->segments_left == 0)
         TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, srh->nexthdr, l3_off));
 
-    int action = CALL_WITH_CONST_L3(l3_off, process_end_m_gtp6_d, ctx, ip6h, srh,
+    int action = GTP6D_NOT_CONVERTED;
+    if (srh->nexthdr == IPPROTO_UDP)
+        action = CALL_WITH_CONST_L3(l3_off, process_end_m_gtp6_d, ctx, ip6h, srh,
                                     &tctx->sid_entry, aux);
+    if (action == GTP6D_NOT_CONVERTED)
+        action = gtp6d_segments_left(ctx);
     TAILCALL_RETURN(ctx, action);
 }
 

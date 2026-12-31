@@ -311,6 +311,34 @@ func (m *Manager) ClosedVRFOfPort(links Links, ifindex uint32) (string, bool) {
 	return master.Name, closed
 }
 
+// WarnMasterless logs a port just attached that is recorded on a bridge or
+// VRF device but has no master, as a port deleted and created again. The
+// record cannot tell whose port it is now, so joining it is left to the
+// operator. The walk covers every VRF's members, once per attach.
+func (m *Manager) WarnMasterless(port LinkInfo) {
+	if port.Master != 0 {
+		return
+	}
+	names := append([]string{port.Name}, port.AltNames...)
+	recorded := func(member string) bool { return slices.Contains(names, member) }
+	warn := func(vrf, master, join string) {
+		m.logger.Warn("Attached a port that has no master, but is recorded as a member of a bridge or VRF device. "+
+			"XDP classifies it by its ACs only, and packets it passes to the kernel stay outside that device. "+
+			"If the port still belongs there, join it again; the next start of vinberod does so too",
+			zap.String("interface", port.Name), zap.String("vrf", vrf), zap.String("recorded_master", master), zap.String("join", join))
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, v := range m.byName {
+		if v.Device != nil && slices.ContainsFunc(v.Device.Members, recorded) {
+			warn(v.Name, v.Name, fmt.Sprintf("ip link set dev %s master %s", port.Name, v.Name))
+		}
+		if v.Bridge != nil && slices.ContainsFunc(v.Bridge.Members, recorded) {
+			warn(v.Name, v.Bridge.Name, fmt.Sprintf("vinbero vrf bridge-member-add --vrf %s --interface %s", v.Name, port.Name))
+		}
+	}
+}
+
 // TableClosed reports whether table ends in the unreachable default now.
 func (m *Manager) TableClosed(table uint32) bool {
 	m.mu.RLock()

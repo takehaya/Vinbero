@@ -17,6 +17,16 @@ import (
 	"go.uber.org/zap"
 )
 
+// linkDeleted delivers a confirmed deletion without a netlink watcher.
+func (v *Vinbero) linkDeleted(ifindex int) {
+	v.devMu.Lock()
+	a := v.byIfindex[ifindex]
+	v.devMu.Unlock()
+	if a != nil {
+		v.forgetDeleted(a)
+	}
+}
+
 // fakeLink stands in for a bpf_link; the embedded nil interface supplies the
 // unexported marker method, and only Close (and, when pinned, Unpin) is ever
 // called.

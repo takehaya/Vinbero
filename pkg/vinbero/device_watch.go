@@ -177,24 +177,24 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 	name, ifindex := u.Attrs().Name, u.Attrs().Index
 	v.devMu.Lock()
 	v.nameSeenLocked(ifindex, name)
+	attached := v.byIfindex[ifindex]
 	v.devMu.Unlock()
 	if v.bumCopyDevDeleted(ifindex) {
 		return
 	}
-	attached := v.hasAttachment(ifindex)
 	hasL2 := v.hasHeadendL2(uint32(ifindex))
 	hasFdb := v.mapOps != nil && v.mapOps.MayHaveStaticFdbOif(uint32(ifindex))
-	if !attached && !hasL2 && !hasFdb {
+	if attached == nil && !hasL2 && !hasFdb {
 		return
 	}
-	if attached {
+	if attached != nil {
 		if _, err := h.LinkByIndex(ifindex); err == nil && v.attachmentOn(ifindex) {
 			return
 		} else if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
 			v.logger.Warn("device watch: confirm deletion", zap.String("device", name), zap.Error(err))
 			return
 		}
-		v.linkDeleted(ifindex)
+		v.forgetDeleted(attached)
 	}
 	if !hasL2 && !hasFdb {
 		return
@@ -287,13 +287,12 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 	v.recheckAllRxVlan()
 }
 
-// linkDeleted forgets the attachment on a deleted interface, whatever name
-// it had. An attachment with the same name but another ifindex belongs to a
-// newer interface and stays.
-func (v *Vinbero) linkDeleted(ifindex int) {
+// The interface lookup ran without devMu. An attach may have replaced
+// both links in the meantime, even under the same name and ifindex.
+func (v *Vinbero) forgetDeleted(a *deviceAttachment) {
 	v.devMu.Lock()
 	saved := func() {}
-	if a, ok := v.byIfindex[ifindex]; ok {
+	if v.byIfindex[a.Ifindex] == a {
 		saved = v.forgetLocked([]*deviceAttachment{a}, "interface was deleted")
 	}
 	v.devMu.Unlock()

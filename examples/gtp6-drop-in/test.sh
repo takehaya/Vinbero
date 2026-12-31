@@ -52,9 +52,9 @@ TESTS_PASSED=$((TESTS_PASSED + 1))
 ip netns exec "$ns_router1" ${VINBERO_BIN} -s http://127.0.0.1:8082 sid list
 echo ""
 
-# Phase 2: data-plane test. End.M.GTP6.D.Di recognises a GTP-U tunnel carried
-# inside an SRv6 packet and hands it to the kernel SRv6 stack *unmodified*
-# (XDP_PASS, no rewrite -- SL/DA unchanged). There is therefore no transformed
+# Phase 2: data-plane test. End.M.GTP6.D.Di hands an SRv6 packet that carries
+# GTP-U to the kernel SRv6 stack *unmodified* (XDP_PASS, no rewrite -- SL/DA
+# unchanged), as the SID is an address of router1. There is therefore no transformed
 # packet to capture; instead we read the per-slot invocation counter, which only
 # increments when the Di tail-call program actually runs on a matched packet.
 echo "=========================================="

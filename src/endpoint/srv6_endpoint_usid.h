@@ -411,11 +411,6 @@ static __always_inline int process_end_un_core(
     struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
-    if (dispatch_type == DISPATCH_LOCALSID) {
-        struct ipv6_sr_hdr *srh = (struct ipv6_sr_hdr *)(ip6h + 1);
-        if ((void *)(srh + 1) > data_end || !srh_packet_fits(ip6h, srh, data_end))
-            return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
-    }
 
     enum usid_loop_result r = usid_shift_loop(ctx, ip6h, entry, aux, usid_fmt, is_ut,
                                               dispatch_type, inner_proto, l3_offset);
@@ -476,11 +471,6 @@ static __always_inline int process_end_ua_core(
     struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
-    if (dispatch_type == DISPATCH_LOCALSID) {
-        struct ipv6_sr_hdr *srh = (struct ipv6_sr_hdr *)(ip6h + 1);
-        if ((void *)(srh + 1) > data_end || !srh_packet_fits(ip6h, srh, data_end))
-            return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
-    }
 
     enum usid_ua_shift_result r;
     if (usid_fmt == USID_FMT_F3216)
