@@ -752,7 +752,7 @@ func (s *dfSaveStore) SaveEthernetSegments(records []netresource.ManagedEthernet
 }
 
 func TestLegacyDFReplacementAfterSave(t *testing.T) {
-	for _, fault := range []string{"rollback", "replay read", "replay write", "read outage"} {
+	for _, fault := range []string{"rollback", "rollback then outage", "rollback failed", "replay read", "replay write", "read outage"} {
 		t.Run(fault, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 			store := &dfSaveStore{}
@@ -775,18 +775,38 @@ func TestLegacyDFReplacementAfterSave(t *testing.T) {
 			peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::2")}
 			failure := errors.New("save failed")
 			wantLogs := 0
-			if fault == "rollback" {
+			if fault == "rollback" || fault == "rollback then outage" || fault == "rollback failed" {
 				if err := a.WriteOperatorDF(testESI, func() error { return set(manual) }); err != nil {
 					t.Fatal(err)
 				}
-				store.save = func() error { return failure }
+				store.save = func() error {
+					if fault == "rollback failed" {
+						// The peer cannot elect, and the book cannot undo the command.
+						shared.fail = "read outage"
+						a.Apply(peer)
+					}
+					return failure
+				}
 				err := a.WriteOperatorDF(testESI, func() error {
-					// The peer wins before SetDF reads the value it will put back.
-					a.Apply(peer)
-					return set(local)
+					if fault != "rollback failed" {
+						// The peer wins before SetDF reads the value it will put back.
+						a.Apply(peer)
+					}
+					err := set(local)
+					if fault == "rollback then outage" {
+						shared.fail = "read outage"
+					}
+					return err
 				})
+				shared.fail = ""
 				if !errors.Is(err, failure) {
 					t.Fatalf("expected rollback, got %v", err)
+				}
+				if fault == "rollback failed" {
+					if a.ReplacedDF(testESI) != ([16]byte{}) || logs.FilterMessage("EVPN election replaced manual DF").Len() != 0 {
+						t.Fatal("reported the uncommitted operator write as a successful election")
+					}
+					return
 				}
 				wantLogs = 1
 			} else {
