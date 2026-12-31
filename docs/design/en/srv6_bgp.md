@@ -798,7 +798,7 @@ A missing per-EVI RT1 prevents aliasing through this PE, but the direct RT2 can 
 A domain without per-ES coverage uses ESI zero.
 When publication fails, vinberod warns once, shows the reason in the last column (`AUTO_ESI_ROUTES`) of `vinbero es list` and retries on a circuit change or at the next FDB pass.
 The same retry schedule applies to RT1, RT4 and failed RT2 rewrites, normally every 300 seconds or 30 seconds with zero ageing.
-The check every five seconds only repairs missing MAC routes and gives way to other PEs after a restart (see below).
+The check every five seconds only repairs missing MAC routes and gives way to the other members after a restart (see below).
 The column also reports `no running circuit` until a circuit runs.
 `es create` prints the warning on stderr and succeeds if the segment was created. Failure to advertise RT4 in `rfc7432` mode remains an error.
 On opt-out or fallback, the PE replaces live RT2s with zero in place before retiring per-ES and then per-EVI RT1.

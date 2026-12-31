@@ -769,8 +769,9 @@ func TestAutoESIUnknownHostElsewhereAtTheCap(t *testing.T) {
 }
 
 // After a restart a neighbour is read before the other PEs' routes arrive. The
-// repair worker withdraws it once it has a remote entry, and gives its place
-// to a host the cap held back.
+// repair worker withdraws it once another member of the segment has it, and
+// gives its place to a host the cap held back. A PE that is not on the segment
+// can know as little as this one, so its route waits for the pass.
 func TestAutoESIUnknownHostTurnsRemote(t *testing.T) {
 	e, r, ops := repairSetup(t)
 	attachAD(t, e)
@@ -796,7 +797,17 @@ func TestAutoESIUnknownHostTurnsRemote(t *testing.T) {
 		}
 	}
 	want("no entries", macs[0], 0)
-	remote := &bpf.FdbEntry{IsRemote: 1}
+	// XDP turns an entry local in place, so the ESI can be a left-over.
+	ops.entries[macs[0].String()] = &bpf.FdbEntry{Oif: 7, PeerIndex: 10, Esi: adID}
+	want("learned without an event", macs[0], 0)
+	for k, o := range st.advertisedHosts {
+		if o.esi != (esiID{}) {
+			t.Fatalf("%v is not left to the pass: %+v", k, o)
+		}
+	}
+	ops.entries[macs[0].String()] = &bpf.FdbEntry{IsRemote: 1}
+	want("remote on no segment", macs[0], 0)
+	remote := &bpf.FdbEntry{IsRemote: 1, Esi: adID}
 	ops.entries[macs[1].String()] = remote
 	want("a host held back is remote", macs[0], 0)
 	ops.entries[macs[0].String()] = remote
