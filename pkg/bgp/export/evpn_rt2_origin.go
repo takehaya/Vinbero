@@ -328,7 +328,8 @@ func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 }
 
 // putAllLocked gives every route of mac the decision d. When that fails for a
-// changed one, the next decision to advertise counts as a change again. A
+// changed one, the next decision to advertise counts as a change again. The mark
+// of a route left to another PE stays, whatever happened to the others. A
 // MAC-only route whose row is gone is left alone, as this can be the event of
 // a neighbour. As without the option, the next pass withdraws the route if the
 // MAC has no local row by then.
@@ -342,7 +343,7 @@ func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDe
 			errs = append(errs, e.putLocked(bd, st, key, d, false))
 		}
 	}
-	if d.changed && errors.Join(errs...) != nil {
+	if d.changed && !st.unsettled[mac] && errors.Join(errs...) != nil {
 		st.unsettled[mac] = false
 	}
 }

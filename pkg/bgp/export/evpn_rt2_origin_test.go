@@ -846,6 +846,37 @@ func TestAutoESIRetriesHostElsewhere(t *testing.T) {
 	}
 }
 
+// takenAddress is a claimRecorder where an operator's route has the address.
+type takenAddress struct {
+	*claimRecorder
+	ip string
+}
+
+func (c takenAddress) PushUnclaimedMAC(r bgp.EVPNRoute) error {
+	if r.IPAddr == c.ip {
+		return bgp.ErrAdvertisedByAnotherProducer
+	}
+	return c.claimRecorder.PushUnclaimedMAC(r)
+}
+
+// The failure of one address of a host must not end the retries of another one
+// that is left to another PE.
+func TestAutoESIRetriesHostElsewhereBesideFailure(t *testing.T) {
+	h := newADHost(t, true)
+	c := takenAddress{&claimRecorder{h.a, adMAC.String(), 0}, "2001:db8::9"}
+	h.evpn = c
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.OnLocalNeigh(100, adMAC, netip.MustParseAddr(c.ip), true)
+	h.repairMACs(t.Context())
+	h.none(t, "while another PE has the MAC")
+	c.elsewhere = ""
+	h.repairMACs(t.Context())
+	if st := h.bds[100]; len(st.advertisedHosts) != 1 || st.advertisedHosts[h.kv] != (rt2Origin{}) {
+		t.Fatalf("that PE withdrew: %v", st.advertisedHosts)
+	}
+}
+
 // One run of the worker tries a bounded number of hosts again. That does not
 // hold up a host of another domain that turned out to be behind another member.
 func TestAutoESIRetriesAreBounded(t *testing.T) {
