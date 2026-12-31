@@ -747,7 +747,7 @@ Allocates, updates, reads, and frees standalone `plugin_aux` indices independent
 | `get` | `--map-type` (required), `--slot` (required), `--index` (required) | Show owner, `has_aux_type`, and raw hex bytes for an aux index |
 | `free` | `--map-type` (required), `--slot` (required), `--index` (required) | Release an aux index back to the allocator |
 | `purge` | `--map-type` (required), `--slot` (required) | Free aux indices owned by `(map-type, slot)` that no SID uses (reports any in-use indices kept) |
-| `list` | `--map-type` (optional), `--slot` (honored only with `--match-slot`), `--match-slot` (bool) | List live aux indices and owners (`INDEX`, `OWNER`) |
+| `list` | `--map-type` (optional), `--slot` (honored only with `--match-slot`), `--match-slot` (bool) | List live aux indices and owners (`INDEX`, `OWNER`). Global `--json` prints an array |
 
 ```bash
 vinbero plugin aux alloc --map-type endpoint --slot 32 --json '{"prefix":"2001:db8::/32"}'

@@ -103,7 +103,7 @@ Main subcommands:
 | `plugin` | Validate, register, and unregister XDP plugins, and manage control-plane plugins via `plugin cplane` |
 | `completion` | Output shell completion scripts for bash and zsh |
 
-Run `vinbero <command> --help` for detailed options on each subcommand. Use the global `--json` flag for JSON output on list commands. `plugin aux list` currently prints a table even with this flag. See the [status exercise](plugin_status.md) for reading control-plane plugin runtime status.
+Run `vinbero <command> --help` for detailed options on each subcommand. Use the global `--json` flag for JSON output on list commands. `vinbero --json plugin aux list` prints an array of entries with `index` and `owner`. See the [status exercise](plugin_status.md) for reading control-plane plugin runtime status.
 
 ## L2VPN (P2MP) setup example
 

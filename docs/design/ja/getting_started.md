@@ -110,7 +110,8 @@ export VINBERO_SERVER=http://localhost:8080
 | `completion` | bash / zsh 向けシェル補完スクリプトの出力 |
 
 各サブコマンドの詳細なオプションは `vinbero <コマンド> --help` で確認できます。
-一覧系コマンドではグローバルフラグ `--json` を付けると JSON 形式で出力します。ただし `plugin aux list` は現在 `--json` を付けても表を出力します。
+一覧系コマンドではグローバルフラグ `--json` を付けると JSON 形式で出力します。
+`vinbero --json plugin aux list` は `index` と `owner` を持つ項目の配列を出力します。
 制御プレーンプラグインの稼働状態の読み方は [plugin の稼働状態を読む](plugin_status.md) を参照してください。
 
 ## L2VPN (P2MP) のセットアップ例

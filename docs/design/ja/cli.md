@@ -747,7 +747,7 @@ SID 作成と分離して `plugin_aux` index を確保・更新・参照・解�
 | `get` | `--map-type`（必須）、`--slot`（必須）、`--index`（必須） | aux index の所有者、BTF aux 型有無、および生バイト列（hex）を表示する |
 | `free` | `--map-type`（必須）、`--slot`（必須）、`--index`（必須） | aux index をアロケータへ返却する |
 | `purge` | `--map-type`（必須）、`--slot`（必須） | 指定 `(map-type, slot)` が所有するうち、どの SID からも参照されていない aux index を一括解放する |
-| `list` | `--map-type`（任意）、`--slot`（任意、`--match-slot` 併用時のみ有効）、`--match-slot`（bool） | 確保中の aux index と所有者一覧を表示する（`INDEX`, `OWNER`） |
+| `list` | `--map-type`（任意）、`--slot`（任意、`--match-slot` 併用時のみ有効）、`--match-slot`（bool） | 確保中の aux index と所有者一覧を表示する（`INDEX`, `OWNER`）。グローバル `--json` で配列を出力する |
 
 ```bash
 vinbero plugin aux alloc --map-type endpoint --slot 32 --json '{"prefix":"2001:db8::/32"}'
