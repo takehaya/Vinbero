@@ -951,6 +951,38 @@ func TestAutoESIRetriesFailedWithdrawal(t *testing.T) {
 	}
 }
 
+// The push for a host that moved to a port on no segment failed, and the data
+// plane then sees the host on a circuit that is down. The next event of the
+// host withdraws all its routes, not only the one the event is about.
+func TestAutoESIWithholdsAfterFailedPush(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitChanged(9, 10, 100, adID, false)
+	h.learn()
+	h.row.Oif, h.row.PeerIndex = 8, 0
+	h.a.macErr = errors.New("write failed")
+	h.OnLocalMAC(100, adMAC, true)
+	h.want(t, "failed push", adID)
+	h.a.macErr = nil
+	h.row.Oif, h.row.PeerIndex = 9, 10
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.none(t, "neighbour event")
+}
+
+// The withdrawal of a MAC+IP route fails while the IRB is not ready. The pass
+// repeats it, or the route would keep its ESI when the MAC-only one changes.
+func TestAutoESIRetriesWithdrawalWithoutIRB(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	h.a.hostErr = errors.New("busy")
+	h.SetBDIRB(100, &BDIRBExportConfig{L3VRFName: "l3"})
+	h.want(t, "failed withdrawal", adID)
+	h.a.hostErr = nil
+	h.WithdrawGoneMACs()
+	if st := h.bds[100]; len(st.advertisedHosts) != 0 || len(st.advertised) != 1 {
+		t.Fatalf("pass: advertised %v and %v", st.advertised, st.advertisedHosts)
+	}
+}
+
 // Every update fails while the host moves to a port on no segment and then to
 // another PE. When it is back on that port, the pass corrects the ESI its
 // routes still carry.

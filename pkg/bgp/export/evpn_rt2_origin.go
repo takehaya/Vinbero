@@ -127,7 +127,7 @@ const maxDeparted = 1 << 14
 type hostDecision struct {
 	rt2Decision
 	row     fdbRow
-	changed bool // since the last decision, so all routes of the MAC need it
+	changed bool // all routes of the MAC need it, not only the one asked for
 }
 
 // decideLocked gathers the facts for mac, decides, and remembers the circuit
@@ -142,7 +142,7 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 		return d
 	}
 	_, unsettled := st.unsettled[mac]
-	d.changed = unsettled == d.advertise || d.esi != st.onSegment[mac].esi
+	d.changed = unsettled || !d.advertise || d.esi != st.onSegment[mac].esi
 	if d.advertise && !d.yield {
 		delete(st.unsettled, mac)
 	} else {
@@ -319,22 +319,23 @@ func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d h
 // without an event. As without the option, the pass withdraws a route whose
 // MAC is a remote entry, and leaves the sequence of a host on no segment to
 // the event that announces it. With it, the pass also withdraws a route whose
-// MAC or neighbour left, or that is held back, and rewrites one with another
-// ESI than decided, if that failed before. The caller holds e.mu.
+// MAC, neighbour or IRB left, or that is held back, and rewrites one with
+// another ESI than decided, if that failed before. The caller holds e.mu.
 func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) {
 	d := e.decideLocked(bd, st, key.MAC)
 	if d.changed {
 		e.putAllLocked(bd, st, key.MAC, d)
 	}
 	host, stale := key.IPAddr != "", st.sentESI(key) != d.esi
-	gone := d.row == rowRemote || !host && !d.row.local() || !st.isLocal(key) && (stale || e.usesSegmentsLocked(bd, st))
+	left := !st.isLocal(key) || host && !irbExportReady(e.irbCfg[bd])
+	gone := d.row == rowRemote || !host && !d.row.local() || left && (stale || e.usesSegmentsLocked(bd, st))
 	switch {
 	case gone && host:
 		_ = e.withdrawHostLocked(bd, st, key)
 	case gone:
 		st.forgetMAC(key)
 		_ = e.withdrawMACLocked(bd, st, key)
-	case !d.changed && (!d.advertise || d.segment || stale):
+	case !d.changed && (d.segment || stale):
 		_ = e.putLocked(bd, st, key, d, false)
 	}
 }
