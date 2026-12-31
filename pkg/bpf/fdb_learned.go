@@ -30,11 +30,11 @@ func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, 
 	return m.learnFdb(bdID, mac, oif, m.circuitVlan(bdID, oif), moved)
 }
 
-// LearnTCHeldFdb records a guarded takeover. A tc report on an automatic
+// LearnHeldFdb records a guarded takeover. A report on an automatic
 // segment identifies the circuit even when several share the port. Plain
 // ports keep the same VLAN as a bridge learn. Recheck the circuit after
-// the applier releases the RT2, and keep it stable through the write.
-func (m *MapOperations) LearnTCHeldFdb(ev FdbEvent) (bool, error) {
+// any bridge query or RT2 release and keep it stable through the write.
+func (m *MapOperations) LearnHeldFdb(ev FdbEvent) (bool, error) {
 	if err := validateLearn(ev.BdID, ev.MAC, ev.Oif); err != nil {
 		return false, err
 	}
@@ -43,6 +43,9 @@ func (m *MapOperations) LearnTCHeldFdb(ev FdbEvent) (bool, error) {
 	ac, err := m.GetHeadendL2(ev.Oif, ev.VLAN)
 	if err != nil || ac.BdId != ev.BdID {
 		return false, err
+	}
+	if ev.CoreHeld {
+		return m.reclaimCoreLocked(ev)
 	}
 	vlan := m.circuitVlanLocked(ev.BdID, ev.Oif)
 	if vlan != ev.VLAN {
@@ -55,6 +58,42 @@ func (m *MapOperations) LearnTCHeldFdb(ev FdbEvent) (bool, error) {
 		}
 	}
 	return m.learnFdb(ev.BdID, ev.MAC, ev.Oif, vlan, true)
+}
+
+// reclaimCoreLocked replaces only the unowned core learn that stopped the
+// local learner. The held budget records the report time in the same clock
+// as LastSeen. Even a new observation behind the same peer takes precedence.
+// The caller holds headendL2Lifecycle. As in LearnFdb the last lookup is a
+// snapshot relative to packet learners.
+func (m *MapOperations) reclaimCoreLocked(ev FdbEvent) (bool, error) {
+	ext, err := m.GetHeadendL2Ext(ev.Oif, ev.VLAN)
+	if err != nil || ext.BdId != ev.BdID || ext.Esi == [ESILen]byte{} {
+		return false, err
+	}
+	es, err := m.GetEsi(ext.Esi)
+	if err != nil || es.LocalAttached == 0 || !es.AutoESIRoutes() {
+		return false, err
+	}
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	key := buildFdbKey(ev.BdID, ev.MAC)
+	if _, owned, err := m.fdbOwners.Lookup(key); err != nil || owned {
+		return false, err
+	}
+	var reported uint64
+	if err := m.objs.FdbHeldEventMap.Lookup(key, &reported); err != nil {
+		return false, err
+	}
+	var row FdbEntry
+	if err := m.objs.FdbMap.Lookup(key, &row); err != nil {
+		return false, err
+	}
+	if row.IsStatic != 0 || row.IsRemote == 0 || row.PeerIndex != uint16(ev.PeerIndex) || row.LastSeen > reported {
+		return false, nil
+	}
+	local := FdbEntry{Oif: ev.Oif, BdId: ev.BdID, PeerIndex: ev.VLAN, LastSeen: CurrentKtimeNs()}
+	err = m.objs.FdbMap.Update(key, &local, ebpf.UpdateExist)
+	return err == nil, err
 }
 
 func validateLearn(bdID uint16, mac net.HardwareAddr, oif uint32) error {

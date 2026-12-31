@@ -34,7 +34,7 @@ type fakeFdbMapOps struct {
 	full       []uint16 // returned by RecountLearnedFdb
 }
 
-func (f *fakeFdbMapOps) LearnTCHeldFdb(ev bpf.FdbEvent) (bool, error) {
+func (f *fakeFdbMapOps) LearnHeldFdb(ev bpf.FdbEvent) (bool, error) {
 	return f.LearnFdb(ev.BdID, ev.MAC, ev.Oif, true)
 }
 

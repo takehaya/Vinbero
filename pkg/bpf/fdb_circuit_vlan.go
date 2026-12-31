@@ -11,9 +11,9 @@ import (
 // and End.DT2M give an untagged frame to that MAC the circuit's tag before
 // they send it to the port, while {oif, VLAN} is still a circuit of the BD
 // (src/endpoint/srv6_endpoint_l2.h); an earlier version's entry holds 0. The
-// XDP learner and its tc held report know the ingress VLAN. A bridge
+// XDP learner and its held report know the ingress VLAN. A bridge
 // notification or static FDB request gives only the port, so those use
-// circuitVlan. LearnTCHeldFdb records a segment report's VLAN directly.
+// circuitVlan. LearnHeldFdb records a segment report's VLAN directly.
 
 // maxVlanID is the largest VLAN ID. A circuit an earlier version saved with
 // a larger one takes no frame, and gives no entry a VLAN.
@@ -105,7 +105,7 @@ func PortSegment(esis iter.Seq[[ESILen]byte]) (esi [ESILen]byte, clear bool) {
 }
 
 // LearnedOnSegment checks the local entry written by LearnFdb or
-// LearnTCHeldFdb against the circuit index used for the learn. Without
+// LearnHeldFdb against the circuit index used for the learn. Without
 // an index it answers false, so the takeover advances the sequence.
 func (m *MapOperations) LearnedOnSegment(bd uint16, mac net.HardwareAddr, esi [ESILen]byte) bool {
 	m.headendL2Lifecycle.Lock()

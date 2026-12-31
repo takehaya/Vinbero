@@ -14,7 +14,32 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A tc report is evidence only for the RT2 that stopped the learner.
+// A core learn has no RT2 to release. Replacing it spends no additional
+// learning capacity. In tc mode the bridge must admit this frame too.
+func (w *FDBWatcher) learnCoreHeld(ev bpf.FdbEvent) {
+	xdp := ev.Kind == bpf.FdbEventRemoteHeld
+	var master int
+	if !xdp {
+		master = learningBridge(ev)
+		if master == 0 {
+			return
+		}
+	}
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	w.mu.RLock()
+	registered := w.isXDPLearnedLocked(ev.BdID) == xdp && (xdp || w.allowed[master] == ev.BdID)
+	sinks := w.snapshotMACSinks()
+	w.mu.RUnlock()
+	if !registered {
+		return
+	}
+	if local, err := w.mapOps.LearnHeldFdb(ev); err == nil && local {
+		w.notifyMAC(sinks, ev.BdID, ev.MAC, true)
+	}
+}
+
+// A static tc report is evidence only for the RT2 that stopped the learner.
 // Never use an unguarded LearnFdb here, even if that entry is now gone.
 type heldMACClaimer interface {
 	MayClaimHeldMAC(bdID uint16, mac net.HardwareAddr, peer uint16) bool
@@ -49,7 +74,7 @@ func (w *FDBWatcher) learnTCHeld(ev bpf.FdbEvent, lookup func(bpf.FdbEvent) int)
 		return
 	}
 	if c.ClaimHeldMAC(ev.BdID, ev.MAC, peer, func() bool {
-		local, err := w.mapOps.LearnTCHeldFdb(ev)
+		local, err := w.mapOps.LearnHeldFdb(ev)
 		if err != nil {
 			w.logger.Debug("learn held MAC", zap.Error(err))
 		}

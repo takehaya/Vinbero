@@ -326,6 +326,64 @@ func TestSharedHostReturnsKernel(t *testing.T) {
 	}
 }
 
+// The host alternates links more slowly than the local hold. After the
+// second crossing there is no further host frame to repair a withdrawal.
+func TestSharedHostAlternatingKernel(t *testing.T) {
+	for _, mode := range []string{"tc", "xdp"} {
+		for _, order := range []string{"A-first", "B-first"} {
+			t.Run(mode+"/"+order, func(t *testing.T) {
+				a, b := sharedPair(t, mode)
+				age := func(p *segmentPE) {
+					e := p.row(t, false, false)
+					e.LastSeen = bpf.CurrentKtimeNs() - uint64(31*time.Second)
+					if err := p.fdb.Put(&bpf.FdbKey{BdId: 100, Mac: [6]byte(sharedMAC)}, e); err != nil {
+						t.Fatal(err)
+					}
+				}
+				age(a)
+				a.cross(t, b)
+				a.row(t, true, false)
+				before := a.events.Load()
+				sendShared(t, a.host)
+				// Give the ring reader time to handle the return. Run both
+				// passes even if no report arrived, to check the exports.
+				for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+					if a.ops.LocalFdbSeen(100, sharedMAC, 0) {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				age(b)
+				b.cross(t, a)
+				b.row(t, true, false)
+				pass := func(p, other *segmentPE) bool {
+					p.pass()
+					advertised := true
+					for len(p.updates) > 0 {
+						event := <-p.updates
+						advertised = !event.IsWithdraw
+						other.a.Apply(event)
+					}
+					return advertised
+				}
+				first, second := a, b
+				if order == "B-first" {
+					first, second = b, a
+				}
+				one := pass(first, second)
+				two := pass(second, first)
+				if !one && !two {
+					t.Fatal("both members withdrew the host")
+				}
+				a.row(t, false, false)
+				if n := a.events.Load() - before; n != 1 {
+					t.Fatalf("got %d reports on return, want one", n)
+				}
+			})
+		}
+	}
+}
+
 func TestSharedHostMoveKernel(t *testing.T) {
 	for _, mode := range []string{"tc", "xdp"} {
 		t.Run(mode, func(t *testing.T) {

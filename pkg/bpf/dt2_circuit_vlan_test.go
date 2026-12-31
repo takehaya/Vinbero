@@ -486,7 +486,7 @@ func TestTCHeldSegmentCircuit(t *testing.T) {
 	peer, _ := ParseIPv6("fd00:1:1::1")
 	must(t, "member", m.CreateEsiPeer(id, peer))
 	ev := FdbEvent{Kind: FdbEventTCHeld, BdID: 100, Oif: 1, VLAN: 100, MAC: f.mac}
-	if ok, err := m.LearnTCHeldFdb(ev); err != nil || !ok || !m.LearnedOnSegment(100, f.mac, id) {
+	if ok, err := m.LearnHeldFdb(ev); err != nil || !ok || !m.LearnedOnSegment(100, f.mac, id) {
 		t.Fatalf("circuit learn: %t %v", ok, err)
 	}
 	before, err := m.GetFdb(100, f.mac)
@@ -500,14 +500,14 @@ func TestTCHeldSegmentCircuit(t *testing.T) {
 		t.Fatalf("missed move: %+v %v", got, err)
 	}
 	ev.VLAN = 200
-	if ok, err := m.LearnTCHeldFdb(ev); err != nil || !ok {
+	if ok, err := m.LearnHeldFdb(ev); err != nil || !ok {
 		t.Fatalf("plain: %t %v", ok, err)
 	}
 	if _, vlan := fdbVlan(t, f.h, 100, f.mac); vlan != 0 {
 		t.Fatalf("plain multi-AC VLAN %d", vlan)
 	}
 	ev.BdID = 101
-	if ok, err := m.LearnTCHeldFdb(ev); err != nil || ok {
+	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
 		t.Fatalf("changed domain: %t %v", ok, err)
 	}
 }
@@ -539,5 +539,62 @@ func TestDT2SharedSourceDomain(t *testing.T) {
 	f.h.run(f.remote[0])
 	if got, err := m.GetFdb(100, f.mac); err != nil || got.IsRemote == 0 {
 		t.Fatalf("another domain kept a local entry: %+v %v", got, err)
+	}
+}
+
+// Read the return from the ring, but deliver it only after another learn.
+// A later tunnel frame wins even when the peer index has not changed.
+func TestCoreHeldSegmentReturn(t *testing.T) {
+	for _, mode := range []uint8{BumModeTC, BumModeXDP} {
+		f := newFdbAtomicFixture(t)
+		m := f.h.mapOps
+		rd := drainFdbEvents(t, f.h.objs)
+		id := [ESILen]byte{0, 1}
+		es := &EsiEntry{LocalAttached: 1}
+		es.SetAutoESIRoutes(true)
+		must(t, "mode", m.SetBdBumMode(100, mode))
+		must(t, "segment", m.CreateEsi(id, es))
+		must(t, "segment circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
+		f.h.run(f.remote[0])
+		f.h.run(f.local)
+		f.h.run(f.local)
+		ev, ok := nextFdbEvent(t, rd)
+		if !ok || !ev.CoreHeld || ev.PeerIndex != 0 || ev.VLAN != 100 || ev.Oif != 1 || ev.BdID != 100 {
+			t.Fatalf("mode %d: missing segment return: %+v", mode, ev)
+		}
+		if extra, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("unthrottled report: %+v", extra)
+		}
+		reject := func() {
+			t.Helper()
+			before, err := m.GetFdb(100, f.mac)
+			must(t, "before", err)
+			if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
+				t.Fatalf("mode %d: stale return over %+v: %t %v", mode, before, ok, err)
+			}
+			if after, err := m.GetFdb(100, f.mac); err != nil || *after != *before {
+				t.Fatalf("stale return changed forwarding: %+v %v", after, err)
+			}
+		}
+		f.h.run(f.remote[0])
+		reject()
+		f.h.run(f.remote[1])
+		reject()
+		key := buildFdbKey(100, f.mac)
+		other := FdbEntry{IsRemote: 1, IsStatic: 1, Esi: [ESILen]byte{0, 2}}
+		must(t, "RT2 on another segment", f.h.objs.FdbMap.Put(key, &other))
+		reject()
+		must(t, "original peer", f.h.objs.FdbMap.Put(key, &FdbEntry{IsRemote: 1}))
+		es.SetAutoESIRoutes(false)
+		must(t, "opt out", m.CreateEsi(id, es))
+		reject()
+		es.SetAutoESIRoutes(true)
+		must(t, "opt in", m.CreateEsi(id, es))
+		if ok, err := m.LearnHeldFdb(ev); err != nil || !ok {
+			t.Fatalf("mode %d: matching return: %t %v", mode, ok, err)
+		}
+		if _, vlan := fdbVlan(t, f.h, 100, f.mac); vlan != ev.VLAN {
+			t.Fatalf("return VLAN %d, want %d", vlan, ev.VLAN)
+		}
 	}
 }
