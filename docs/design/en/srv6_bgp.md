@@ -853,9 +853,13 @@ If the host moves to another circuit of that member, the first crossing frame at
 A sender outside the segment can replace it immediately.
 A host that sends through this PE less often than once every 30 seconds can still lose its local entry and have its RT2 withdrawn at the next FDB pass.
 The same can happen if the RT4 next hop differs from the encapsulation source or a port-only entry on a shared port lacks the circuit's VLAN.
-End.DT2U looks up the circuit by port and VLAN alone.
-A port-only entry with VLAN zero can therefore match an untagged circuit in another BD.
-If the sender belongs to that circuit's segment and the option is enabled there, this can delay a move for up to 30 seconds.
+With VLAN zero, End.DT2U checks the untagged circuit in the same BD, if any.
+A circuit on the same port in a different BD cannot keep the entry local.
+On upgrade, vinberod restores the BD in the ESI side table for saved circuits. Recreate an older pinned circuit without a saved record to enable this check.
+
+The interval starts at the last local FDB learn.
+In tc mode the watcher can also refresh that timestamp when it replays the bridge FDB, for example after resubscribing to netlink.
+Replaying a stale bridge entry can therefore delay a move beyond 30 seconds from the last local frame.
 
 Losing or detaching the last running circuit in one domain removes its per-EVI route.
 When the final exporting domain goes away the per-ES route goes first, so peers can remove this PE from all alias groups at once.

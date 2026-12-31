@@ -44,14 +44,15 @@ static __always_inline __u16 find_peer_index_by_src(
 // the window or a real move to another circuit of the sender could stick.
 #define FDB_LOCAL_RECENT_NS (30ULL * 1000000000)
 
-static __always_inline bool fdb_shared_source(union fdb_forward old, __u64 last_seen,
+static __always_inline bool fdb_shared_source(__u16 bd_id, union fdb_forward old, __u64 last_seen,
                                               const __u8 sender[IPV6_ADDR_LEN])
 {
     if (bpf_ktime_get_ns() - last_seen >= FDB_LOCAL_RECENT_NS)
         return false;
     struct headend_l2_key ac = { .ifindex = old.oif, .vlan_id = old.vlan_id };
     struct headend_l2_ext_val *x = bpf_map_lookup_elem(&headend_l2_ext_map, &ac);
-    if (!x || esi_is_zero(x->esi) || !esi_auto_routes(x))
+    // A port-only learn can match an untagged AC in another domain.
+    if (!x || x->bd_id != bd_id || esi_is_zero(x->esi) || !esi_auto_routes(x))
         return false;
 
     struct esi_peer_key pk = {};
@@ -115,7 +116,7 @@ static __always_inline void fdb_learn_remote_mac(
         union fdb_forward old = fdb_read_forward(existing);
         if (old.is_static || (old.is_remote && bd_peer_index_is_es(old.peer_index)))
             return;
-        if (sender && !old.is_remote && fdb_shared_source(old, existing->last_seen, sender))
+        if (sender && !old.is_remote && fdb_shared_source(bd_id, old, existing->last_seen, sender))
             return;
         if (!old.is_remote || old.peer_index != peer_idx) {
             union fdb_forward next = { .is_remote = 1, .peer_index = peer_idx };

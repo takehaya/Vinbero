@@ -216,7 +216,7 @@ End.DT2M は、この PE と BD の Ethernet Segment を共有する PE から�
 
 End.DT2U でも同じ segment の別の PE からホストのフレームが届くことがあります。
 動的な local entry に記録した回線で `--auto-esi-routes` が有効で、外側の送信元がその segment の RT4 で分かるメンバーと一致すれば、ローカルで学習してから 30 秒未満の entry を残します。
-この期間を延ばすのはローカルでの学習だけです。
+この期間を延ばすのは、tc モードで bridge の FDB を読み直したときも含め、ローカルで学習したときだけです。
 
 End.DT2 で MAC を学習させるには、送信側 PE で `source_locator` と `default_locator` の base を揃えてください。値が異なっていても、vinberod は警告を出したうえで経路を広告できます。受信側では、フレームの送信元が逆引きキーと一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 

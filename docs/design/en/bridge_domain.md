@@ -220,7 +220,7 @@ End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with
 
 End.DT2U can also receive a shared host's frame from another member.
 It keeps a dynamic local entry less than 30 seconds old when the recorded circuit has `--auto-esi-routes` and the outer source matches an RT4 member of that segment.
-Only a local learn renews this interval.
+Only a local learn renews this interval, including a replay of the bridge FDB in tc mode.
 
 For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base. If they differ, vinberod can warn and still advertise the route. The receiver can install the RT2 MAC in the FDB even when the frame's source misses the reverse key.
 

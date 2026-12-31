@@ -511,3 +511,33 @@ func TestTCHeldSegmentCircuit(t *testing.T) {
 		t.Fatalf("changed domain: %t %v", ok, err)
 	}
 }
+
+// A bridge learn on a port with two tagged circuits records VLAN zero.
+// The untagged circuit can belong to a different domain and segment.
+func TestDT2SharedSourceDomain(t *testing.T) {
+	f := newFdbAtomicFixture(t)
+	m := f.h.mapOps
+	// Port 1 receives the tunnel packet in BPF_PROG_TEST_RUN.
+	const port = 7
+	auto, legacy := [ESILen]byte{0, 1}, [ESILen]byte{0, 2}
+	es := &EsiEntry{LocalAttached: 1}
+	es.SetAutoESIRoutes(true)
+	must(t, "automatic segment", m.CreateEsi(auto, es))
+	must(t, "legacy segment", m.CreateEsi(legacy, &EsiEntry{LocalAttached: 1}))
+	for _, vlan := range []uint16{100, 101} {
+		must(t, "tagged", m.CreateHeadendL2(port, vlan, headendL2TestEntry(100), legacy))
+	}
+	must(t, "untagged", m.CreateHeadendL2(port, 0, headendL2TestEntry(200), auto))
+	peer, _ := ParseIPv6("fd00:1:1::1")
+	must(t, "member", m.CreateEsiPeer(auto, peer))
+	if ok, err := m.LearnFdb(100, f.mac, port, true); err != nil || !ok {
+		t.Fatalf("port learn: %t %v", ok, err)
+	}
+	if _, vlan := fdbVlan(t, f.h, 100, f.mac); vlan != 0 {
+		t.Fatalf("ambiguous learn recorded VLAN %d", vlan)
+	}
+	f.h.run(f.remote[0])
+	if got, err := m.GetFdb(100, f.mac); err != nil || got.IsRemote == 0 {
+		t.Fatalf("another domain kept a local entry: %+v %v", got, err)
+	}
+}
