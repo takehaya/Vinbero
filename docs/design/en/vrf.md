@@ -387,6 +387,12 @@ removed the entries an earlier run's BGP applier wrote: BGP is disabled, so noth
 
 When starting with both `--bgp-enabled` and `settings.graceful_restart.enabled`, entries belonging to the same ASN are kept instead of deleted: VPN triggers and ECMP groups, MUP downlinks and uplinks, and EVPN FDB entries, bridge domain peers, and segment ECMP groups. They continue forwarding until routes arrive again, and entries not refreshed are removed after End-of-RIB from all neighbors or after `restart_time_sec`. If bindings changed while stopped, forwarding follows the prior bindings until that sweep; see [srv6_bgp.md](srv6_bgp.md#graceful-restart). Entries from a different ASN have nothing to sweep them later and are still deleted at startup, as are Ethernet Segment peers written in the flood peer range by an earlier version along with FDB entries pointing to them; see [persistence.md](persistence.md#evpn-entries-under-graceful-restart).
 
+### Routing when a plugin slot is empty
+
+With [`settings.empty_plugin_slots`](configuration.md#settingsempty_plugin_slots) set to `auto` (the default), an initial SID or global L3 headend checks the ingress port’s FIB. It cannot see a VRF behind a VLAN device, bridge or macvlan. For example, Linux may own the SID in the bridge’s VRF while a forwarding route in the main table makes the port drop the packet. A tenant L3 headend passes directly to Linux outside IRB.
+
+Use `drop` to discard the packet or `linux` to pass it directly to Linux without trying a covering headend. Both bypass the port lookup. Linux selects a table by device and IP rules. A miss in an open VRF can reach the main table. An unreachable default closes the table, but a more specific route can still forward the packet without the tunnel.
+
 ## Kernel device facet
 
 End.DT4/DT6/DT46 look up the per-VRF FIB after decap with `bpf_fib_lookup(ifindex=VRF device)`, so they require a Linux VRF device whose lifecycle the VRF object owns.

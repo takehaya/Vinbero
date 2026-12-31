@@ -179,7 +179,10 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 	// slot that ran is counted.
 	t.Run("End then an empty slot drops and counts End only", func(t *testing.T) {
 		const emptySlot = uint8(63)
-		h := newXDPTestHelperWithStats(t)
+		// An explicit linux action must never release a partially processed packet.
+		h := newXDPTestHelperWithConstants(t, map[string]any{
+			"enable_stats": uint8(1), "empty_endpoint_slots": uint64(2) << (2 * (emptySlot - EndpointPluginBase)),
+		})
 		h.createSidFunction(first.String()+"/128", actionEnd)
 		h.createSidFunction(second.String()+"/128", emptySlot)
 		pkt, err := buildSRv6Packet(src, first, []net.IP{last, second, first}, 2)
@@ -189,8 +192,12 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		if err := h.mapOps.ResetSlotStats(MapTypeEndpoint); err != nil {
 			t.Fatal(err)
 		}
+		before := readStatPackets(t, h)["LOCAL_HANDOFF_DROP"]
 		if ret, _ := h.run(pkt); ret != XDP_DROP {
 			t.Fatalf("expected XDP_DROP, got %d", ret)
+		}
+		if got := readStatPackets(t, h)["LOCAL_HANDOFF_DROP"]; got != before+1 {
+			t.Errorf("LOCAL_HANDOFF_DROP = %d, want %d", got, before+1)
 		}
 		if got := slotCounts(t, h, MapTypeEndpoint); len(got) != 1 || got[uint32(actionEnd)] != 1 {
 			t.Errorf("slot counts = %v, want 1 for End (%d) only", got, actionEnd)

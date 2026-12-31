@@ -151,7 +151,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger, opts ...StartOption) (*V
 		return nil, err
 	}
 
-	obj, err := bpf.ReadCollection(cfg.BpfConstants(), cfg)
+	obj, err := bpf.ReadCollection(dataPlaneConstants(cfg, logger), cfg)
 	if err != nil {
 		return nil, fmt.Errorf("fail to bpf load: %w", err)
 	}

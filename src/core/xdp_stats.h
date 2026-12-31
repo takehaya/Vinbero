@@ -157,17 +157,15 @@ static __always_inline int xdp_drop_ctx(struct xdp_md *ctx, enum stats_counter c
     return XDP_DROP;
 }
 
-// XDP_HAND_TO_TC is an action of this program's own, never returned to the
-// kernel: a redirect that xdp_redirect_dev handed to the tc ingress program
-// (core/xdp_redirect.h). It leaves the XDP program as XDP_PASS, but to the
-// code between, like XDP_REDIRECT, it means the packet is gone: it is not
-// to be processed any further or given to the kernel's forwarding. Every
-// return to the kernel turns it into XDP_PASS (xdp_final_action).
-#define XDP_HAND_TO_TC 5
+// A terminal pass skips all later stages, including a covering headend
+// after a SID. Both an explicit pass to Linux and a redirect handed to tc
+// (core/xdp_redirect.h, with metadata) leave XDP as XDP_PASS.
+#define XDP_PASS_FINAL 5
+#define XDP_HAND_TO_TC XDP_PASS_FINAL
 
 static __always_inline int xdp_final_action(int action)
 {
-    return action == XDP_HAND_TO_TC ? XDP_PASS : action;
+    return action == XDP_PASS_FINAL ? XDP_PASS : action;
 }
 
 // stats_action_inc maps an XDP action to its per-action counter. Shared
@@ -177,7 +175,7 @@ static __always_inline void stats_action_inc(int action, __u64 pkt_len)
 {
     switch (action) {
     case XDP_PASS:
-    case XDP_HAND_TO_TC:
+    case XDP_PASS_FINAL:
         STATS_INC(STATS_PASS, pkt_len);
         break;
     case XDP_DROP:     STATS_INC(STATS_DROP, pkt_len); break;
