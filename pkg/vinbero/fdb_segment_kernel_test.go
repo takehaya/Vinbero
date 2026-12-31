@@ -38,6 +38,7 @@ type segmentPE struct {
 	lastKind   atomic.Uint32
 	unicastSID netip.Addr
 	source     netip.Addr
+	nextHop    netip.Addr
 	returnAds
 	ops        *bpf.MapOperations
 	a          *apply.Applier
@@ -113,9 +114,12 @@ func newSegmentPE(t *testing.T, id int, mode string, mac net.HardwareAddr, autom
 	p.mac = mac.String()
 	br, err := v.GetResourceManager().CreateBridge(bridge, 100, ports, "evi-100")
 	check(err)
-	nh := netip.MustParseAddr(fmt.Sprintf("fd00:%d:1::", id))
+	// RT4 names the encapsulation source. RT1 and RT2 use a reachable
+	// loopback outside the locator prefix.
+	p.source = netip.MustParseAddr(fmt.Sprintf("fd00:%d:1::", id))
+	p.nextHop = netip.MustParseAddr(fmt.Sprintf("2001:db8::%x", id))
 	if id != 3 {
-		es := &bpf.EsiEntry{LocalAttached: 1, RedundancyMode: uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE), LocalPeSrcAddr: nh.As16()}
+		es := &bpf.EsiEntry{LocalAttached: 1, RedundancyMode: uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE), LocalPeSrcAddr: p.source.As16()}
 		es.SetAutoESIRoutes(automatic)
 		check(p.ops.CreateEsi(esi1, es))
 		check(v.L2Circuits().Create(circuitOn(linkID(t, port), 0, 100, esi1)))
@@ -137,7 +141,7 @@ func newSegmentPE(t *testing.T, id int, mode string, mac net.HardwareAddr, autom
 	if wire == nil {
 		wire = p
 	}
-	p.ex = export.NewEVPNExporter(wire, p.ops, locs, nh.String(), zap.NewNop())
+	p.ex = export.NewEVPNExporter(wire, p.ops, locs, p.nextHop.String(), zap.NewNop())
 	t.Cleanup(p.ex.Close)
 	p.ex.SetMACMobility(p.a)
 	p.ex.CircuitChanged(p.port, 0, 100, esi1, true)
@@ -147,7 +151,7 @@ func newSegmentPE(t *testing.T, id int, mode string, mac net.HardwareAddr, autom
 		p.ex.CircuitChanged(ac.Ifindex, 0, 100, [10]byte{}, true)
 		p.secondHost = linkID(t, "host-move").Ifindex
 	}
-	check(p.ex.ConfigureES(esi1, fmt.Sprintf("65000:1%d", id), nh.As16(), false, automatic))
+	check(p.ex.ConfigureES(esi1, fmt.Sprintf("65000:1%d", id), p.source.As16(), false, automatic))
 	check(p.ex.EnableBD(b, 100, br))
 	w := netlinkwatch.NewFDBWatcher(p.ops, zap.NewNop())
 	w.SetXDPLearnedBDs(func(uint16) bool { return mode == "xdp" })
@@ -201,7 +205,9 @@ func (p *segmentPE) route(t *testing.T, withdrawn bool, esi [10]byte, seq uint32
 		}
 		if !withdrawn {
 			p.unicastSID = netip.MustParseAddr(r.SRv6SID)
-			p.source = netip.MustParseAddr(r.RemoteSrc)
+			if r.RemoteSrc != p.source.String() || r.NextHop != p.nextHop.String() {
+				t.Fatalf("RT2 source %s, next hop %s", r.RemoteSrc, r.NextHop)
+			}
 		}
 		return ev
 	case <-time.After(3 * time.Second):
@@ -575,7 +581,6 @@ func TestSharedHostMeshKernel(t *testing.T) {
 	ip := netip.MustParseAddr("10.0.0.1")
 	for i, p := range pe[:2] {
 		p.ex.SetBDIRB(100, &export.BDIRBExportConfig{Asymmetric: true})
-		p.source = netip.MustParseAddr(fmt.Sprintf("fd00:%d:1::", i+1))
 		sharedWait(t, "RT4 membership", func() bool {
 			members, err := p.ops.ListEsiPeers()
 			return err == nil && len(members) == 1
@@ -598,7 +603,7 @@ func TestSharedHostMeshKernel(t *testing.T) {
 				t.Fatalf("unexpected RT2 %+v", r)
 			}
 			for _, p := range pe[:2] {
-				if r.NextHop == p.source.String() && (r.IPAddr == "" || r.IPAddr == ip.String()) {
+				if r.NextHop == p.nextHop.String() && (r.IPAddr == "" || r.IPAddr == ip.String()) {
 					// ListRoutes can run ahead of the subscriber.
 					key := r.NextHop + "/" + r.IPAddr
 					if _, ok := applied.Load(key); ok {

@@ -403,7 +403,7 @@ func (e *EVPNExporter) AutoESIError(id esiID) string {
 	var reasons []string
 	if s := e.ad.segments[id]; s != nil {
 		if nh, err := netip.ParseAddr(e.nextHop); err != nil || nh != e.links[id].want.localPE {
-			reasons = append(reasons, fmt.Sprintf("bgp.global.next_hop (%s) differs from --local-pe (%s), shared hosts may be treated as moves", e.nextHop, e.links[id].want.localPE))
+			reasons = append(reasons, fmt.Sprintf("bgp.global.next_hop (%s) can differ from --local-pe (%s). Match --local-pe to the encapsulation source for RT4 membership. Peers may treat an ESI-zero RT2 as a move", e.nextHop, e.links[id].want.localPE))
 		}
 	}
 	if err := e.ad.retry[id]; err != nil {

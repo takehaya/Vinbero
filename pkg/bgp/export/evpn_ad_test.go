@@ -744,7 +744,7 @@ func TestAutoESINextHopWarning(t *testing.T) {
 		t.Fatal(msg)
 	}
 	e.CircuitChanged(7, 10, 100, adID, true)
-	if msg := e.AutoESIError(adID); !strings.Contains(msg, "bgp.global.next_hop") || strings.Contains(msg, "no running circuit") {
+	if msg := e.AutoESIError(adID); !strings.Contains(msg, "bgp.global.next_hop") || !strings.Contains(msg, "ESI-zero RT2") || strings.Contains(msg, "no running circuit") {
 		t.Fatal(msg)
 	}
 	if err := e.ConfigureES(adID, adRD, netip.MustParseAddr(e.nextHop).As16(), false, true); err != nil {
