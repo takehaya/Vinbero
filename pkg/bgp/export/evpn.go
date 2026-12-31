@@ -930,6 +930,9 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
 			if e.forgetGoneMACLocked(bdID, st, key) {
 				_ = e.withdrawMACLocked(bdID, st, key)
+			} else if _, local := st.local[key]; local && st.followsCircuit(key) {
+				// "fdb create" pins a learned MAC without an event.
+				_ = e.advertiseMACLocked(bdID, st, key)
 			}
 		}
 		e.withdrawGoneHostsLocked(bdID, st)
@@ -937,6 +940,13 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 			e.refillAllRT2Locked(bdID, st)
 		}
 	}
+}
+
+// followsCircuit reports whether the advertised RT2 key depends on a circuit
+// of a segment with the option, so that an FDB pass decides it again.
+func (st *bdState) followsCircuit(key bgp.EVPNMACKey) bool {
+	_, tracked := st.learnedOn[key]
+	return tracked || st.advertised[key].esi != (esiID{}) || st.advertisedHosts[key].esi != (esiID{})
 }
 
 func (st *bdState) rt2Count() int {

@@ -193,8 +193,9 @@ type fdbEntryReader interface {
 // the MAC wrote it). The MAC+IP RT2 of such a host draws the MAC's traffic
 // to this PE as the MAC-only RT2 would, and the neighbour can stay
 // reachable through the remote entry, so the RT2 is not advertised while
-// the entry is remote. A missing entry alone does not withdraw a neighbour.
-// learnedESLocked checks its last circuit. The caller holds e.mu.
+// the entry is remote. A MAC with no entry (aged, or flushed) keeps it: the
+// neighbour going away withdraws it, or with --auto-esi-routes the loss of
+// its circuit (decideRT2). The caller holds e.mu.
 func (e *EVPNExporter) hostMACRemoteLocked(bdID uint16, key bgp.EVPNMACKey) bool {
 	r, ok := e.sidOps.(fdbEntryReader)
 	if !ok {
@@ -221,20 +222,20 @@ func (e *EVPNExporter) advertiseHostsOfMACLocked(bdID uint16, st *bdState, key b
 	}
 }
 
-// withdrawGoneHostsLocked checks remote MACs and lost circuits. Either
-// check can free a slot for a queued RT2. The caller holds e.mu.
+// withdrawGoneHostsLocked withdraws the MAC+IP RT2 of every advertised host
+// whose MAC fdb_map holds as remote, and decides again on those that depend
+// on a circuit. The hosts stay in localHosts, so they are advertised again
+// once their MAC is local (advertiseHostsOfMACLocked). While the option is in
+// use it also retries the withdrawal of a host that left localHosts. The
+// caller holds e.mu.
 func (e *EVPNExporter) withdrawGoneHostsLocked(bdID uint16, st *bdState) {
+	auto := e.ad.enabled[bdID] > 0 || len(st.learnedOn) > 0
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
 		_, local := st.localHosts[key]
-		_, tracked := st.learnedOn[key]
-		segment := st.advertisedHosts[key].esi != (esiID{})
-		auto := e.ad.enabled[bdID] > 0 || len(st.learnedOn) > 0
 		if e.hostMACRemoteLocked(bdID, key) || auto && !local {
 			delete(st.learnedOn, key)
 			_ = e.withdrawHostLocked(bdID, st, key)
-		} else if auto && (tracked || segment) {
-			// Retry a lost circuit's withdrawal even if ageing already
-			// cleared the ESI before the link notification.
+		} else if local && st.followsCircuit(key) {
 			_ = e.advertiseHostLocked(bdID, st, key, false)
 		}
 	}

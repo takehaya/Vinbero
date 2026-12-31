@@ -1012,13 +1012,14 @@ func TestAutoESIPreflightStaticPin(t *testing.T) {
 }
 
 func TestAutoESIStaticOnTaggedPort(t *testing.T) {
+	// The pinned circuit is removed. The pin is then an ordinary one on the
+	// port, whatever else runs there.
 	for _, tc := range []struct {
 		name string
 		bd   uint16
 		up   bool
-		keep bool
 	}{
-		{"live", 100, true, true}, {"down", 100, false, false}, {"other domain", 101, true, false},
+		{"live", 100, true}, {"down", 100, false}, {"other domain", 101, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, a, row := newADExporter(t)
@@ -1035,12 +1036,6 @@ func TestAutoESIStaticOnTaggedPort(t *testing.T) {
 			e.WithdrawGoneMACs()
 			e.CircuitChanged(7, 10, 0, esiID{}, false)
 			st := e.bds[100]
-			if !tc.keep {
-				if st.rt2Count() != 0 {
-					t.Fatalf("kept routes without a live circuit in this BD: count=%d pushed=%v withdrawn=%v learned=%v advertised=%v hosts=%v", st.rt2Count(), a.pushed, a.withdrawn, st.learnedOn, st.advertised, st.advertisedHosts)
-				}
-				return
-			}
 			if len(a.withdrawn) != 0 || st.rt2Count() != 2 || len(st.learnedOn) != 0 {
 				t.Fatalf("static port lost routes or kept old VLAN: %v, %v", a.withdrawn, st.learnedOn)
 			}

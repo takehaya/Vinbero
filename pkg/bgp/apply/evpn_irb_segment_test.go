@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -18,19 +19,26 @@ import (
 
 func (p *esiSpeaker) LocalFdbSeen(bd uint16, mac net.HardwareAddr, _ uint64) bool {
 	f, err := p.GetFdb(bd, mac)
-	return err == nil && f.IsRemote == 0 && f.IsStatic == 0
+	return err == nil && f.IsRemote == 0
 }
 
-// A bridge deletion can precede link down while the SVI neighbour survives.
-// The third PE must still forward to the other member after reconciliation.
+// PE1 loses the FDB row of a host that PE2 still has, while PE1's SVI keeps
+// its neighbour entry. PE1 must not take the host off the segment: PE2 keeps
+// its routes, and once PE1's link is down the third PE forwards to PE2 only.
+//
+// Here the bridge deletes the row before the link notification arrives.
 func TestAutoESIIRBLinkDownAfterFDBRemoval(t *testing.T) {
 	testIRBRowLoss(t, "down")
 }
 
+// "fdb delete" and "fdb flush" send no event, and the FDB pass runs the
+// exporter before the applier takes PE2's route.
 func TestAutoESIIRBReconcileBeforeRelease(t *testing.T) {
 	testIRBRowLoss(t, "reconcile")
 }
 
+// The CE sends the host's frames to PE2 only, so PE1's row ages, and then
+// PE1's port flaps.
 func TestAutoESIIRBAgeAndFlap(t *testing.T) {
 	testIRBRowLoss(t, "age")
 }
@@ -62,7 +70,8 @@ func testIRBRowLoss(t *testing.T, event string) {
 	}{{s1, pe1.a}, {s2, pe2.a}, {s3, obsA}} {
 		a := pair.a
 		stop, err := pair.s.Subscribe(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
-			if ev.EVPN != nil {
+			// The demultiplexer drops a node's own routes too.
+			if ev.EVPN != nil && !ev.Source.IsLocal() {
 				mu.Lock()
 				a.Apply(ev)
 				mu.Unlock()
@@ -170,30 +179,74 @@ func testIRBRowLoss(t *testing.T, event string) {
 		t.Fatal("PE2 lost its local FDB entry")
 	}
 
-	deadline = time.Now().Add(10 * time.Second)
-	for count(s3) != 2 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	var routes []string
-	healthy := map[string]bool{}
-	if err := s3.ListRoutes(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
-		if r := ev.EVPN; r != nil && r.MAC == mobilityMAC {
-			routes = append(routes, fmt.Sprintf("ip=%q nh=%s esi=%x seq=%d", r.IPAddr, r.NextHop, r.ESI, r.MobilitySeq))
-			if r.NextHop == "2001:db8::2" && r.ESI == testESI {
-				healthy[r.IPAddr] = true
+	// Only PE2 still learns the host, so only its two routes are left.
+	wantPE2 := func() {
+		t.Helper()
+		var routes []string
+		healthy := map[string]bool{}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			routes, healthy = nil, map[string]bool{}
+			if err := s3.ListRoutes(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+				if r := ev.EVPN; r != nil && r.MAC == mobilityMAC {
+					routes = append(routes, fmt.Sprintf("ip=%q nh=%s esi=%x seq=%d", r.IPAddr, r.NextHop, r.ESI, r.MobilitySeq))
+					healthy[r.IPAddr] = healthy[r.IPAddr] || r.NextHop == "2001:db8::2" && r.ESI == testESI
+				}
+			}); err != nil {
+				t.Fatal(err)
 			}
+			if len(routes) == 2 && healthy[""] && healthy[hostIP.String()] {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("want only PE2's MAC and MAC+IP routes, got %v", routes)
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-	}); err != nil {
-		t.Fatal(err)
 	}
-	if !healthy[""] || !healthy[hostIP.String()] {
-		t.Fatalf("healthy PE2 lost its segment routes, got %v", routes)
+	wantPE2()
+	// Where the observer sends the host's frames.
+	wantForwarding := func(want ...string) {
+		t.Helper()
+		var got []string
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			locked(func() { got = segmentPaths(obsF) })
+			if slices.Equal(got, want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("observer forwards to %v, want %v", got, want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	row := mobilityEntry(t, obsF)
-	peer := obsF.bdPeers[bdPeerKey{100, row.PeerIndex}]
-	if row.IsRemote == 0 || peer == nil || (peer.Segments[0] != netip.MustParseAddr("fd00:2:1:10::").As16() && peer.Segments[0] != netip.MustParseAddr("fd00:1:1:10::").As16()) {
-		t.Fatalf("observer has no segment forwarding path: row=%+v peer=%+v", row, peer)
+	if event != "down" {
+		// PE1's circuit runs, so its A-D routes keep it as an alias.
+		wantForwarding("fd00:1:1:10::", "fd00:2:1:10::")
+		pe1.exp.CircuitPortChanged(7, false)
+		wantPE2()
 	}
+	wantForwarding("fd00:2:1:10::")
+}
+
+// segmentPaths lists the SIDs that receive frames to the test host, sorted.
+func segmentPaths(f *fakeHeadend) []string {
+	row := f.fdb[fdbKey{100, mobilityMAC}]
+	if row == nil || row.IsRemote == 0 {
+		return nil
+	}
+	peer := f.bdPeers[bdPeerKey{100, row.PeerIndex}]
+	if peer == nil {
+		return nil
+	}
+	if peer.GroupId == 0 {
+		return []string{netip.AddrFrom16(peer.Segments[0]).String()}
+	}
+	var out []string
+	for _, p := range f.ecmpGroups[peer.GroupId] {
+		out = append(out, netip.AddrFrom16(p.Entry.Segments[0]).String())
+	}
+	slices.Sort(out)
+	return out
 }

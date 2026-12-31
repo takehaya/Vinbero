@@ -776,7 +776,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 最初の bridge 回線が稼働すると、vinberod は RT4 を広告します。point-to-point 回線 (BD 0) がある場合は停止中も RT4 を維持し、その回線の RT1 は広告しません。
 稼働中の回線がある広告対象の bridge domain については、MAC を学習する前に、まず segment 全体の per-ES RT1 を 1 本、次に domain ごとの per-EVI RT1 を 1 本ずつ広告します。
 非 DF の PE も unicast 用にこれらの経路を広告します。
-自 PE の RT4 と対象 domain の RT を含む per-ES RT1 が local import policy の適用後に残ると、MAC と MAC+IP の RT2 に学習した回線の ESI を載せます。
+自 PE の RT4 と、対象 domain の RT を含む per-ES RT1 が local RIB に入ると、MAC と MAC+IP の RT2 に学習した回線の ESI を載せます。
 per-EVI RT1 が欠けていると、この PE を経由する aliasing は使えませんが、直接転送する RT2 には segment の ESI を載せられます。
 per-ES RT1 が対象に含めていない domain では ESI を 0 にします。
 広告に失敗すると、vinberod は 1 度だけ警告し、`vinbero es list` の最終列 (`AUTO_ESI_ROUTES`) に理由を表示します。
@@ -793,7 +793,13 @@ per-EVI RT1 の取り下げに失敗した場合は、その service SID を使�
 VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB 照合まで待ちます。照合間隔は `fdb_aging_seconds` 秒で、既定は 300 秒、0 を指定すると 30 秒です。
 最後に学習した回線が停止するか domain から外れると、その回線の MAC と MAC+IP の経路を取り下げます。
 FDB entry が先に消え、SVI に ARP や NDP の entry が残っていても同じです。
-それ以外で回線を特定できない場合は ESI を 0 にして広告し、該当する bridge domain ごとに 1 度だけ警告します。
+その回線が稼働している間は、FDB entry がない SVI のホストも MAC+IP の経路に segment の ESI を残します。0 に変えるとホストの移動とみなされ、同じ segment のほかの PE が経路を取り下げるためです。
+ESI を 0 にするのは、設定を無効にしたとき、per-ES RT1 が domain を対象に含めていないとき、この設定が有効な segment ではない別の回線や port にホストがいることを FDB が示したときです。
+static entry (`fdb create`) の ESI は常に 0 です。最後に学習した回線の port にある場合、その回線が停止している間は、同じ port で domain の別の回線が稼働していない限り広告しません。
+その回線を削除するか別の domain に移すと、static entry を再び広告します。
+このため、PE 内で移動したホストは最初のフレームを送るまで元の segment の ESI で広告され、回線が停止して復旧したときはフレームがなくても MAC+IP の経路が戻ります。
+FDB entry が remote になると、ホストの経路を取り下げ、最後に学習した回線の記録も消します。その remote entry が再学習の前に消えた場合、MAC+IP の経路の ESI は 0 です。
+回線の記録がない場合や、学習した entry から回線を特定できない場合は ESI を 0 にして広告し、該当する bridge domain ごとに 1 度だけ警告します。
 異なる ESI で sequence number が同じ場合、GoBGP は自 PE の経路を残します。
 受信側の Vinbero は異なる segment の受信経路から選ぶときに、next hop のアドレスが小さい PE を優先します。
 tc モードで segment の port にホストが戻ったときは、引き続き bridge の学習通知がなければ引き継げません。

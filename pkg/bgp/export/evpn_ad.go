@@ -320,8 +320,8 @@ func (e *EVPNExporter) CheckAutoESI(id esiID, rd string) error {
 			return fmt.Errorf("per-ES RT1 exceeds %d route targets", maxESRouteTargets)
 		}
 		for key := range st.refused {
-			ac, _, static := e.learnedLocationLocked(bd, key.MAC)
-			if !static && e.ad.ports[ac.Ifindex][ac.VlanId].esi == id {
+			ac, row := e.fdbRowLocked(bd, key.MAC)
+			if row == rowLearned && e.ad.ports[ac.Ifindex][ac.VlanId].esi == id {
 				macs = append(macs, key)
 			}
 		}
@@ -718,11 +718,7 @@ func (e *EVPNExporter) withdrawADLocked(s *adSegment, want map[bgp.EVPNADKey]bgp
 	return errors.Join(errs...)
 }
 
-func (e *EVPNExporter) originLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (rt2Origin, bool) {
-	id, ok := e.learnedESLocked(bd, st, key)
-	return e.segmentOriginLocked(bd, key, id), ok
-}
-
+// segmentOriginLocked is the origin a repaired RT2 has on segment id.
 func (e *EVPNExporter) segmentOriginLocked(bd uint16, key bgp.EVPNMACKey, id esiID) rt2Origin {
 	var o rt2Origin
 	s := e.ad.segments[id]
@@ -733,134 +729,4 @@ func (e *EVPNExporter) segmentOriginLocked(bd uint16, key bgp.EVPNMACKey, id esi
 		o.seq = e.localMACSeqLocked(bd, key)
 	}
 	return o
-}
-
-// An SVI neighbour can outlive its FDB row. Keep the last circuit's
-// segment while it is up in this BD, withdraw on loss or detach, and let
-// a new learn or static pin supersede it. Opt-out and loss of A-D coverage
-// still select ESI zero in segmentOriginLocked. Ageing alone is not a move.
-func (e *EVPNExporter) learnedESLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (esiID, bool) {
-	prev, tracked := st.learnedOn[key]
-	k, remote, static := e.learnedLocationLocked(bd, key.MAC)
-	if remote {
-		delete(st.learnedOn, key)
-		return esiID{}, false
-	}
-	if !tracked && e.ad.enabled[bd] == 0 {
-		return e.learnedESOptOutLocked()
-	}
-	if tracked && k.Ifindex == 0 {
-		k = prev
-	}
-	portOnly := static && k.Ifindex == prev.Ifindex && k.VlanId == 0
-	if tracked && (k == prev || portOnly) {
-		if id, ok, handled := e.learnedESLastCircuitLocked(st, key, bd, k, prev, portOnly); handled {
-			return id, ok
-		}
-	}
-	if static && k.VlanId == 0 {
-		return e.learnedESStaticPortLocked(st, key, k, prev, bd)
-	}
-	ac, found := e.ad.ports[k.Ifindex][k.VlanId]
-	ambiguous := k.VlanId == 0 && e.ad.portBD[k.Ifindex][bd] > 1
-	if e.learnedESUnresolvedLocked(st, key, bd, k, prev, portOnly, static, found, ac, ambiguous) {
-		return esiID{}, true
-	}
-	if e.ad.segments[ac.esi] == nil {
-		// Keep the last circuit through opt-out so a later link loss
-		// still withdraws the host until it moves or is deleted.
-		if prev != k {
-			delete(st.learnedOn, key)
-		}
-		return esiID{}, true
-	}
-	if st.learnedOn == nil {
-		st.learnedOn = make(map[bgp.EVPNMACKey]bpf.HeadendL2Key)
-	}
-	st.learnedOn[key] = k
-	return ac.esi, ac.up
-}
-
-func (e *EVPNExporter) learnedESOptOutLocked() (esiID, bool) {
-	// With automatic ESI disabled, preserve ordinary static and dynamic FDB
-	// publication even when the port is not managed by an A-D circuit.
-	return esiID{}, true
-}
-
-func (e *EVPNExporter) learnedESLastCircuitLocked(st *bdState, key bgp.EVPNMACKey, bd uint16, k, prev bpf.HeadendL2Key, portOnly bool) (esiID, bool, bool) {
-	last := e.ad.ports[prev.Ifindex][prev.VlanId]
-	if last.up && last.bd == bd {
-		return esiID{}, false, false
-	}
-	// A port-only pin can still use a different tagged circuit.
-	if portOnly && e.livePortInBDLocked(k.Ifindex, bd) {
-		delete(st.learnedOn, key)
-		return esiID{}, true, true
-	}
-	return esiID{}, false, true
-}
-
-func (e *EVPNExporter) learnedESStaticPortLocked(st *bdState, key bgp.EVPNMACKey, k, prev bpf.HeadendL2Key, bd uint16) (esiID, bool) {
-	if !e.livePortInBDLocked(k.Ifindex, bd) {
-		return esiID{}, false
-	}
-	// Keep the remembered tagged circuit until a later link/removal event
-	// reconciles it. A different live circuit on the same port makes the
-	// static pin an explicit zero-ESI move, so its old memory can be dropped.
-	if prev.VlanId != 0 && !e.liveOtherCircuitInBDLocked(k.Ifindex, bd, prev.VlanId) {
-		return esiID{}, true
-	}
-	delete(st.learnedOn, key)
-	return esiID{}, true
-}
-
-func (e *EVPNExporter) learnedESUnresolvedLocked(st *bdState, key bgp.EVPNMACKey, bd uint16, k, prev bpf.HeadendL2Key, portOnly, static, found bool, ac circuit, ambiguous bool) bool {
-	if !static && found && ac.bd == bd && !ambiguous {
-		return false
-	}
-	if k != prev && (static || !portOnly) {
-		delete(st.learnedOn, key)
-	}
-	if !st.warnedAC {
-		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
-		st.warnedAC = true
-	}
-	return true
-}
-
-func (e *EVPNExporter) livePortInBDLocked(port uint32, bd uint16) bool {
-	for _, c := range e.ad.ports[port] {
-		if c.up && c.bd == bd {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *EVPNExporter) liveOtherCircuitInBDLocked(port uint32, bd, exceptVLAN uint16) bool {
-	for vlan, c := range e.ad.ports[port] {
-		if vlan != exceptVLAN && c.up && c.bd == bd {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *EVPNExporter) learnedLocationLocked(bd uint16, mac string) (location bpf.HeadendL2Key, remote, static bool) {
-	r, ok := e.sidOps.(fdbEntryReader)
-	if !ok {
-		return bpf.HeadendL2Key{}, false, false
-	}
-	hw, err := net.ParseMAC(mac)
-	if err != nil {
-		return bpf.HeadendL2Key{}, false, false
-	}
-	f, err := r.GetFdb(bd, hw)
-	if err != nil || f == nil {
-		return bpf.HeadendL2Key{}, false, false
-	}
-	if f.IsRemote != 0 || f.Oif == 0 {
-		return bpf.HeadendL2Key{}, f.IsRemote != 0, false
-	}
-	return bpf.HeadendL2Key{Ifindex: f.Oif, VlanId: f.PeerIndex}, false, f.IsStatic != 0
 }
