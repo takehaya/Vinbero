@@ -8,6 +8,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 )
 
@@ -255,5 +256,134 @@ func TestFDBWatcherBGPReplacesKernelLearning(t *testing.T) {
 	// originated RT2, even when another producer now owns BPF forwarding.
 	if len(sink.events) != 2 || sink.events[1].added {
 		t.Fatalf("kernel DEL lost local withdrawal notification: %+v", sink.events)
+	}
+}
+
+// A replacement bridge can replay a host on the same port before the
+// old bridge's delete reaches the watcher. The host MAC differs from the
+// port's own MAC, so checking device addresses alone cannot protect it.
+func TestFDBWatcherLearnedDelete(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		state  int
+		master int
+		err    error
+		keep   bool
+	}{
+		{"replacement", unix.NUD_REACHABLE, 11, nil, true},
+		{"old permanent, new dynamic", unix.NUD_PERMANENT, 11, nil, true},
+		{"old permanent, lookup failed", unix.NUD_PERMANENT, 0, unix.EBUSY, true},
+		{"original", unix.NUD_REACHABLE, 10, nil, false},
+		{"detached", unix.NUD_REACHABLE, 0, nil, false},
+		{"other domain", unix.NUD_REACHABLE, 12, nil, false},
+		{"gone", unix.NUD_REACHABLE, 0, netlink.LinkNotFoundError{}, false},
+		{"lookup failed", unix.NUD_REACHABLE, 0, unix.EBUSY, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			host := bridgeEntry(otherMAC, unix.NUD_REACHABLE)
+			host.MasterIndex = 11
+			w, ops, sink := newBridgeTestWatcher(t, host)
+			c := &fakeClaimer{}
+			w.SetLocalMACClaimer(c)
+			w.RegisterBridge(12, 200)
+			w.RegisterBridge(11, 100)
+			if err := w.DumpBridge(11); err != nil {
+				t.Fatal(err)
+			}
+			if len(ops.created) != 1 || len(addsOf(sink)) != 1 {
+				t.Fatalf("replay: created %v, events %+v", ops.created, sink.events)
+			}
+			lookups := 0
+			w.deviceAttrs = func(i int) (*netlink.LinkAttrs, error) {
+				lookups++
+				if i != host.LinkIndex {
+					t.Fatalf("looked up %d, want port %d", i, host.LinkIndex)
+				}
+				return &netlink.LinkAttrs{Index: i, MasterIndex: tt.master, HardwareAddr: ownMAC}, tt.err
+			}
+			logs, observed := observer.New(zap.WarnLevel)
+			w.logger = zap.New(logs)
+			w.handleNeighUpdate(bridgeUpdate(unix.RTM_DELNEIGH, otherMAC, tt.state))
+			if lookups != 1 || (observed.Len() > 0) != (tt.err == unix.EBUSY) {
+				t.Errorf("lookups = %d, warnings = %d", lookups, observed.Len())
+			}
+			want := 1
+			if tt.keep {
+				want = 0
+			}
+			if len(ops.deleted) != want || len(c.releases) != want || len(sink.events) != 1+want || want == 1 && sink.events[1].added {
+				t.Fatalf("keep=%v: deleted %v, releases %v, events %+v", tt.keep, ops.deleted, c.releases, sink.events)
+			}
+		})
+	}
+}
+
+func TestFDBWatcherLearnedDeleteBridgeCount(t *testing.T) {
+	w, ops, sink := newBridgeTestWatcher(t)
+	lookups := 0
+	w.deviceAttrs = func(i int) (*netlink.LinkAttrs, error) {
+		lookups++
+		return &netlink.LinkAttrs{Index: i, MasterIndex: 11, HardwareAddr: ownMAC}, nil
+	}
+	del := bridgeUpdate(unix.RTM_DELNEIGH, otherMAC, unix.NUD_REACHABLE)
+	check := func(wantLookups, wantDeletes int) {
+		t.Helper()
+		lookups = 0
+		ops.deleted = nil
+		w.handleNeighUpdate(del)
+		if lookups != wantLookups || len(ops.deleted) != wantDeletes {
+			t.Fatalf("lookups/deletes = %d/%d, want %d/%d", lookups, len(ops.deleted), wantLookups, wantDeletes)
+		}
+	}
+	w.RegisterBridge(10, 100)
+	w.RegisterBridge(11, 200)
+	check(0, 1)
+	w.RegisterBridge(11, 100)
+	w.RegisterBridge(11, 100)
+	check(1, 0)
+	w.RegisterBridge(11, 200)
+	check(0, 1)
+	w.RegisterBridge(11, 100)
+	w.UnregisterBridge(11)
+	w.UnregisterBridge(11)
+	check(0, 1)
+	// An old delete arriving just before replay must not withdraw
+	// the host either. The new bridge already owns its port.
+	w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, otherMAC, unix.NUD_REACHABLE))
+	w.RegisterBridge(11, 100)
+	before := len(sink.events)
+	check(1, 0)
+	if len(sink.events) != before {
+		t.Fatal("withdrew host before replay")
+	}
+	w.UnregisterBridge(10)
+	check(0, 0)
+}
+
+// When the applier rejected the local learn as a duplicate, a remote RT2
+// still owns the MAC. Only an explicit release can end duplicate status
+// while that route remains. There is no replayed local entry to protect.
+func TestFDBWatcherLearnedDeleteAfterRefusedClaim(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops, c := newMobilityTestWatcher(t, sink, otherMAC)
+	// A route replaced the original local learn before the bridge
+	// reported the MAC again. The sink still needs its withdrawal.
+	delete(ops.held, otherMAC.String())
+	w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, otherMAC, unix.NUD_REACHABLE))
+	ops.held[otherMAC.String()] = true
+	c.refuse = true
+	ops.markGone(otherMAC)
+	w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, otherMAC, unix.NUD_REACHABLE))
+	w.RegisterBridge(11, 100)
+	w.deviceAttrs = func(i int) (*netlink.LinkAttrs, error) {
+		return &netlink.LinkAttrs{Index: i, MasterIndex: 11, HardwareAddr: ownMAC}, nil
+	}
+	w.handleNeighUpdate(bridgeUpdate(unix.RTM_DELNEIGH, otherMAC, unix.NUD_REACHABLE))
+	if len(sink.events) != 2 || !sink.events[0].added || sink.events[1].added {
+		t.Errorf("want add then withdrawal, got %+v", sink.events)
+	}
+	claims, releases := c.snapshot()
+	if len(claims) != 1 || len(releases) != 1 || releases[0] != otherMAC.String() || len(ops.deleted) != 0 {
+		t.Fatalf("claims %v, releases %v, deletes %v", claims, releases, ops.deleted)
 	}
 }

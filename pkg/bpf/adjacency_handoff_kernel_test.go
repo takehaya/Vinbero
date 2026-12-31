@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -264,7 +265,15 @@ func (e *adjLive) sendUDP(to string, n int) {
 }
 
 func (e *adjLive) forgetAdjacency() {
-	_ = netlink.NeighDel(&netlink.Neigh{LinkIndex: e.adjLink.Attrs().Index, Family: netlink.FAMILY_V6, IP: net.ParseIP(alAdj)})
+	e.t.Helper()
+	index := e.adjLink.Attrs().Index
+	err := netlink.NeighDel(&netlink.Neigh{LinkIndex: index, Family: netlink.FAMILY_V6, IP: net.ParseIP(alAdj)})
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		e.t.Fatalf("delete adjacency neighbour: %v\n%s", err, e.dump())
+	}
+	if neighValid(e.t, index, alAdj) {
+		e.t.Fatalf("adjacency neighbour still resolved after deletion\n%s", e.dump())
+	}
 }
 
 // Each adjacency path, with the node holding no neighbour entry for the
@@ -291,9 +300,6 @@ func TestAdjacencyNoNeighHandOverLive(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e.t = t
 			e.forgetAdjacency()
-			if neighValid(t, e.adjLink.Attrs().Index, alAdj) {
-				t.Fatal("the node already has a neighbour entry for the adjacency")
-			}
 			atAdj, atDA, sent := e.capture(e.adj, "al-b"), e.capture(e.dap, "al-d"), e.capture(e.snd, "al-s")
 			handed0, tc0, drop0 := e.stat("ADJ_HANDED"), e.stat("ADJ_TC_NEIGH"), e.stat("ADJ_DROP")
 			e.sendUDP(c.to, 1)
@@ -387,8 +393,8 @@ func TestAdjacencyLinkLocalLive(t *testing.T) {
 	}
 }
 
-// A TCP flow through End.X USD whose adjacency the node forgets every few
-// milliseconds: GRO on the uplink merges the decapsulated segments that
+// A TCP flow through End.X USD whose adjacency the node forgets before
+// each burst. GRO on the uplink merges the decapsulated segments that
 // carry the same hand-over, tc hands each merged skb to bpf_redirect_neigh,
 // and every byte arrives at the far end of the adjacency.
 func TestAdjacencyHandOverTCPWithGRO(t *testing.T) {
@@ -418,27 +424,33 @@ func TestAdjacencyHandOverTCPWithGRO(t *testing.T) {
 	data := make([]byte, 16<<20)
 	_, _ = rand.Read(data)
 	handed0, tc0 := e.stat("ADJ_HANDED"), e.stat("ADJ_TC_NEIGH")
-	written := make(chan error, 1)
-	go func() { _, err := conn.Write(data); written <- err }()
-	read := make(chan error, 1)
+	deadline := time.Now().Add(60 * time.Second)
+	must(t, "write deadline", conn.SetWriteDeadline(deadline))
+	must(t, "read deadline", peer.SetReadDeadline(deadline))
 	got := make([]byte, len(data))
-	go func() {
-		_ = peer.SetReadDeadline(time.Now().Add(60 * time.Second))
-		_, err := io.ReadFull(peer, got)
-		read <- err
-	}()
-	for done := false; !done; {
-		select {
-		case err := <-read:
-			must(t, "read", err)
-			done = true
-		case <-time.After(2 * time.Millisecond):
-			e.forgetAdjacency() // absent between resolutions
+	// Under RTNL contention a timed deletion can finish after the entire
+	// transfer. Make each burst wait for deletion on the same connection.
+	const burst = 1 << 20
+	for off := 0; off < len(data); off += burst {
+		e.forgetAdjacency()
+		written := make(chan error, 1)
+		go func() {
+			n, err := conn.Write(data[off : off+burst])
+			if err == nil && n != burst {
+				err = io.ErrShortWrite
+			}
+			written <- err
+		}()
+		_, readErr := io.ReadFull(peer, got[off:off+burst])
+		if readErr != nil {
+			_ = conn.Close()
+		}
+		if writeErr := <-written; readErr != nil || writeErr != nil {
+			t.Fatalf("burst at %d: read %v, write %v\n%s", off, readErr, writeErr, e.dump())
 		}
 	}
-	must(t, "write", <-written)
 	if !bytes.Equal(got, data) {
-		t.Fatal("the far end read different bytes")
+		t.Fatalf("the far end read different bytes\n%s", e.dump())
 	}
 	handed, tc := e.stat("ADJ_HANDED")-handed0, e.stat("ADJ_TC_NEIGH")-tc0
 	t.Logf("%d segments handed over, %d skbs to bpf_redirect_neigh", handed, tc)

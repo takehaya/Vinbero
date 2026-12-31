@@ -359,6 +359,37 @@
         return render;
     }
 
+    function observer(form, show) {
+        const stages = [
+            t('登録前', 'Not registered'), t('登録後', 'Registered'),
+            t('差し替え後', 'Replaced'), t('解除後', 'Unregistered'),
+        ];
+        const findings = [
+            t('東京のルーターは、組み込みの EVPN 処理で大阪の端末の MAC アドレスを転送表に登録します。',
+                'Tokyo’s built-in EVPN handler installs the Osaka host’s MAC address in the forwarding database.'),
+            t('登録すると、vinberod が受信済みの経路を plugin に渡します。大阪からの次の広告を待たずに記録できます。',
+                'On registration, vinberod replays the route to the plugin. It can log the MAC without waiting for another advertisement.'),
+            t('同じ名前で登録し直すと、新しい Go のコードが同じ経路を受け取り、メッセージの先頭に lab-v2 を付けます。',
+                'Registering under the same name gives the new Go code the same route. It adds lab-v2 to the message.'),
+            t('解除すると、この plugin からの出力は止まります。記録済みのログと転送表のエントリは残ります。',
+                'The plugin stops logging. Earlier messages and the forwarding entry remain.'),
+        ];
+        form.innerHTML = `<fieldset aria-label="${t('東京の WASM plugin', 'WASM plugin in Tokyo')}">
+            ${radios('stage', stages, 1)}</fieldset>`;
+        const mac = '<strong>aa:bb:cc:00:00:20</strong>';
+        return () => {
+            const stage = Number(form.elements.stage.value);
+            const prefix = stage === 2 ? '<mark>lab-v2</mark> ' : '';
+            const log = stage === 1 || stage === 2 ?
+                `<code>${prefix}BGP family=25/70 peer=2001:db8:ff::2 …<br>withdraw=false nlri=…<wbr>[mac:${mac}] …</code>` :
+                t('新しい出力なし', 'No new output');
+            show(`<div class="observer-output">
+                <div><b>${t('東京の転送表（FDB）', 'Tokyo’s forwarding table (FDB)')}</b><code>${mac}</code></div>
+                <div><b>${t('plugin の新しいログ（抜粋）', 'New plugin log (excerpt)')}</b>${log}</div>
+            </div>` + note(findings[stage]));
+        };
+    }
+
     function policy(form, show) {
         form.innerHTML = `<fieldset><legend>PE2 · allowed_underlay_prefix</legend>
             ${radios('prefix', models.prefixes)}</fieldset>
@@ -470,11 +501,12 @@
         };
     }
 
-    const init = {status, vrf, mac, ecmp, mtu, usid, gtp, counter, policy};
+    const init = {status, vrf, mac, ecmp, mtu, usid, gtp, counter, observer, policy};
     for (const lab of document.querySelectorAll('[data-lab]')) {
         const kind = lab.dataset.lab;
         if (!Object.hasOwn(init, kind)) continue;
         const title = kind === 'status' ? t('制御プレーンの状態', 'Control-plane plugin status') :
+            kind === 'observer' ? t('ログの変化を試す（模擬表示）', 'Route log simulation') :
             kind === 'counter' || kind === 'policy' ? t('プラグインの動作例', 'Plugin simulation') :
             t('転送シミュレーション', 'Browser simulation');
         lab.innerHTML = `<div class="lab-bar"><b>${title}</b>

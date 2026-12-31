@@ -718,10 +718,19 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   BD ごとに flood 用に 32 枠（0～31）、ES aliasing 用に 32 枠（32～63）、unicast 用に 64 枠（64～127）の index があります。
 - bd_peer 削除時の remote MAC 掃除: unicast (RT2) の bd_peer (`bd_peer_reverse_map` を持つもの) を外す際は、index を他へ再利用する前にその bd_peer 配下で学習した remote MAC を削除します。flood 用 RT3 bd_peer や ES peer では FDB を読みません。1 つの経路 event や再試行処理で外す複数 peer の掃除は末尾で FDB を 1 回だけ読み込み、途中で空き index を確保する場合だけ先に読み込みます。掃除完了まで共有 allocator はその index を留保し、削除失敗時は再試行が成功するまで applier にも plugin にも渡しません。空きが留保中 index のみの場合は満杯とみなし、解放時点で EVPN 経路を再生します。plugin は保留中の宣言を独自に再試行します。
 - 無効経路の扱い: RT 不一致や SID 無効など使えない経路は保持せず、その neighbor から受けた以前の経路も破棄します。import 面が広がったときは loc-rib の snapshot から全経路を受け直します。
-- 同じ MAC に複数の NLRI がある場合、受信側は LLGR-stale が付いていない経路を優先し、次に MAC Mobility sequence number (RFC 7432 §15.1、extended community なしは 0) が大きい経路を優先します。
-  同じ MAC に異なる ESI の経路がある場合、ここまでで優先順位が同じなら、PE の next hop が小さい経路を選びます。
+- 同じ BD の同じ MAC に対して異なる NLRI の RT2 がある場合、Vinbero はまず `LLGR_STALE` の付いていない経路を優先します。
+  stale な経路の sequence number のほうが大きくても、この優先順位は変わりません。
+  次に MAC Mobility sequence number が大きい経路を優先します。
+  community がなければ 0 として扱います。
+  ここまでで差がなければ、同じ BD でこの MAC の転送先の候補になっているすべての RT2 の ESI を調べます。
+  `LLGR_STALE` が付いていたり sequence number が小さかったりして選ばれなかった経路も含めます。
+  ESI がすべて同じ場合（すべて 0 の場合を含む）は、最後に届いた広告を選びます。
+  ESI が 1 つでも異なる場合は、route reflector のアドレスにかかわらず、同順位の経路のうち PE の next hop が数値で最も小さい経路を選びます。
+  たとえば、ESI が 0 で `LLGR_STALE` のない 2 本が同順位のときに、ESI が 0 でない 3 本目が加わったとします。
+  3 本目の sequence number が小さくても、`LLGR_STALE` が付いていても、先の 2 本のうち next hop が小さい方を選びます。
   そのため path の選び直しで next hop が変わると、`fdb_map[bd, MAC]` が変わることがあります。
-  それでも差がなければ広告の到着順で決め、import 変更で BD が変わっても順番を引き継ぎます。
+  異なる ESI の経路がすべてなくなると、再び広告の到着順で決めます。
+  next hop が同じ場合も到着順で決め、import の変更で BD が変わっても順番を引き継ぎます。
   書き込みの完了や再試行の順番、別の neighbor からの同じ内容の受信ではこの順番は変わりません。
   最後の広告が別の BD 向けだった経路は、別の path で残った BD において最後尾に並びます。その中では `{RD, Ethernet Tag, IP}` が最小の経路を選びます。
   非採用の neighbor の RT が変わっても順番と BD は変わりません。
@@ -747,6 +756,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 - 目標収束時間とレート制限: 通常負荷では条件を満たす最初のフレーム受信から 1 秒以内の引き継ぎを目標とします。どちらのモードも通知上限は同一 BD・同一 MAC ごとに 1 回/秒、CPU ごとに 64 回/秒です。制限や ring buffer 不足で届かなかった場合は、次の該当フレームか bridge 学習通知で再試行します。照合だけでは取りこぼしを検出できません。
 - アクセス網の前提: ループがないことが前提です。All-Active segment では CE から各 PE へのリンクを 1 つの LAG にまとめ、両 PE の該当 circuit に同じ ESI を設定してください。未設定だと両 PE がフレームを移動と数えて重複扱いになります。また、転送状態の AC にフレームが回り込むと戻ったホストと区別できず移動と誤認することがあります。
 - 下記の共有 segment の場合を除き、受信 RT2 が sticky の場合や sequence number が自 PE の値より大きい場合は local FDB entry を上書きします。
+  sequence number が同じで受信 RT2 が sticky でなければ、相手の PE のアドレスが小さくても、local で学習した MAC を残します。
   それ以外の経路は、bridge からの削除、ageing、core 側での再学習により local entry が失われたことを検出するまで台帳に残します。
   FDB の照合間隔は `fdb_aging_seconds` 秒で、既定は 300 秒、0 の場合は 30 秒です。[bridge_domain.md](bridge_domain.md) を参照してください。
 - いずれかの neighbor から sticky の RT2 を受けていると、local port はその MAC を引き継ぎません。
@@ -754,6 +764,32 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 - 重複 MAC の検出: RFC 7432 §15.1 に従い、180 秒間に local port と別 PE の間を 5 回移動した MAC は重複とみなして警告を記録します。移動は FDB エントリ書き込み成功時だけ数えます。5 回目の移動となる local 観測時は引き継がずに重複へ遷移し、local エントリが消えるか同 MAC の RT2 が 0 本になるまで受信 RT2 が FDB エントリを保持し続けます。RT2 が別 SID で届き直しても解除されません。解除後も直近 180 秒の移動履歴は残るため、期間内に再移動すると直ちに重複へ戻ります。
 - core 学習エントリの置換と再起動: core からのフレームで data plane が学習した remote エントリは、bridge が port 学習を通知した MAC で置き換えます。bridge FDB 再読み込み時は置き換えません。applier が bd_peer 削除時に配下の学習 MAC を消す際も、一覧取得後に local MAC へ置き換わったエントリは残します。sequence number は vinberod 再起動をまたいで保存しないため、再起動後の local MAC は未引き継ぎと同様に sequence number なしで広告し、受信 RT2 は sequence number が 0 より大きいか sticky の場合にその MAC を取得します。
   再起動後、bridge domain に segment の回線がまだなければ、その回線が追加されるまで、segment のホストが ESI 0 で広告されることがあります。通信は回線が追加されてから戻してください。
+
+**sequence number が同じときの自 PE の広告**
+
+[RFC 7432 §15](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) では、異なる segment で同順位になった場合、IP アドレスが最も小さい PE を選び、選ばれなかった PE は自分の経路を取り下げると定めています。
+Vinbero は、ESI や PE のアドレスにかかわらず、sequence number が並んだだけでは自 PE の RT2 を取り下げません。
+双方に MAC Mobility community がない場合も、双方が同じ sequence number を広告した場合も同様です。
+ESI が異なるとき、GoBGP は相手の送信元アドレスと local path の送信元アドレスを比較します。
+local path の送信元アドレスは未設定で、どの相手のアドレスよりも小さい値として扱われます。
+
+たとえば、2 台の Vinbero PE がそれぞれ同じ MAC を local で学習し、異なる RD で同じ sequence number の RT2 を広告したとします。
+どちらにも `LLGR_STALE` と sticky flag は付いていません。
+両 PE は広告を続け、それぞれ local に転送します。
+3 台目の Vinbero PE はこの MAC を local で学習しておらず、受信した RT2 はこの 2 本だけです。
+next hop が `2001:db8::9` の経路が先に届き、次に `2001:db8::10` の経路が届きます。
+ESI が異なれば、next hop が小さい `2001:db8::9` を選びます。
+ESI がどちらも 0 なら、後から届いた `2001:db8::10` を選びます。
+
+**FRR 10.4.1 のソースコードに見る RT2 の選び方**
+
+ここでは [FRR 10.4.1 の `bgp_path_info_cmp`](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_route.c#L848-L996) を読んで比較しました。
+この比較では FRR 10.4.1 を実行していません。
+FRR 10.4.1 は [RT2 の Prefix-SID 属性に End.DT2U の SID を載せて広告する処理](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_attr.c#L5243-L5294)がないため、SRv6 EVPN の type 2 を扱う PE としては使えません。
+
+先ほどの ESI がどちらも 0 の例に FRR 10.4.1 の比較処理を当てはめると、[IPv6 の next hop が小さい方](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_mpath.c#L110-L131)の `2001:db8::9` が選ばれます。
+0 以外の同じ ESI を持つ 2 本の経路については、FRR 10.4.1 のコードでは sequence number を比べる前に local の経路を優先します。
+自 PE が接続する segment でここまでに差が付かなければ、FRR 10.4.1 は next hop を比べる前に proxy flag を調べ、proxy でない経路を優先します。
 
 ### multi-homing (RT4 / DF election / split-horizon)
 

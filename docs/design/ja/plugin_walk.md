@@ -6,28 +6,35 @@
 
 </nav>
 
-初めて試す場合は、[ブラウザで登録を体験](plugin_start.md)してから、[C の実習](plugin_xdp_lab.md)か [Go の実習](plugin_wasm_lab.md)に進めます。
-実装したい機能が決まっていれば、[目的別のサンプル集](plugin_examples.md)で同梱の 22 例から探せます。
+Go で書く**制御プレーンの plugin** は、経路や回線の状態が変わったときに動きます。
+C で書く **XDP plugin** は、条件に合うパケットが届くたびに動きます。
+次の 3 つの例はブラウザで試せます。
 
-拠点のルーター PE2 で、顧客のネットワーク `10.2.0.0/24` を BGP で広告します。
-このネットワーク宛てのパケットは、対向ルーター PE1 が付けた外側の IPv6 送信元が `fd00:100::` のときだけ受け付けたいとします。
-経路の広告とパケットの判定では、必要な情報が手に入る時点が違います。
+<div class="guide-index">
+
+- [Go で経路を記録する](plugin_wasm_lab.md) <span>WASM を差し替え、大阪から受け取った MAC アドレスのログを比べる</span>
+- [C でパケットを数える](plugin_start.md) <span>同じ SID に 3 個送り、XDP のカウンタを確認する</span>
+- [Go と C を組み合わせる](plugin_pair.md) <span>経路を広告したまま、許可する送信元を変えて ping を試す</span>
+
+</div>
+
+手元でコードを変える場合は、[Go でログに印を付ける実習](plugin_wasm_lab.md#ログに自分の印を付ける)か、[C でカウンタの加算量を変える実習](plugin_xdp_lab.md)に進めます。
+ほかの用途は[同梱の 22 例](plugin_examples.md)から探せます。
 
 ## どの時点で判断できるか
 
-制御プレーンの plugin は、設定や経路の変化に応じて、広告する経路や転送表に置くエントリを `vinberod` に伝えます。
-XDP plugin は、パケットが届くたびにカーネル内でヘッダーを読み、そのパケットの処理を決めます。
+カーネルで動く [XDP のパケットカウンタ](../../../sdk/examples/plugin-counter/README.ja.md)は、届いたパケットの宛先が指定の SID に一致したときに値を増やします。
 
-| 追加したい処理 | 判断に使う情報 | 同梱例 |
-|---|---|---|
-| 回線が up の間だけアドレスを広告する | リンクの状態 | 制御プレーンの [Anycast](../../../sdk/examples/cplane-anycast/README.ja.md) |
-| 特定の SID に届くたびにカウンタを加算する | パケットがその SID に一致したこと | XDP の [パケットカウンタ](../../../sdk/examples/plugin-counter/README.ja.md) |
-| 経路を広告し、出口で送信元を制限する | 広告の設定と、受信した外側の IPv6 ヘッダー | [両方を組み合わせた例](../../../examples/custom-cdplane-behavior/README.ja.md) |
-
-たとえば Anycast の例では、サービスのプロセスが停止しても、監視している回線が up のままなら広告は続きます。
+制御プレーンの plugin は、設定や経路の変化に応じて、広告する経路や転送表に置くエントリを `vinberod` に伝えられます。
+たとえば [Anycast](../../../sdk/examples/cplane-anycast/README.ja.md) の例では、監視する回線が up の間だけサービスのアドレスを広告します。
+サービスのプロセスが停止しても、監視している回線が up のままなら広告は続きます。
 サービスの稼働に合わせて経路を追加、撤去する構成なら、その経路の有無を監視できます。
 
 ## PE2 の設定からパケットの判定まで
+
+[両方を組み合わせた例](../../../examples/custom-cdplane-behavior/README.ja.md)では、拠点のルーター PE2 が顧客のネットワーク `10.2.0.0/24` を BGP で広告します。
+このネットワーク宛てのパケットは、対向ルーター PE1 が付けた外側の IPv6 送信元が `fd00:100::` のときだけ受け付けたいとします。
+経路の広告とパケットの判定では、必要な情報が手に入る時点が違います。
 
 [PE2 の設定](../../../examples/custom-cdplane-behavior/pe2.json) のうち、`routing.prefix` は広告する顧客の宛先、`endpoint.allowed_underlay_prefix` は PE2 が受け付ける外側の送信元です。
 後者は PE2 のローカルな設定で、BGP の広告には含めません。

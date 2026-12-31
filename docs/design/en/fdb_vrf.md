@@ -155,7 +155,7 @@ It uses `10.2.0.20/32` (RT2) if present, otherwise `10.2.0.0/24` (RT5), and enca
 PE 2 decapsulates and consults its own FIB for `blue`, so PE 1 needs no FDB for BD 200.
 
 If no headend route matches or [a local route takes precedence](vrf.md#connected-prefixes-and-own-addresses), XDP passes the packet unchanged to the kernel.
-If the selected route's program slot is empty, XDP drops the packet with `PKT_PARSE_DROP`.
+If the selected route's program slot is empty, XDP drops the packet with `SLOT_EMPTY_DROP`.
 
 ### Asymmetric IRB
 
@@ -169,7 +169,7 @@ To install imported MAC+IP pairs in the SVI neighbour table, set `--mode asymmet
 Asymmetric IRB passes non-IP frames, priority-tagged frames (VLAN ID 0) and frames with multiple VLAN tags to the kernel unchanged.
 XDP handles untagged IP frames and IP frames with one nonzero VLAN ID. If the FDB in BD 200 points to a remote PE and the BD peer exists, XDP removes the ingress tag if present, rewrites both MACs and encapsulates at L2.
 If the ECMP group or selected path cannot be resolved, XDP uses the peer's own segments. BGP records the first member's SID on each ES peer for this fallback.
-Only an unresolved reference with no fallback segments causes `ECMP_DEAD_DROP`. An empty L2 headend slot causes `PKT_PARSE_DROP`. XDP passes the frame unchanged to the kernel in these cases:
+Only an unresolved reference with no fallback segments causes `ECMP_DEAD_DROP`. An empty L2 headend slot causes `SLOT_EMPTY_DROP`. XDP passes the frame unchanged to the kernel in these cases:
 
 - The neighbour is unresolved
 - The FDB entry is missing or points locally
