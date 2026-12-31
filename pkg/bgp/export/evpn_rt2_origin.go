@@ -291,10 +291,13 @@ func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 }
 
 // putAllLocked gives every route of mac the decision d. When that fails for a
-// changed one, the next decision to advertise counts as a change again.
+// changed one, the next decision to advertise counts as a change again. A
+// MAC-only route whose row is gone is left alone, as this can be the event of
+// a neighbour. As without the option, the next pass withdraws the route if the
+// MAC has no local row by then.
 func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDecision) {
 	var errs []error
-	if key := st.macKey(mac); st.isLocal(key) {
+	if key := st.macKey(mac); st.isLocal(key) && d.row.local() {
 		errs = append(errs, e.putLocked(bd, st, key, d, false))
 	}
 	if hosts := st.hostsByMAC[mac]; len(hosts) > 0 {
@@ -348,6 +351,9 @@ func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
 		if !st.present(mac) {
 			delete(st.unsettled, mac)
 		} else if d := e.decideLocked(bd, st, mac); d.changed {
+			if !d.row.local() {
+				st.forgetMAC(st.macKey(mac))
+			}
 			e.putAllLocked(bd, st, mac, d)
 		}
 	}

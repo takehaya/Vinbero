@@ -1033,7 +1033,8 @@ func TestAutoESIPreflightStaticPin(t *testing.T) {
 			t.Fatalf("static=%d: conflicting segment keys %v", static, check.keys)
 		}
 	}
-	// A host at another PE needs no key.
+	// A host at another PE needs no key, even if it was on the segment.
+	attachAD(t, e)
 	row.IsStatic, row.IsRemote = 0, 1
 	if err := e.CheckAutoESI(adID, adRD); err != nil || len(check.keys) != 0 {
 		t.Fatalf("remote: conflicting segment keys %v: %v", check.keys, err)

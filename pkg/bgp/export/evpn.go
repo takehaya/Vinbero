@@ -891,7 +891,11 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 		st.local[key] = struct{}{}
 		before := st.rt2Count()
 		// The hosts withdrawn while the MAC was remote come back with it.
-		e.putAllLocked(bdID, st, key.MAC, e.decideLocked(bdID, st, key.MAC))
+		d := e.decideLocked(bdID, st, key.MAC)
+		if !d.row.local() {
+			st.forgetMAC(key)
+		}
+		e.putAllLocked(bdID, st, key.MAC, d)
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)
 		}

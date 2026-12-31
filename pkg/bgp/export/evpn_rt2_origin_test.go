@@ -600,6 +600,33 @@ func TestAutoESIPinOfWithheldHost(t *testing.T) {
 	}
 }
 
+// "fdb delete" and "fdb create" send no event, and a neighbour is reported
+// between them. As without the option, the MAC-only route survives the gap.
+func TestAutoESIPinAfterUnseenGap(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		auto  bool
+		setup func(*adHost)
+	}{
+		{"option off", false, func(h *adHost) { h.row.Oif, h.row.PeerIndex = 8, 0 }},
+		{"unknown circuit", true, func(h *adHost) { h.row.Oif, h.row.PeerIndex = 8, 0 }},
+		{"circuit removed", true, func(h *adHost) { h.CircuitChanged(7, 10, 0, esiID{}, false) }},
+	} {
+		h := newADHost(t, tc.auto)
+		h.learn()
+		tc.setup(h)
+		h.OnLocalMAC(100, adMAC, true)
+		delete(h.entries, adMAC.String())
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.entries[adMAC.String()] = &bpf.FdbEntry{Oif: 99, IsStatic: 1}
+		h.WithdrawGoneMACs()
+		if _, ok := h.bds[100].advertised[h.mac]; !ok {
+			t.Fatalf("%s: %v", tc.name, h.a.events)
+		}
+	}
+}
+
 // A new IRB configuration reaches a host whose withdrawal failed and that is
 // up again by then, although its ESI and sequence are the same.
 func TestAutoESIForcedPushOnChange(t *testing.T) {
@@ -746,25 +773,30 @@ func TestAutoESIUnknownHostTurnsRemote(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
-	other := net.HardwareAddr{2, 0, 0, 0, 0, 99}
 	delete(ops.entries, adMAC.String())
-	e.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.9"), true)
-	e.OnLocalNeigh(100, other, netip.MustParseAddr("192.0.2.99"), true)
+	macs := []net.HardwareAddr{adMAC, {2, 0, 0, 0, 0, 98}, {2, 0, 0, 0, 0, 99}}
+	for i, mac := range macs {
+		e.OnLocalNeigh(100, mac, netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), true)
+	}
 	st := e.bds[100]
-	want := func(when string, mac net.HardwareAddr) {
+	want := func(when string, mac net.HardwareAddr, withdrawn int) {
 		t.Helper()
-		for k := range st.advertisedHosts {
-			if k.MAC != mac.String() || len(st.advertisedHosts) != 1 {
-				t.Fatalf("%s: advertised %v", when, st.advertisedHosts)
-			}
+		e.repairMACs(t.Context())
+		sent := slices.Collect(maps.Keys(st.advertisedHosts))
+		if len(sent) != 1 || sent[0].MAC != mac.String() || len(r.withdrawn) != withdrawn {
+			t.Fatalf("%s: advertised %v, withdrawn %v", when, sent, r.withdrawn)
 		}
 	}
-	e.repairMACs(t.Context())
-	want("no entry", adMAC)
-	ops.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
-	e.repairMACs(t.Context())
-	want("remote", other)
-	if _, marked := st.unsettled[adMAC.String()]; marked {
+	want("no entries", macs[0], 0)
+	remote := &bpf.FdbEntry{IsRemote: 1}
+	ops.entries[macs[1].String()] = remote
+	want("a host held back is remote", macs[0], 0)
+	ops.entries[macs[0].String()] = remote
+	st.draining = true
+	want("the domain goes away", macs[0], 0)
+	st.draining = false
+	want("remote", macs[2], 1)
+	if _, marked := st.unsettled[macs[0].String()]; marked {
 		t.Fatal("still marked")
 	}
 }
