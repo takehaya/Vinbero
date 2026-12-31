@@ -8,6 +8,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -22,6 +23,8 @@ func TestCplanePluginListAndMutationCommands(t *testing.T) {
 			want: &v1.CplanePluginUnregisterRequest{Name: "bgp-observer"}},
 		{name: "forget", rpc: forget, args: []string{"plugin", "cplane", "forget", "--name", "bgp-observer"},
 			want: &v1.CplanePluginForgetRequest{Name: "bgp-observer"}},
+		{name: "force forget", rpc: forget, args: []string{"plugin", "cplane", "forget", "--name", "bgp-observer", "--force"},
+			want: &v1.CplanePluginForgetRequest{Name: "bgp-observer", Force: proto.Bool(true)}},
 	})
 
 	run := vinberoCLI(t, rpcs...)

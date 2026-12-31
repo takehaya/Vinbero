@@ -238,8 +238,8 @@ func cplaneSubcommand() *cli.Command {
 					"Plugins the store held that would not start are listed separately:\n" +
 					"they are not running, but the daemon still holds their state and the\n" +
 					"behaviors claimed on their behalf, so routes carrying those reach\n" +
-					"nothing. Use 'unregister' to clean up their forwarding state. Use\n" +
-					"'forget' only if no tracked forwarding state remains.",
+					"nothing. Use 'unregister' to clean up their forwarding state. See\n" +
+					"'forget --help' if headend cleanup fails.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Usage: "Report one plugin instead of all of them"},
 				},
@@ -248,19 +248,24 @@ func cplaneSubcommand() *cli.Command {
 			{
 				Name:      "forget",
 				Usage:     "Drop a plugin that could not be restored",
-				ArgsUsage: "--name <plugin>",
+				ArgsUsage: "--name <plugin> [--force]",
 				Description: "Removes it from the store and releases the endpoint behaviors and\n" +
 					"the MUP and EVPN routes still held on its behalf, so a plugin that\n" +
 					"will not start stops withholding routes from everything else.\n\n" +
-					"If the plugin still owns headends or other tracked forwarding state,\n" +
-					"use 'unregister' to remove it. Untracked map entries are left alone.",
+					"Use 'unregister' to clean up forwarding state. If headend cleanup\n" +
+					"fails, --force leaves headends and owner records in the maps even\n" +
+					"when ownership cannot be read. All other checks still apply.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Required: true, Usage: "Plugin to forget"},
+					&cli.BoolFlag{Name: "force", Usage: "Release claims even if headends remain and may still forward traffic"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
-					if _, err := clients.Plugin.CplanePluginForget(c.Context,
-						connect.NewRequest(&v1.CplanePluginForgetRequest{Name: c.String("name")})); err != nil {
+					req := &v1.CplanePluginForgetRequest{Name: c.String("name")}
+					if force := c.Bool("force"); force {
+						req.Force = &force
+					}
+					if _, err := clients.Plugin.CplanePluginForget(c.Context, connect.NewRequest(req)); err != nil {
 						return err
 					}
 					fmt.Printf("Forgot control-plane plugin %q\n", c.String("name"))

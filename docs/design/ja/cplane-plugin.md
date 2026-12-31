@@ -140,8 +140,12 @@ locator、VRF、slot は登録内容から決まります。設定の詳細は [
 
 復元できなかった登録を破棄するには `vinbero plugin cplane forget --name <plugin>` を使います。
 ただし、紐付けた private XDP map、install 済みの SR Policy、MUP や EVPN の転送状態、plugin の ECMP group、使用中または drain 中の local SID が残ると `forget` は失敗します。
-いずれかの VRF に plugin が所有する IPv4 または IPv6 の headend が残っている場合も、単一 path のものを含めて `forget` は失敗します。
+既定では、いずれかの VRF に plugin が所有する IPv4 または IPv6 の headend が残っている場合も、単一 path のものを含めて `forget` は失敗します。
 転送状態を撤去するには `unregister` を使います。
+
+`unregister` で headend を撤去できない場合は、`vinbero plugin cplane forget --name <plugin> --force` で claim と委譲を解放できます。headend と owner の記録は map に残ります。
+残ったエントリで転送が続くことがあります。vinberod は該当する owner の記録が見つかった場合や、headend の owner map を読めなかった場合に警告を記録します。
+`--force` が対象とするのは headend だけです。稼働中の plugin や、他にも管理対象の転送状態が残っている plugin の登録は破棄できません。
 
 `stats` の `MEM_PAGES` は WASM plugin の linear memory を `現在/最大/上限` の 64 KiB page 数で表示します。RPC では `memory_pages`、`memory_peak_pages`、`memory_max_pages` に対応します。
 host が guest を呼ぶたびに、trap や timeout を含めて呼び出しが戻った時点の大きさを記録します。linear memory は縮まないため、現在値は稼働中 instance の最高水位です。最大値には同じ登録で再起動により入れ替わった instance も含まれ、memory を使い切って落ちた instance の値が残ります。同名で登録し直すと 0 から数え直します。上限は host の `max_memory_pages` と module が宣言した上限の小さい方です。上限を超える割り当ては失敗し、標準 Go の guest は out of memory で trap します。native plugin に上限はなく `-` を表示します。
@@ -409,7 +413,7 @@ claim は demux の配送先を決める述語です。claim が立つ前に届�
 - claim 取得後の retract は、plugin の build と subscribe が完了してから実行します。admission で弾かれた module のために既存経路を built-in から消してしまわないようにするためです。
 - unregister では [lifecycle](#lifecycle) の手順に従い、owner 状態の flush 成功後に claim を解放します。取得時と異なり、解放時に独自 codepoint の path を built-in へ流し直しはしませんが、解放後の更新や同一 prefix の別 path の変化で再評価された経路は built-in に渡ります。一方、claim により VRF から締め出されていた同一 prefix の通常 path は、解放時点で built-in へ渡します。unregister では flush が先に行われるため、plugin と built-in の owner 衝突で誤った entry が残る事態を防げます。ただし built-in は自身の規則で適用するため、旧 plugin の mode や segment list は再現されません。
 - claim の寿命は plugin の状態の寿命に揃えます。状態が map に残る間 (restore 失敗時など) は built-in へ渡さず、状態が消えた後 (unregister の flush 後) に通常の経路へ戻します。この対応が崩れる例外と対処は [lifecycle](#lifecycle) の表にまとめます。
-- restore 失敗で残った plugin は `vinbero plugin cplane stats` の別枠と起動時の info log に表示します。drain 中の local SID があれば、自動で終わる最も早い時刻とともに同じ枠に並べます。`held` の drain や起動後に一度動いた plugin の drain には時刻が出ず、稼働か unregister まで残ります。戻さない場合は `vinbero plugin cplane forget` で claim、委譲、store の登録を削除できます。inventory が残る場合は `FAILED_PRECONDITION` で拒否されるため `unregister` を使ってください。`forget` は map の状態には触れません。未存在の unrestored 名には `NOT_FOUND`、不正な名前には `INVALID_ARGUMENT`、store からの削除など daemon 側の失敗には `INTERNAL` を返します。
+- restore 失敗で残った plugin は `vinbero plugin cplane stats` の別枠と起動時の info log に表示します。drain 中の local SID があれば、自動で終わる最も早い時刻とともに同じ枠に並べます。`held` の drain や起動後に一度動いた plugin の drain には時刻が出ず、稼働か unregister まで残ります。戻さない場合は `vinbero plugin cplane forget` で claim、委譲、store の登録を削除できます。`--force` で headend だけを残す場合を除き、inventory が残ると `FAILED_PRECONDITION` で拒否されるため `unregister` を使ってください。`forget` は map の状態には触れません。未存在の unrestored 名には `NOT_FOUND`、不正な名前には `INVALID_ARGUMENT`、store からの削除など daemon 側の失敗には `INTERNAL` を返します。
 - claim 取得時点で RIB 内に該当 behavior の経路があれば、built-in applier へ withdraw として配り直します。この配り直しは withdrawal ledger に記録しないため、後から届く本物の withdraw を処理済みと誤判定しません。
 
 ## 広告の所有権
@@ -921,7 +925,7 @@ wazero の cancel 検査は通常ループ先頭のみで行われます。ル�
 | restore 失敗 | 保持 (withhold 継続) | 保持 | publish 前の失敗は載せず unrestored に記録。publish 後の persist 失敗は動いたまま unrestored にも載る (下記) | prune 前の失敗は触らない。prune まで進んだ失敗は削除できた分だけ減る。slot と locator の予約は manifest の scope と SID inventory から残る |
 | upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input policy を持つ場合、旧 instance が入力を障害なく処理していれば、新しい登録が許す状態を保持し、新 instance の宣言が差分を吸収。変更があれば、宣言に無い分は 5 秒か T_stale の長いほうまでに撤去 |
 | unregister | flush 成功後に解放 | flush 成功後に削除する。削除の失敗は error として再試行できる | 削除。flush か store 削除の失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
-| forget (未走行かつ local SID と転送状態の inventory 無し) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
+| forget (復元失敗後、管理対象の転送状態なし。`--force` を指定した場合は headend のみ残っていても可) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
 
 input API を使う同名置換では、host は設定を bytes として比較し、`observe_only` などの plugin 固有設定は解釈しません。設定の bytes が変わった場合、前の出力が残るのは最長 5 秒または T_stale の長いほうまでです。書き込みから観測専用への設定変更でも、observer に空宣言や書き込み権限を求めず前出力を撤去できます。設定 bytes、入力権限、制限が同じなら native と WASM 間の置換でも期限なしで出力を引き継ぎます。
 

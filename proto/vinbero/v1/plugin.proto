@@ -66,8 +66,8 @@ service PluginService {
 
   // CplanePluginForget drops a plugin the store held that would not start:
   // it removes it from the store and releases the behaviors and the
-  // delegated routes still held on its behalf. If it still owns headends
-  // or other tracked forwarding state, use CplanePluginUnregister instead.
+  // delegated routes still held on its behalf. Use CplanePluginUnregister
+  // to clean up forwarding state. Only force can leave headends behind.
   rpc CplanePluginForget(CplanePluginForgetRequest) returns (CplanePluginForgetResponse);
 }
 
@@ -461,6 +461,9 @@ message CplanePluginStatsResponse {
 
 message CplanePluginForgetRequest {
   string name = 1;
+  // If true, leave headends and their owner records in the maps even if
+  // the headend owner maps cannot be read. All other checks still apply.
+  optional bool force = 2;
 }
 
 message CplanePluginForgetResponse {}

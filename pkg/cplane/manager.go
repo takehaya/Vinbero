@@ -1959,6 +1959,16 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 // state it left in the maps is not touched. Plugins with tracked forwarding
 // state must use Unregister, which can clean up without loading their WASM.
 func (m *Manager) Forget(name string) error {
+	return m.forget(name, false)
+}
+
+// ForceForget allows an operator to release the claims of an unrestored
+// plugin when its headends cannot be removed. All other guards still apply.
+func (m *Manager) ForceForget(name string) error {
+	return m.forget(name, true)
+}
+
+func (m *Manager) forget(name string, force bool) error {
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
 
@@ -1996,11 +2006,11 @@ func (m *Manager) Forget(name string) error {
 		return fmt.Errorf("cplane: %w: %q holds forwarding inventory; Unregister it to clean up", ErrPluginInUse, name)
 	}
 	owner := bpf.OwnerPluginBundle(name)
-	hasHeadends, err := m.headend.HasOwner(owner)
-	if err != nil {
-		return err
+	hasHeadends, readErr := m.headend.HasOwner(owner)
+	if readErr != nil && !force {
+		return readErr
 	}
-	if hasHeadends {
+	if hasHeadends && !force {
 		return fmt.Errorf("%w: unregister %q to remove its headends", ErrPluginInUse, name)
 	}
 	if m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
@@ -2025,6 +2035,13 @@ func (m *Manager) Forget(name string) error {
 	m.mu.Lock()
 	delete(m.plugins, name)
 	m.mu.Unlock()
+	if readErr != nil {
+		m.logger.Warn("forced forget left any headends and their owner records in place because ownership could not be read",
+			zap.String("plugin", name), zap.String("owner", string(owner)), zap.Error(readErr))
+	} else if hasHeadends {
+		m.logger.Warn("forced forget left headends or their owner records in the maps",
+			zap.String("plugin", name), zap.String("owner", string(owner)))
+	}
 	m.logger.Info("forgot a control-plane plugin that could not be restored",
 		zap.String("plugin", name))
 	return nil
