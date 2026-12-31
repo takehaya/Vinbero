@@ -415,7 +415,9 @@ For scriptable JSON output, pass the global `--json` flag:
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
-JSON field names match the `.proto` definitions, and empty lists typically print as `[]`. `vinbero --json device list` returns an object, `{"devices": []}` when empty. For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects paths that are currently down.
+JSON field names match the `.proto` definitions, and empty lists typically print as `[]`. `vinbero --json device list` returns an object, `{"devices": []}` when empty.
+Use `vinbero device list --json-array` to print the array directly.
+For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects paths that are currently down.
 
 ## Bulk deletion (flush)
 

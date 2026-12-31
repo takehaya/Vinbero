@@ -440,6 +440,7 @@ vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
 JSON の項目名は `.proto` のフィールド名と一致し、一覧が空の場合は通常 `[]` が返ります。`vinbero --json device list` の場合は `{"devices": []}` です。
+配列だけを出力するには `vinbero device list --json-array` を使います。
 たとえば障害中のパスを抽出する場合は、`vinbero --json prober status | jq '.paths[] | select(.up == false)'` のように絞り込めます。
 
 ## 一括削除 (flush)

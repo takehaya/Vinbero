@@ -671,7 +671,7 @@ Attaches and detaches XDP and TC programs on network interfaces without restarti
 |---|---|---|
 | `attach` | `--name` (required), `--mode` (`driver \| generic \| offload`, defaults to `internal.bpf.device_mode`; supports global `--json`) | Attach XDP and TC programs to an interface (persisted across daemon restarts) |
 | `detach` | `--name` (required) | Detach programs from an interface attached via `device attach` |
-| `list` | none (supports global `--json`) | List attached interfaces (`NAME`, `IFINDEX`, `MODE`, `SOURCE` as `config` or `api`, `RX_VLAN_OFFLOAD` as `off`, `turned-off`, `on`, `software`, or `unknown`) |
+| `list` | `--json-array` for a bare array, global `--json` for an object with a `devices` array | List attached interfaces (`NAME`, `IFINDEX`, `MODE`, `SOURCE` as `config` or `api`, `RX_VLAN_OFFLOAD` as `off`, `turned-off`, `on`, `software`, or `unknown`) |
 
 ```bash
 vinbero device attach --name eth3 --mode generic

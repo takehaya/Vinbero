@@ -671,7 +671,7 @@ daemon を再起動せずにネットワーク interface へ XDP / TC プログ�
 |---|---|---|
 | `attach` | `--name`（必須）、`--mode`（`driver \| generic \| offload`、既定は `internal.bpf.device_mode`、グローバル `--json` 対応） | interface に XDP と TC プログラムを attach する（daemon 再起動後も保持） |
 | `detach` | `--name`（必須） | `device attach` で取り付けた interface からプログラムを detach する |
-| `list` | なし（グローバル `--json` 対応） | attach 済み interface 一覧を表示する（`NAME`, `IFINDEX`, `MODE`, `SOURCE` は `config` または `api`、`RX_VLAN_OFFLOAD` は `off`, `turned-off`, `on`, `software`, `unknown`） |
+| `list` | `--json-array` で配列のみ、グローバル `--json` で `devices` 配列を持つ object | attach 済み interface 一覧を表示する（`NAME`, `IFINDEX`, `MODE`, `SOURCE` は `config` または `api`、`RX_VLAN_OFFLOAD` は `off`, `turned-off`, `on`, `software`, `unknown`） |
 
 ```bash
 vinbero device attach --name eth3 --mode generic
