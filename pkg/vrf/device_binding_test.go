@@ -164,11 +164,13 @@ func TestReconcileKeepsPortRenamedAgain(t *testing.T) {
 			m, k, prog := boundPort(t)
 			m.SetPortCheck(func(uint32) (bool, error) { return true, nil })
 			k.links = map[string]uint32{"tap0": 10, "mid": 20}
-			if _, err := m.AddAC("other", AC{"mid", 0}); err != nil {
-				t.Fatal(err)
-			}
 			m.MarkRuntimeAC("tenant", AC{"tap0", 0}, withInterface)
-			m.MarkRuntimeAC("other", AC{"mid", 0}, withInterface)
+			for _, ac := range []AC{{"mid", 0}, {"mid", 5}} {
+				if _, err := m.AddAC("other", ac); err != nil {
+					t.Fatal(err)
+				}
+				m.MarkRuntimeAC("other", ac, withInterface)
+			}
 			if err := m.Reconcile(k.resolve, prog); err != nil {
 				t.Fatal(err)
 			}
@@ -184,16 +186,44 @@ func TestReconcileKeepsPortRenamedAgain(t *testing.T) {
 			m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap1": {"tap2", 10}, "mid": {"tap9", 20}})
 			tenant, _ := m.IDForName("tenant")
 			other, _ := m.IDForName("other")
-			want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: tenant, {Ifindex: 20}: other}
+			want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: tenant, {Ifindex: 20}: other, {Ifindex: 20, VlanId: 5}: other}
 			if !maps.Equal(prog.mapping, want) {
 				t.Errorf("mapping = %v, want %v", prog.mapping, want)
 			}
-			for vrf, ac := range map[string]AC{"tenant": {"tap2", 0}, "other": {"tap9", 0}} {
-				if acs := m.byName[vrf].ACs; !slices.Contains(acs, ac) {
-					t.Errorf("ACs of %s = %v, want %v", vrf, acs, ac)
+			for vrf, want := range map[string][]AC{"tenant": {{"tap2", 0}}, "other": {{"tap9", 0}, {"tap9", 5}}} {
+				if acs := m.byName[vrf].ACs; !slices.Equal(acs, want) {
+					t.Errorf("ACs of %s = %v, want %v", vrf, acs, want)
 				}
 			}
 		})
+	}
+}
+
+// A runtime AC of the global VRF follows a port that the reconcile left out as
+// not attached: the map does not have it, which reads like vrf_id 0. Under
+// default-deny the port needs its entry.
+func TestReconcileMapsGlobalPortLeftOut(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"tap0": 10}}
+	m, prog, attached := NewManager(), &fakeProg{}, true
+	m.ifindexExists = k.exists
+	m.SetPortCheck(func(uint32) (bool, error) { return attached, nil })
+	if _, err := m.AddAC(GlobalVRFName, AC{"tap0", 0}); err != nil {
+		t.Fatal(err)
+	}
+	m.MarkRuntimeAC(GlobalVRFName, AC{"tap0", 0}, false)
+	if err := m.Reconcile(k.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	k.links, attached = map[string]uint32{"tap1": 10}, false
+	prog.onIngress = func() {
+		prog.onIngress, attached = nil, true
+		m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap0": {"tap1", 10}})
+	}
+	if err := m.Reconcile(k.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: GlobalVRFID}; !maps.Equal(prog.mapping, want) {
+		t.Errorf("mapping = %v, want %v", prog.mapping, want)
 	}
 }
 
