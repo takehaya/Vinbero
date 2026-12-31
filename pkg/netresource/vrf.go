@@ -288,6 +288,7 @@ func (m *ResourceManager) DeleteVrf(name string) error {
 		}
 	}
 	m.state.VRFs = filtered
+	m.deviceDeletedLocked(name)
 	g := m.stageLocked()
 	m.mu.Unlock()
 

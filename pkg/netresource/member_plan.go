@@ -164,12 +164,14 @@ func memberLists(s *ManagedState) []memberList {
 
 // dropFromOthersLocked drops the ports device has now from the records of
 // every other bridge and VRF. A port has one master, so a second record of
-// it would move it back at the next start. The caller holds m.mu and stages
-// the change together with device's own record.
+// it would move it back at the next start. Nor are they members the start
+// dropped any more. The caller holds m.mu and stages the change together with
+// device's own record.
 func (m *ResourceManager) dropFromOthersLocked(device string, ports []memberPort) {
 	lists := m.memberListsLocked()
 	for _, p := range ports {
 		names := p.names()
+		m.portJoinedLocked(names)
 		for _, l := range lists {
 			if l.device == device {
 				continue

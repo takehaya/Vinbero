@@ -43,9 +43,11 @@ type ResourceManager struct {
 	configDevices []ConfigVrfDevice
 	// configPorts is what the config says about ports (SetConfigPorts).
 	configPorts ConfigPorts
-	// leftMembers are the members the start dropped from the records, until it
-	// is complete (withLeftMembersLocked).
-	leftMembers []leftMember
+	// leftMembers are the members the start dropped from the records
+	// (DroppedMembers). Until startComplete the state file keeps them
+	// (withLeftMembersLocked).
+	leftMembers   []leftMember
+	startComplete bool
 	// memberByName looks up the port RemoveBridgeMember releases; nil is
 	// netlink.LinkByName. Tests use it to remove the port right after the
 	// lookup.

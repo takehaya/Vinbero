@@ -121,22 +121,46 @@ The state file identifies a member by its name only, so a port created again for
 Startup therefore leaves a recorded port as it is, drops it from the record, and logs one warning in these cases:
 
 - **The port has another master now.** The warning names that master.
-- **The port has no master, and its AC is in another VRF.** The warning names the VRF. The untagged AC on the port's name or an altname counts, and for a VLAN device the AC of that VLAN on its parent. ACs in `global` and tagged ACs on the port itself do not count.
-
-The warning also has the command that joins the port to the recorded device again. If the port's AC is in another VRF, move the AC first.
+- **The port has no master, and an AC that classifies its frames is in another VRF.** The warning names the VRF. These ACs are the untagged ones on the port's name and altnames, and for a VLAN device also the AC of that VLAN on its parent. One of them in another VRF is enough, even when another one is in the recorded VRF.
 
 An AC does not count as another VRF's in these cases:
 
 - The AC's VRF and the recorded device's VRF use the same routing table.
 - They are the L3 VRF and the owner of a bridge with an IRB.
-- The bridge that records the port is a member of the AC's VRF.
+- The bridge that records the port is a member of the AC's VRF. A membership made by hand (`ip link set master`) counts only while it exists, so not after a host reboot.
 - The bridge was recorded by an earlier version, without its owner.
 
 The config is applied at every start.
 A member it declares is joined to the config's device, also from another master, and leaves the record of any other device with a warning.
-To have a port taken from another master at every start, declare it in the config.
 
-The state file keeps a dropped member until the start is complete, unless another device records the port by then. A start that fails does not lose the member.
+#### Joining a dropped member again
+
+The warning has the command that joins the port to the recorded device again (`join`), and the config entry that does so at every start (`in_config`).
+A dropped member that is not joined again stays out after the next host reboot too.
+`vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until a record names the port again or vinberod starts again.
+
+While the port's AC is in another VRF, a join by command lasts only until the next host reboot. For a lasting join, do one of the following:
+
+- Move the AC to the recorded device's VRF (in the config, if that declares the AC), then run the command.
+- Declare the port as a member of the recorded device in the config. This also takes the port from another master at every start.
+- If the AC's VRF is to use the bridge, declare the bridge as a member of that VRF's device, in the config or with `vinbero vrf create`, and run the command.
+
+#### Ports joined by name only
+
+Startup joins a port without a master by its name when nothing contradicts the record. That includes a port with:
+
+- no AC
+- only tagged ACs, such as a trunk, whichever VRFs they are in
+- an AC in `global`
+- only an L2 headend circuit, even in another bridge domain
+
+If you reuse the name of a recorded member for another tenant's port, give the new port its master or its untagged AC before vinberod starts.
+
+#### A start that does not complete
+
+The state file keeps a dropped member until the start is complete, unless another device records the port by then. A start that fails does not lose the member, and the next start decides again.
+If vinberod is killed before the start is complete and the host reboots, a port that had another master has none at the next start. It is then joined to the recorded device unless its AC is in another VRF.
+
 A port recorded under `runtime_members` that is missing from the host leaves the record.
 
 ### VRF BGP bindings

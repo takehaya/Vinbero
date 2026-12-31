@@ -219,6 +219,65 @@ func TestStartKeepsPortInItsTenant(t *testing.T) {
 	}
 }
 
+// The port of tenant-a's record belongs to tenant-b now, but an AC of
+// tenant-a still names its frames too. With ACs of both tenants on the port's
+// own names the start fails later, and the port must not be left behind in
+// tenant-a.
+func TestStartLeavesPortOfTwoTenants(t *testing.T) {
+	addVLAN := func(t *testing.T) {
+		addTap(t, "trunk")
+		if err := netlink.LinkAdd(&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "tap0", ParentIndex: kernelLink(t, "trunk").Attrs().Index}, VlanId: 7}); err != nil {
+			t.Skipf("VLAN device: %v", err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		port   func(*testing.T)
+		a, b   vrf.AC
+		refuse bool // the ACs, by the reconcile that follows
+	}{
+		"VLAN of tenant-a, untagged AC of tenant-b": {port: addVLAN, a: vrf.AC{Interface: "trunk", VLAN: 7}, b: vrf.AC{Interface: "tap0"}},
+		"VLAN of tenant-b, untagged AC of tenant-a": {port: addVLAN, a: vrf.AC{Interface: "tap0"}, b: vrf.AC{Interface: "trunk", VLAN: 7}},
+		"altname of tenant-a": {a: vrf.AC{Interface: "tap0"}, b: vrf.AC{Interface: "tapb"}, refuse: true, port: func(t *testing.T) {
+			addTap(t, "tapb")
+			if err := netlink.LinkAddAltName(kernelLink(t, "tapb"), "tap0"); err != nil {
+				t.Skipf("altnames: %v", err)
+			}
+		}},
+	} {
+		for _, kind := range []string{"vrf", "bridge"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				withKernelNetns(t)
+				addTap(t, "tap0")
+				v, m := newKernelIngress(t)
+				joinTenantA(t, v, m, kind)
+				if err := netlink.LinkDel(kernelLink(t, "tap0")); err != nil {
+					t.Fatal(err)
+				}
+				tc.port(t)
+				v.cfg.VRFs.Entries = nil
+				for tenant, ac := range map[string]vrf.AC{"tenant-a": tc.a, "tenant-b": tc.b} {
+					v.cfg.VRFs.Entries = append(v.cfg.VRFs.Entries, config.VRFConfig{Name: tenant, ACs: []config.VRFACConfig{{Interface: ac.Interface, VLAN: ac.VLAN}}})
+				}
+				if err := v.InitResourceManager(); err != nil {
+					t.Fatal(err)
+				}
+				next := vrf.NewManager()
+				for tenant, ac := range map[string]vrf.AC{"tenant-a": tc.a, "tenant-b": tc.b} {
+					if _, err := next.AddAC(tenant, ac); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := next.Reconcile(vrf.ResolveByName, v.mapOps); (err != nil) != tc.refuse {
+					t.Errorf("reconcile of the ACs = %v, want an error: %t", err, tc.refuse)
+				}
+				if got := kernelLink(t, "tap0").Attrs().MasterIndex; got != 0 {
+					t.Errorf("tap0 has master %d after the start", got)
+				}
+			})
+		}
+	}
+}
+
 // A bridge member the config names is moved into its bridge at every start.
 func TestStartMovesConfigBridgeMember(t *testing.T) {
 	withKernelNetns(t)

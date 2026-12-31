@@ -122,22 +122,46 @@ host を再起動した後は、どの port にも master がありません。
 そのため次の場合、vinberod は port をそのままにして記録から外し、warning を 1 回出します。
 
 - **port に別の master がある場合。** warning にその master を示します。
-- **port に master がなく、AC が別の VRF にある場合。** warning にその VRF を示します。対象は、port の名前か altname に付けた untagged の AC です。VLAN device では、親の interface に付けた同じ VLAN の AC も対象です。`global` の AC と、port 自身に付けた tagged の AC は対象にしません。
-
-warning には、port を記録どおりの device に戻すコマンドも示します。AC が別の VRF にある場合は、先に AC を移してください。
+- **port に master がなく、port のフレームを分類する AC が別の VRF にある場合。** warning にその VRF を示します。対象は、port の名前と altname に付けた untagged の AC です。VLAN device では、親の interface に付けた同じ VLAN の AC も対象です。記録どおりの VRF に AC があっても、別の VRF に 1 つでもあれば戻しません。
 
 次の場合は、AC が別の VRF にあるとはみなしません。
 
 - AC の VRF と、記録された device の VRF が同じ routing table を使う。
 - 一方が IRB を持つ bridge の L3 VRF で、もう一方がその bridge の所有者である。
-- port を記録している bridge が、AC の VRF の member である。
+- port を記録している bridge が、AC の VRF の member である。手作業 (`ip link set master`) で入れた bridge は、入っているあいだだけ member とみなします。host を再起動すると外れるため、その後は対象になりません。
 - bridge の記録が以前の版のもので、所有者が分からない。
 
 config は起動のたびに適用します。
 config が宣言する member は、別の master があっても config の device に入れ、ほかの device の記録からは warning を出して外します。
-起動のたびに port を別の master から取り戻したい場合は、config で宣言してください。
 
-外した member は、ほかの device がその port を記録していなければ、起動が完了するまで state file に残します。起動が途中で失敗しても、この member の記録は失われません。
+#### 外した member を戻す
+
+warning には、port を記録どおりの device に戻すコマンド (`join`) と、起動のたびに戻すための config の項目 (`in_config`) を示します。
+外した member は、戻さないかぎり、次に host を再起動した後も外れたままです。
+`vinbero vrf show` は外した member を表示します (`VrfShow` の `dropped_members`)。port が再び記録されるか、vinberod を次に起動するまで表示します。
+
+AC が別の VRF にあるあいだは、コマンドで戻しても次の host の再起動までしか続きません。再起動後も戻すには、次のいずれかを行ってください。
+
+- AC を記録どおりの device の VRF に移してから (config が宣言する AC は config で移します)、コマンドを実行する。
+- config で、port を記録どおりの device の member として宣言する。port に別の master がある場合も、起動のたびに取り戻します。
+- AC の VRF でその bridge を使う場合は、config か `vinbero vrf create` で bridge をその VRF の device の member として宣言し、コマンドも実行する。
+
+#### 名前だけで戻す port
+
+master のない port は、記録と食い違うものがなければ名前だけで戻します。次の port も対象です。
+
+- AC がない port
+- trunk のように、tagged の AC だけを持つ port (どの VRF の AC でも)
+- `global` の AC を持つ port
+- L2 headend の circuit だけを持つ port (別の bridge domain の circuit でも)
+
+記録された member の名前を別の tenant の port に使う場合は、vinberod の起動前に、新しい port に master か untagged の AC を設定してください。
+
+#### 完了しなかった起動
+
+外した member は、ほかの device がその port を記録していなければ、起動が完了するまで state file に残します。起動が途中で失敗しても、この member の記録は失われず、次の起動で決め直します。
+起動の完了前に vinberod が強制終了され、続いて host が再起動した場合は、別の master があった port も次の起動時には master がありません。このとき、AC が別の VRF になければ、記録どおりの device に戻します。
+
 `runtime_members` にある port がホストに存在しない場合は、記録から外します。
 
 ### VRF の BGP binding

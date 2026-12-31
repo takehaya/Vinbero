@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -87,15 +88,17 @@ func (o portOwners) devicesOf(p memberPort) []string {
 	return slices.Compact(out)
 }
 
-// acVRFsOf returns the VRFs the port has its AC in: the untagged AC on one of
-// its names, or for a VLAN device the AC of that VLAN on its parent. A tagged
-// AC on the port itself does not count, since a trunk carries the VLANs of
-// several VRFs. With an error the parent's AC is not known.
+// acVRFsOf returns the VRFs of the ACs that classify the port's own frames:
+// the untagged AC on each of its names, and for a VLAN device the AC of that
+// VLAN on its parent, since XDP there looks {parent, VLAN} up before the
+// kernel hands the frame to the VLAN device. A tagged AC on the port itself
+// does not count: a trunk carries the VLANs of several VRFs. With an error the
+// parent's AC is not known.
 func (o portOwners) acVRFsOf(port netlink.Link) ([]string, error) {
 	var out []string
 	find := func(l netlink.Link, vlan uint16) {
 		for _, name := range linkNames(l) {
-			if vrf, ok := o.acs[acKey{name, vlan}]; ok {
+			if vrf, ok := o.acs[acKey{name, vlan}]; ok && !slices.Contains(out, vrf) {
 				out = append(out, vrf)
 			}
 		}
@@ -211,19 +214,15 @@ func (m *ResourceManager) leaveForeignLocked(p *sharedPort, owners portOwners, d
 		return
 	}
 	port := memberPort{name: p.name, link: p.link}
-	leave := func(foreign func(memberList) bool, why string, fields func(memberList) []zap.Field) {
+	if configured := owners.devicesOf(port); len(configured) > 0 {
 		p.lists = slices.DeleteFunc(p.lists, func(l memberList) bool {
-			if !foreign(l) {
+			if slices.Contains(configured, l.device) {
 				return false
 			}
-			m.leaveLocked(l, port, why, fields(l)...)
+			m.leaveLocked(l, port, "the config makes a recorded member one of another device; dropping it from the record",
+				"the config makes it a member of "+strings.Join(configured, ", "), zap.Strings("config_device", configured))
 			return true
 		})
-	}
-	if configured := owners.devicesOf(port); len(configured) > 0 {
-		leave(func(l memberList) bool { return !slices.Contains(configured, l.device) },
-			"the config makes a recorded member one of another device; dropping it from the record",
-			func(memberList) []zap.Field { return []zap.Field{zap.Strings("config_device", configured)} })
 		return
 	}
 	if master := p.link.Attrs().MasterIndex; master != 0 {
@@ -239,21 +238,46 @@ func (m *ResourceManager) leaveForeignLocked(p *sharedPort, owners portOwners, d
 		p.lists = nil
 		return
 	}
-	vrfs, err := owners.acVRFsOf(p.link)
-	if err != nil {
+	var err error
+	if p.acVRFs, err = owners.acVRFsOf(p.link); err != nil {
 		m.logger.Warn("cannot tell whether the AC of a recorded member is in another VRF",
 			zap.String("member", p.name), zap.Error(err))
 	}
-	if len(vrfs) == 0 {
-		return
+	m.leaveOtherVRFsPortLocked(p, port)
+}
+
+// leaveOtherVRFsPortLocked is leaveForeignLocked for a port without a master
+// that has ACs. One AC in a VRF the recording device does not serve keeps the
+// port out, whatever the others say: each of them classifies all frames the
+// device would get from this port, so none outweighs another. That holds for
+// an untagged AC in the recorded VRF and the parent's AC of the VLAN in
+// another one as well as the other way round, and for ACs of two VRFs on two
+// names of the port, which fail the start later. Tagged ACs on the port are
+// not among them (acVRFsOf): a trunk with the VLANs of several VRFs is joined
+// by its record. Callers hold m.mu.
+func (m *ResourceManager) leaveOtherVRFsPortLocked(p *sharedPort, port memberPort) {
+	type foreign struct {
+		list memberList
+		vrfs []string // of the ACs its device does not serve
 	}
-	leave(func(l memberList) bool {
-		return !slices.ContainsFunc(vrfs, func(vrf string) bool { return m.servesLocked(l, vrf) })
-	}, "a recorded member has no master, and its AC is in another VRF; not joining it and dropping it from the record. "+
-		"If it belongs to the recorded device, move the AC and join it again",
-		func(l memberList) []zap.Field {
-			return []zap.Field{zap.Strings("ac_vrf", vrfs), zap.String("join", m.joinCommandLocked(l, port))}
-		})
+	var left []foreign
+	p.lists = slices.DeleteFunc(p.lists, func(l memberList) bool {
+		vrfs := slices.DeleteFunc(slices.Clone(p.acVRFs), func(vrf string) bool { return m.servesLocked(l, vrf) })
+		if len(vrfs) > 0 {
+			left = append(left, foreign{l, vrfs})
+		}
+		return len(vrfs) > 0
+	})
+	for _, f := range left {
+		fields := append([]zap.Field{zap.Strings("ac_vrf", f.vrfs)}, m.rejoinLocked(f.list, port, f.vrfs)...)
+		if len(p.lists) > 0 {
+			fields = append(fields, zap.String("kept_in", p.heir()))
+		}
+		m.leaveLocked(f.list, port, "a recorded member has no master, and its AC is in another VRF; not joining it and dropping it from the record. "+
+			"If it belongs to the recorded device, move the AC (in the config, if that declares it) and join it again, or declare the port in the config: "+
+			"with the AC where it is, a join by command lasts only until the next reboot of the host",
+			"its AC is in VRF "+strings.Join(f.vrfs, ", "), fields...)
+	}
 }
 
 // planStart is planMembers for the create-time members a record lists, at a
@@ -291,20 +315,25 @@ func (m *ResourceManager) leaveInMasterLocked(l memberList, p memberPort) {
 	if master, err := linkByIndex(index); err == nil {
 		name = master.Attrs().Name
 	}
-	m.leaveLocked(l, p, "a recorded member has another master now; leaving it there and dropping it from the record",
-		zap.String("master", name), zap.Int("master_ifindex", index), zap.String("join", m.joinCommandLocked(l, p)))
+	reason := "it has another master, " + name
+	if name == "" {
+		reason = fmt.Sprintf("it has another master, ifindex %d", index)
+	}
+	m.leaveLocked(l, p, "a recorded member has another master now; leaving it there and dropping it from the record", reason,
+		append([]zap.Field{zap.String("master", name), zap.Int("master_ifindex", index)}, m.rejoinLocked(l, p, nil)...)...)
 }
 
 // leaveLocked drops the port from the list, with one warning also when the
-// list has it under several names. The state file follows once the start is
-// complete (StartComplete). Callers hold m.mu.
-func (m *ResourceManager) leaveLocked(l memberList, p memberPort, why string, fields ...zap.Field) {
+// list has it under several names. DroppedMembers reports it with the reason,
+// and the state file follows once the start is complete (StartComplete).
+// Callers hold m.mu.
+func (m *ResourceManager) leaveLocked(l memberList, p memberPort, why, reason string, fields ...zap.Field) {
 	names, before := p.names(), len(m.leftMembers)
 	*l.names = slices.DeleteFunc(*l.names, func(n string) bool {
 		if !slices.Contains(names, n) {
 			return false
 		}
-		m.leftMembers = append(m.leftMembers, leftMember{l.device, l.runtime, n})
+		m.leftMembers = append(m.leftMembers, leftMember{DroppedMember{Device: l.device, Name: n, Reason: reason}, l.runtime, names})
 		return true
 	})
 	if len(m.leftMembers) == before {
@@ -313,19 +342,67 @@ func (m *ResourceManager) leaveLocked(l memberList, p memberPort, why string, fi
 	m.logger.Warn(why, append([]zap.Field{zap.String("member", p.name), zap.String("recorded_in", l.device)}, fields...)...)
 }
 
-// leftMember is a member a start dropped from a record.
+// DroppedMember is a member this run's start dropped from the record of a
+// bridge or VRF device, because the port belongs elsewhere.
+type DroppedMember struct{ Device, Name, Reason string }
+
+// leftMember is a DroppedMember with the list it was in and all names of its
+// port.
 type leftMember struct {
-	device  string
+	DroppedMember
 	runtime bool
-	name    string
+	names   []string
+}
+
+// DroppedMembers returns the members the start dropped, without the ports
+// that another record kept (StartComplete) or that joined a device since
+// (portJoinedLocked).
+func (m *ResourceManager) DroppedMembers() []DroppedMember {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []DroppedMember
+	for _, left := range m.leftMembers {
+		out = append(out, left.DroppedMember)
+	}
+	return out
+}
+
+// portJoinedLocked forgets that the start dropped the port of these names: a
+// device has it now, and it may leave that one on purpose. Callers hold m.mu.
+func (m *ResourceManager) portJoinedLocked(names []string) {
+	m.leftMembers = slices.DeleteFunc(m.leftMembers, func(left leftMember) bool {
+		return slices.ContainsFunc(names, func(n string) bool { return slices.Contains(left.names, n) })
+	})
+}
+
+// deviceDeletedLocked forgets the members the start dropped from the device's
+// record: the next device of the name has nothing to do with them. Callers
+// hold m.mu.
+func (m *ResourceManager) deviceDeletedLocked(device string) {
+	m.leftMembers = slices.DeleteFunc(m.leftMembers, func(left leftMember) bool { return left.Device == device })
+}
+
+func recordedNames(lists []memberList) map[string]bool {
+	recorded := map[string]bool{}
+	for _, l := range lists {
+		for _, name := range *l.names {
+			recorded[name] = true
+		}
+	}
+	return recorded
 }
 
 // StartComplete saves what the start dropped from the records
-// (withLeftMembers). Call it once nothing can fail the start any more.
+// (withLeftMembersLocked), and forgets the ports another record kept. Call it
+// once nothing can fail the start any more.
 func (m *ResourceManager) StartComplete() {
 	m.mu.Lock()
 	left := len(m.leftMembers)
-	m.leftMembers = nil
+	recorded := recordedNames(m.memberListsLocked())
+	m.leftMembers = slices.DeleteFunc(m.leftMembers, func(left leftMember) bool {
+		return slices.ContainsFunc(left.names, func(n string) bool { return recorded[n] })
+	})
+	m.startComplete = true
 	m.mu.Unlock()
 	if left == 0 {
 		return
@@ -341,25 +418,40 @@ func (m *ResourceManager) StartComplete() {
 // the next one must find the record. A port another record has got meanwhile
 // is not put back. Callers hold m.mu.
 func (m *ResourceManager) withLeftMembersLocked() *ManagedState {
-	if len(m.leftMembers) == 0 {
+	if m.startComplete || len(m.leftMembers) == 0 {
 		return m.state
 	}
 	s := *m.state
 	s.Bridges, s.VRFs = slices.Clone(s.Bridges), slices.Clone(s.VRFs)
 	lists := memberLists(&s)
-	recorded := map[string]bool{}
-	for _, l := range lists {
-		for _, name := range *l.names {
-			recorded[name] = true
-		}
-	}
+	recorded := recordedNames(lists)
 	for _, left := range m.leftMembers {
-		i := slices.IndexFunc(lists, func(l memberList) bool { return l.device == left.device && l.runtime == left.runtime })
-		if i >= 0 && !recorded[left.name] {
-			*lists[i].names = append(slices.Clip(*lists[i].names), left.name)
+		i := slices.IndexFunc(lists, func(l memberList) bool { return l.device == left.Device && l.runtime == left.runtime })
+		if i >= 0 && !recorded[left.Name] {
+			*lists[i].names = append(slices.Clip(*lists[i].names), left.Name)
 		}
 	}
 	return &s
+}
+
+// rejoinLocked are the log fields that say how the port gets back into the
+// list's device: by command, and at every start by the config. acVRFs are the
+// VRFs of its ACs the device does not serve; a bridge serves one of them as a
+// member of that VRF's device, but the port's record is gone, so it takes the
+// command too. Callers hold m.mu.
+func (m *ResourceManager) rejoinLocked(l memberList, p memberPort, acVRFs []string) []zap.Field {
+	port, vrf, key := p.link.Attrs().Name, l.vrf, "members"
+	if l.bridge {
+		key = "bridge.members"
+	}
+	if vrf == "" {
+		vrf = l.device
+	}
+	config := fmt.Sprintf("add %s to %s of VRF %s", port, key, vrf)
+	if l.bridge && len(acVRFs) == 1 && m.tableOfLocked(acVRFs[0]) != 0 {
+		config += fmt.Sprintf("; or add %s to members of VRF %s and run the join command", l.device, acVRFs[0])
+	}
+	return []zap.Field{zap.String("join", m.joinCommandLocked(l, p)), zap.String("in_config", config)}
 }
 
 // joinCommandLocked is the command that puts the port into the list's device

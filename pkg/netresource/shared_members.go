@@ -23,6 +23,7 @@ type sharedPort struct {
 	errName     string       // the name whose lookup returned err
 	errDevice   string       // the device that recorded errName
 	declaredErr bool         // a declared member's lookup failed
+	acVRFs      []string     // the VRFs of its ACs (acVRFsOf), when it has no master
 	lists       []memberList
 }
 
@@ -33,18 +34,16 @@ type sharedPort struct {
 // both would give it to whichever comes last. The device that has the port now
 // keeps it.
 //
-// When none of them has it, as after a reboot of the host, nothing says which
-// record is the newer one: the port goes where restoring both would put it,
-// the last device that declares it, or the first that has it as a runtime
-// member. Either way a warning names both devices. A failed lookup of a
-// shared port or its master is an error, not a port or master that is gone:
-// the choice is for good. So is one of any declared member, which may be
-// another record's port under an altname. A runtime member's failed lookup
-// does not block the boot when it is the only device recording that port,
-// since it is never taken from another master; when another record's
-// successful lookup identifies it via linkNames as the same port, it is
-// grouped as a shared port and stops the boot. Called by Reconcile with m.mu
-// held.
+// When none of them has it, as after a reboot of the host, the record of the
+// VRF its AC is in keeps it (heir). Either way a warning names both devices. A
+// failed lookup of a shared port or its master is an error, not a port or
+// master that is gone: the choice is for good. So is one of any declared
+// member, which may be another record's port under an altname. A runtime
+// member's failed lookup does not block the boot when it is the only device
+// recording that port, since it is never taken from another master; when
+// another record's successful lookup identifies it via linkNames as the same
+// port, it is grouped as a shared port and stops the boot. Called by Reconcile
+// with m.mu held.
 func (m *ResourceManager) settleMembersLocked() error {
 	owners, devices := m.portOwnersLocked(), deviceIndexes{}
 	for _, p := range m.recordedPortsLocked() {
@@ -188,10 +187,23 @@ func (p *sharedPort) holder() (device string, hasIt bool, err error) {
 			}
 		}
 	}
-	for _, l := range slices.Backward(p.lists) {
+	return p.heir(), false, nil
+}
+
+// heir returns the device that keeps a port none of them has: one of the VRF
+// the port's AC is in. Without such a record, or with several, nothing says
+// which is the newer one: the port goes where restoring them all would put
+// it, the last device that declares it, or the first that has it as a runtime
+// member.
+func (p *sharedPort) heir() string {
+	lists := slices.DeleteFunc(slices.Clone(p.lists), func(l memberList) bool { return !slices.Contains(p.acVRFs, l.vrf) })
+	if len(lists) == 0 {
+		lists = p.lists
+	}
+	for _, l := range slices.Backward(lists) {
 		if !l.runtime {
-			return l.device, false, nil
+			return l.device
 		}
 	}
-	return p.lists[0].device, false, nil
+	return lists[0].device
 }
