@@ -449,6 +449,9 @@ func (m *ResourceManager) leaveLocked(l memberList, p memberPort, why, reason st
 	if len(m.leftMembers) == before {
 		return
 	}
+	if !m.startComplete {
+		m.startDropped = true
+	}
 	m.logger.Warn(why, append([]zap.Field{zap.String("member", p.name), zap.String("recorded_in", l.device)}, fields...)...)
 }
 
@@ -509,7 +512,8 @@ func recordedNames(lists []memberList) map[string]bool {
 // once nothing can fail the start any more.
 func (m *ResourceManager) StartComplete() {
 	m.mu.Lock()
-	left := len(m.leftMembers)
+	save := m.startDropped
+	m.startDropped = false
 	recorded := recordedNames(m.memberListsLocked())
 	m.leftMembers = slices.DeleteFunc(m.leftMembers, func(left leftMember) bool {
 		return slices.ContainsFunc(left.names, func(n string) bool { return recorded[n] })
@@ -517,7 +521,7 @@ func (m *ResourceManager) StartComplete() {
 	m.startComplete = true
 	m.configPorts = ConfigPorts{Members: m.configPorts.Members}
 	m.mu.Unlock()
-	if left == 0 {
+	if !save {
 		return
 	}
 	if err := m.persist(); err != nil {

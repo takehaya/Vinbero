@@ -149,6 +149,7 @@ The warning has the command that joins the port to the recorded device again (`j
 After startup, the `vrf create` command includes `--no-unreachable-default` if the current VRF opts out, even if its setting differs from the startup config.
 A dropped member that is not joined again stays out after the next host reboot too.
 `vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until the port joins a device again by command or config, you remove it from that bridge with `vinbero vrf bridge-member-remove`, or vinberod starts again. The list is not saved, so after that start only the log of the earlier one names them.
+If you remove the last dropped bridge member during startup and the removal fails to save the change, vinberod retries the save when startup completes.
 A port put back by hand (`ip link set master`) is not recorded and stays out after the next host reboot. The recorded ports are the `members` in `vinbero --json vrf show`.
 
 While the port's AC is in another VRF, a join by command lasts only until the next host reboot. For a lasting join, do one of the following:

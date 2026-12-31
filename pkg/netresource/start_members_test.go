@@ -1175,3 +1175,44 @@ func linkIndex(t *testing.T, name string) int {
 	}
 	return l.Attrs().Index
 }
+
+// The RPC listener starts just before StartComplete. Removing the last
+// dropped port in that window must not lose the startup save on a write error.
+func TestStartCompleteRetriesDroppedPortRemoval(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "sp0")
+	recordPort(t, m, "bridge member", "sp0")
+	setMaster(t, "sp0", "")
+	next, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.SetConfigPorts(ConfigPorts{Members: map[string][]string{"br-b": {"sp0"}}})
+	if err := next.Reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if got := next.DroppedMembers(); len(got) != 1 || got[0].Name != "sp0" {
+		t.Fatalf("dropped members = %v", got)
+	}
+	fail := true
+	writeHook(t, func([]byte) error {
+		if fail {
+			return errors.New("state write failed")
+		}
+		return nil
+	})
+	if err := next.RemoveBridgeMember("br-a", "sp0"); !errors.Is(err, ErrPersist) {
+		t.Fatalf("remove: %v, want ErrPersist", err)
+	}
+	wantDropped(t, next)
+	fail = false
+	next.StartComplete()
+	saved, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in := recordsOf(saved, "sp0"); len(in) != 0 {
+		t.Errorf("removed port still recorded in %v", in)
+	}
+}
