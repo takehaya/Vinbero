@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
@@ -40,6 +43,7 @@ func (f *fakeMACForgetter) ForgetPortMACs(lost func(uint32) bool) (int, error) {
 func newPortLossVinbero(t *testing.T) (*Vinbero, *fakeL2Maps, *fakeMACForgetter) {
 	t.Helper()
 	l2Maps := &fakeL2Maps{
+		ids: map[circuitKey]uint32{},
 		entries: map[circuitKey]bpf.HeadendEntry{
 			{ifindex: 7, vlan: 10}: {BdId: 100},
 			{ifindex: 7, vlan: 20}: {BdId: 200},
@@ -50,6 +54,7 @@ func newPortLossVinbero(t *testing.T) (*Vinbero, *fakeL2Maps, *fakeMACForgetter)
 	// ac7 carries the circuits; eth8 has XDP on it but no circuit, and
 	// eth9 has neither.
 	ops := newFakeLinkOps()
+	v.devOps = ops
 	for name, ifindex := range map[string]int{"ac7": 7, "eth8": 8} {
 		xdp, tc := fmt.Sprintf("xdp:%d", ifindex), fmt.Sprintf("tc:%d", ifindex)
 		ops.open[xdp], ops.open[tc] = 1, 1
@@ -314,5 +319,205 @@ func TestLinkSweepRepairsMissedDFChanges(t *testing.T) {
 	v.sweepLinks(h)
 	if r.adds != 2 || r.withdrawals != 1 || e.DFLinkStatus(id).Running != 2 {
 		t.Fatalf("missed up: %+v", r)
+	}
+}
+
+// Run the actual subscription loop with no notifications. The minute dump
+// cannot repair any of these transitions while the virtual clock advances.
+func TestDFPollClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v, m, f := newPortLossVinbero(t)
+		h := linkState(map[int]uint32{7: portUp, 8: portUp})
+		r := new(sweepESRoutes)
+		e := export.NewEVPNExporter(r, nil, nil, "fc00::1", zap.NewNop())
+		updates, done := make(chan netlink.LinkUpdate), make(chan struct{})
+		// Wait synchronizes completed polls with assertions. The watcher
+		// reads the next sample independently on its own timer.
+		var calls, flags atomic.Uint32
+		flags.Store(portUp)
+		watch := dfLookup{h, func(i int) (netlink.Link, error) {
+			calls.Add(1)
+			if i != 7 {
+				t.Errorf("polled unrelated port %d", i)
+			}
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: i, Name: "ac7", RawFlags: flags.Load()}}, nil
+		}}
+		go v.watchOnce(watch, updates, make(chan struct{}), done)
+		defer func() { close(done); close(updates); synctest.Wait() }()
+		synctest.Wait()
+		if err := v.l2.setCircuitSink(e, h.LinkList, h.LinkByIndex); err != nil {
+			t.Fatal(err)
+		}
+		tick := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+		idle := func() {
+			t.Helper()
+			synctest.Wait()
+			before := calls.Load()
+			tick(3 * time.Second)
+			if v.l2.pollTick() != nil || before != calls.Load() {
+				t.Fatalf("idle poll clock or lookups: %d -> %d", before, calls.Load())
+			}
+		}
+		idle() // only single-homed circuits
+		port := LinkID{Name: "ac7", Ifindex: 7}
+		v.l2.linkByIndex = func(uint32) (LinkID, bool, error) { return port, true, nil }
+		put := func(vid, bd uint16) {
+			if err := v.l2.create(circuitOn(port, vid, bd, esi1), h.LinkByIndex); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put(10, 0)
+		idle() // ESI on a point-to-point circuit
+		put(10, 100)
+		put(20, 200)
+		if err := e.EnableES(esi1, "65000:1", netip.MustParseAddr("fc00::1").As16()); err != nil {
+			t.Fatal(err)
+		}
+		before := calls.Load()
+		flags.Store(unix.IFF_UP)
+		tick(999 * time.Millisecond)
+		if calls.Load() != before {
+			t.Fatal("early poll")
+		}
+		tick(time.Millisecond)
+		if r.withdrawals != 1 || len(f.calls) != 1 || !slices.Equal(f.calls[0], []uint32{7}) || e.DFLinkStatus(esi1).Running != 0 {
+			t.Fatalf("missed DOWN: %+v, flushes %v", r, f.calls)
+		}
+		tick(time.Second)
+		if len(f.calls) != 1 || r.withdrawals != 1 {
+			t.Fatal("repeated cleanup")
+		}
+		flags.Store(portUp)
+		before = calls.Load()
+		tick(time.Second)
+		if r.adds != 2 || calls.Load() != before+1 || e.DFLinkStatus(esi1).Running != 2 {
+			t.Fatalf("missed UP or duplicate lookups: %+v, calls %d", r, calls.Load()-before)
+		}
+		if err := v.l2.Delete(7, 10); err != nil {
+			t.Fatal(err)
+		}
+		if v.l2.pollTick() == nil {
+			t.Fatal("lost second reference")
+		}
+		put(20, 0)
+		idle()
+		put(20, 200)
+		if err := v.l2.SetCircuitSink(nil); err != nil {
+			t.Fatal(err)
+		}
+		idle()
+		if len(m.entries) != 1 || h.listCalls != 2 {
+			t.Fatal("unexpected pruning or extra dump")
+		}
+	})
+}
+
+type dfLookup struct {
+	*countingLinkLookup
+	lookup func(int) (netlink.Link, error)
+}
+
+func (h dfLookup) LinkByIndex(index int) (netlink.Link, error) { return h.lookup(index) }
+
+func TestDFPollRotation(t *testing.T) {
+	v, m, _ := newPortLossVinbero(t)
+	h := linkState(nil)
+	for i := uint32(100); i < 229; i++ {
+		for _, vid := range []uint16{10, 20} {
+			k := circuitKey{i, vid}
+			m.entries[k], m.esi[k] = bpf.HeadendEntry{BdId: 100}, esi1
+		}
+		h.byIndex[int(i)] = &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: int(i), Name: fmt.Sprint(i), RawFlags: portUp}}
+	}
+	if err := v.l2.setCircuitSink(&bootCircuitSink{}, h.LinkList, h.LinkByIndex); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int]int{}
+	for pass := 1; pass <= 3; pass++ {
+		v.pollDFPorts(dfLookup{h, func(i int) (netlink.Link, error) {
+			if i < 100 || seen[i] == pass {
+				t.Fatalf("ineligible or repeated port %d", i)
+			}
+			seen[i] = pass
+			return h.LinkByIndex(i)
+		}})
+		if len(seen) != min(pass*64, 129) || h.indexCalls != pass*64 {
+			t.Fatalf("pass %d: %d ports in %d lookups", pass, len(seen), h.indexCalls)
+		}
+	}
+	if _, err := v.l2.Flush(); err != nil || v.l2.pollTick() != nil {
+		t.Fatalf("flush: %v", err)
+	}
+}
+
+func TestDFPollStaleSample(t *testing.T) {
+	v, m, f := newPortLossVinbero(t)
+	m.esi[circuitKey{7, 10}] = esi1
+	h := linkState(map[int]uint32{7: portUp})
+	r := new(sweepESRoutes)
+	e := export.NewEVPNExporter(r, nil, nil, "fc00::1", zap.NewNop())
+	start := func() {
+		if err := v.l2.setCircuitSink(e, h.LinkList, h.LinkByIndex); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start()
+	if err := e.EnableES(esi1, "65000:1", netip.MustParseAddr("fc00::1").As16()); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{unix.EINTR, netlink.ErrDumpInterrupted} {
+		v.pollDFPorts(dfLookup{h, func(int) (netlink.Link, error) { return nil, err }})
+	}
+	down := linkState(map[int]uint32{7: 0})
+	down.byIndex[7].Attrs().Name = "other"
+	v.pollDFPorts(down)
+	down.byIndex[7].Attrs().Name = "ac7"
+	down.byIndex[7].Attrs().HardwareAddr = macB
+	v.pollDFPorts(down)
+	down.byIndex[7].Attrs().HardwareAddr = nil
+	ops := v.devOps.(*fakeLinkOps)
+	ops.reused = map[int]bool{7: true}
+	v.pollDFPorts(down)
+	delete(ops.reused, 7)
+	v.pollDFPorts(dfLookup{h, func(i int) (netlink.Link, error) {
+		// A new attachment can also have a working XDP link.
+		replacement := *v.byIfindex[i]
+		v.putAttachedLocked(&replacement)
+		return down.LinkByIndex(i)
+	}})
+	v.pollDFPorts(dfLookup{h, func(i int) (netlink.Link, error) {
+		start() // same key and device, new generation
+		return down.LinkByIndex(i)
+	}})
+	for _, err := range []error{nil, unix.EINTR} {
+		calls := 0
+		v.pollDFPorts(dfLookup{h, func(i int) (netlink.Link, error) {
+			calls++
+			if calls == 1 {
+				return nil, netlink.LinkNotFoundError{}
+			}
+			return h.byIndex[i], err
+		}})
+		if calls != 2 {
+			t.Fatalf("confirmation calls %d", calls)
+		}
+	}
+	if r.withdrawals != 0 || len(f.calls) != 0 || len(m.entries) != 2 || e.DFLinkStatus(esi1).Running != 1 {
+		t.Fatalf("changed state on stale or interrupted sample: %+v, MACs %v, circuits %v", r, f.calls, m.entries)
+	}
+	misses := 0
+	v.pollDFPorts(dfLookup{h, func(int) (netlink.Link, error) {
+		misses++
+		if misses == 2 {
+			start()
+		}
+		return nil, netlink.LinkNotFoundError{}
+	}})
+	if len(m.entries) != 2 || len(f.calls) != 0 {
+		t.Fatal("late confirmation removed a new generation")
+	}
+	v.pollDFPorts(linkState(nil))
+	if len(m.entries) != 0 || len(f.calls) != 1 || v.l2.pollTick() != nil || e.DFLinkStatus(esi1).Total != 0 {
+		t.Fatalf("confirmed deletion left circuits %v, MAC flushes %v", m.entries, f.calls)
 	}
 }
