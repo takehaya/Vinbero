@@ -46,6 +46,58 @@ static __noinline int gtp6d_srh_fits_packet(const struct ipv6hdr *ip6h,
     return srh_packet_fits(ip6h, srh, data_end);
 }
 
+// process_end_m_gtp6_d left the packet as it arrived: it is not a GTP-U
+// packet, or one the SID cannot convert.
+#define GTP6D_NOT_CONVERTED (-1)
+
+// A packet with Segments Left above 0 that End.M.GTP6.D does not convert, or
+// one other than UDP at End.M.GTP6.D.Di. RFC 9433 Sec.6.3 and 6.4 (S02-S03)
+// discard it. Here it is dropped, as SEGMENTS_LEFT_DROP, only when it looks
+// like a bounce: it is untagged, and the port's route sends it out of the
+// port it came in on with its two MAC addresses swapped, back to the node
+// whose route led here.
+//
+// The kernel gets every other one, since a lookup on the port cannot tell
+// where it ends. The SID can be an address in the VRF of a VLAN device or of
+// the bridge above the port, and the kernel then processes the segment; or
+// the route leads to the node that owns the SID. A loop of tagged packets, or
+// one through another interface, is therefore not stopped here: it ends with
+// the Hop Limit. No ICMPv6 Parameter Problem is sent, as for the other drops
+// of this program.
+//
+// Two devices above the port do not show in the frame: a VLAN device whose
+// tag the NIC removed before XDP, and an ipvlan device. A SID that one of
+// them owns in another VRF needs a port's route that does not lead back, for
+// example a blackhole route for the locator.
+//
+// __noinline keeps the lookup's parameters off the caller's stack.
+static __noinline int gtp6d_segments_left(struct xdp_md *ctx)
+{
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = (void *)(long)ctx->data;
+    struct ipv6hdr *ip6h = (void *)(eth + 1);
+    struct bpf_fib_lookup p = {};
+
+    if ((void *)(ip6h + 1) > data_end || eth->h_proto != bpf_htons(ETH_P_IPV6))
+        return XDP_PASS;
+
+    // Protocol and flow label pick the kernel's leg of a multipath route.
+    p.family = AF_INET6;
+    p.l4_protocol = ip6h->nexthdr;
+    p.flowinfo = ipv6_flow_label(ip6h);
+    __builtin_memcpy(p.ipv6_src, &ip6h->saddr, sizeof(p.ipv6_src));
+    __builtin_memcpy(p.ipv6_dst, &ip6h->daddr, sizeof(p.ipv6_dst));
+    p.ifindex = ctx->ingress_ifindex;
+
+    __u32 flags = srv6_fib_global_flags(AF_INET6, p.ipv6_dst);
+    if (bpf_fib_lookup(ctx, &p, sizeof(p), flags) == BPF_FIB_LKUP_RET_SUCCESS &&
+        p.ifindex == ctx->ingress_ifindex &&
+        !__builtin_memcmp(p.dmac, eth->h_source, ETH_ALEN) &&
+        !__builtin_memcmp(p.smac, eth->h_dest, ETH_ALEN))
+        return xdp_drop_ctx(ctx, STATS_SEGMENTS_LEFT_DROP);
+    return XDP_PASS;
+}
+
 // Copy the nchunks * 8 bytes of IPv6 + SRH at l3_offset, and the head before
 // them, from data to scratch. Returns 0, or -1 when the packet is shorter.
 static __always_inline int gtp6d_save_outer_headers(
@@ -166,8 +218,9 @@ static __always_inline int gtp6d_restore_outer_headers(
 // Produces: [Eth][tags?][IPv6(DA=next SID)][SRH(SL--)][Inner IP]
 //
 // The SRv6 packet carries GTP-U payload. This endpoint:
-// 1. Verifies the UDP payload is GTP-U. The tail-call target has already
-//    taken out SL=0 and any other payload (endpoint_not_decapsulated)
+// 1. Verifies the UDP payload is GTP-U. For any other one, and for an SRH
+//    too long for scratch_map, it returns GTP6D_NOT_CONVERTED with the
+//    packet untouched
 // 2. Extracts TEID/QFI from GTP-U headers
 // 3. Strips UDP + GTP-U portion, advances SRv6 (decrement SL, update DA)
 //    and spends a hop of the Hop Limit
@@ -194,12 +247,10 @@ static __always_inline int process_end_m_gtp6_d(
     // Parse GTP-U from the payload after SRH
     int srh_total_len = 8 + (srh->hdrlen * 8);
     void *udp_ptr = (void *)srh + srh_total_len;
-    if (udp_ptr + sizeof(struct udphdr) > data_end)
-        return XDP_PASS;
 
     struct gtpu_parsed gtp_info = {};
     if (gtpu_parse(udp_ptr, data_end, &gtp_info) != 0)
-        return XDP_PASS;
+        return GTP6D_NOT_CONVERTED;
 
     void *inner_ptr = (void *)udp_ptr + sizeof(struct udphdr) + gtp_info.hdr_total_len;
     __u8 inner_nexthdr;
@@ -240,9 +291,8 @@ static __always_inline int process_end_m_gtp6_d(
         return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     // Check scratch feasibility BEFORE mutating any headers.
-    // If we can't do mid-packet stripping, return XDP_PASS with the packet untouched.
     if (nchunks > GTP6D_MAX_CHUNKS)
-        return XDP_PASS;
+        return GTP6D_NOT_CONVERTED;
 
     __u32 scratch_key = 0;
     struct scratch_buf *scratch = bpf_map_lookup_elem(&scratch_map, &scratch_key);
@@ -363,17 +413,14 @@ static __always_inline int process_end_m_gtp6_d_nosrh(
 // ========== End.M.GTP6.D.Di: GTP-U/IPv6 → SRv6 Drop-In (RFC 9433) ==========
 //
 // Receives: [Eth][IPv6(DA=SID)][SRH][UDP:2152][GTP-U(+ext)][Inner IP]
-// Produces: [Eth][IPv6(DA=SID, SL unchanged)][SRH][Inner IP]
+// Produces: the packet as it arrived, for the kernel
 //
-// Drop-In mode: minimal changes to existing infrastructure.
-// - Does NOT decrement SL or update DA
-// - Simply strips GTP-U tunnel and updates SRH nexthdr
-// - Passes to kernel for further SRv6 processing
-// - A tunnel payload the kernel would forward unchanged is dropped, as at
-//   End.M.GTP6.D (endpoint_not_decapsulated)
-//
-// This allows deploying SRv6 with minimal changes to the existing GTP-U infrastructure.
-// The kernel SRv6 stack handles the subsequent segment processing.
+// Drop-In mode: the kernel's SRv6 stack processes the segment, which needs
+// the SID to be an address of this node with seg6_enabled, or to have a
+// seg6local route. Nothing is converted: changing the SRH's Next Header while
+// the UDP and GTP-U headers stay would make the packet inconsistent. UDP
+// goes to the kernel without a lookup. For any other payload a packet that
+// only bounces is dropped (gtp6d_segments_left).
 static __always_inline int process_end_m_gtp6_d_di(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -386,24 +433,11 @@ static __always_inline int process_end_m_gtp6_d_di(
     if (!gtp6d_srh_fits_packet(ip6h, srh, data_end))
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
-    if (srh->segments_left == 0 || srh->nexthdr != IPPROTO_UDP)
+    if (srh->segments_left == 0)
         return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
-
-    // Parse GTP-U to determine header size
-    int srh_total_len = 8 + (srh->hdrlen * 8);
-    void *udp_ptr = (void *)srh + srh_total_len;
-    if (udp_ptr + sizeof(struct udphdr) > data_end)
+    if (srh->nexthdr == IPPROTO_UDP)
         return XDP_PASS;
-
-    struct gtpu_parsed gtp_info = {};
-    if (gtpu_parse(udp_ptr, data_end, &gtp_info) != 0)
-        return XDP_PASS;
-
-    // Drop-In: pass the packet to kernel without any modification.
-    // Modifying nexthdr while GTP-U bytes remain would create an inconsistent
-    // packet (nexthdr says IPv4/IPv6 but actual bytes are UDP+GTP-U).
-    // The kernel processes the packet as-is with nexthdr=UDP.
-    return XDP_PASS;
+    return gtp6d_segments_left(ctx);
 }
 
 // ========== End.M.GTP6.E: SRv6 → GTP-U/IPv6 (RFC 9433) ==========
