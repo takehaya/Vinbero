@@ -783,6 +783,7 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
 [Section 15 of RFC 7432](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) specifies the lowest PE IP address for a tie across different segments and calls for the losing PE to withdraw its route.
 Vinbero does not withdraw its local RT2 on a sequence tie, regardless of the ESIs or PE addresses.
 This holds when both routes omit the MAC Mobility community or both carry the same sequence number.
+It is about a MAC that the PE has as a local FDB entry. The MAC+IP route of a silent host, whose entry has aged out, is withdrawn when another PE's route becomes its FDB entry. [Multi-homing](#multi-homing-rt4--df-election--split-horizon) gives the details and an exception.
 When the ESIs differ, GoBGP compares the peer's source address with the local path's unset source address, which sorts before every peer address.
 
 Suppose two Vinbero PEs each learn the same MAC locally and advertise fresh, non-sticky RT2s with different RDs and equal sequences.

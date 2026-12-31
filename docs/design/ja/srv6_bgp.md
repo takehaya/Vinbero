@@ -769,6 +769,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 [RFC 7432 §15](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) では、異なる segment で同順位になった場合、IP アドレスが最も小さい PE を選び、選ばれなかった PE は自分の経路を取り下げると定めています。
 Vinbero は、ESI や PE のアドレスにかかわらず、sequence number が並んだだけでは自 PE の RT2 を取り下げません。
 双方に MAC Mobility community がない場合も、双方が同じ sequence number を広告した場合も同様です。
+これは、その MAC の local な FDB entry が自 PE にある場合の動作です。通信していないホストの entry が期限切れになった後、ほかの PE の経路が FDB entry になると、自 PE はそのホストの MAC+IP 経路を取り下げます。詳細と例外は [multi-homing](#multi-homing-rt4--df-election--split-horizon) を参照してください。
 ESI が異なるとき、GoBGP は相手の送信元アドレスと local path の送信元アドレスを比較します。
 local path の送信元アドレスは未設定で、どの相手のアドレスよりも小さい値として扱われます。
 
