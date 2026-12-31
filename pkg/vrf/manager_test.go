@@ -28,6 +28,7 @@ type fakeProg struct {
 	policyErr    error
 	irbErr       error
 	irbPolicyErr error
+	onIngress    func() // runs during SetIngressVrf, after the map has changed
 }
 
 func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
@@ -35,6 +36,9 @@ func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
 		return f.err
 	}
 	f.mapping = m
+	if f.onIngress != nil {
+		f.onIngress()
+	}
 	return nil
 }
 func (f *fakeProg) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error {

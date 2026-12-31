@@ -8,6 +8,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -134,7 +135,12 @@ func testAttachKeepsMaster(t *testing.T, kind, now string) {
 	v, m := newKernelIngress(t)
 	master := joinTenantA(t, v, m, kind)
 	want := addKernelAC(t, v, m, "tenant-a", "tap0")
+	core, logs := observer.New(zap.WarnLevel)
+	m.SetLogger(zap.New(core))
 	old := attachKeepingMasters(t, v, "tap0")
+	if logs.Len() != 0 {
+		t.Fatalf("attaching a port that has its master warned: %v", logs.All())
+	}
 
 	if now != "same tenant" {
 		if err := v.DetachDevice("tap0"); err != nil {
@@ -158,8 +164,7 @@ func testAttachKeepsMaster(t *testing.T, kind, now string) {
 		want = addKernelAC(t, v, m, "tenant-b", "tap0")
 	}
 
-	core, logs := observer.New(zap.WarnLevel)
-	m.SetLogger(zap.New(core))
+	_ = logs.TakeAll()
 	d := attachKeepingMasters(t, v, "tap0")
 	if xdp, _ := attachedPrograms(t, "tap0"); !xdp {
 		t.Fatal("XDP is not on tap0")
@@ -177,6 +182,122 @@ func testAttachKeepsMaster(t *testing.T, kind, now string) {
 	attachKeepingMasters(t, v, "tap0")
 	if warned := logs.FilterField(zap.String("recorded_master", master)); warned.Len() != 1 {
 		t.Fatalf("a repeated attach warned again: %v", warned.All())
+	}
+}
+
+// A start reads the same records. It joins the port to its former tenant only
+// if the config does not say that it is another one's.
+func TestStartKeepsPortInItsTenant(t *testing.T) {
+	const tap = "tap0"
+	for _, kind := range []string{"vrf", "bridge"} {
+		for name, tc := range map[string]struct {
+			tenantB config.VRFConfig
+			joined  bool
+		}{
+			"another tenant's AC":   {tenantB: config.VRFConfig{Name: "tenant-b", ACs: []config.VRFACConfig{{Interface: tap}}}},
+			"another tenant's VLAN": {tenantB: config.VRFConfig{Name: "tenant-b", ACs: []config.VRFACConfig{{Interface: tap, VLAN: 7}}}, joined: true},
+			"no AC":                 {joined: true},
+		} {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				withKernelNetns(t)
+				addTap(t, tap)
+				v, m := newKernelIngress(t)
+				master := kernelLink(t, joinTenantA(t, v, m, kind)).Attrs().Index
+				if err := netlink.LinkDel(kernelLink(t, tap)); err != nil {
+					t.Fatal(err)
+				}
+				addTap(t, tap)
+				v.cfg.VRFs.Entries = []config.VRFConfig{tc.tenantB}
+				if err := v.InitResourceManager(); err != nil {
+					t.Fatal(err)
+				}
+				if got := kernelLink(t, tap).Attrs().MasterIndex; (got == master) != tc.joined || !tc.joined && got != 0 {
+					t.Errorf("tap0 has master %d after the start; tenant-a's is %d", got, master)
+				}
+			})
+		}
+	}
+}
+
+// The port of tenant-a's record belongs to tenant-b now, but an AC of
+// tenant-a still names its frames too. With ACs of both tenants on the port's
+// own names the start fails later, and the port must not be left behind in
+// tenant-a.
+func TestStartLeavesPortOfTwoTenants(t *testing.T) {
+	addVLAN := func(t *testing.T) {
+		addTap(t, "trunk")
+		if err := netlink.LinkAdd(&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "tap0", ParentIndex: kernelLink(t, "trunk").Attrs().Index}, VlanId: 7}); err != nil {
+			t.Skipf("VLAN device: %v", err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		port   func(*testing.T)
+		a, b   vrf.AC
+		refuse bool // the ACs, by the reconcile that follows
+	}{
+		"VLAN of tenant-a, untagged AC of tenant-b": {port: addVLAN, a: vrf.AC{Interface: "trunk", VLAN: 7}, b: vrf.AC{Interface: "tap0"}},
+		"VLAN of tenant-b, untagged AC of tenant-a": {port: addVLAN, a: vrf.AC{Interface: "tap0"}, b: vrf.AC{Interface: "trunk", VLAN: 7}},
+		"altname of tenant-a": {a: vrf.AC{Interface: "tap0"}, b: vrf.AC{Interface: "tapb"}, refuse: true, port: func(t *testing.T) {
+			addTap(t, "tapb")
+			if err := netlink.LinkAddAltName(kernelLink(t, "tapb"), "tap0"); err != nil {
+				t.Skipf("altnames: %v", err)
+			}
+		}},
+	} {
+		for _, kind := range []string{"vrf", "bridge"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				withKernelNetns(t)
+				addTap(t, "tap0")
+				v, m := newKernelIngress(t)
+				joinTenantA(t, v, m, kind)
+				if err := netlink.LinkDel(kernelLink(t, "tap0")); err != nil {
+					t.Fatal(err)
+				}
+				tc.port(t)
+				v.cfg.VRFs.Entries = nil
+				for tenant, ac := range map[string]vrf.AC{"tenant-a": tc.a, "tenant-b": tc.b} {
+					v.cfg.VRFs.Entries = append(v.cfg.VRFs.Entries, config.VRFConfig{Name: tenant, ACs: []config.VRFACConfig{{Interface: ac.Interface, VLAN: ac.VLAN}}})
+				}
+				if err := v.InitResourceManager(); err != nil {
+					t.Fatal(err)
+				}
+				next := vrf.NewManager()
+				for tenant, ac := range map[string]vrf.AC{"tenant-a": tc.a, "tenant-b": tc.b} {
+					if _, err := next.AddAC(tenant, ac); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := next.Reconcile(vrf.ResolveByName, v.mapOps); (err != nil) != tc.refuse {
+					t.Errorf("reconcile of the ACs = %v, want an error: %t", err, tc.refuse)
+				}
+				if got := kernelLink(t, "tap0").Attrs().MasterIndex; got != 0 {
+					t.Errorf("tap0 has master %d after the start", got)
+				}
+			})
+		}
+	}
+}
+
+// A bridge member the config names is moved into its bridge at every start.
+func TestStartMovesConfigBridgeMember(t *testing.T) {
+	withKernelNetns(t)
+	addTap(t, "tap0")
+	v, m := newKernelIngress(t)
+	master := kernelLink(t, joinTenantA(t, v, m, "bridge"))
+	other := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-op"}}
+	if err := netlink.LinkAdd(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetMaster(kernelLink(t, "tap0"), other); err != nil {
+		t.Fatal(err)
+	}
+	v.cfg.VRFs.Entries = []config.VRFConfig{{Name: "tenant-a",
+		Bridge: &config.VRFBridgeConfig{Name: "br-a", BdID: 100, Members: []string{"tap0"}}}}
+	if err := v.InitResourceManager(); err != nil {
+		t.Fatal(err)
+	}
+	if got := kernelLink(t, "tap0").Attrs().MasterIndex; got != master.Attrs().Index {
+		t.Errorf("tap0 has master %d, want br-a (%d)", got, master.Attrs().Index)
 	}
 }
 
@@ -225,5 +346,70 @@ func TestReconcileClearsPortWhoseACFollowedRename(t *testing.T) {
 	}
 	if got, _ := ingressOf(t, v, first.Ifindex); got != tenant {
 		t.Errorf("kold4 (%d) is in VRF %d, want %d", first.Ifindex, got, tenant)
+	}
+}
+
+func renameLinks(t *testing.T, renames ...[2]string) {
+	t.Helper()
+	for _, r := range renames {
+		if err := netlink.LinkSetName(kernelLink(t, r[0]), r[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// follow has the watcher read the names there are now.
+func follow(v *Vinbero) {
+	present, _ := v.linkOps().links()
+	v.pruneDevices(present, v.linkOps())
+}
+
+// Two ports of one VRF end up with each other's name while the map is being
+// written, after a reconcile resolved one of the names to a third port. The
+// ACs follow, and the third port must leave the VRF. In the second case
+// another VRF's AC waits for the name one of the ports has in between, so the
+// map has that port in the other VRF.
+func TestReconcileClearsPortWhoseNameWasSwappedAway(t *testing.T) {
+	for name, tc := range map[string]struct {
+		other         string
+		before, after [][2]string
+	}{
+		"two ports": {before: [][2]string{{"kp4", "ktmp"}, {"ku0", "kp4"}}, after: [][2]string{{"kp4", "ku0"}, {"kp5", "kp4"}, {"ktmp", "kp5"}}},
+		"another VRF's name in between": {other: "kt5", before: [][2]string{{"kp4", "ktmp"}, {"kp5", "kt5"}, {"ku0", "kp4"}},
+			after: [][2]string{{"kp4", "ku0"}, {"kt5", "kp4"}, {"ktmp", "kp5"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withKernelNetns(t)
+			for _, name := range []string{"kp4", "kp5", "ku0"} {
+				addTap(t, name)
+			}
+			v, m := newKernelIngress(t)
+			tenant := addKernelAC(t, v, m, "tenant", "kp4")
+			addKernelAC(t, v, m, "tenant", "kp5")
+			if tc.other != "" {
+				if _, err := m.AddAC("other", vrf.AC{Interface: tc.other}); err != nil {
+					t.Fatal(err)
+				}
+				m.MarkRuntimeAC("other", vrf.AC{Interface: tc.other}, false)
+				reconcileKernel(t, v, m)
+			}
+			first, second, third := attachIngress(t, v, "kp4"), attachIngress(t, v, "kp5"), attachIngress(t, v, "ku0")
+			renameLinks(t, tc.before...)
+			prog := &hookedProgrammer{Programmer: v.mapOps, afterMap: func() {
+				renameLinks(t, tc.after...)
+				follow(v)
+			}}
+			if err := m.Reconcile(vrf.ResolveByName, prog); err != nil {
+				t.Fatal(err)
+			}
+			if got, mapped := ingressOf(t, v, third.Ifindex); mapped {
+				t.Errorf("ku0 (%d) has no AC but is in VRF %d: %+v", third.Ifindex, got, m.List())
+			}
+			for _, d := range []Device{first, second} {
+				if got, _ := ingressOf(t, v, d.Ifindex); got != tenant {
+					t.Errorf("%s (%d) is in VRF %d, want %d", d.Name, d.Ifindex, got, tenant)
+				}
+			}
+		})
 	}
 }

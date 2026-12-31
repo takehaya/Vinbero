@@ -253,6 +253,7 @@ func TestReconcile_RuntimeMembers(t *testing.T) {
 	if err := m2.Reconcile(); err != nil {
 		t.Fatalf("Reconcile must not fail on a vanished runtime member: %v", err)
 	}
+	m2.StartComplete()
 	got, _ := m2.GetBridgeByName("br-rt")
 	if !slices.Equal(got.RuntimeMembers, []string{"rt-keep0"}) {
 		t.Errorf("runtime members = %v, want [rt-keep0]", got.RuntimeMembers)

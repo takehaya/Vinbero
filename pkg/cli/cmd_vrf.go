@@ -325,6 +325,10 @@ func vrfCommand() *cli.Command {
 							fmt.Printf("vrf %s: member ports without an AC, whose encapsulation the VRF table drops: %s\n",
 								v.GetName(), strings.Join(m, ", "))
 						}
+						for _, d := range v.GetDroppedMembers() {
+							fmt.Printf("vrf %s: the last start of vinberod dropped %s from the members of %s: %s; "+
+								"join it again by command or in the config if it belongs there\n", v.GetName(), d.GetInterfaceName(), d.GetDevice(), d.GetReason())
+						}
 					}
 					return nil
 				},

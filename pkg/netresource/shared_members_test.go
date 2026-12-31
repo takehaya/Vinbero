@@ -161,6 +161,7 @@ func TestFailedMoveKeepsOldRecord(t *testing.T) {
 // old record was updated does, is settled at the start with a warning. The
 // device that has the port keeps it; when none has it, the last one that
 // declares it does.
+// TestStartLeavesSharedMemberWithItsMaster has the port in a third device.
 func TestReconcileSettlesSharedMember(t *testing.T) {
 	const none = ""
 	for _, tc := range []struct {
@@ -172,7 +173,6 @@ func TestReconcileSettlesSharedMember(t *testing.T) {
 		{name: "bridge has it as a runtime member", master: "br-s", want: "br-s", runtime: true},
 		{name: "VRF has it", master: "vrf-s", want: "vrf-s"},
 		{name: "none has it", master: none, want: "vrf-s"},
-		{name: "an unmanaged device has it", master: "br-op", want: "vrf-s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withTestNetns(t)
@@ -185,9 +185,6 @@ func TestReconcileSettlesSharedMember(t *testing.T) {
 			}
 			if _, err := m.CreateBridge("br-s", 100, nil, "evi-s"); err != nil {
 				t.Fatalf("CreateBridge: %v", err)
-			}
-			if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-op"}}); err != nil {
-				t.Fatal(err)
 			}
 			m.state.VRFs[0].Members = []string{"sm-0"}
 			if tc.runtime {
@@ -235,6 +232,33 @@ func TestReconcileSettlesSharedMember(t *testing.T) {
 				t.Errorf("the second start warned: %+v", logs.All())
 			}
 		})
+	}
+}
+
+// A device outside the records has the port: it stays there, and both records
+// drop it.
+func TestStartLeavesSharedMemberWithItsMaster(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "sm-0")
+	recordPort(t, m, "bridge member", "sm-0")
+	m.state.VRFs[0].Members = []string{"sm-0"}
+	if err := m.persist(); err != nil {
+		t.Fatal(err)
+	}
+	addOtherBridge(t, "br-op")
+	setMaster(t, "sm-0", "br-op")
+	want := masterOf(t, "sm-0")
+	next, logs := startOver(t, m, ConfigPorts{})
+	if got := masterOf(t, "sm-0"); got != want {
+		t.Errorf("sm-0 has master %d, want br-op (%d)", got, want)
+	}
+	if in := recordsOf(next, "sm-0"); len(in) != 0 {
+		t.Errorf("sm-0 is recorded in %v", in)
+	}
+	left := logs.FilterField(zap.String("master", "br-op"))
+	if logs.Len() != 2 || left.Len() != 2 {
+		t.Errorf("want one warning for each record, both with br-op, got %+v", logs.All())
 	}
 }
 
@@ -526,7 +550,7 @@ func TestSharedMemberKeptUnderPrimaryName(t *testing.T) {
 		t.Skipf("altnames: %v", err)
 	}
 	m.state.Bridges = []ManagedBridge{{Name: "br-alias", BdID: 200, Members: []string{"pn-0"}}, m.state.Bridges[0]}
-	if err := m.settleSharedMembersLocked(); err != nil {
+	if err := m.settleMembersLocked(); err != nil {
 		t.Fatal(err)
 	}
 	wantOnlyIn(t, m, "pn-0", "br-prod")

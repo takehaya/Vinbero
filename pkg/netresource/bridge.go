@@ -158,6 +158,7 @@ func (m *ResourceManager) DeleteBridge(name string) error {
 		}
 	}
 	m.state.Bridges = filtered
+	m.deviceDeletedLocked(name)
 	m.dropGoneMembersLocked(name, gone)
 	g := m.stageLocked()
 	m.mu.Unlock()
