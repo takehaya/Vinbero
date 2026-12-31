@@ -571,8 +571,10 @@ func TestAutoESIUnpinned(t *testing.T) {
 }
 
 // The circuit remembered for a host was known when the host was learned. A
-// second circuit on its port does not take the host off the segment, neither
-// while its row names both circuits nor once it has aged.
+// second circuit on its port does not take the host off the segment while the
+// row names that circuit. The MAC+IP route stays there through ageing too. The
+// MAC-only route ends with its row, so a later learn on the port has nothing
+// to tell the circuits apart and gets ESI zero.
 func TestAutoESISecondCircuitOnPort(t *testing.T) {
 	h := newADHost(t, true)
 	h.CircuitChanged(7, 10, 0, esiID{}, false)
@@ -584,12 +586,21 @@ func TestAutoESISecondCircuitOnPort(t *testing.T) {
 	h.CircuitChanged(7, 20, 100, esiID{}, true)
 	h.learn()
 	h.want(t, "second circuit", adID)
-	delete(h.entries, adMAC.String())
-	h.OnLocalNeigh(100, adMAC, h.ip, true)
-	h.entries[adMAC.String()] = h.row
-	h.learn()
 	if len(h.a.pushed) != pushed || len(h.a.withdrawn) != 0 {
 		t.Fatalf("a second circuit moved the host: %v", h.a.events)
+	}
+	delete(h.entries, adMAC.String())
+	h.WithdrawGoneMACs()
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	st := h.bds[100]
+	if _, ok := st.advertised[h.mac]; ok || st.advertisedHosts[h.kv].esi != adID || len(h.a.pushed) != pushed {
+		t.Fatalf("aged: MAC %t, MAC+IP %+v, %v", ok, st.advertisedHosts[h.kv], h.a.events)
+	}
+	h.entries[adMAC.String()] = h.row
+	h.learn()
+	h.WithdrawGoneMACs()
+	if mac, ok := st.advertised[h.mac]; !ok || mac.esi != (esiID{}) || st.advertisedHosts[h.kv].esi != adID || len(h.a.pushed) != pushed+1 {
+		t.Fatalf("learned again: MAC %+v (%t), MAC+IP %+v, %v", mac, ok, st.advertisedHosts[h.kv], h.a.events)
 	}
 	h.CircuitPortChanged(7, false)
 	if _, ok := h.bds[100].advertisedHosts[h.kv]; ok {

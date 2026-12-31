@@ -98,11 +98,11 @@ type rt2Decision struct {
 //
 // "Option off" is a domain without a circuit on a segment with the option,
 // and a host without a remembered circuit. Such a host is treated as if the
-// option did not exist. "segment" is zero while A-D does not cover the
-// domain. "No segment" is a circuit on a segment without the option, a plain
-// port, or a port whose circuits the row cannot tell apart. "Gone" is
-// removed or in another domain: a pin there is an ordinary pin on a port
-// without a circuit.
+// option did not exist. "segment" is zero after opt-out and while A-D does
+// not cover the domain. "No segment" is a circuit on a segment without the
+// option or in another domain, a plain port, or a port whose circuits the row
+// cannot tell apart. "Gone" is removed or in another domain: a pin there is
+// an ordinary pin on a port without a circuit.
 //
 // A MAC-only route never gets here without a local row
 // (forgetGoneMACLocked), so the rows for an absent one are for MAC+IP.
