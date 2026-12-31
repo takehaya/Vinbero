@@ -542,152 +542,77 @@ func TestDT2SharedSourceDomain(t *testing.T) {
 	}
 }
 
-// Read the return from the ring, but deliver it only after another learn.
-// A later tunnel frame wins even when the peer index has not changed.
+// A crossing frame can refresh the same peer while the return waits
+// in the ring. A different peer or a managed row still wins.
 func TestCoreHeldSegmentReturn(t *testing.T) {
-	for _, mode := range []uint8{BumModeTC, BumModeXDP} {
-		f := newFdbAtomicFixture(t)
-		m := f.h.mapOps
-		rd := drainFdbEvents(t, f.h.objs)
+	for _, tc := range []struct {
+		mode, kind uint8
+	}{
+		{BumModeTC, FdbEventTCHeld},
+		{BumModeXDP, FdbEventRemoteHeld},
+	} {
+		h := newXDPBumHelper(t)
+		m := h.mapOps
+		rd := drainFdbEvents(t, h.objs)
 		id := [ESILen]byte{0, 1}
 		es := &EsiEntry{LocalAttached: 1}
 		es.SetAutoESIRoutes(true)
-		must(t, "mode", m.SetBdBumMode(100, mode))
+		must(t, "mode", m.SetBdBumMode(100, tc.mode))
 		must(t, "segment", m.CreateEsi(id, es))
 		must(t, "segment circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
-		f.h.run(f.remote[0])
-		f.h.run(f.local)
-		f.h.run(f.local)
+		must(t, "second circuit", m.CreateHeadendL2(1, 200, headendL2TestEntry(100), [ESILen]byte{}))
+		frame := vlanFrame(t, bcast)
+		mac := net.HardwareAddr(frame[6:12])
+		key := buildFdbKey(100, mac)
+		remote := FdbEntry{IsRemote: 1, PeerIndex: 70, BdId: 100, LastSeen: 1}
+		must(t, "core learn", h.objs.FdbMap.Put(key, &remote))
+		h.run(frame)
+		h.run(frame)
 		ev, ok := nextFdbEvent(t, rd)
-		if !ok || !ev.CoreHeld || ev.PeerIndex != 0 || ev.VLAN != 100 || ev.Oif != 1 || ev.BdID != 100 {
-			t.Fatalf("mode %d: missing segment return: %+v", mode, ev)
+		if !ok || ev.Kind != tc.kind || !ev.CoreHeld || uint16(ev.PeerIndex) != remote.PeerIndex ||
+			ev.VLAN != 100 || ev.Oif != 1 || ev.BdID != 100 || !bytes.Equal(ev.MAC, mac) {
+			t.Fatalf("mode %d: missing or wrong segment return: %+v", tc.mode, ev)
 		}
 		if extra, ok := nextFdbEvent(t, rd); ok {
 			t.Fatalf("unthrottled report: %+v", extra)
 		}
-		reject := func() {
+		reject := func(why string, row FdbEntry) {
 			t.Helper()
-			before, err := m.GetFdb(100, f.mac)
-			must(t, "before", err)
+			must(t, why, h.objs.FdbMap.Put(key, &row))
 			if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
-				t.Fatalf("mode %d: stale return over %+v: %t %v", mode, before, ok, err)
+				t.Fatalf("%s: stale return accepted=%t err=%v", why, ok, err)
 			}
-			if after, err := m.GetFdb(100, f.mac); err != nil || *after != *before {
-				t.Fatalf("stale return changed forwarding: %+v %v", after, err)
+			if got, err := m.GetFdb(100, mac); err != nil || *got != row {
+				t.Fatalf("%s: changed forwarding: %+v %v", why, got, err)
 			}
 		}
-		f.h.run(f.remote[0])
-		reject()
-		f.h.run(f.remote[1])
-		reject()
-		key := buildFdbKey(100, f.mac)
-		other := FdbEntry{IsRemote: 1, IsStatic: 1, Esi: [ESILen]byte{0, 2}}
-		must(t, "RT2 on another segment", f.h.objs.FdbMap.Put(key, &other))
-		reject()
-		must(t, "original peer", f.h.objs.FdbMap.Put(key, &FdbEntry{IsRemote: 1}))
+		reject("another peer", FdbEntry{BdId: 100, IsRemote: 1, PeerIndex: 71})
+		reject("another segment's RT2", FdbEntry{BdId: 100, IsRemote: 1, IsStatic: 1, PeerIndex: 70, Esi: [ESILen]byte{0, 2}})
+		reject("local VLAN equals peer", FdbEntry{BdId: 100, Oif: 2, PeerIndex: 70})
+		must(t, "claim", m.fdbOwners.Put(key, OwnerRPC))
+		reject("owned dynamic", remote)
+		must(t, "release", m.fdbOwners.Delete(key))
 		es.SetAutoESIRoutes(false)
 		must(t, "opt out", m.CreateEsi(id, es))
-		reject()
+		reject("opted out", remote)
 		es.SetAutoESIRoutes(true)
-		must(t, "opt in", m.CreateEsi(id, es))
+		es.LocalAttached = 0
+		must(t, "detach", m.CreateEsi(id, es))
+		reject("detached segment", remote)
+		es.LocalAttached = 1
+		must(t, "reattach", m.CreateEsi(id, es))
+		ext := BpfHeadendL2ExtVal{Esi: id, BdId: 101}
+		must(t, "wrong domain", h.objs.HeadendL2ExtMap.Put(buildHeadendL2Key(1, 100), &ext))
+		reject("different circuit domain", remote)
+		ext.BdId = 100
+		must(t, "restore domain", h.objs.HeadendL2ExtMap.Put(buildHeadendL2Key(1, 100), &ext))
+		remote.LastSeen = CurrentKtimeNs()
+		must(t, "same peer refreshed", h.objs.FdbMap.Put(key, &remote))
 		if ok, err := m.LearnHeldFdb(ev); err != nil || !ok {
-			t.Fatalf("mode %d: matching return: %t %v", mode, ok, err)
+			t.Fatalf("mode %d: matching return: %t %v", tc.mode, ok, err)
 		}
-		if _, vlan := fdbVlan(t, f.h, 100, f.mac); vlan != ev.VLAN {
+		if _, vlan := fdbVlan(t, h, 100, mac); vlan != ev.VLAN {
 			t.Fatalf("return VLAN %d, want %d", vlan, ev.VLAN)
 		}
-	}
-}
-
-// Two reports for the same MAC can be queued while the reader is busy.
-// A later return on another VLAN cannot validate the older one.
-func TestCoreHeldQueuedCircuits(t *testing.T) {
-	f := newFdbAtomicFixture(t)
-	m := f.h.mapOps
-	rd := drainFdbEvents(t, f.h.objs)
-	es := &EsiEntry{LocalAttached: 1}
-	es.SetAutoESIRoutes(true)
-	for _, vid := range []uint16{100, 200} {
-		id := [ESILen]byte{0, byte(vid)}
-		must(t, "segment", m.CreateEsi(id, es))
-		must(t, "circuit", m.CreateHeadendL2(1, vid, headendL2TestEntry(100), id))
-		f.h.run(f.remote[0])
-		binary.BigEndian.PutUint16(f.local[14:], vid)
-		f.h.run(f.local)
-		if vid == 100 {
-			must(t, "expire report", f.h.objs.FdbHeldEventMap.Delete(buildFdbKey(100, f.mac)))
-		}
-	}
-	for _, vid := range []uint16{100, 200} {
-		ev, ok := nextFdbEvent(t, rd)
-		if !ok || !ev.CoreHeld || ev.VLAN != vid {
-			t.Fatalf("missing VLAN %d return: %+v", vid, ev)
-		}
-		if ok, err := m.LearnHeldFdb(ev); err != nil || ok != (vid == 200) {
-			t.Fatalf("VLAN %d return installed=%t err=%v", vid, ok, err)
-		}
-	}
-}
-
-// The applier releases the matching RT2 before it calls LearnHeldFdb.
-// If the circuit changed while the report was queued, it must put it back.
-func TestTCHeldSegmentChanged(t *testing.T) {
-	f := newFdbAtomicFixture(t)
-	m := f.h.mapOps
-	rd := drainFdbEvents(t, f.h.objs)
-	id, other := [ESILen]byte{0, 1}, [ESILen]byte{0, 2}
-	es := &EsiEntry{LocalAttached: 1}
-	es.SetAutoESIRoutes(true)
-	must(t, "segment", m.CreateEsi(id, es))
-	must(t, "second segment", m.CreateEsi(other, es))
-	must(t, "circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
-	key := buildFdbKey(100, f.mac)
-	must(t, "RT2", f.h.objs.FdbMap.Put(key, &FdbEntry{IsRemote: 1, IsStatic: 1, Esi: id}))
-	f.h.run(f.local)
-	ev, ok := nextFdbEvent(t, rd)
-	if !ok || ev.Kind != FdbEventTCHeld {
-		t.Fatalf("missing tc report: %+v", ev)
-	}
-	must(t, "release", f.h.objs.FdbMap.Delete(key))
-	es.SetAutoESIRoutes(false)
-	must(t, "opt out", m.CreateEsi(id, es))
-	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
-		t.Errorf("installed after opt-out: %t %v", ok, err)
-	}
-	must(t, "rebind", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), other))
-	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
-		t.Errorf("installed on another segment: %t %v", ok, err)
-	}
-}
-
-// A replacement can keep its peer index when the host moves to another
-// segment on the same PE, even between bridge admission and RT2 release.
-func TestTCHeldRouteReplacement(t *testing.T) {
-	f := newFdbAtomicFixture(t)
-	m := f.h.mapOps
-	rd := drainFdbEvents(t, f.h.objs)
-	id := [ESILen]byte{0, 1}
-	es := &EsiEntry{LocalAttached: 1}
-	es.SetAutoESIRoutes(true)
-	must(t, "segment", m.CreateEsi(id, es))
-	must(t, "circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
-	owner := OwnerBGPEVPN(65000)
-	row := FdbEntry{IsRemote: 1, PeerIndex: 64, BdId: 100, Esi: id}
-	must(t, "RT2", m.CreateFdbOwned(100, f.mac, &row, owner))
-	f.h.run(f.local)
-	ev, ok := nextFdbEvent(t, rd)
-	if !ok || !ev.Segment || ev.Kind != FdbEventTCHeld {
-		t.Fatalf("missing tc segment report: %+v", ev)
-	}
-	row.Esi[1]++
-	must(t, "move", m.CreateFdbOwned(100, f.mac, &row, owner))
-	must(t, "release", m.DeleteFdbOwned(100, f.mac, owner))
-	var last BpfFdbHeldReport
-	must(t, "retain throttle", f.h.objs.FdbHeldEventMap.Lookup(buildFdbKey(100, f.mac), &last))
-	if last.At == 0 {
-		t.Fatal("release reset the held budget")
-	}
-	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
-		t.Fatalf("took over a replacement RT2: %t %v", ok, err)
 	}
 }

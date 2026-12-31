@@ -211,25 +211,7 @@ func (m *MapOperations) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner 
 		return err
 	}
 	m.fdbLearnReplaced(bdID, hadDynamic, false)
-	if prior.IsStatic != 0 && prior.IsRemote != 0 && m.objs.FdbHeldEventMap != nil {
-		m.checkReleasedSegmentLocked(key, &prior)
-	}
 	return nil
-}
-
-// A new RT2 can keep the same peer index but change the ESI while the
-// watcher waits for the applier. Check the entry actually released under
-// controlLifecycle. Invalidate only the old claim, retaining its throttle.
-func (m *MapOperations) checkReleasedSegmentLocked(key *FdbKey, prior *FdbEntry) {
-	var last BpfFdbHeldReport
-	reports := m.objs.FdbHeldEventMap
-	if reports.Lookup(key, &last) != nil || last.Kind != FdbEventTCHeld ||
-		last.VlanId&(fdbSegment|fdbCoreHeld) != fdbSegment || last.Esi == prior.Esi {
-		return
-	}
-	last.Esi = [ESILen]byte{}
-	// Eviction also makes segmentReportLocked reject the event.
-	_ = reports.Update(key, &last, ebpf.UpdateExist)
 }
 
 func (m *MapOperations) CreateBdPeerOwned(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) error {

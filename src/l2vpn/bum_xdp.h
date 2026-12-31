@@ -141,7 +141,6 @@ struct {
 #define FDB_EVENT_TC_HELD 4
 // Keep a queued segment return tied to the core learn it saw. It
 // cannot claim an RT2 that took the learn's place before delivery.
-#define FDB_EVENT_SEGMENT (1U << 13)
 #define FDB_EVENT_CORE_HELD (1U << 14)
 #define FDB_EVENT_8021AD (1U << 15)
 _Static_assert(BD_PEER_UNICAST_BASE + BD_PEER_UNICAST_COUNT <= 256,
@@ -153,7 +152,7 @@ struct fdb_event {
     __u32 oif;
     __u8 kind;                // FDB_EVENT_*
     __u8 peer_index;          // tc and core reports
-    __u16 vlan_id;            // AC VID and FDB_EVENT_* flags
+    __u16 vlan_id;            // AC VID, FDB_EVENT_CORE_HELD and FDB_EVENT_8021AD
 } __attribute__((packed));
 
 _Static_assert(sizeof(struct fdb_event) == 16, "fdb_event ABI must remain 16 bytes");
@@ -170,21 +169,10 @@ struct {
 // with its next frame.
 #define FDB_HELD_EVENT_INTERVAL_NS 1000000000ULL
 
-// A reader can fall behind by more than one interval. Keep the circuit
-// with the timestamp so a later report cannot validate a different AC.
-struct fdb_held_report {
-    __u64 at;
-    __u32 ifindex;
-    __u16 vlan_id;
-    __u8 peer_index;
-    __u8 kind;
-    __u8 esi[ESI_LEN];
-};
-
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __type(key, struct fdb_key);
-    __type(value, struct fdb_held_report);
+    __type(value, __u64);     // bpf_ktime_get_ns of the last event
     __uint(max_entries, 4096);
 } fdb_held_event_map SEC(".maps");
 

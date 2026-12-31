@@ -504,7 +504,7 @@ func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
 			}
 			// Once the interval has passed, it is.
 			past := CurrentKtimeNs() - 2_000_000_000
-			must(t, "age the last report", h.objs.FdbHeldEventMap.Put(key, &BpfFdbHeldReport{At: past}))
+			must(t, "age the last report", h.objs.FdbHeldEventMap.Put(key, past))
 			h.run(vlanFrame(t, bcast))
 			if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
 				t.Fatalf("after the interval: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
@@ -607,7 +607,7 @@ func TestTCHeldReport(t *testing.T) {
 		must(t, "remove the segment", h.objs.HeadendL2ExtMap.Delete(ac))
 		report(true)
 		report(false)
-		must(t, "expire last report", h.objs.FdbHeldEventMap.Put(key, &BpfFdbHeldReport{At: CurrentKtimeNs() - 2_000_000_000}))
+		must(t, "expire last report", h.objs.FdbHeldEventMap.Put(key, CurrentKtimeNs()-2_000_000_000))
 		n, err := ebpf.PossibleCPU()
 		must(t, "count CPUs", err)
 		spent := make([]BpfFdbHeldBudget, n)

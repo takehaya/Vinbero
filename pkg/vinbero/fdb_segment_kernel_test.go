@@ -142,6 +142,7 @@ func newSegmentPE(t *testing.T, id int, mode string, mac net.HardwareAddr, autom
 		wire = p
 	}
 	p.ex = export.NewEVPNExporter(wire, p.ops, locs, p.nextHop.String(), zap.NewNop())
+	p.ex.SetSourceLocator("LOC1")
 	t.Cleanup(p.ex.Close)
 	p.ex.SetMACMobility(p.a)
 	p.ex.CircuitChanged(p.port, 0, 100, esi1, true)

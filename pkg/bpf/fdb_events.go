@@ -31,7 +31,6 @@ const (
 
 const (
 	fdbEventSize = 16
-	fdbSegment   = 1 << 13
 	fdbCoreHeld  = 1 << 14
 	fdbDot1AD    = 1 << 15
 )
@@ -45,16 +44,7 @@ type FdbEvent struct {
 	PeerIndex uint8  // TC or CoreHeld
 	VLAN      uint16 // TC or CoreHeld
 	Dot1AD    bool   // TC held only
-	Segment   bool   // return on an automatic segment
 	CoreHeld  bool   // automatic segment, dynamic remote entry in either mode
-}
-
-// A queued event can use the last report time only if that report saw
-// the same return. A different circuit or peer needs its own event.
-func (ev FdbEvent) matches(r BpfFdbHeldReport) bool {
-	return r.Ifindex == ev.Oif && r.PeerIndex == ev.PeerIndex && r.Kind == ev.Kind &&
-		r.VlanId&0xfff == ev.VLAN && (r.VlanId&fdbDot1AD != 0) == ev.Dot1AD &&
-		(r.VlanId&fdbCoreHeld != 0) == ev.CoreHeld && (r.VlanId&fdbSegment != 0) == ev.Segment
 }
 
 // ErrInvalidFdbEvent means the reader consumed an unrecognized record.
@@ -78,7 +68,6 @@ func ParseFdbEvent(raw []byte) (FdbEvent, error) {
 		PeerIndex: raw[13],
 		VLAN:      vlan & 0xfff,
 		Dot1AD:    vlan&fdbDot1AD != 0,
-		Segment:   vlan&fdbSegment != 0,
 		CoreHeld:  vlan&fdbCoreHeld != 0,
 	}, nil
 }

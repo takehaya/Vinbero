@@ -737,26 +737,61 @@ func TestAutoESIRewriteBeforeRetirement(t *testing.T) {
 	}
 }
 
-func TestAutoESINextHopWarning(t *testing.T) {
-	e, _, _ := newADExporter(t)
-	attachAD(t, e)
-	if msg := e.AutoESIError(adID); !strings.Contains(msg, "--local-pe") || !strings.Contains(msg, e.nextHop) || !strings.Contains(msg, "no running circuit") {
-		t.Fatal(msg)
-	}
-	e.CircuitChanged(7, 10, 100, adID, true)
-	if msg := e.AutoESIError(adID); !strings.Contains(msg, "bgp.global.next_hop") || !strings.Contains(msg, "ESI-zero RT2") || strings.Contains(msg, "no running circuit") {
-		t.Fatal(msg)
-	}
-	if err := e.ConfigureES(adID, adRD, netip.MustParseAddr(e.nextHop).As16(), false, true); err != nil {
-		t.Fatal(err)
-	}
-	if msg := e.AutoESIError(adID); msg != "" {
-		t.Fatal(msg)
+func TestAutoESISourceWarning(t *testing.T) {
+	const base, loop = "fd00:1:1::", "2001:db8:ff::1"
+	for _, tc := range []struct {
+		local, next string
+		warn        bool
+	}{
+		{base, loop, false}, {loop, loop, true},
+		{base, base, false}, {loop, base, true},
+		{loop, "2001:db8:ff::2", true},
+	} {
+		t.Run(tc.local+"/"+tc.next, func(t *testing.T) {
+			e, _, _ := newADExporter(t)
+			core, logs := observer.New(zap.WarnLevel)
+			e.logger = zap.New(core)
+			e.nextHop = tc.next
+			e.SetSourceLocator("LOC1")
+			configure := func(local string) {
+				t.Helper()
+				if err := e.ConfigureES(adID, adRD, netip.MustParseAddr(local).As16(), false, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			configure(tc.local)
+			if msg := e.AutoESIError(adID); !strings.Contains(msg, "no running circuit") {
+				t.Fatal(msg)
+			}
+			e.CircuitChanged(7, 10, 100, adID, true)
+			configure(tc.local)
+			msg := e.AutoESIError(adID)
+			if !tc.warn {
+				if msg != "" || logs.Len() != 0 {
+					t.Fatalf("unexpected status %q or warnings %v", msg, logs.All())
+				}
+				return
+			}
+			for _, part := range []string{"--local-pe", tc.local, "bgp.global.source_locator", base} {
+				if !strings.Contains(msg, part) {
+					t.Fatalf("missing %q in %q", part, msg)
+				}
+			}
+			if strings.Contains(msg, "no running circuit") || logs.Len() != 1 {
+				t.Fatalf("status %q, want one warning, got %v", msg, logs.All())
+			}
+			configure(base)
+			if msg := e.AutoESIError(adID); msg != "" {
+				t.Fatal(msg)
+			}
+			configure(tc.local)
+			if logs.Len() != 2 {
+				t.Fatalf("want a new warning after recovery, got %v", logs.All())
+			}
+		})
 	}
 }
 
-// An SVI neighbour outlives the FDB entry. The bridge can report its
-// deletion before the link event, or ageing can remove it silently.
 func TestAutoESILostCircuitAfterFlush(t *testing.T) {
 	for _, change := range []string{"down", "detach", "rebind"} {
 		for _, age := range []bool{false, true} {
