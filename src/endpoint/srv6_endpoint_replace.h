@@ -215,7 +215,7 @@ static __always_inline int replace_handle_terminal(
         *out_action = endpoint_handle_usp(ctx, ip6h, srh, entry, l3_offset);
         return 1;
     }
-    *out_action = endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
+    *out_action = endpoint_not_decapsulated(ctx, srh->nexthdr);
     return 1;
 }
 
@@ -430,7 +430,7 @@ static __always_inline int process_end_replace_core(
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return endpoint_not_decapsulated(ctx, inner_proto, l3_offset);
+        return endpoint_not_decapsulated(ctx, inner_proto);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);

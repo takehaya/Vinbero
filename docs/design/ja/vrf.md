@@ -168,7 +168,7 @@ local SID の警告は、開いた VRF と閉じた VRF の両方が対象です
 
 - `End.T`、`End.DT4` / `DT6` / `DT46`、`uT`、`End.T(REP)` は、`vrf_name` が無いときだけ入口の port で引きます。`vrf_name` があればその device で引きます。ほかの behaviour は `vrf_name` を使いません。
 - `End.AS` と `End.AD` は、inner が IPv4 か IPv6 で `service_mac` が無いときだけ入口の port で引きます。
-- `End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M` は FIB を引かずに転送するため対象外です。SRH の無い IPv4 や IPv6 の payload を kernel が転送するか調べる処理は、drop するか kernel へ渡すかを決めるためだけです。
+- `End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M` は FIB を引かずに転送するため対象外です。SRH の無い IPv4 や IPv6 の payload で引く経路は、drop するか kernel へ渡すかを決めるためだけに使います。
 - `End.AM` は static MAC へ送るため対象外です。`End.M.GTP6.D.Di`、`End.BM`、`End.S`、`End.BPF` はパケットを kernel へ渡すため対象外です。
 - そのほかの behaviour は、plugin の SID も含めて対象です。
 

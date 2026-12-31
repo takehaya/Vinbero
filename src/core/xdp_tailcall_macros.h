@@ -140,8 +140,8 @@
 // SRH. It does not parse one then and returns nosrh_action, an expression
 // that may use ctx, tctx and l3_off: the built-in End and End.AN decapsulate
 // there for the USD flavor, and every built-in target hands what it does not
-// decapsulate to endpoint_not_decapsulated, so that a tunnel payload
-// the kernel would only forward unchanged is dropped.
+// decapsulate to endpoint_not_decapsulated, so that a tunnel payload that
+// only bounces is dropped.
 #define DEFINE_ENDPOINT_LOCALSID_OR(prog_name, fn, nosrh_action)              \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \

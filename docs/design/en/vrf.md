@@ -168,7 +168,7 @@ Which SIDs look up on the ingress port depends on behavior:
 
 - `End.T`, `End.DT4` / `DT6` / `DT46`, `uT`, and `End.T(REP)` look up on the ingress port only when `vrf_name` is omitted; with `vrf_name`, they look up on that VRF device. Other behaviors do not use `vrf_name`.
 - `End.AS` and `End.AD` look up on the ingress port only when the inner packet is IPv4 or IPv6 and `service_mac` is unset.
-- `End.DX2`, `End.DX2V`, `End.DT2`, and `End.DT2M` forward without a FIB lookup and are excluded. Any check on whether the kernel would forward a no-SRH IPv4 or IPv6 payload only decides whether to drop it or hand it to the kernel.
+- `End.DX2`, `End.DX2V`, `End.DT2`, and `End.DT2M` forward without a FIB lookup and are excluded. The route they look up for a no-SRH IPv4 or IPv6 payload only decides whether to drop it or hand it to the kernel.
 - `End.AM` sends to a static MAC and is excluded. `End.M.GTP6.D.Di`, `End.BM`, `End.S`, and `End.BPF` hand packets to the kernel and are excluded.
 - Every other behavior, including plugin SIDs, is included.
 

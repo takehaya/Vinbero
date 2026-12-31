@@ -39,16 +39,16 @@ def main():
     # Inner user packet carried inside GTP-U.
     inner = IP(src="10.0.0.1", dst="10.0.0.2") / ICMP(id=0x1234, seq=1) / (b"B" * 32)
 
-    # GTP-U. gtp_type=0xFF marks a G-PDU; gtpu_parse rejects anything else and
-    # scapy defaults the field to 0, so it must be set explicitly.
+    # GTP-U. gtp_type=0xFF marks a G-PDU; scapy defaults the field to 0, so it
+    # must be set explicitly. End.M.GTP6.D.Di itself does not read this header.
     if args.qfi > 0:
         gtp = GTPHeader(teid=args.teid, gtp_type=0xFF, E=1, next_ex=0x85) / \
               GTPPDUSessionContainer(type=0, QFI=args.qfi)
     else:
         gtp = GTPHeader(teid=args.teid, gtp_type=0xFF)
 
-    # SRH with the Di SID as the active segment. nh=17 (UDP) is set explicitly --
-    # End.M.GTP6.D.Di early-returns unless the SRH next header is UDP.
+    # SRH with the Di SID as the active segment. nh=17 (UDP) is set explicitly:
+    # End.M.GTP6.D.Di hands UDP to the kernel without a route lookup.
     srh = IPv6ExtHdrSegmentRouting(addresses=[args.next_seg, args.sid],
                                    segleft=1, lastentry=1, nh=17)
 
