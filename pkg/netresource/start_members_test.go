@@ -419,6 +419,13 @@ func TestCreateAgainAfterTheStart(t *testing.T) {
 				if in := recordsOf(m, "sp0"); !slices.Equal(in, []string{r.device}) || masterOf(t, "sp0") != linkIndex(t, r.device) {
 					t.Errorf("after a create that names %s sp0 has master %d and is recorded in %v", name, masterOf(t, "sp0"), in)
 				}
+				// The port already belongs to this device. Repeating the
+				// call without naming it must keep that explicit choice.
+				if logs := again(); logs.Len() != 0 {
+					t.Errorf("already joined: warnings %+v", logs.All())
+				}
+				wantOnlyIn(t, m, "sp0", r.device)
+				wantDropped(t, m)
 				setMaster(t, "sp0", "")
 			}
 		})
@@ -640,6 +647,38 @@ func TestACsOfStackedVLANDevices(t *testing.T) {
 		if got, err := o.acVRFsOf(links[i]); err != nil || !slices.Equal(got, want) {
 			t.Errorf("%s: %v (%v), want %v", links[i].Attrs().Name, got, err, want)
 		}
+	}
+}
+
+func TestACOfVLANDeviceWithoutParentIndex(t *testing.T) {
+	byIndex := linkByIndex
+	t.Cleanup(func() { linkByIndex = byIndex })
+	linkByIndex = func(i int) (netlink.Link, error) {
+		t.Fatalf("looked up parent ifindex %d", i)
+		return nil, nil
+	}
+	o := portOwners{vrfsOf: acsOf(map[acKey]string{{"v7", 0}: "own"})}
+	vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "v7", NetNsID: -1}, VlanId: 7}
+	if got, err := o.acVRFsOf(vlan); err != nil || !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("ACs = %v, %v", got, err)
+	}
+}
+
+// A stale bridge record can have the same device name as a VRF record.
+// A plan for the VRF must only change that record.
+func TestLeavePlannedMatchesDeviceKind(t *testing.T) {
+	m := newTestManager(t)
+	m.state.Bridges = []ManagedBridge{{Name: "blue", Members: []string{"sp0"}}}
+	m.state.VRFs = []ManagedVrf{{Name: "blue", Members: []string{"sp0"}}}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.leavePlannedLocked(memberPlan{left: []leftPort{{
+		list: memberList{device: "blue"},
+		port: memberPort{name: "sp0", link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0"}}},
+		vrfs: []string{"tenant-b"},
+	}}})
+	if len(m.state.VRFs[0].Members) != 0 || !slices.Equal(m.state.Bridges[0].Members, []string{"sp0"}) {
+		t.Errorf("VRF members %v, bridge members %v", m.state.VRFs[0].Members, m.state.Bridges[0].Members)
 	}
 }
 
