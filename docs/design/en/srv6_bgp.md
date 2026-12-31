@@ -807,15 +807,14 @@ If a per-EVI withdrawal fails, the PE reserves its service SID until the last ro
 An ES RD change with the same source publishes each replacement before removing its predecessor.
 Changing the source or rebinding a domain can leave a gap.
 A VLAN move or lost notification can leave the old ESI until the next FDB pass, every `fdb_aging_seconds` (300 seconds by default, 30 seconds when set to zero).
-When the last known circuit goes down or leaves the domain, the exporter withdraws its MAC and MAC+IP routes.
+When the last known circuit goes down or leaves the domain, the exporter withdraws the MAC and MAC+IP routes of the hosts learned on it.
 This applies even if the FDB entry has already disappeared and the SVI still has an ARP or NDP entry.
 While that circuit runs, the MAC+IP route of an SVI host without an FDB entry keeps the segment ESI. Changing it to zero would look like a move, and the other members would withdraw their routes.
-The ESI becomes zero on opt-out, without per-ES coverage, or when the FDB shows the host on another circuit or port that is not on such a segment.
-A static entry (`fdb create`) always uses ESI zero. On the port of the last known circuit it is withheld while that circuit is down, unless another circuit of the domain runs there.
-Once that circuit is deleted or moved to another domain, the static entry is advertised again.
 A host that moves within the PE therefore keeps the segment ESI until its first frame, and after a link flap its MAC+IP route returns without one.
+The ESI becomes zero on opt-out, without per-ES coverage, or when the FDB shows the host on another circuit or port that is not on such a segment.
+A static entry (`fdb create`) always uses ESI zero. On the port of the last known circuit it is withheld while that circuit is down, but not once the circuit is deleted or moved to another domain.
 A remote FDB entry withdraws the host and clears its last known circuit. If the remote entry then disappears before the host is learned again, its MAC+IP route uses ESI zero.
-If no circuit is known, or a learned entry does not identify one, the exporter sends ESI zero and warns once per affected bridge domain.
+If no circuit is known, or a learned entry identifies neither the last known circuit nor another one, the exporter sends ESI zero and warns once per affected bridge domain.
 On equal sequences across different ESIs, GoBGP keeps the local route.
 A Vinbero receiver choosing between remote segments prefers the lower next hop.
 In tc mode a silent bridge refresh still cannot trigger takeover on a segment port.

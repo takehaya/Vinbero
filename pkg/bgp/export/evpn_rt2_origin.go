@@ -42,11 +42,11 @@ type acFacts struct {
 type rt2Facts struct {
 	auto bool // the domain has a circuit on a segment with the option
 	row  fdbRow
-	// at is the circuit a local row names. A static row may name only a
-	// port: it is up there while any circuit of the domain on the port is.
-	at   acFacts
+	at   acFacts // the circuit a local row names
 	last acFacts // the remembered circuit
-	here bool    // the row names the remembered circuit, or only its port
+	// here: the row names the remembered circuit. A static row may name
+	// only its port ("fdb create" on a port with several circuits).
+	here bool
 }
 
 type acMemory uint8
@@ -86,10 +86,10 @@ type rt2Decision struct {
 //	absent                            up          yes        segment  keep
 //	absent                            lost        no                  keep
 //	learned, same circuit             lost        no                  keep
-//	learned, same circuit             up          yes        segment  keep
+//	learned, same circuit             up          yes        segment  set
+//	learned, same circuit, opted out  up          yes        zero     keep
 //	learned, other circuit, up        any         yes        segment  set
 //	learned, other circuit, down      any         no                  set
-//	learned, same, no segment         up          yes        zero     keep
 //	learned, other, no segment        any         yes        zero     release
 //	static, same circuit or port      up          yes        zero     keep
 //	static, same circuit or port      down        no                  keep
@@ -102,8 +102,7 @@ type rt2Decision struct {
 // domain. "No segment" is a circuit on a segment without the option, a plain
 // port, or a port whose circuits the row cannot tell apart. "Gone" is
 // removed or in another domain: a pin there is an ordinary pin on a port
-// without a circuit. A pin that names only the port of a circuit that is
-// down counts as other while another circuit of the domain runs there.
+// without a circuit.
 //
 // A MAC-only route never gets here without a local row
 // (forgetGoneMACLocked), so the rows for an absent one are for MAC+IP.
@@ -119,7 +118,8 @@ func decideRT2(f rt2Facts) rt2Decision {
 	case f.row == rowAbsent && f.last.state == acUp:
 		return f.last.advertise(memoryKeep)
 	case f.row == rowAbsent,
-		f.here && f.at.state != acUp && (f.row == rowLearned || f.last.state == acDown):
+		f.here && f.last.state == acDown,
+		f.here && f.last.state != acUp && f.row == rowLearned:
 		return rt2Decision{memory: memoryKeep}
 	case onSegment && f.at.state == acUp:
 		return f.at.advertise(memorySet)
@@ -183,20 +183,15 @@ func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, key bgp.EVPNMACKey
 		return f, at, lastKnown
 	}
 	f.at, known = e.acFactsLocked(bd, at)
-	if at.VlanId == 0 && e.ad.portBD[at.Ifindex][bd] > 1 {
+	f.here = at == last // never with nothing remembered: a local row names a port
+	switch {
+	case f.row == rowStatic:
+		known = true // a pin needs no circuit
+		f.here = f.here || at.VlanId == 0 && at.Ifindex == last.Ifindex
+	case !f.here && at.VlanId == 0 && e.ad.portBD[at.Ifindex][bd] > 1:
 		// A row learned on a port with several circuits has VLAN zero, as
 		// has one learned on the untagged circuit.
 		f.at.segment, f.at.covered, known = esiID{}, false, false
-	}
-	f.here = at == last // never with nothing remembered: a local row names a port
-	if f.row == rowStatic {
-		known = true // a pin needs no circuit
-		if at.VlanId == 0 {
-			f.here = at.Ifindex == last.Ifindex
-			if e.livePortInBDLocked(at.Ifindex, bd) {
-				f.at.state = acUp
-			}
-		}
 	}
 	return f, at, known
 }
@@ -219,15 +214,6 @@ func (e *EVPNExporter) acFactsLocked(bd uint16, k bpf.HeadendL2Key) (acFacts, bo
 		f.segment, f.covered = c.esi, s.covered[bd]
 	}
 	return f, known
-}
-
-func (e *EVPNExporter) livePortInBDLocked(port uint32, bd uint16) bool {
-	for _, c := range e.ad.ports[port] {
-		if c.up && c.bd == bd {
-			return true
-		}
-	}
-	return false
 }
 
 // fdbRowLocked reads the FDB row of mac, and the circuit a local row names.
