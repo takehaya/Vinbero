@@ -6,27 +6,35 @@
 
 </nav>
 
-Start by [trying registration](plugin_start.md) in your browser. Continue with the [C lab](plugin_xdp_lab.md) or [Go lab](plugin_wasm_lab.md). If you have a task in mind, [browse 22 working examples](plugin_examples.md).
+A **control-plane plugin** in Go can respond to route or link changes.
+An **XDP plugin** in C runs for each matching packet.
+Try these examples in your browser.
 
-Suppose the router at one site, PE2, advertises the customer network `10.2.0.0/24` over BGP.
-It should accept packets for that network only when the peer router, PE1, sets the outer IPv6 source to `fd00:100::`.
-The information needed to advertise the route and the information needed to check a packet become available at different times.
+<div class="guide-index">
+
+- [Log routes in Go](plugin_wasm_lab.md) <span>Compare the log for one MAC address before and after replacing a WASM plugin</span>
+- [Count packets in C](plugin_start.md) <span>Send three packets to a SID and check the XDP counters</span>
+- [Combine Go and C](plugin_pair.md) <span>Keep the route advertised, change the allowed source and try a ping</span>
+
+</div>
+
+To edit the code locally, [label log messages in Go](plugin_wasm_lab.md#label-your-own-log-messages) or [change the counter increment in C](plugin_xdp_lab.md).
+For other tasks, [browse the 22 examples](plugin_examples.md).
 
 ## When can the plugin make the decision?
 
-A control-plane plugin responds to configuration or route changes by telling `vinberod` which routes to advertise and which forwarding entries to install.
-An XDP plugin runs in the kernel on each matching packet and can inspect its headers to decide how to handle it.
+The [XDP packet counter](../../../sdk/examples/plugin-counter/README.md) runs in the kernel and increments when a packet’s destination matches the specified SID.
 
-| Desired behavior | Information needed | Example |
-|---|---|---|
-| Advertise an address while a link is up | Link state | Control-plane [anycast](../../../sdk/examples/cplane-anycast/README.md) |
-| Increment a counter for each packet reaching a SID | A packet matching that SID | XDP [packet counter](../../../sdk/examples/plugin-counter/README.md) |
-| Advertise a route and restrict sources at egress | Advertisement settings and the received outer IPv6 header | [Both plugins together](../../../examples/custom-cdplane-behavior/README.md) |
-
-For example, if the service process stops but the monitored link stays up, the anycast example keeps advertising.
+A control-plane plugin can respond to configuration or route changes by telling `vinberod` which routes to advertise and which forwarding entries to install.
+The [anycast plugin](../../../sdk/examples/cplane-anycast/README.md), for example, advertises a service address only while the monitored link is up.
+If the service process stops but the monitored link stays up, the anycast example keeps advertising.
 If the system installs and removes a route as the service becomes available or unavailable, the plugin can monitor that route instead.
 
 ## From PE2 configuration to a packet decision
+
+In the [combined example](../../../examples/custom-cdplane-behavior/README.md), one router, PE2, advertises the customer network `10.2.0.0/24` over BGP.
+It should accept packets for that network only when the peer router, PE1, sets the outer IPv6 source to `fd00:100::`.
+The information needed to advertise the route and the information needed to check a packet become available at different times.
 
 In the [PE2 configuration](../../../examples/custom-cdplane-behavior/pe2.json), `routing.prefix` selects the customer destination to advertise and `endpoint.allowed_underlay_prefix` selects the outer source PE2 accepts.
 The latter setting stays on PE2 and never enters the BGP advertisement.

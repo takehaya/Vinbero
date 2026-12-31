@@ -734,10 +734,16 @@ Selection, failover and resource cleanup follow these rules:
   Each BD has 32 flood indices (0–31), 32 ES aliasing indices (32–63) and 64 unicast indices (64–127).
 - Cleaning up remote MACs on bd_peer removal: when removing a unicast (RT2) bd_peer that holds a `bd_peer_reverse_map` entry, remote MACs learned behind it are removed before its index is reused for another bd_peer. Removing a flood (RT3) bd_peer or an ES peer does not read the FDB. Multiple unicast bd_peers removed in one route event or tracked-state rewrite share a single FDB scan at the end, unless an index allocation in between forces an earlier scan. The shared allocator holds each removed unicast peer's index until the scan clears its learned MACs; if cleanup fails, the index stays unavailable to both the applier and plugins until a retry succeeds. When all remaining indexes are held, allocation reports a full range, and releasing an index triggers EVPN replay while plugins retry pending declarations on their own.
 - Unusable routes: routes with unusable content (an RT matching no binding, an unusable SID, and similar) are not remembered, and any earlier route from that neighbor is discarded. When the import side expands, every route is reapplied from a loc-rib snapshot.
-- When multiple NLRIs contribute to the same MAC, the receiver prefers a fresh route over an LLGR-stale route, then the higher MAC Mobility sequence number (RFC 7432 §15.1, zero without the extended community).
-  If the MAC has routes with different ESIs, the lower PE next hop breaks a tie.
+- When different RT2 NLRIs contribute to the same MAC in a BD, Vinbero first prefers a path without `LLGR_STALE`, even over a stale path with a higher sequence number.
+  It then prefers the higher MAC Mobility sequence number, counting a missing community as zero.
+  To break a tie, Vinbero checks the ESI of every RT2 contributing to that MAC in the BD, including routes that lost on freshness or sequence number.
+  If all ESIs are the same (including all zero), the most recent advertisement wins.
+  If any ESI differs, the tied route with the numerically lowest PE next hop wins, regardless of the route reflector's address.
+  For example, suppose two fresh routes with ESI zero tie and a third route with a nonzero ESI arrives.
+  Even if the third route loses because it has a lower sequence number or carries `LLGR_STALE`, its ESI makes Vinbero choose the lower next hop of the first two routes.
   Reselecting a path can therefore change `fdb_map[bd, MAC]` if the next hop changes.
-  Remaining ties follow advertisement arrival order, which survives an import change that moves the bridge domain.
+  When the last different ESI disappears, arrival order decides ties again.
+  Arrival order also breaks a tie between equal next hops and survives an import change that moves the bridge domain.
   Write completion, retries and receiving identical content from a different neighbor do not change this order.
   A route whose last advertisement targeted another bridge domain ranks behind all routes advertised for the domain where it remained via another path. Among those routes the lowest `{RD, Ethernet Tag, IP}` wins.
   A change to an unselected neighbor's RT leaves the order and bridge domain unchanged.
@@ -763,6 +769,7 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
 - Target convergence and rate limits: under normal load the first eligible frame triggers takeover within one second. Both modes share a limit of one held report per BD and MAC per second and 64 per CPU per second. If rate limiting or a full ring suppresses a report, a subsequent eligible frame or live bridge learn retries it; reconciliation alone cannot recover a missed observation.
 - Access network requirements: the access network must be loop-free. On an all-active segment, the CE must bundle links to the PEs into one LAG, and both PEs must configure the same ESI on those circuits; otherwise each PE counts the host's frames as moves until the MAC is marked duplicate. A frame looping back through a forwarding AC can look like a returning host and cause a false move.
 - A remote RT2 wins over a local FDB learn if it is sticky or has a higher sequence, subject to the shared segment rule below.
+  At equal sequence, a non-sticky remote RT2 leaves the local learn in place even if the remote PE has the lower address.
   The applier keeps other routes in the ledger until it detects the loss of the local entry through bridge removal, ageing or a core learn.
   FDB reconciliation runs every `fdb_aging_seconds` seconds (300 by default, 30 when set to zero). See [bridge_domain.md](bridge_domain.md).
 - A sticky RT2 from any neighbor prevents local takeover.
@@ -770,6 +777,30 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
 - Duplicate MAC detection: under RFC 7432 §15.1, a MAC that moves between a local port and another PE 5 times within 180 seconds is marked duplicate with a warning. A move counts only when its FDB write succeeds. A local observation that would be the fifth move is refused, counted, and marks the MAC duplicate so the received RT2 keeps the FDB entry until the local entry disappears or no RT2 remains; a re-advertised RT2 with another SID does not clear duplicate status. Moves within the last 180 seconds stay in history afterward, so moving again within that window re-triggers duplicate status immediately.
 - Core-learned entries and restarts: a remote entry learned by the data plane from the core is replaced by a live bridge port learn, but not by a bridge FDB replay. When the applier sweeps learned MACs behind a removed bd_peer, any entry replaced by a local MAC after the listing stays intact. Sequence numbers are not saved across a `vinberod` restart, so after restart a local MAC is advertised with no sequence number and can be taken over by a received RT2 with a sequence number above 0 or marked sticky.
   If a restarted PE has no circuit on the segment in the bridge domain yet, hosts of the segment can be advertised with ESI zero until that circuit is added. Restore traffic only after that.
+
+**Local advertisements at equal sequence**
+
+[Section 15 of RFC 7432](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) specifies the lowest PE IP address for a tie across different segments and calls for the losing PE to withdraw its route.
+Vinbero does not withdraw its local RT2 on a sequence tie, regardless of the ESIs or PE addresses.
+This holds when both routes omit the MAC Mobility community or both carry the same sequence number.
+When the ESIs differ, GoBGP compares the peer's source address with the local path's unset source address, which sorts before every peer address.
+
+Suppose two Vinbero PEs each learn the same MAC locally and advertise fresh, non-sticky RT2s with different RDs and equal sequences.
+Both keep advertising and forwarding locally.
+A third Vinbero PE has no local learn and receives only those two RT2s for the MAC.
+The route with next hop `2001:db8::9` arrives before the one with next hop `2001:db8::10`.
+If the ESIs differ, it selects `2001:db8::9`, the lower PE next hop.
+If both ESIs are zero, it selects `2001:db8::10`, the later advertisement.
+
+**RT2 selection in the FRR 10.4.1 source**
+
+This comparison comes from reading [`bgp_path_info_cmp` in FRR 10.4.1](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_route.c#L848-L996).
+We did not run FRR 10.4.1 for this comparison.
+FRR 10.4.1 cannot [advertise an End.DT2U SID in the Prefix-SID attribute of an RT2](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_attr.c#L5243-L5294), so it cannot act as an SRv6 EVPN type-2 PE.
+
+For the two ESI-zero routes above, the FRR 10.4.1 comparison would select [the lower IPv6 next hop](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_mpath.c#L110-L131), `2001:db8::9`.
+For two paths with the same nonzero ESI, the FRR 10.4.1 code prefers a local path before comparing sequence numbers.
+If the paths still tie on a locally attached segment, FRR 10.4.1 compares proxy flags before next hops and prefers the non-proxy path.
 
 ### multi-homing (RT4 / DF election / split-horizon)
 
