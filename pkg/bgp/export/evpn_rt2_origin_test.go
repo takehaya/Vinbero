@@ -423,19 +423,27 @@ func TestAutoESIOptOutKeepsCircuit(t *testing.T) {
 }
 
 // A pass takes back a host whose neighbour entry went while its withdrawal
-// failed, and must not bring it back.
+// failed, and must not bring it back. After opt-out it still does while the
+// domain remembers a circuit, here the one of the MAC.
 func TestAutoESIRetriesNeighbourWithdrawal(t *testing.T) {
-	h := newADHost(t, true)
-	h.learn()
-	h.a.withdrawErr = errors.New("busy")
-	h.OnLocalNeigh(100, adMAC, h.ip, false)
-	if _, ok := h.bds[100].advertisedHosts[h.kv]; !ok {
-		t.Fatal("expected a failed withdrawal")
-	}
-	pushed := len(h.a.pushed)
-	h.WithdrawGoneMACs()
-	if len(h.bds[100].advertisedHosts) != 0 || len(h.a.pushed) != pushed || len(h.a.withdrawn) != 1 {
-		t.Fatalf("no retry: %v", h.a.events)
+	for _, optOut := range []bool{false, true} {
+		h := newADHost(t, true)
+		h.learn()
+		if optOut {
+			if err := h.EnableES(adID, adRD, testLocalPE); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.a.withdrawErr = errors.New("busy")
+		h.OnLocalNeigh(100, adMAC, h.ip, false)
+		if _, ok := h.bds[100].advertisedHosts[h.kv]; !ok {
+			t.Fatal("expected a failed withdrawal")
+		}
+		pushed := len(h.a.pushed)
+		h.WithdrawGoneMACs()
+		if len(h.bds[100].advertisedHosts) != 0 || len(h.a.pushed) != pushed || len(h.a.withdrawn) != 1 {
+			t.Fatalf("opt-out %t: no retry: %v", optOut, h.a.events)
+		}
 	}
 }
 
