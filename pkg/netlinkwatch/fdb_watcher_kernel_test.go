@@ -97,11 +97,12 @@ func TestFDBWatcherBridgeMACRemovalKernel(t *testing.T) {
 // Hold back the old bridge's notification until RegisterBridge has
 // replayed the port on the replacement, as can happen during reattach.
 func TestFDBWatcherBridgeReplacementKernel(t *testing.T) {
-	t.Run("reported on bridge", func(t *testing.T) { testBridgeReplacement(t, true) })
-	t.Run("reported on port", func(t *testing.T) { testBridgeReplacement(t, false) })
+	t.Run("reported on bridge", func(t *testing.T) { testBridgeReplacement(t, true, nil) })
+	t.Run("reported on port", func(t *testing.T) { testBridgeReplacement(t, false, nil) })
+	t.Run("learned host on port", func(t *testing.T) { testBridgeReplacement(t, false, otherMAC) })
 }
 
-func testBridgeReplacement(t *testing.T, adopted bool) {
+func testBridgeReplacement(t *testing.T, adopted bool, host net.HardwareAddr) {
 	inTestNetns(t)
 	check := func(err error) {
 		t.Helper()
@@ -123,6 +124,21 @@ func testBridgeReplacement(t *testing.T, adopted bool) {
 	check(netlink.LinkAdd(port))
 	check(netlink.LinkSetMaster(port, old))
 	check(netlink.LinkSetUp(port))
+	addHost := func() {
+		t.Helper()
+		check(netlink.NeighSet(&netlink.Neigh{
+			LinkIndex: port.Index, Family: unix.AF_BRIDGE, HardwareAddr: host,
+			State: netlink.NUD_REACHABLE, Flags: netlink.NTF_MASTER,
+		}))
+	}
+	state := unix.NUD_PERMANENT
+	if host != nil {
+		peer, err := netlink.LinkByName(port.PeerName)
+		check(err)
+		check(netlink.LinkSetUp(peer))
+		addHost()
+		mac, state = host, unix.NUD_REACHABLE
+	}
 	w, maps := newTestFDBWatcherOnBridge(t, old.Index)
 	updates, stop, err := w.subscribeFDB()
 	check(err)
@@ -130,6 +146,9 @@ func testBridgeReplacement(t *testing.T, adopted bool) {
 	w.started = true // replay registrations, deliver notifications by hand
 	check(netlink.LinkSetNoMaster(port))
 	check(netlink.LinkSetMaster(port, next))
+	if host != nil {
+		addHost()
+	}
 	w.RegisterBridge(next.Index, 100)
 	assertPort := func() {
 		t.Helper()
@@ -151,7 +170,7 @@ func testBridgeReplacement(t *testing.T, adopted bool) {
 				t.Fatal("FDB subscription closed")
 			}
 			if u.Type == unix.RTM_DELNEIGH && u.MasterIndex == old.Index && u.LinkIndex == reported &&
-				u.State&netlink.NUD_PERMANENT != 0 && bytes.Equal(u.HardwareAddr, mac) {
+				u.State&state != 0 && bytes.Equal(u.HardwareAddr, mac) {
 				w.handleNeighUpdate(u)
 				assertPort()
 				return
