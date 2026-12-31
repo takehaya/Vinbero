@@ -3,6 +3,7 @@ package export
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -29,9 +30,14 @@ type esiModel struct {
 	// remote holds the hosts that had a remote row since their last learn. An
 	// event withdraws one last seen on a segment, a pass the others.
 	remote map[string]bool
+	// waits holds the hosts whose row went or turned remote since on and off
+	// last heard of a local one. A change of the circuits withdraws such a
+	// host or brings it back in only one of the two: off has a pass then, and
+	// on reconciles the domain.
+	waits map[string]bool
 	// reported tells whether the last loss of a host's row sent an event.
 	reported map[string]bool
-	learned  map[string]bool // once, so its circuit must stay known
+	known    map[string]bool // on remembered a segment circuit at the last check
 	// failures lets some RT2 pushes and withdrawals fail. unsettled tells
 	// whether one did since the last pass.
 	failures, unsettled bool
@@ -54,7 +60,7 @@ func modelMAC(i int) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b
 
 func newESIModel(t *testing.T) *esiModel {
 	m := &esiModel{t: t, fdb: map[string]*bpf.FdbEntry{}, circ: map[bpf.HeadendL2Key]circuit{},
-		down: map[uint32]bool{}, option: map[esiID]bool{}, neigh: map[string]map[netip.Addr]bool{}, remote: map[string]bool{}, reported: map[string]bool{}, learned: map[string]bool{}}
+		down: map[uint32]bool{}, option: map[esiID]bool{}, neigh: map[string]map[netip.Addr]bool{}, remote: map[string]bool{}, waits: map[string]bool{}, reported: map[string]bool{}, known: map[string]bool{}}
 	seqs := fakeMobility{}
 	for i := range 5 {
 		seqs[modelMAC(i).String()] = uint32(i)
@@ -141,15 +147,17 @@ func (m *esiModel) step(rng *rand.Rand) (pass bool) {
 			logf("learn %s on %+v without an event", mac, k)
 			return false
 		}
-		m.learned[mac] = true
+		delete(m.waits, mac)
 		m.each(func(e *EVPNExporter) { e.OnLocalMAC(100, hw, true) })
 		logf("learn %s on %+v", mac, k)
 		// A new row ends what the exporter remembers.
-		if _, on := m.circuitsOf(k); before == nil && m.reported[mac] && on == 0 && m.on.bds[100].seen.byMAC[mac].segment {
+		_, on := m.circuitsOf(k)
+		if _, known := m.on.bds[100].onSegment[mac]; before == nil && m.reported[mac] && on == 0 && known {
 			m.t.Fatalf("%s is still taken for a segment host\n%s", mac, strings.Join(m.log[max(0, len(m.log)-25):], "\n"))
 		}
 	case r < 30:
 		delete(m.fdb, mac)
+		m.waits[mac] = true
 		event := rng.IntN(2) == 0
 		if event {
 			m.each(func(e *EVPNExporter) { e.OnLocalMAC(100, hw, false) })
@@ -157,7 +165,7 @@ func (m *esiModel) step(rng *rand.Rand) (pass bool) {
 		m.reported[mac] = event
 		logf("row of %s gone, event %t", mac, event)
 	case r < 35:
-		m.fdb[mac], m.remote[mac] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: 3}, true
+		m.fdb[mac], m.remote[mac], m.waits[mac] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: 3}, true, true
 		logf("%s remote", mac)
 	case r < 40:
 		m.fdb[mac] = &bpf.FdbEntry{Oif: k.Ifindex, PeerIndex: k.VlanId, IsStatic: 1}
@@ -209,6 +217,7 @@ func (m *esiModel) step(rng *rand.Rand) (pass bool) {
 		m.each(func(e *EVPNExporter) {
 			for i := range 5 {
 				if f := m.fdb[modelMAC(i).String()]; f != nil && f.IsRemote == 0 && f.IsStatic == 0 {
+					delete(m.waits, modelMAC(i).String())
 					e.OnLocalMAC(100, modelMAC(i), true)
 				}
 			}
@@ -260,22 +269,15 @@ func (m *esiModel) circuitsOf(k bpf.HeadendL2Key) (on []circuit, option int) {
 // the circuit left, which TestRT2Facts covers.
 func (m *esiModel) want(mac string) (advertise bool, id esiID, known bool) {
 	var k bpf.HeadendL2Key
-	last, seen := m.on.bds[100].seen.byMAC[mac]
+	last, remembered := m.on.bds[100].onSegment[mac]
 	if f := m.fdb[mac]; f != nil {
 		k = bpf.HeadendL2Key{Ifindex: f.Oif, VlanId: f.PeerIndex}
-	} else if seen {
-		k = last.at
 	} else {
-		for _, c := range m.circ {
-			if c.bd == 100 && m.option[c.esi] {
-				return false, id, true
-			}
-		}
-		return true, id, true
+		k = last.at
 	}
 	on, option := m.circuitsOf(k)
 	if option == 0 {
-		return true, id, !last.segment
+		return true, id, !remembered
 	}
 	same := !slices.ContainsFunc(on, func(c circuit) bool { return c.esi != on[0].esi })
 	if on[0].up && same {
@@ -305,18 +307,31 @@ func (m *esiModel) check(pass bool) {
 		on, off := m.routes(m.on, mac), m.routes(m.off, mac)
 		fail := func(why string) {
 			m.t.Helper()
-			m.t.Fatalf("%s: %s\nwith the option %+v\nwithout %+v\nrow %+v, seen %+v\n%s", mac, why, on, off,
-				m.fdb[mac], m.on.bds[100].seen.byMAC[mac], strings.Join(m.log[max(0, len(m.log)-25):], "\n"))
+			m.t.Fatalf("%s: %s\nwith the option %+v\nwithout %+v\nrow %+v, on a segment %+v\n%s", mac, why, on, off,
+				m.fdb[mac], m.on.bds[100].onSegment[mac], strings.Join(m.log[max(0, len(m.log)-25):], "\n"))
 		}
 		var esis []esiID
 		for _, o := range on {
 			esis = append(esis, o.esi)
 		}
-		if _, seen := m.on.bds[100].seen.byMAC[mac]; m.learned[mac] && !seen {
+		_, known := m.on.bds[100].onSegment[mac]
+		if m.known[mac] && !known && m.fdb[mac] == nil {
 			fail("its circuit is forgotten")
+		}
+		m.known[mac] = known
+		if len(m.off.bds[100].onSegment) != 0 || i < modelSingle && known {
+			fail("a host on no segment is remembered")
 		}
 		if len(slices.Compact(esis)) > 1 && !m.unsettled {
 			fail("the routes of one host differ in ESI")
+		}
+		if pass && i < modelSingle && !m.failures {
+			if m.waits[mac] {
+				maps.DeleteFunc(on, func(ip string, _ rt2Origin) bool { _, ok := off[ip]; return !ok })
+			}
+			if !maps.Equal(on, off) {
+				fail("a single-homed host differs")
+			}
 		}
 		if f := m.fdb[mac]; !pass || f != nil && f.IsRemote != 0 {
 			continue
@@ -325,9 +340,6 @@ func (m *esiModel) check(pass bool) {
 		for ip, o := range on {
 			if known && (!advertise || o.esi != id) {
 				fail(fmt.Sprintf("%q advertised with ESI %x, want %t, %x", ip, o.esi, advertise, id))
-			}
-			if i < modelSingle && o != off[ip] && off[ip] != (rt2Origin{}) {
-				fail("a single-homed host differs")
 			}
 		}
 		if !known || !advertise || m.failures || i >= modelSingle && m.remote[mac] {
@@ -343,9 +355,9 @@ func (m *esiModel) check(pass bool) {
 
 // TestAutoESIHostModel checks the per-host decision over random sequences of
 // FDB, neighbour, circuit, segment and domain events: the routes of one host
-// never differ in ESI; the ESI is the one its circuits give it; a neighbour
-// nobody saw waits; and every route that exists without the option exists
-// with it, unchanged for a host that never was on a segment. In every other
+// never differ in ESI; the ESI is the one its circuits give it; every route
+// that exists without the option exists with it; and a host that never was on
+// a segment has the same routes, whether it was seen or not. In every other
 // sequence some RT2 updates fail, and the ESIs must be right after the next
 // pass.
 func TestAutoESIHostModel(t *testing.T) {

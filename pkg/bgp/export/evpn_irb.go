@@ -329,12 +329,13 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	}
 	was, alreadyAdv := st.advertisedHosts[key]
 	origin := was
+	_, onSegment := st.onSegment[key.MAC]
 	switch {
 	case d.advertise:
 		origin = e.originOfLocked(bdID, key, d.rt2Decision)
 	case !alreadyAdv:
 		return nil
-	case d.row != rowRemote || st.seen.byMAC[key.MAC].segment:
+	case d.row != rowRemote || onSegment:
 		return e.withdrawHostLocked(bdID, st, key)
 	}
 	if alreadyAdv && !force && was == origin {

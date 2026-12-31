@@ -401,7 +401,10 @@ func TestAutoESIHostMesh(t *testing.T) {
 	})
 
 	// PE1 starts with its link down. The kernel still has the neighbour, and
-	// reports it before or after the sessions are up. PE1 never saw the host.
+	// reports it before or after the sessions are up. PE1 does not know that
+	// the host is on the segment. Before the sessions, that makes it advertise
+	// the host with ESI zero, and the third speaker prefers that next hop
+	// until PE1's first pass finds the host behind PE2.
 	for _, early := range []bool{true, false} {
 		t.Run(fmt.Sprintf("restart, neighbour before the sessions %t", early), func(t *testing.T) {
 			t.Parallel()
@@ -413,7 +416,11 @@ func TestAutoESIHostMesh(t *testing.T) {
 				m.do(func() { m.neigh(pe1, true) })
 			}
 			m.peer()
-			m.want("PE2 only", two, m.host(meshNH2, testESI))
+			if early {
+				m.want("until the pass", one, m.host(meshNH2, testESI), m.host(meshNH1, zero)[1:])
+			} else {
+				m.want("PE2 only", two, m.host(meshNH2, testESI))
+			}
 			m.do(func() { m.neigh(pe1, true) })
 			m.settle()
 			m.want("end", two, m.host(meshNH2, testESI))

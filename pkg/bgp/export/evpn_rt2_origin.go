@@ -29,18 +29,16 @@ func (r fdbRow) local() bool { return r == rowLearned || r == rowStatic }
 type attachment uint8
 
 const (
-	atUnseen attachment = iota // no local row since the domain was enabled
-	atPlain                    // on no segment
-	atUp                       // on a segment, the circuit runs
-	atMaybe                    // the circuit runs, and may be on a segment
-	atDown                     // on a segment or atMaybe, but it does not run
-	atLost                     // as atDown, but the circuit left the domain
+	atPlain attachment = iota // on no segment, as far as the exporter knows
+	atUp                      // on a segment, the circuit runs
+	atMaybe                   // the circuit runs, and may be on a segment
+	atDown                    // on a segment or atMaybe, but it does not run
+	atLost                    // as atDown, but the circuit left the domain
 )
 
 // rt2Facts are the present facts decideRT2 depends on.
 type rt2Facts struct {
-	auto bool // the domain has a circuit on a segment
-	row  fdbRow
+	row fdbRow
 	// at describes the circuit a local row names, and for any other row the
 	// one the host's last local row named.
 	at      attachment
@@ -67,15 +65,13 @@ type rt2Decision struct {
 // advertising it with ESI zero then looks like a move, for which the healthy
 // PEs of the segment withdraw their routes.
 //
-//	FDB row    circuit                              advertise  ESI
-//	remote     any                                  no
-//	any other  on no segment                        yes        zero
-//	any other  on a segment, up                     yes        segment
-//	any other  perhaps on a segment, up             yes        zero
-//	any other  on or perhaps on a segment, down     no
-//	any other  the same, but it left the domain     no
-//	absent     never seen, a segment in the domain  no
-//	absent     never seen, none in the domain       yes        zero
+//	FDB row    circuit                           advertise  ESI
+//	remote     any                               no
+//	any other  on no segment, or never seen      yes        zero
+//	any other  on a segment, up                  yes        segment
+//	any other  perhaps on a segment, up          yes        zero
+//	any other  on or perhaps on a segment, down  no
+//	any other  the same, but it left the domain  no
 //
 // "Segment" is one with the option, and its ESI is zero while A-D does not
 // cover the domain. A host on no segment gets what it gets without the
@@ -84,17 +80,15 @@ type rt2Decision struct {
 // that was on a segment when the host's row appeared, and is no longer. What
 // the domain remembers ends with the next row of the host, and does not count
 // for a pin, which states where the host is: on a circuit that left, both are
-// on no segment. "Never seen" is a neighbour whose MAC had no local row since
-// the domain was enabled. It may be on the segment, so it waits for a row.
+// on no segment. "Never seen" is a neighbour whose MAC had no local row on a
+// segment since the domain was enabled. It may be on one all the same, but
+// withholding it would cut off a silent host that is not.
 //
 // The MAC-only route ends with its row (forgetGoneMACLocked), so for that
 // route the rows for an absent one do not apply.
 func decideRT2(f rt2Facts) rt2Decision {
 	switch {
-	case f.row == rowRemote,
-		f.at == atDown,
-		f.at == atLost,
-		f.at == atUnseen && f.auto:
+	case f.row == rowRemote, f.at == atDown, f.at == atLost:
 		return rt2Decision{}
 	case f.at == atUp && f.covered:
 		return rt2Decision{advertise: true, esi: f.segment, segment: true}
@@ -103,11 +97,12 @@ func decideRT2(f rt2Facts) rt2Decision {
 	}
 }
 
-// lastCircuit is what a domain remembers of a MAC: the circuit its last local
-// row named, with or without a segment, and the ESI of its routes.
+// lastCircuit is what a domain remembers of a MAC whose last local row named
+// a circuit that was, or perhaps was, on a segment: that circuit, and the ESI
+// of its routes. It outlives the row, the neighbour and a re-enable of the
+// domain, and ends with a row that puts the MAC on no segment.
 type lastCircuit struct {
 	at      bpf.HeadendL2Key
-	segment bool // the circuit was, or perhaps was, on a segment
 	rowGone bool // the row went, so a local row is a new one
 	esi     esiID
 }
@@ -116,43 +111,6 @@ type lastCircuit struct {
 // neither an FDB row nor a neighbour any more. They matter when the
 // neighbours are read again, for example after the IRB was taken away.
 const maxDeparted = 1 << 14
-
-// seenHosts holds the last circuit of every MAC of a domain that had a local
-// FDB row. It outlives the row, the neighbour and a re-enable of the domain:
-// a MAC missing here was never seen, apart from maxDeparted.
-type seenHosts struct {
-	byMAC    map[string]lastCircuit
-	segments int // entries with segment set
-}
-
-func (h *seenHosts) set(mac string, next lastCircuit) {
-	last, seen := h.byMAC[mac]
-	if seen && next == last {
-		return
-	}
-	h.count(last, -1)
-	h.count(next, 1)
-	h.byMAC[mac] = next
-}
-
-func (h *seenHosts) remove(mac string) {
-	h.count(h.byMAC[mac], -1)
-	delete(h.byMAC, mac)
-}
-
-// lostRow records that the row that named mac's last circuit is gone.
-func (h *seenHosts) lostRow(mac string) {
-	if last, seen := h.byMAC[mac]; seen {
-		last.rowGone = true
-		h.byMAC[mac] = last
-	}
-}
-
-func (h *seenHosts) count(c lastCircuit, n int) {
-	if c.segment {
-		h.segments += n
-	}
-}
 
 // hostDecision is decideRT2's answer for one MAC.
 type hostDecision struct {
@@ -168,21 +126,23 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 	f, at, clear := e.rt2FactsLocked(bd, st, mac)
 	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
 	if f.row == rowRemote {
-		st.seen.lostRow(mac)
+		st.lostRow(mac)
 		delete(st.unsettled, mac)
 		return d
 	}
 	_, unsettled := st.unsettled[mac]
-	d.changed = unsettled == d.advertise || d.esi != st.seen.byMAC[mac].esi
+	d.changed = unsettled == d.advertise || d.esi != st.onSegment[mac].esi
 	if d.advertise {
 		delete(st.unsettled, mac)
 	} else {
 		st.unsettled[mac] = struct{}{}
 	}
-	if f.at != atUnseen {
-		st.seen.set(mac, lastCircuit{at: at, segment: f.at != atPlain, rowGone: !f.row.local(), esi: d.esi})
+	if f.at == atPlain {
+		delete(st.onSegment, mac)
+	} else {
+		st.onSegment[mac] = lastCircuit{at: at, rowGone: !f.row.local(), esi: d.esi}
 	}
-	if d.advertise && f.auto && f.row == rowLearned && !clear && !st.warnedAC {
+	if d.advertise && e.ad.enabled[bd] > 0 && f.row == rowLearned && !clear && !st.warnedAC {
 		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
 		st.warnedAC = true
 	}
@@ -192,18 +152,14 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 // rt2FactsLocked also returns the circuit the facts are about, and whether it
 // is one of the domain's and beyond doubt.
 func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2Facts, at bpf.HeadendL2Key, clear bool) {
-	f.auto = e.ad.enabled[bd] > 0
 	f.row, at = e.fdbRowLocked(bd, mac)
-	last, seen := st.seen.byMAC[mac]
+	last, known := st.onSegment[mac]
 	if at.Ifindex == 0 {
-		if !seen && !f.row.local() {
-			return f, at, true
-		}
 		at = last.at
 	}
 	c, found, clear := e.circuitLocked(bd, at)
 	s := e.ad.segments[c.esi]
-	perhaps := s != nil || !clear && e.portOnSegmentLocked(bd, at.Ifindex) || last.segment && last.still(f.row, at, found)
+	perhaps := s != nil || !clear && e.portOnSegmentLocked(bd, at.Ifindex) || known && last.still(f.row, at, found)
 	switch {
 	case !perhaps:
 		f.at = atPlain
@@ -387,7 +343,7 @@ func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
 // a segment with the option. Any other domain keeps the timing it has
 // without the option.
 func (e *EVPNExporter) usesSegmentsLocked(bd uint16, st *bdState) bool {
-	return e.ad.enabled[bd] > 0 || st.seen.segments > 0 || len(st.unsettled) > 0
+	return e.ad.enabled[bd] > 0 || len(st.onSegment) > 0 || len(st.unsettled) > 0
 }
 
 func (st *bdState) macKey(mac string) bgp.EVPNMACKey {
@@ -418,27 +374,35 @@ func (st *bdState) present(mac string) bool {
 	return st.isLocal(st.macKey(mac)) || len(st.hostsByMAC[mac]) > 0
 }
 
+// lostRow records that the row that named mac's last circuit is gone.
+func (st *bdState) lostRow(mac string) {
+	if last, ok := st.onSegment[mac]; ok {
+		last.rowGone = true
+		st.onSegment[mac] = last
+	}
+}
+
 // forgetMAC drops what the exporter follows of a MAC the bridge no longer
 // holds. Its last circuit stays for the MAC+IP routes.
 func (st *bdState) forgetMAC(key bgp.EVPNMACKey) {
-	st.seen.lostRow(key.MAC)
+	st.lostRow(key.MAC)
 	delete(st.local, key)
 	st.waiting.remove(key)
 	delete(st.refused, key)
 }
 
-// trimSeen keeps the memory of departed MACs within maxDeparted.
-func (st *bdState) trimSeen() {
-	if len(st.seen.byMAC) <= maxDeparted {
+// trimDeparted keeps the memory of departed MACs within maxDeparted.
+func (st *bdState) trimDeparted() {
+	if len(st.onSegment) <= maxDeparted {
 		return
 	}
 	departed := 0
-	for mac := range st.seen.byMAC {
+	for mac := range st.onSegment {
 		if st.present(mac) {
 			continue
 		}
 		if departed++; departed > maxDeparted {
-			st.seen.remove(mac)
+			delete(st.onSegment, mac)
 		}
 	}
 }

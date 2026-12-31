@@ -71,8 +71,8 @@ type bdState struct {
 	advertised map[bgp.EVPNMACKey]rt2Origin
 	warnedAC   bool
 	draining   bool
-	// seen passes to the state that replaces this one at a re-enable.
-	seen *seenHosts
+	// onSegment passes to the state that replaces this one at a re-enable.
+	onSegment map[string]lastCircuit
 	// unsettled holds the MACs the periodic pass decides again without an
 	// event: those whose routes the last decision held back, and those that
 	// did not get all their routes changed.
@@ -561,7 +561,7 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		// in place (preserving persisted SIDs across rebinds), withdraw the
 		// old routes, and advertise under the new binding.
 		e.withdrawBDRoutesLocked(bdID, prior)
-		e.installBDStateLocked(bdID, b, bridgeIfindex, prior.sid, prior.dt2mSID, loc, prior.seen)
+		e.installBDStateLocked(bdID, b, bridgeIfindex, prior.sid, prior.dt2mSID, loc, prior.onSegment)
 		return true, nil
 	}
 	// Install the new SIDs before the prior enablement goes, so a failure
@@ -594,18 +594,18 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	}
 	// Replace any existing enablement without dropping persisted records, then
 	// record the newly committed SIDs.
-	var seen *seenHosts
+	onSegment := make(map[string]lastCircuit)
 	if prior != nil {
-		seen = prior.seen
+		onSegment = prior.onSegment
 	}
 	e.disableBDLocked(bdID, keepPersistedRecords)
 	e.records.putBD(dt2uSID, ref.Name, bdID, endpointActionDT2U)
 	e.records.putBD(dt2mSID, ref.Name, bdID, endpointActionDT2M)
-	e.installBDStateLocked(bdID, b, bridgeIfindex, dt2uSID, dt2mSID, loc, seen)
+	e.installBDStateLocked(bdID, b, bridgeIfindex, dt2uSID, dt2mSID, loc, onSegment)
 	return true, nil
 }
 
-func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridgeIfindex uint32, dt2uSID, dt2mSID netip.Addr, loc locator.Locator, seen *seenHosts) {
+func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridgeIfindex uint32, dt2uSID, dt2mSID netip.Addr, loc locator.Locator, onSegment map[string]lastCircuit) {
 	locPrefix := loc.Prefix.Masked()
 	remoteSrc := locPrefix.Addr().String()
 	e.warnSourceLocatorMismatchLocked(b, bdID, remoteSrc)
@@ -628,11 +628,8 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		advertisedHosts: make(map[bgp.EVPNMACKey]rt2Origin),
 		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
-		seen:            seen,
+		onSegment:       onSegment,
 		unsettled:       make(map[string]struct{}),
-	}
-	if seen == nil {
-		st.seen = &seenHosts{byMAC: make(map[string]lastCircuit)}
 	}
 	if prior := e.bds[bdID]; prior != nil {
 		e.unindexBDRDLocked(bdID, prior.binding.RD)
@@ -944,7 +941,7 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 			e.recheckLocked(bdID, st, key)
 		}
 		e.recheckUnsettledLocked(bdID, st)
-		st.trimSeen()
+		st.trimDeparted()
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)
 		}
