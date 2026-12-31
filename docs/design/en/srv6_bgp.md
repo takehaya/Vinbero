@@ -870,15 +870,17 @@ Split horizon uses local bias. There is no Arg.FE2 filtering, circuit-specific D
 
 Upgrade every PE on the segment before enabling the option on any of them.
 Use a loop-free CE bundle and consistent DF election and split horizon settings.
-On each PE set `--local-pe` (RT4) and `bgp.global.next_hop` (RT2) to the same reachable IPv6 address outside the locator block.
+On each PE set `--local-pe` (RT4) and `bgp.global.next_hop` (RT2) to the same reachable IPv6 address.
 Preserve next hops through route reflectors so peers can recognize shared hosts.
 `es create --auto-esi-routes` and `es list` warn if `--local-pe` and `bgp.global.next_hop` differ.
 Creation succeeds, but peers may treat an ESI-zero route as a move.
 
 Check the outer source separately.
 BGP-installed headends use the base of `bgp.global.source_locator`, which must match the base of the binding's `default_locator` for receivers to identify the sender from its SID.
-When the outer source differs from the RT4 next hop, the RT4 split-horizon lookup misses.
-Split horizon then relies on `bd_peer_reverse_map`, which can identify only one shared segment per sender in a domain.
+To keep recent local entries on End.DT2U, use that same base for the RT4 and RT2 next hops and verify that it is reachable.
+If the next hops must be outside the locator block, the RT4 membership check misses for these headends.
+End.DT2U then learns the source as remote even if another member sent the frame.
+Only the split-horizon check can fall back to `bd_peer_reverse_map`, which can identify only one shared segment per sender in a domain.
 Qualify both traffic directions with other vendors first. This implementation relies on local bias.
 During maintenance, drain overlapping manual advertisements, enable all members including backups and verify RT4, per-ES coverage, aliases and MAC routes at the receivers before restoring traffic.
 Roll back all members together.

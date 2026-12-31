@@ -857,7 +857,7 @@ split horizon には local bias を使います。Arg.FE2 による絞り込み�
 
 自動広告を有効にする前に、同じ segment に接続するすべての PE を更新してください。
 CE 側で回線を束ねてループを防ぎ、各 PE で DF 選出と split horizon の設定を揃えます。
-PE ごとに `--local-pe` (RT4) と `bgp.global.next_hop` (RT2) に、locator の範囲外で到達可能な同じ IPv6 アドレスを指定してください。
+PE ごとに `--local-pe` (RT4) と `bgp.global.next_hop` (RT2) に、到達可能な同じ IPv6 アドレスを指定してください。
 ほかの PE が同じ segment 上のホストを識別できるよう、route reflector で next hop を書き換えないでください。
 `--local-pe` と `bgp.global.next_hop` が異なると、`es create --auto-esi-routes` と `es list` に警告が出ます。
 segment は作成できますが、ほかの PE が ESI 0 の広告をホストの移動とみなすことがあります。
@@ -865,8 +865,10 @@ segment は作成できますが、ほかの PE が ESI 0 の広告をホスト�
 外側の送信元は別に確認してください。
 BGP が設定する headend は `bgp.global.source_locator` の基底アドレスを外側の送信元に使います。
 受信側が SID から送信元を特定できるように、binding の `default_locator` と基底アドレスを揃えます。
-外側の送信元が RT4 の next hop と異なる場合、RT4 では split horizon の対象を判定できません。
-この場合は `bd_peer_reverse_map` に頼るため、同じ domain 内で送信元ごとに識別できる共有 segment は 1 つだけです。
+End.DT2U で学習直後の local entry を残すには、RT4 と RT2 の next hop にもこの基底アドレスを使い、到達できることを確認してください。
+next hop を locator の範囲外に置く必要がある場合、これらの headend から届くフレームの送信元は RT4 のメンバーと一致しません。
+同じ segment の別の PE が送ったフレームでも、End.DT2U は送信元 MAC を remote として学習します。
+この場合に `bd_peer_reverse_map` で代わりに判定できるのは split horizon だけです。同じ domain 内で送信元ごとに識別できる共有 segment は 1 つだけです。
 Vinbero は local bias を使うので、他社製品と接続する前に双方向の転送を検証してください。
 保守時間中に重複する手動広告を取り下げ、予備を含む全 PE で有効にします。受信側で RT4、per-ES RT1 の対象、alias、MAC 経路を確認してから通信を再開します。
 設定を戻す場合も全 PE で揃えます。
