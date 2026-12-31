@@ -35,22 +35,22 @@ func dataPlaneConstants(cfg *config.Config, logger *zap.Logger) map[string]any {
 			log.Warn("ignoring settings.empty_plugin_slots record", zap.Error(err))
 			continue
 		}
-		log = log.With(zap.String("map_type", r.mapType), zap.Uint32("slot", r.slot), zap.String("action", r.action))
-		mode, ok := actions[r.action]
+		log = log.With(zap.String("map_type", r.MapType), zap.Uint32("slot", r.Slot), zap.String("action", r.Action))
+		mode, ok := actions[r.Action]
 		if !ok {
 			log.Warn("ignoring settings.empty_plugin_slots record: expected auto, drop or linux")
 			continue
 		}
 		bit := uint64(1) << r.shift
-		if seen[r.mapType]&bit != 0 {
+		if seen[r.MapType]&bit != 0 {
 			log.Warn("ignoring duplicate settings.empty_plugin_slots record")
 			continue
 		}
-		seen[r.mapType] |= bit
-		name := "empty_" + r.mapType + "_slots"
+		seen[r.MapType] |= bit
+		name := "empty_" + r.MapType + "_slots"
 		word, _ := constants[name].(uint64)
 		constants[name] = word | mode<<r.shift
-		if r.action == "linux" {
+		if r.Action == "linux" {
 			log.Warn("empty plugin slot passes packets to Linux, which may forward them by its own routes without the tunnel")
 		} else {
 			log.Info("configured empty plugin slot")
@@ -60,28 +60,22 @@ func dataPlaneConstants(cfg *config.Config, logger *zap.Logger) map[string]any {
 }
 
 type emptySlot struct {
-	mapType, action string
-	slot, shift     uint32
+	config.EmptyPluginSlot
+	shift uint32
 }
 
 func parseEmptySlot(item *yaml.Node) (emptySlot, error) {
-	var fields map[string]yaml.Node
-	if err := item.Decode(&fields); err != nil {
-		return emptySlot{}, err
-	}
-	kind, slot, action := fields["map_type"], fields["slot"], fields["action"]
 	var r emptySlot
-	if len(fields) != 3 || kind.ShortTag() != "!!str" || action.ShortTag() != "!!str" || slot.ShortTag() != "!!int" ||
-		kind.Decode(&r.mapType) != nil || action.Decode(&r.action) != nil || slot.Decode(&r.slot) != nil {
-		return r, fmt.Errorf("expected map_type, integer slot and action")
+	if err := item.Decode(&r.EmptyPluginSlot); err != nil {
+		return r, err
 	}
-	base, limit, err := bpf.PluginSlotRange(r.mapType)
-	if err != nil || r.mapType == bpf.MapTypeHeadendL2 {
-		return r, fmt.Errorf("unsupported map_type %q, expected endpoint, headend_v4 or headend_v6", r.mapType)
+	base, limit, err := bpf.PluginSlotRange(r.MapType)
+	if err != nil || r.MapType == bpf.MapTypeHeadendL2 {
+		return r, fmt.Errorf("unsupported map_type %q, expected endpoint, headend_v4 or headend_v6", r.MapType)
 	}
-	if r.slot < base || r.slot >= limit {
-		return r, fmt.Errorf("slot %d outside %s plugin range %d–%d", r.slot, r.mapType, base, limit-1)
+	if r.Slot < base || r.Slot >= limit {
+		return r, fmt.Errorf("slot %d outside %s plugin range %d–%d", r.Slot, r.MapType, base, limit-1)
 	}
-	r.shift = 2 * (r.slot - base)
+	r.shift = 2 * (r.Slot - base)
 	return r, nil
 }

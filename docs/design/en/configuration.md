@@ -18,6 +18,7 @@ Use `settings` for runtime behavior and map capacities, `vrfs` for startup VRF d
 The in-process `bgp` speaker starts only with `--bgp-enabled`, but `vinberod` always validates keys, peer timers, and `vrf_bindings` at startup.
 
 Unknown keys, type mismatches, empty list items, fractional values in integer fields, duplicate keys, and trailing non-empty YAML documents stop startup and print the offending line number and error.
+Records in [`settings.empty_plugin_slots`](#settingsempty_plugin_slots) are checked individually. The daemon warns and skips an invalid record.
 Only top-level keys starting with `x-` are skipped, so you can use them to define YAML anchors referenced later in the file.
 
 ```yaml

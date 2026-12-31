@@ -21,11 +21,11 @@ BGP セッションやバインディングが正常なのに通信できない�
 | [対称 IRB の例](srv6_bgp.md#rt5-と-irb-で-subnet-間をルーティングする) で PE 1 の `vinbero headend-v4 list --vrf blue` にホスト経路 `/32` が入らない | PE 2 の `vinbero vrf irb-list` と `ip neigh show dev br200` | SVI が ARP で動的学習したホストだけが広告対象になり、固定 neighbour は広告されません。学習済みなのに出ない場合は、IRB の mode、L3 VRF、自動広告の有効化、L3 VRF の export RT を確認します。 |
 | ECMP prober が動かない（`vinbero prober status`） | `prober.enable requires --bgp-enabled` または `prober disabled: cannot resolve probe source` | `--bgp-enabled` を付けて起動します。probe 送信元アドレス（`bgp.global.next_hop`、未設定時は `bgp.global.source_locator` の先頭アドレス）は起動時に確認されるため、起動前に `lo` などのローカルインターフェースへ割り当てておきます。詳細は [configuration.md](configuration.md) と [ecmp.md](ecmp.md) を参照してください。 |
 | 静的 L2VPN の Bridge Domain でユニキャストが flood し続ける | `vinbero fdb list` に対向 PE 先の MAC が `remote` として載らない | `vinbero peer create` で対向 PE の外側送信元アドレスを `--remote-src-addr <far-pe-src>` として指定し、`End.DT2` が逆引きで MAC を学習できるようにします。詳細は [bridge_domain.md](bridge_domain.md) を参照してください。 |
-| 再起動後に XDP プラグインが動かない、または削除した SID 宛てが破棄され続ける | `could not load a recorded XDP plugin again; its slot stays empty`、または `vinbero sid hold list` にプレフィックスが残る | `vinbero plugin list` で状態を確認し、`vinbero plugin register` で登録し直します（[plugin-sdk.md](plugin-sdk.md)）。削除した SID は `settings.sid_hold_time_sec` が経過するか `vinbero sid hold release <prefix>` で解放するまで保留され、到着パケットを破棄します（[configuration.md](configuration.md)）。 |
+| 再起動後に XDP plugin が動かない、または削除した SID 宛てが破棄され続ける | `could not load a recorded XDP plugin again; its slot stays empty`、または `vinbero sid hold list` にプレフィックスが残る | `vinbero plugin list` で状態を確認し、`vinbero plugin register` で登録し直します（[plugin-sdk.md](plugin-sdk.md)）。削除した SID は `settings.sid_hold_time_sec` が経過するか `vinbero sid hold release <prefix>` で解放するまで保留され、到着パケットを破棄します（[configuration.md](configuration.md)）。 |
 
 ### 空の plugin slot の設定を調べる
 
-`vinbero plugin list` には登録中の program だけが出ます。空の slot は起動ログで `map_type` と `slot` を探し、`action` を確認してください。有効な設定がなければ `auto` です。`settings.empty_plugin_slots` の警告の `index` は 0 から数えます。
+`vinbero plugin list` には登録中の program だけが出ます。空の slot は起動ログで `map_type` と `slot` を探します。`action` は info の `configured empty plugin slot`（`auto` または `drop`）か、警告の `empty plugin slot passes packets to Linux`（`linux`）で確認してください。`ignoring` とある項目は適用されません。有効な設定がなければ `auto` です。`settings.empty_plugin_slots` の警告の `index` は 0 から数えます。
 
 `auto` は VLAN device、bridge、macvlan の先の VRF を受信ポートから判断できません。[設定](configuration.md#settingsempty_plugin_slots) で `drop` を指定すると必ず破棄し、`linux` を指定すると後続の headend 判定をせず Linux に渡します。どちらも FIB の判定を省きます。
 

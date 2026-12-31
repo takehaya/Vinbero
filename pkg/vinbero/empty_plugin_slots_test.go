@@ -72,3 +72,26 @@ settings:
 		t.Error("want a warning per accepted linux record")
 	}
 }
+
+func TestEmptySlotChecksKeysBeforeDecoding(t *testing.T) {
+	cfg, err := config.Load(`
+x-slot: &base {map_type: endpoint, action: drop}
+settings:
+  empty_plugin_slots:
+    - {map_type: endpoint, slot: 32, &act action: drop, *act : linux}
+    - {map_type: endpoint, slot: 33, action: linux, null: foo}
+    - {<<: *base, slot: 32}
+    - {<<: *base, slot: 33}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.InfoLevel)
+	constants := dataPlaneConstants(cfg, zap.New(core))
+	if got := constants["empty_endpoint_slots"]; got != uint64(5) {
+		t.Errorf("slot word = %v, want drop on both slots", got)
+	}
+	if logs.FilterMessageSnippet("ignoring settings.empty_plugin_slots record").Len() != 2 {
+		t.Fatalf("want two invalid record warnings, got %v", logs.All())
+	}
+}

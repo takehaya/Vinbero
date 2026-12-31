@@ -22,7 +22,7 @@ Check the `vinberod` startup output and daemon log first for control-plane error
 
 ### Checking an empty plugin slot
 
-`vinbero plugin list` shows registered programs. For an empty slot, find its `map_type` and `slot` in the startup log and read `action`. The default is `auto` when no valid record applies. An `index` in a `settings.empty_plugin_slots` warning counts from zero.
+`vinbero plugin list` shows registered programs. For an empty slot, look up its `map_type` and `slot` in the startup log. Read `action` on the info message `configured empty plugin slot` (`auto` or `drop`) or the warning `empty plugin slot passes packets to Linux` (`linux`). Disregard records marked `ignoring`. The default is `auto` when no valid record applies. An `index` in a `settings.empty_plugin_slots` warning counts from zero.
 
 `auto` cannot see a VRF behind a VLAN device, bridge or macvlan. Set [`drop` or `linux`](configuration.md#settingsempty_plugin_slots) to bypass the FIB check. The former discards the packet and the latter passes it to Linux without trying a covering headend.
 
