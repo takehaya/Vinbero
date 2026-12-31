@@ -33,6 +33,7 @@ func esCommand() *cli.Command {
 					&cli.BoolFlag{Name: "auto-esi-routes", Usage: "Advertise RT1 and the learned circuit ESI on RT2 for an attached ALL_ACTIVE segment with RD and EVPN auto-advertise. Omit to keep the setting"},
 					&cli.BoolFlag{Name: "local-attached", Usage: "This PE attaches to the ES"},
 					&cli.StringFlag{Name: "local-pe", Usage: "Local PE IPv6 (required when --local-attached, used for DF judgement)"},
+					&cli.StringFlag{Name: "df-link-tracking", Usage: "Track running bridge circuits for RT4: auto (default), on (require a running bridge circuit) or off. Omit to keep the setting"},
 					&cli.StringFlag{Name: "df-election", Usage: "legacy (default for new segments) or rfc7432 (automatic DF per BD). Omit to keep the mode"},
 					&cli.StringFlag{Name: "df-pe", Usage: "Initial Designated Forwarder IPv6 in legacy mode. Omit to set later with df-set. With BGP, it stays until an RT4 of another PE for the segment is received (with --rd and EVPN auto-advertise, DF election decides at create, at start and on each RT4); DF election decides from then on, until the next es create or df-set of the segment or a restart"},
 					&cli.StringFlag{Name: "mode", Value: "ALL_ACTIVE", Usage: "Redundancy mode: SINGLE_HOMING, ALL_ACTIVE, SINGLE_ACTIVE. SINGLE_ACTIVE is recorded but forwards as ALL_ACTIVE: a non-DF PE stops only BUM and still forwards known unicast"},
@@ -57,16 +58,8 @@ func esCommand() *cli.Command {
 						RedundancyMode: mode,
 						Rd:             c.String("rd"),
 					}
-					if c.IsSet("auto-esi-routes") {
-						caps, err := clients.Es.EsList(context.Background(), connect.NewRequest(&v1.EsListRequest{}))
-						if err != nil {
-							return err
-						}
-						if !caps.Msg.SupportsAutoEsiRoutes {
-							return fmt.Errorf("upgrade vinberod before setting --auto-esi-routes")
-						}
-						enabled := c.Bool("auto-esi-routes")
-						entry.AutoEsiRoutes = &enabled
+					if err := setESOptions(c, entry); err != nil {
+						return err
 					}
 					resp, err := clients.Es.EsCreate(context.Background(),
 						connect.NewRequest(&v1.EsCreateRequest{Entries: []*v1.EthernetSegment{entry}}))
