@@ -1924,7 +1924,11 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 	if finish != nil {
 		defer func() {
 			live := finish()
-			if w.elected && live != ([16]byte{}) {
+			if err != nil && live == ([16]byte{}) && replaced != ([16]byte{}) {
+				// No election survived rollback. It may have undone a
+				// manual restoration that cleared the old mark.
+				a.evpn.replacedDF[esi] = replaced
+			} else if w.elected && live != ([16]byte{}) {
 				a.reportDFReplacementLocked(esi, live, netip.AddrFrom16(live), err != nil && wasActive)
 			}
 		}()

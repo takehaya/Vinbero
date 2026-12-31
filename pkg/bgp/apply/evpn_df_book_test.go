@@ -870,26 +870,55 @@ func TestLegacyDFReplacementSameAddressAndClear(t *testing.T) {
 	}
 }
 
-func TestLegacyDFManualRestoredDuringFailedWrite(t *testing.T) {
-	fh := newFakeHeadend()
-	seedLocalEsi(fh, testESI, "fd00:9:9::")
-	e := fh.esis[testESI]
-	e.DfPeSrcAddr = e.LocalPeSrcAddr
-	manual := netip.MustParseAddr("fd00:2:2::").As16()
-	a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
-	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][16]byte{testESI: manual}})
-	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
-	a.ElectRestoredDF(testESI)
-	if a.ReplacedDF(testESI) != manual {
-		t.Fatal("expected the earlier DF to displace the manual choice")
-	}
-	err := a.WriteOperatorDF(testESI, func() error {
-		a.EVPNEndOfRIB()
-		fh.esiGetErr = errors.New("map unavailable")
-		return fh.esiGetErr
-	})
-	fh.esiGetErr = nil
-	if err == nil || e.DfPeSrcAddr != manual || a.ReplacedDF(testESI) != ([16]byte{}) {
-		t.Fatalf("manual choice restored but marked displaced: %v %+v %x", err, e, a.ReplacedDF(testESI))
+// End-of-RIB can restore the manual rule either before the book takes
+// its rollback copy or afterwards. Only a surviving restoration clears
+// the displacement when the map cannot be read at replay.
+func TestLegacyDFManualRestoration(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		t.Run(fmt.Sprintf("before_set=%t", early), func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			local := netip.MustParseAddr("fd00:9:9::").As16()
+			manual := netip.MustParseAddr("fd00:2:2::").As16()
+			if err := book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: manual}, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := book.WriteDF(testESI, local); err != nil {
+				t.Fatal(err)
+			}
+			a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+			a.SetESBook(book)
+			a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+			a.ElectRestoredDF(testESI)
+			if a.ReplacedDF(testESI) != manual {
+				t.Fatal("expected a displaced manual choice before the command")
+			}
+			restore := func() {
+				a.EVPNEndOfRIB()
+				if e, err := shared.GetEsi(testESI); err != nil || e.DfPeSrcAddr != manual {
+					t.Fatalf("manual choice was not restored: %+v %v", e, err)
+				}
+			}
+			store.save = func() error {
+				restore()
+				return errors.New("save failed")
+			}
+			wantDF, wantMark := local, manual
+			err := a.WriteOperatorDF(testESI, func() error {
+				if early {
+					restore()
+					wantDF, wantMark = manual, [16]byte{}
+					shared.fail = "read outage"
+				}
+				_, err := book.SetDF(testESI, netip.MustParseAddr("fd00:3:3::").As16())
+				shared.fail = "replay read"
+				return err
+			})
+			e, readErr := shared.GetEsi(testESI)
+			if err == nil || readErr != nil || e.DfPeSrcAddr != wantDF || a.ReplacedDF(testESI) != wantMark {
+				t.Fatalf("want DF %x and displaced %x after rollback, got %v %+v %v %x", wantDF, wantMark, err, e, readErr, a.ReplacedDF(testESI))
+			}
+		})
 	}
 }

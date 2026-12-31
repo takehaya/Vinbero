@@ -959,7 +959,7 @@ DF 選出の設定は PE 間で揃えてください。
     state file には手動指定したアドレスが残ります。
     再起動時には選出結果をもとに表示を更新し、復元した指定については交代のログを出しません。
   - EVPN auto-advertise が有効で `rd` を持つ segment は、自 PE の RT4 を使って他 PE が選出するため、RT4 の送出成否にかかわらず常に election に任せます。起動時・`es create` 時・RT4 受信時に選出します。ただし `local_pe_src_addr` が routable でない segment は RT4 が広報されず、他 PE はこの PE を除いて選出します。この PE 自身は自アドレスを含めて最小を選び、自アドレスが IPv4-mapped なら DF を書きません。EVPN を運ばない BGP session 環境では全 PE が自分を選んでしまうため、`rd` を付けないでください。
-  - 手動広報した RT4 (`bgp advertise-evpn-es`) は考慮しないため、手動広報する segment には手動 DF を設定しないでください。`es create`、`es df-set`、`es df-clear` の応答と `es list` は election 後の `esi_map` 上の DF を返し、state file には operator 指定の DF を保持します。
+  - 手動広報した RT4 (`bgp advertise-evpn-es`) は考慮しないため、手動広報する segment には手動 DF を設定しないでください。`es create`、`es df-set`、`es df-clear` の応答と `es list` は election 後の `esi_map` 上の DF を返し、state file には operator 指定の DF を保持します。保存中は、変更がすでに `esi_map` に反映されていても、`es list` には変更前の確定した segment が表示されます。
 - `local_pe_src_addr` と RT4 広報の検証規則は次のとおりです。
   - `rd` 付きで `es create` した segment の自動広報 RT4 では、NLRI の originating router IP と next hop の両方に `local_pe_src_addr` を設定し、`bgp.global.next_hop` は使いません。前述のとおり、RT4 による split horizon の判定では、この next hop と外側の送信元を照合します。route reflector で next hop を書き換えると `legacy` の DF 選出と両方式の split-horizon に影響します。
   - `es create` で `local_pe_src_addr` を変更すると、アドレスが NLRI の一部で自動置換されないため、`rd` の変更有無にかかわらず旧アドレスの RT4 を撤去してから新 RT4 を広告します。
