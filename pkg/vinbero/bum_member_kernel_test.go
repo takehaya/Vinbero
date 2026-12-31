@@ -73,7 +73,7 @@ func TestDeviceWatchFollowsBumMembersUpAndDown_Kernel(t *testing.T) {
 			Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n,
 			SrcAddr: src, Segments: segs, BdId: 100,
 		}
-		if err := v.mapOps.CreateHeadendL2(ifindex, 0, entry, [bpf.ESILen]byte{}); err != nil {
+		if err := v.mapOps.CreateHeadendL2(ifindex, 0, entry, esi1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -97,5 +97,20 @@ func TestDeviceWatchFollowsBumMembersUpAndDown_Kernel(t *testing.T) {
 	v.sweepLinks(h) // the event was missed
 	if got := bumLocalMembers(t, v, 100); !slices.Equal(got, both) {
 		t.Errorf("after kbm1 came up: local devmap = %v, want %v", got, both)
+	}
+
+	// A poll alone must repair the devmap even if no link notification
+	// or full dump reaches the watcher.
+	v.l2 = NewL2Circuits(v.mapOps, nil, v.logger)
+	if err := v.l2.SetCircuitSink(&bootCircuitSink{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = v.l2.SetCircuitSink(nil) })
+	if err := netlink.LinkSetDown(l1); err != nil {
+		t.Fatal(err)
+	}
+	v.pollDFPorts(h)
+	if got := bumLocalMembers(t, v, 100); !slices.Equal(got, []uint32{idx0}) {
+		t.Errorf("after poll: local devmap = %v, want [%d]", got, idx0)
 	}
 }

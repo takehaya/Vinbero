@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cilium/ebpf/link"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -451,6 +452,12 @@ func TestDFPollRotation(t *testing.T) {
 	}
 }
 
+type unreadableXDP struct{ *fakeLinkOps }
+
+func (*unreadableXDP) xdpLinkOn(link.Link, int) (bool, error) {
+	return false, unix.EINTR
+}
+
 func TestDFPollStaleSample(t *testing.T) {
 	v, m, f := newPortLossVinbero(t)
 	m.esi[circuitKey{7, 10}] = esi1
@@ -481,6 +488,9 @@ func TestDFPollStaleSample(t *testing.T) {
 	down.byIndex[7].Attrs().HardwareAddr = nil
 	v.byIfindex[7] = attached
 	ops := v.devOps.(*fakeLinkOps)
+	v.devOps = &unreadableXDP{ops}
+	v.pollDFPorts(down)
+	v.devOps = ops
 	ops.reused = map[int]bool{7: true}
 	v.pollDFPorts(down)
 	delete(ops.reused, 7)
@@ -587,5 +597,55 @@ func TestDFPollRename(t *testing.T) {
 	check(1)
 	if len(f.calls) != 1 {
 		t.Fatalf("missed loss during rename: %v", f.calls)
+	}
+}
+
+func TestDFPollGeneration(t *testing.T) {
+	v, m, _ := newPortLossVinbero(t)
+	m.esi[circuitKey{7, 10}] = esi1
+	h := linkState(map[int]uint32{7: portUp})
+	if err := v.l2.setCircuitSink(&bootCircuitSink{}, h.LinkList, h.LinkByIndex); err != nil {
+		t.Fatal(err)
+	}
+	port := LinkID{Ifindex: 7, Name: "ac7"}
+	v.l2.linkByIndex = func(uint32) (LinkID, bool, error) { return port, true, nil }
+	old := v.l2.nextDFPorts()[0]
+	check := func() {
+		t.Helper()
+		if v.l2.applyPortSample(old, h.byIndex[7].Attrs(), true) {
+			t.Fatal("accepted sample from before circuit change")
+		}
+		old = v.l2.nextDFPorts()[0]
+	}
+	if err := v.l2.create(circuitOn(port, 20, 200, esi1), h.LinkByIndex); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := v.l2.Delete(7, 20); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	port.Name = "renamed"
+	v.l2.follow(port)
+	check()
+	if old.name != port.Name {
+		t.Fatal("notification did not refresh the poll identity")
+	}
+}
+
+func TestDFPollUnknownIdentity(t *testing.T) {
+	v, m, _ := newPortLossVinbero(t)
+	m.esi[circuitKey{7, 10}] = esi1
+	delete(v.byIfindex, 7)
+	if err := v.l2.setCircuitSink(&bootCircuitSink{},
+		func() ([]netlink.Link, error) { return nil, netlink.ErrDumpInterrupted },
+		func(int) (netlink.Link, error) { return nil, unix.EINTR }); err != nil {
+		t.Fatal(err)
+	}
+	h := linkState(map[int]uint32{7: portUp})
+	h.byIndex[7].Attrs().HardwareAddr = macA
+	v.pollDFPorts(h)
+	if p := v.l2.nextDFPorts()[0]; p.name != "ac7" || p.mac != string(macA) {
+		t.Fatalf("first successful lookup left stale identity: %+v", p)
 	}
 }

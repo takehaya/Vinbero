@@ -609,3 +609,63 @@ func TestDFEarlyRetryCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestDFEarlyRetryCircuitChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, a, _ := newADExporter(t)
+		e.CircuitChanged(7, 10, 100, adID, true)
+		if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+			t.Fatal(err)
+		}
+		stop := e.StartRT4Retry(t.Context())
+		defer stop()
+		synctest.Wait()
+		a.esWithdrawErr = errors.New("withdraw")
+		e.CircuitPortChanged(7, false)
+		advanceDFRetry(50)
+		e.CircuitChanged(8, 20, 200, adID, false) // still down
+		a.clearRT4Faults(e)
+		advanceDFRetry(50)
+		if e.PendingRT4Withdrawals() != 0 {
+			t.Fatal("second down circuit canceled or postponed the withdrawal")
+		}
+		a.pushErr = errors.New("push")
+		e.CircuitPortChanged(7, true)
+		advanceDFRetry(100)
+		e.CircuitPortChanged(8, true) // still up, still failing
+		a.clearRT4Faults(e)
+		advanceDFRetry(100)
+		if e.DFLinkStatus(adID).Advertised {
+			t.Fatal("later circuit granted a second early retry for the same add")
+		}
+		advanceDFRetry(700)
+		if !e.DFLinkStatus(adID).Advertised {
+			t.Fatal("regular retry lost the pending add")
+		}
+	})
+}
+
+func TestDFEarlyRetryOldRDWhileUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, a, _ := newADExporter(t)
+		e.CircuitChanged(7, 10, 100, adID, true)
+		if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+			t.Fatal(err)
+		}
+		stop := e.StartRT4Retry(t.Context())
+		defer stop()
+		synctest.Wait()
+		// The legacy segment keeps its old RD until the new push succeeds.
+		a.pushErr = errors.New("push")
+		if err := e.EnableES(adID, "10.0.0.1:8", testLocalPE); err == nil {
+			t.Fatal("replacement succeeded despite push failure")
+		}
+		a.pushErr, a.esWithdrawErr = nil, errors.New("withdraw")
+		e.CircuitChanged(8, 20, 200, adID, true)
+		a.clearRT4Faults(e)
+		advanceDFRetry(100)
+		if len(a.withdrawnES) != 1 || a.withdrawnES[0].RD != adRD || !e.DFLinkStatus(adID).Advertised {
+			t.Fatalf("pending old RD while up: %v", a.esOps)
+		}
+	})
+}
