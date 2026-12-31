@@ -983,7 +983,7 @@ func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 // event, and an RT2 for it draws traffic this PE cannot deliver. A MAC that
 // comes back is announced again. The caller holds e.mu.
 func (e *EVPNExporter) forgetGoneMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) bool {
-	if row, _ := e.fdbRowLocked(bdID, key.MAC); row.local() {
+	if row, _ := e.fdbRowLocked(bdID, st, key.MAC); row.local() {
 		return false
 	}
 	st.forgetMAC(key)

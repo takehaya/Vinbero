@@ -423,6 +423,36 @@ func TestAutoESIHostMesh(t *testing.T) {
 			m.want("end", two, m.host(meshNH2, testESI))
 		})
 	}
+
+	// The same, but PE2's own entry of the host has aged, so PE1's route takes
+	// its place, and PE2's pass finds that before PE1's repair worker finds the
+	// host behind PE2. If PE2 left the host to PE1 then, nobody could deliver.
+	t.Run("restart, silent host, PE2's pass first", func(t *testing.T) {
+		t.Parallel()
+		m := newSegmentMesh(t)
+		pe1, pe2 := m.pe[0], m.pe[1]
+		pe1.exp.CircuitPortChanged(7, false)
+		m.learn(pe2)
+		m.age(pe2)
+		m.do(func() { m.neigh(pe1, true) })
+		m.peer()
+		deadline := time.Now().Add(15 * time.Second)
+		for passed := false; !passed; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("PE2 has no entry from PE1's route")
+			}
+			m.do(func() {
+				if f, err := pe2.GetFdb(100, hw(t)); err == nil && f.IsRemote != 0 {
+					pe2.exp.WithdrawGoneMACs()
+					pe2.a.ReleaseGoneLocalMACs()
+					passed = true
+				}
+			})
+		}
+		time.Sleep(5500 * time.Millisecond)
+		m.settle()
+		m.want("end", two, m.host(meshNH2, testESI)[1:])
+	})
 }
 
 // TestAutoESIHostMeshRebind removes PE1's binding and adds it again while the

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -226,7 +227,7 @@ func TestRT2Facts(t *testing.T) {
 func TestRT2FactsNilRow(t *testing.T) {
 	e, _, _ := newADExporter(t)
 	e.sidOps.(*fdbEntrySidOps).entries[adMAC.String()] = nil
-	if row, at := e.fdbRowLocked(100, adMAC.String()); row != rowAbsent || at != (bpf.HeadendL2Key{}) {
+	if row, at := e.fdbRowLocked(100, e.bds[100], adMAC.String()); row != rowAbsent || at != (bpf.HeadendL2Key{}) {
 		t.Fatalf("row %d on %+v", row, at)
 	}
 }
@@ -884,6 +885,92 @@ func TestAutoESIRetriesAreBounded(t *testing.T) {
 			t.Fatalf("%d hosts advertised, want %d", n, want)
 		}
 	}
+}
+
+// Another member of the segment that restarts advertises a silent host with ESI
+// zero until its worker finds the host behind this PE. As long as GoBGP has
+// this PE's routes they stay, whatever looks at the host, but not for good.
+func TestAutoESISilentHostTied(t *testing.T) {
+	setup := func(remote esiID) (*adHost, *repairRecorder) {
+		h := newADHost(t, true)
+		h.CircuitChanged(8, 10, 100, adID, true)
+		r := &repairRecorder{adRecorder: h.a, live: true}
+		h.evpn = r
+		h.learn()
+		delete(h.entries, adMAC.String())
+		h.OnLocalMAC(100, adMAC, false)
+		h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: remote}
+		return h, r
+	}
+	kept := func(when string, h *adHost, want bool) {
+		t.Helper()
+		if o, ok := h.bds[100].advertisedHosts[h.kv]; ok != want || ok && o.esi != adID {
+			t.Fatalf("%s: %+v (%t)", when, o, ok)
+		}
+	}
+	since := func(h *adHost) time.Time { return h.bds[100].onSegment[adMAC.String()].tied }
+	for name, look := range map[string]func(*adHost){
+		"pass":           func(h *adHost) { h.WithdrawGoneMACs() },
+		"neighbour":      func(h *adHost) { h.OnLocalNeigh(100, adMAC, h.ip, true) },
+		"second address": func(h *adHost) { h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("2001:db8::9"), true) },
+		"other circuit":  func(h *adHost) { h.CircuitPortChanged(8, false) },
+		"IRB": func(h *adHost) {
+			h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:77"})
+		},
+	} {
+		h, _ := setup(esiID{})
+		look(h)
+		first := since(h)
+		look(h)
+		kept(name, h, true)
+		if first.IsZero() || since(h) != first {
+			t.Fatalf("%s: a tie since %v, then %v", name, first, since(h))
+		}
+		st := h.bds[100]
+		last := st.onSegment[adMAC.String()]
+		last.tied = first.Add(-tieWait - time.Second)
+		st.onSegment[adMAC.String()] = last
+		look(h)
+		h.WithdrawGoneMACs()
+		kept(name+", it lasts", h, false)
+	}
+
+	h, _ := setup(esiID{})
+	h.WithdrawGoneMACs()
+	delete(h.entries, adMAC.String())
+	h.WithdrawGoneMACs()
+	kept("the other member withdrew", h, true)
+	if !since(h).IsZero() {
+		t.Fatal("still a tie")
+	}
+
+	h, r := setup(esiID{})
+	r.live = false
+	h.WithdrawGoneMACs()
+	kept("GoBGP withdrew the route for a move", h, false)
+
+	// Such a host has ESI zero here too, so the other member would not find it
+	// on the segment.
+	h = newADHost(t, true)
+	h.evpn = &repairRecorder{adRecorder: h.a, live: true}
+	h.CircuitChanged(7, 20, 100, esiID{}, true)
+	h.row.PeerIndex = 0
+	h.learn()
+	h.want(t, "perhaps on the segment", esiID{})
+	delete(h.entries, adMAC.String())
+	h.OnLocalMAC(100, adMAC, false)
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.WithdrawGoneMACs()
+	h.none(t, "perhaps on the segment, and remote")
+
+	h, _ = setup(adID)
+	h.WithdrawGoneMACs()
+	kept("the other member knows the segment", h, false)
+
+	h, _ = setup(esiID{})
+	h.WithdrawGoneMACs()
+	h.CircuitPortChanged(7, false)
+	kept("this member's link goes down", h, false)
 }
 
 // A host left to another PE does not hold up the hosts the cap holds back.

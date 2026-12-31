@@ -1,10 +1,12 @@
 package export
 
 import (
+	"cmp"
 	"errors"
 	"maps"
 	"net"
 	"slices"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -18,6 +20,7 @@ type fdbRow uint8
 const (
 	rowAbsent fdbRow = iota
 	rowRemote
+	rowTied    // remote, but not a move of the host (tiedLocked)
 	rowLearned // local and dynamic
 	rowStatic  // local, pinned by an operator
 )
@@ -94,7 +97,8 @@ type rt2Decision struct {
 // take it back nor repair its routes.
 //
 // The MAC-only route ends with its row (forgetGoneMACLocked), so for that
-// route the rows for an absent one do not apply.
+// route the rows for an absent one do not apply. A remote row that is no move
+// (tiedLocked) counts as an absent one.
 func decideRT2(f rt2Facts) rt2Decision {
 	switch {
 	case f.row == rowRemote, f.at == atDown, f.at == atLost:
@@ -116,6 +120,7 @@ type lastCircuit struct {
 	at      bpf.HeadendL2Key
 	rowGone bool // the row went, so a local row is a new one
 	esi     esiID
+	tied    time.Time // since when the row is a tie
 }
 
 // maxDeparted bounds the circuits a domain remembers of MACs that have
@@ -153,7 +158,11 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 	if f.at == atPlain || f.at == atUnknown {
 		delete(st.onSegment, mac)
 	} else {
-		st.onSegment[mac] = lastCircuit{at: at, rowGone: !f.row.local(), esi: d.esi}
+		last := lastCircuit{at: at, rowGone: !f.row.local(), esi: d.esi}
+		if f.row == rowTied {
+			last.tied = cmp.Or(st.onSegment[mac].tied, time.Now())
+		}
+		st.onSegment[mac] = last
 	}
 	if d.advertise && e.ad.enabled[bd] > 0 && f.row == rowLearned && !clear && !st.warnedAC {
 		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
@@ -165,7 +174,7 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 // rt2FactsLocked also returns the circuit the facts are about, and whether it
 // is one of the domain's and beyond doubt.
 func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2Facts, at bpf.HeadendL2Key, clear bool) {
-	f.row, at = e.fdbRowLocked(bd, mac)
+	f.row, at = e.fdbRowLocked(bd, st, mac)
 	last, known := st.onSegment[mac]
 	if at.Ifindex == 0 {
 		at = last.at
@@ -248,7 +257,7 @@ type fdbEntryReader interface {
 
 // fdbRowLocked reads the FDB row of mac, and the circuit a local row names,
 // zero for a row without a port.
-func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (fdbRow, bpf.HeadendL2Key) {
+func (e *EVPNExporter) fdbRowLocked(bd uint16, st *bdState, mac string) (fdbRow, bpf.HeadendL2Key) {
 	r, ok := e.sidOps.(fdbEntryReader)
 	if !ok {
 		return rowLearned, bpf.HeadendL2Key{}
@@ -262,6 +271,9 @@ func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (fdbRow, bpf.HeadendL
 		return rowAbsent, bpf.HeadendL2Key{}
 	}
 	if f.IsRemote != 0 {
+		if f.Esi == (esiID{}) && e.tiedLocked(st, mac) {
+			return rowTied, bpf.HeadendL2Key{}
+		}
 		return rowRemote, bpf.HeadendL2Key{}
 	}
 	k := bpf.HeadendL2Key{Ifindex: f.Oif, VlanId: f.PeerIndex}
@@ -269,6 +281,29 @@ func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (fdbRow, bpf.HeadendL
 		return rowStatic, k
 	}
 	return rowLearned, k
+}
+
+// tieWait bounds how long a remote row counts as a tie. It gives another member
+// of the segment a few runs of its repair worker.
+const tieWait = 3 * repairPause
+
+// tiedLocked reports whether the RT2 behind a remote row with ESI zero leaves
+// the host on its segment here. A member that restarts advertises a silent
+// host like that until its worker finds the host behind this PE
+// (yieldSegmentHostsLocked), and would keep it if this PE withdrew its routes
+// first. A move has a higher sequence number, for which GoBGP withdraws them.
+func (e *EVPNExporter) tiedLocked(st *bdState, mac string) bool {
+	r, ok := e.evpn.(macRepairer)
+	last := st.onSegment[mac]
+	if !ok || last.esi == (esiID{}) || !last.tied.IsZero() && time.Since(last.tied) > tieWait {
+		return false
+	}
+	for key := range st.hostsByMAC[mac] {
+		if _, live := r.MACPublication(key, last.esi); live {
+			return true
+		}
+	}
+	return false
 }
 
 // originOfLocked is the origin decision d gives the route key.
