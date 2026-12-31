@@ -747,7 +747,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   watcher は通知にある port と VLAN を記録します。VLAN が 0 以外なら、同じ BD の回線が 1 つの port に複数あっても回線を特定できます。
   タグなしの回線では VLAN に 0 を記録するため、後述の port しか分からない場合の規則に従います。
   設定が無効な場合や ESI が 0 または別の値の場合は、これまでどおり bridge が学習を通知したときだけその segment で MAC を引き継ぎます。
-- xdp モードの BD での引き継ぎ: ローカル port から届いたフレームの送信元 MAC に、XDP 学習で上書きできない remote エントリ (受信 RT2 または core 学習) があると、data plane が MAC ごとに 1 秒あたり 1 回、CPU ごとに 1 秒あたり 64 回まで通知し、kernel bridge 学習時と同じ手順で引き継ぎます。core 学習エントリは local エントリで上書きし、RT2 エントリは applier が譲ります。引き継がない場合 (sticky RT2 や operator エントリなど) はエントリが残り、次の通知可能タイミング以降にフレームを受けると再通知します。なお、対向 PE 経由の到達で再び remote に戻るため、segment の port からのフレームでは core 学習の remote エントリを通知しません。
+- xdp モードの BD での引き継ぎ: ローカル port から届いたフレームの送信元 MAC に、XDP 学習で上書きできない remote エントリ (受信 RT2 または core 学習) があると、data plane が MAC ごとに 1 秒あたり 1 回、CPU ごとに 1 秒あたり 64 回まで通知し、kernel bridge 学習時と同じ手順で引き継ぎます。core 学習エントリは local エントリで上書きし、RT2 エントリは applier が譲ります。引き継がない場合 (sticky RT2 や operator エントリなど) はエントリが残り、次の通知可能タイミング以降にフレームを受けると再通知します。core から学習した動的な remote entry には、回線と照合できる RT2 の ESI がありません。segment の port では、XDP はこの entry を通知しません。
 - 目標収束時間とレート制限: 通常負荷では条件を満たす最初のフレーム受信から 1 秒以内の引き継ぎを目標とします。どちらのモードも通知上限は同一 BD・同一 MAC ごとに 1 回/秒、CPU ごとに 64 回/秒です。制限や ring buffer 不足で届かなかった場合は、次の該当フレームか bridge 学習通知で再試行します。照合だけでは取りこぼしを検出できません。
 - アクセス網の前提: ループがないことが前提です。All-Active segment では CE から各 PE へのリンクを 1 つの LAG にまとめ、両 PE の該当 circuit に同じ ESI を設定してください。未設定だと両 PE がフレームを移動と数えて重複扱いになります。また、転送状態の AC にフレームが回り込むと戻ったホストと区別できず移動と誤認することがあります。
 - 下記の共有 segment の場合を除き、受信 RT2 が sticky の場合や sequence number が自 PE の値より大きい場合は local FDB entry を上書きします。

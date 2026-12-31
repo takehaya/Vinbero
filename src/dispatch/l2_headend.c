@@ -36,11 +36,11 @@ static __always_inline bool fdb_esi_equal(const __u8 *a, const __u8 *b)
 // once per FDB_HELD_EVENT_INTERVAL_NS per MAC and FDB_HELD_EVENTS_PER_CPU
 // per interval on each CPU: the control plane takes the MAC over or lets
 // the entry stand. A remote entry this PE learned from the core (dynamic)
-// is not reported for a port on a segment: a host on the segment also
-// reaches this PE through the other PE of the segment, whose frames would
-// turn the entry back into a remote one each time. In tc mode only a
-// static RT2 on this same automatic segment proves a shared host. Leave
-// other segment claims to live bridge learns.
+// carries no RT2 ESI to compare. On a segment a host can reach both
+// PEs through the core too, so leave a dynamic remote entry alone.
+// In tc mode report a return on a segment only when a static RT2
+// names this same automatic segment. Leave other segment claims to
+// live bridge learns.
 static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifindex, __u16 vlan_id,
                                             union fdb_forward old, __u8 mode, const struct ethhdr *eth,
                                             const struct fdb_entry *entry)
