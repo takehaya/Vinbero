@@ -121,6 +121,9 @@ L2VPN with no customer VRF, the `vrf` kernel module is not required.
 
 ## How it is wired
 
+This scenario advertises RT4 manually and omits `--rd` on `es create`.
+`--df-link-tracking` cannot withdraw this operator route on link loss.
+
 The multi-homed PEs (`pe1` / `pe2`, see `pe*/start.sh` and `pe*/vinbero.yml`):
 
 - bridge the ES-facing customer port (`eth2`) into bd 100 and register the

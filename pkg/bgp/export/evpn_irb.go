@@ -364,7 +364,7 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	}
 	r.ESI, r.MobilitySeq = origin.esi, origin.seq
 	r.AutoESIRoutes = origin.esi != (esiID{})
-	if d.segment && e.reservedMACLocked(key) {
+	if e.reservedMACLocked(key, d.segment) {
 		return nil
 	}
 	if push, ok := e.evpn.(unclaimedPusher); ok && d.yield && !alreadyAdv {

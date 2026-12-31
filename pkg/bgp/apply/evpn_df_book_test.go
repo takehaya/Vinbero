@@ -126,8 +126,9 @@ func TestApplier_EVPNDFWriteDoesNotRestoreDeletedSegment(t *testing.T) {
 // fakeDFBook is an Ethernet Segment book over fakeHeadend's esi_map that
 // holds the DF the operator gave.
 type fakeDFBook struct {
-	fh       *fakeHeadend
-	operator map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
+	advertised bool // an auto-advertised RT4 leaves the DF to election
+	fh         *fakeHeadend
+	operator   map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
 }
 
 func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error {
@@ -135,9 +136,139 @@ func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) err
 	return err
 }
 
+func (b *fakeDFBook) RecordedDF(esi [bpf.ESILen]byte) [bpf.IPv6AddrLen]byte {
+	return b.operator[esi]
+}
+
 func (b *fakeDFBook) OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool) {
 	df, ok := b.operator[esi]
-	return df, ok
+	return df, ok && !b.advertised
+}
+
+func TestLegacyDFReplacementFlaps(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "2001:db8::2")
+	e := f.esis[testESI]
+	book := &fakeDFBook{fh: f, advertised: true, operator: make(map[[bpf.ESILen]byte][16]byte)}
+	a.SetESBook(book)
+	core, logs := observer.New(zap.InfoLevel)
+	a.logger = zap.New(core)
+	peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::1")}
+	// Reissuing the same choice permits exactly one more replacement.
+	for want := 1; want <= 2; want++ {
+		if err := a.WriteOperatorDF(testESI, func() error {
+			e.DfPeSrcAddr = e.LocalPeSrcAddr
+			book.operator[testESI] = e.LocalPeSrcAddr
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			peer.IsWithdraw = false
+			a.Apply(peer)
+			if dfAddr(f, testESI) != "2001:db8::1" {
+				t.Fatal("peer did not take over")
+			}
+			peer.IsWithdraw = true
+			a.Apply(peer)
+			if e.DfPeSrcAddr != e.LocalPeSrcAddr || logs.FilterMessage("EVPN election replaced manual DF").Len() != want {
+				t.Fatalf("want %d replacements across flaps, got %v", want, logs.All())
+			}
+		}
+	}
+}
+
+func TestLegacyDFReplacementRestart(t *testing.T) {
+	for range 2 {
+		a, f := evpnApplier(t)
+		seedLocalEsi(f, testESI, "2001:db8::1")
+		e := f.esis[testESI]
+		e.DfPeSrcAddr = netip.MustParseAddr("2001:db8::2").As16()
+		a.SetESBook(&fakeDFBook{fh: f, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: e.DfPeSrcAddr}})
+		core, logs := observer.New(zap.InfoLevel)
+		a.logger = zap.New(core)
+		a.ElectRestoredDF(testESI)
+		if e.DfPeSrcAddr != e.LocalPeSrcAddr || logs.FilterMessage("EVPN election replaced manual DF").Len() != 0 {
+			t.Fatalf("restore should silently elect the local PE: %v", logs.All())
+		}
+	}
+}
+
+func TestLegacyDFReplacementDuringSave(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "2001:db8::2")
+	e := f.esis[testESI]
+	a.SetESBook(&fakeDFBook{fh: f, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: e.LocalPeSrcAddr}})
+	core, logs := observer.New(zap.InfoLevel)
+	a.logger = zap.New(core)
+	// Renew an active choice. The peer arrives while the save is pending.
+	for _, overlap := range []bool{false, true} {
+		err := a.WriteOperatorDF(testESI, func() error {
+			e.DfPeSrcAddr = e.LocalPeSrcAddr
+			if overlap {
+				a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::1")})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dfAddr(f, testESI) != "2001:db8::1" || a.ReplacedDF(testESI) != e.LocalPeSrcAddr ||
+		logs.FilterMessage("EVPN election replaced manual DF").Len() != 0 {
+		t.Fatalf("expected only the response to report replacement: %v", logs.All())
+	}
+}
+
+func TestLegacyDFReplacementPrevious(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "2001:db8::1")
+	e := f.esis[testESI]
+	manual := netip.MustParseAddr("2001:db8::2").As16()
+	a.SetESBook(&fakeDFBook{fh: f, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: manual}})
+	if err := a.WriteOperatorDF(testESI, func() error { e.DfPeSrcAddr = manual; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// The map already held another DF when this election read it.
+	e.DfPeSrcAddr = netip.MustParseAddr("2001:db8::3").As16()
+	core, logs := observer.New(zap.InfoLevel)
+	a.logger = zap.New(core)
+	a.LegacyRT4Changed(testESI, netip.AddrFrom16(e.LocalPeSrcAddr))
+	if e.DfPeSrcAddr != e.LocalPeSrcAddr || logs.FilterMessage("EVPN election replaced manual DF").Len() != 0 {
+		t.Fatalf("the previous DF was not the operator's choice: %v", logs.All())
+	}
+}
+
+func TestLegacyDFReplacementLog(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		p := newESISpeaker(t, 1, false)
+		e := p.esis[testESI]
+		manual := netip.MustParseAddr("2001:db8::2").As16()
+		e.DfPeSrcAddr = manual
+		p.a.SetESBook(&fakeDFBook{fh: p.fakeHeadend, operator: map[[bpf.ESILen]byte][16]byte{testESI: manual}})
+		peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::2")}
+		// The applier already knows a peer when the operator sets the DF.
+		p.a.Apply(peer)
+		if err := p.a.WriteOperatorDF(testESI, func() error { e.DfPeSrcAddr = manual; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		core, logs := observer.New(zap.InfoLevel)
+		p.a.logger = zap.New(core)
+		if local {
+			p.exp.CircuitPortChanged(7, false)
+			p.exp.CircuitPortChanged(7, true)
+		} else {
+			peer.IsWithdraw = true
+			p.a.Apply(peer)
+			p.a.Apply(peer)
+		}
+		replaced := logs.FilterField(zap.String("esi", bpf.FormatESI(testESI))).
+			FilterField(zap.String("operator_df", "2001:db8::2")).
+			FilterField(zap.String("elected_df", "2001:db8::1"))
+		if replaced.Len() != 1 {
+			t.Errorf("local=%t: expected one replacement, got %v", local, logs.All())
+		}
+	}
 }
 
 // A DF the operator gave stays while no other PE's RT4 of the segment is

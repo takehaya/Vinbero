@@ -308,6 +308,10 @@ vinberod はそのリクエストごとに `create request without entries; noth
 | `EsClearDf` | `EsClearDfRequest` / `EsClearDfResponse` | `esi` の静的 DF 指定を解除し `updated` を返す |
 
 `EthernetSegment` には `esi`、`local_attached`、`local_pe_src_addr`（`local_attached: true` 時に必須）、`df_pe_src_addr`、`redundancy_mode`（`SINGLE_ACTIVE` は記録のみで転送は `ALL_ACTIVE` 相当）、`rd`（EVPN 自動広告有効かつ `local_attached: true` 時に RT4 を自動広告）、`df_election`（`DF_ELECTION_LEGACY` または `DF_ELECTION_RFC7432`）を設定できます。
+任意の文字列項目 `df_link_tracking` には `auto`、`on`、`off` を指定できます。
+更新時に省略すると以前の設定を維持します。
+指定前に `EsListResponse.supports_df_link_tracking` を確認してください。
+`EsList` は [DF の交代](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) に関する `df_link_tracked`、`df_link_reason`、`running_bridge_circuits`、`bridge_circuits`、`rt4_advertised`、`rt4_pending` を返します。
 
 ### VRF、Device、Locator
 

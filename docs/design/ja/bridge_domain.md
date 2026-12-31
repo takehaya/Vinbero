@@ -174,6 +174,15 @@ bridge domain の bridge は L2 専用です。IP アドレスも gateway も持
 
 sysctl だけでは、送信元 `0.0.0.0` の broadcast と予約 group アドレス（`01:80:c2:00:00:0X`）宛てのフレームが残ります。bridge の tc ingress ですべて drop し、ポートの `group_fwd_mask` を `0xfffd` にすると、どちらも止められます。CNI L2 モードでは pod の attach 時にこれらを自動設定し、CHECK で検証します。設定一覧と理由は [cni.md](cni.md#bridge-に-l3-の役割を持たせない-host-stack-の分離) を参照してください。
 
+### 複数の bridge domain にまたがる DF の交代
+
+[回線の状態に応じて RT4 を広告する](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon)には、各 AC に segment と同じ ESI を指定します。
+DF の VLAN 100 の回線が停止しても、VLAN 101 の回線が稼働していれば RT4 は残ります。
+この場合、別の PE の VLAN 100 の回線が稼働していても、VLAN 100 のリモート BUM は届きません。
+その service だけを別の PE に移すには、AC の状態を考慮する DF 選出をほかの PE と合意する必要がありますが、Vinbero は未対応です。
+`vinbero es list` で bridge 回線の稼働数と総数を確認できます。
+point-to-point 回線 (BD 0) は数えません。
+
 ### data plane が扱えない構成
 
 vinberod は次の 2 つの構成を受け付けますが、data plane はこれらを扱えません。どちらも一部は動作するため拒否はしませんが、警告をログに出します。

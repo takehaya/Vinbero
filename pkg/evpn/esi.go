@@ -46,3 +46,17 @@ func ValidateESI(esi [ESILen]byte) error {
 	}
 	return nil
 }
+
+// ValidateDFLinkTracking checks the effective policy, after resolving omissions.
+func ValidateDFLinkTracking(policy string, automatic bool) error {
+	switch policy {
+	case "auto", "on":
+	case "off":
+		if automatic {
+			return fmt.Errorf("--df-link-tracking=off conflicts with --auto-esi-routes")
+		}
+	default:
+		return fmt.Errorf("--df-link-tracking must be auto, on or off")
+	}
+	return nil
+}

@@ -1,13 +1,18 @@
 package vinbero
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
 
@@ -265,5 +270,49 @@ func TestLinkWatcherRetriesAFailedFlushOfADeletedCircuit(t *testing.T) {
 	deliver(v, linkState(map[int]uint32{8: unix.IFF_UP}), portUpdate(unix.RTM_NEWLINK, "eth8", 8, unix.IFF_UP))
 	if n := len(f.calls); n != 4 || !slices.Equal(f.calls[3], []uint32{8}) {
 		t.Errorf("calls = %v, want the last loss of port 8 flushed at once", f.calls)
+	}
+}
+
+type sweepESRoutes struct {
+	export.EVPNAdvertiser
+	adds, withdrawals int
+}
+
+func (r *sweepESRoutes) PushEVPNEthernetSegment(context.Context, bgp.EVPNRoute) error {
+	r.adds++
+	return nil
+}
+func (r *sweepESRoutes) WithdrawEVPNEthernetSegment(context.Context, bgp.EVPNESKey) error {
+	r.withdrawals++
+	return nil
+}
+
+func TestLinkSweepRepairsMissedDFChanges(t *testing.T) {
+	v, m, _ := newPortLossVinbero(t)
+	id := [10]byte{0, 1, 2, 3, 4, 5, 6}
+	m.esi[circuitKey{7, 10}] = id
+	m.esi[circuitKey{7, 20}] = id
+	ac := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ac7", Index: 7, RawFlags: portUp}}
+	other := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth8", Index: 8, RawFlags: portUp}}
+	h := &countingLinkLookup{byName: map[string]netlink.Link{"ac7": ac, "eth8": other}, byIndex: map[int]netlink.Link{7: ac, 8: other}}
+	r := new(sweepESRoutes)
+	e := export.NewEVPNExporter(r, nil, nil, "fc00::1", zap.NewNop())
+	if err := v.l2.setCircuitSink(e, h.LinkList, h.LinkByIndex); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.EnableES(id, "65000:1", netip.MustParseAddr("fc00::1").As16()); err != nil {
+		t.Fatal(err)
+	}
+	ac.RawFlags = unix.IFF_UP
+	v.sweepLinks(h)
+	v.sweepLinks(h)
+	if r.adds != 1 || r.withdrawals != 1 || e.DFLinkStatus(id).Running != 0 {
+		t.Fatalf("missed down: %+v", r)
+	}
+	ac.RawFlags = portUp
+	v.sweepLinks(h)
+	v.sweepLinks(h)
+	if r.adds != 2 || r.withdrawals != 1 || e.DFLinkStatus(id).Running != 2 {
+		t.Fatalf("missed up: %+v", r)
 	}
 }

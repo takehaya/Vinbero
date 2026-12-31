@@ -1626,10 +1626,10 @@ func startBGPExporters(
 		}
 		bc.resumeEthernetSegments(automatic, lg)
 		bc.evpnCoord.EnableOrWarn(exporting...)
-		// Preserve the original start of the DF wait for other segments.
+		// Both kinds defer their RFC wait until peers start.
 		bc.resumeEthernetSegments(ordinary, lg)
 		// LIFO: join before detaching sinks or stopping the speaker.
-		cleanups = append(cleanups, bc.evpnExporter.StartMACRepair(ctx))
+		cleanups = append(cleanups, bc.evpnExporter.StartMACRepair(ctx), bc.evpnExporter.StartRT4Retry(ctx))
 	} else {
 		bc.resumeEthernetSegments(vin.GetResourceManager().EthernetSegments(), lg)
 	}
@@ -1648,7 +1648,9 @@ func startEVPNExporterInputs(
 			ordinary = append(ordinary, r)
 		}
 	}
-	return automatic, ordinary, e.StartSegmentInputs(len(automatic) != 0, circuits)
+	// A missing snapshot leaves RT4 configuration-driven until retry. An
+	// existing automatic segment has no A-D coverage without known ACs.
+	return automatic, ordinary, e.StartSegmentInputs(false, circuits)
 }
 
 // exporterStopper is the shutdown surface of the auto-advertise exporter.

@@ -394,15 +394,30 @@ RFC 7432 Ethernet Segment（ESI マスタ table）と Designated Forwarder（DF�
 
 | subcommand | flag | 説明 |
 |---|---|---|
-| `create` | `--esi`（必須）、`--local-attached`（bool）、`--local-pe`（`--local-attached` 時に必須）、`--df-election`（`legacy` 既定または `rfc7432`、省略時は既存維持）、`--df-pe`（`legacy` の初期 DF）、`--mode`（既定 `ALL_ACTIVE`: `SINGLE_HOMING`, `ALL_ACTIVE`, `SINGLE_ACTIVE`）、`--rd`（RT4 自動広告用 RD） | Ethernet Segment を登録する。なお `SINGLE_ACTIVE` は記録されるが転送動作は `ALL_ACTIVE` と同じ（非 DF は BUM のみ抑止） |
+| `create` | `--esi`（必須）、`--local-attached`（bool）、`--local-pe`（`--local-attached` 時に必須）、`--df-election`（`legacy` 既定または `rfc7432`、省略時は既存維持）、`--df-link-tracking`（`auto`、`on`、`off`）、`--auto-esi-routes`（bool）、`--df-pe`（`legacy` の初期 DF）、`--mode`（既定 `ALL_ACTIVE`: `SINGLE_HOMING`, `ALL_ACTIVE`, `SINGLE_ACTIVE`）、`--rd`（RT4 自動広告用 RD） | Ethernet Segment を登録する。なお `SINGLE_ACTIVE` は記録されるが転送動作は `ALL_ACTIVE` と同じ（非 DF は BUM のみ抑止） |
 | `delete` | `--esi`（必須） | Ethernet Segment を削除する。先に該当 ESI を参照する L2 回線を削除する必要がある |
 | `list` | なし（グローバル `--json` 対応） | 全 Ethernet Segment と DF 状態を表示する（`rfc7432` では `N`, `RANK`, `ORIGINS`, `BD`, `V`, `SOURCE`, `ROLE`, `FALLBACK_ESI`, `DF_STATUS` も表示） |
-| `df-set` | `--esi`（必須）、`--pe`（必須、IPv6） | 指定 PE を DF に昇格させる |
+| `df-set` | `--esi`（必須）、`--pe`（必須、IPv6） | 次の RT4 による選出まで `legacy` の DF を指定する |
 | `df-clear` | `--esi`（必須） | DF 指定を解除し、接続している全 PE で BUM 転送を許可する |
+
+新規作成時の `--df-link-tracking` の既定値は `auto` です。
+更新時に省略すると現在の設定を維持します。
+`auto` では把握している bridge 回線の状態に応じて RT4 を広告します。
+最後の回線を削除した後も稼働中の bridge 回線を必須にするには `on`、回線の状態を無視するには `off` を指定します。
+`--auto-esi-routes` は Ethernet A-D の自動広告と RT2 への学習元の ESI の付加を有効にする指定で、`off` とは併用できません。
+どちらの設定も CLI が daemon の対応を確認してから送ります。
+
+`vinbero es list` と `vinbero --json es list` で、設定、追跡の有無と理由、bridge 回線の稼働数と総数、RT4 の広告状態、再試行中の操作とエラーを確認できます。
+手動指定した DF が交代すると、`DF_PE` に選出した PE、`DF_STATUS` に `replaced <手動指定したアドレス>` が表示されます。
+JSON では `replaced_df_pe_src_addr` に手動指定したアドレスが入ります。
+同じ PE が再び選ばれても、手動指定の効力は戻りません。
+DF の再指定や解除、segment の再作成まで交代の表示が残ります。daemon の再起動時には選出結果をもとに表示を更新します。
+回線の停止や復旧にかかわらず手動指定を維持するには、全 PE で `--df-link-tracking off` を指定するか、全 PE で `--rd` を省略して RT4 を使わずに運用します。どちらの場合も回線の停止に応じた DF の自動交代は行いません。
+制限は [DF の交代](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) を参照してください。
 
 ```bash
 vinbero es create --esi 01:aa:bb:cc:00:00:01:00:05:00 \
-  --local-attached --local-pe fc00:1::1 --df-election rfc7432 --rd 65000:1
+  --local-attached --local-pe fc00:1::1 --df-election legacy --df-link-tracking on --rd 65000:1
 vinbero es list
 vinbero es df-set --esi 01:aa:bb:cc:00:00:01:00:05:00 --pe fc00:1::1
 vinbero es df-clear --esi 01:aa:bb:cc:00:00:01:00:05:00
