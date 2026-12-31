@@ -470,12 +470,16 @@ func TestDFPollStaleSample(t *testing.T) {
 		v.pollDFPorts(dfLookup{h, func(int) (netlink.Link, error) { return nil, err }})
 	}
 	down := linkState(map[int]uint32{7: 0})
+	// Without an XDP link a different name or MAC may be ifindex reuse.
+	attached := v.byIfindex[7]
+	delete(v.byIfindex, 7)
 	down.byIndex[7].Attrs().Name = "other"
 	v.pollDFPorts(down)
 	down.byIndex[7].Attrs().Name = "ac7"
 	down.byIndex[7].Attrs().HardwareAddr = macB
 	v.pollDFPorts(down)
 	down.byIndex[7].Attrs().HardwareAddr = nil
+	v.byIfindex[7] = attached
 	ops := v.devOps.(*fakeLinkOps)
 	ops.reused = map[int]bool{7: true}
 	v.pollDFPorts(down)
@@ -549,5 +553,39 @@ func TestDFPollDeleteBackoff(t *testing.T) {
 	v.pruneHeadendL2(gone, nil)
 	if len(m.entries) != 0 || v.l2.pollTick() != nil {
 		t.Fatal("sweep did not finish the deletion")
+	}
+}
+
+func TestDFPollRename(t *testing.T) {
+	v, _, f := newPortLossVinbero(t)
+	h := linkState(map[int]uint32{7: portUp})
+	e := export.NewEVPNExporter(new(sweepESRoutes), nil, nil, "fc00::1", zap.NewNop())
+	if err := v.l2.setCircuitSink(e, h.LinkList, h.LinkByIndex); err != nil {
+		t.Fatal(err)
+	}
+	a := h.byIndex[7].Attrs()
+	v.l2.linkByIndex = func(uint32) (LinkID, bool, error) {
+		return LinkID{Ifindex: 7, Name: a.Name}, true, nil
+	}
+	// The create raced a rename. Keep the name confirmed by the book.
+	if err := v.l2.create(circuitOn(LinkID{Ifindex: 7, Name: "old"}, 10, 100, esi1), h.LinkByIndex); err != nil {
+		t.Fatal(err)
+	}
+	check := func(running uint32) {
+		t.Helper()
+		p := v.l2.nextDFPorts()[0]
+		if p.name != a.Name || p.mac != string(a.HardwareAddr) || e.DFLinkStatus(esi1).Running != running {
+			t.Fatalf("poll identity %+v, running=%d", p, e.DFLinkStatus(esi1).Running)
+		}
+	}
+	check(1)
+	a.Name, a.RawFlags = "new", 0
+	v.pollDFPorts(h)
+	check(0)
+	a.HardwareAddr, a.RawFlags = macB, portUp
+	v.pollDFPorts(h)
+	check(1)
+	if len(f.calls) != 1 {
+		t.Fatalf("missed loss during rename: %v", f.calls)
 	}
 }
