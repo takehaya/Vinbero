@@ -649,7 +649,7 @@ Unlike raw `bgp advertise-mup`, `--next-hop` is optional on `mup create` and `mu
 | `create` | `--route-type` (required: `isd \| dsd \| t1st \| t2st`), `--rd` (required), `--route-targets`, `--prefix`, `--address`, `--teid`, `--teid-len` (default `32`), `--qfi`, `--rqi` (stored locally, not carried in the T1ST NLRI), `--endpoint`, `--source`, `--segment-id2`, `--segment-id4`, `--sid`, `--next-hop` (optional, defaults to `bgp.global.next_hop`) | Define a local MUP route and advertise it into BGP |
 | `update` | same as `create` | Replace a local MUP route and re-advertise it |
 | `delete` | `--route-type` (required), `--rd` (required), `--prefix` (`isd`/`t1st`), `--address` (`dsd`), `--teid` (`t2st`; ignored for `t1st`, which is keyed on `rd + prefix`), `--teid-len` (default `32`), `--endpoint` (`t2st`) | Delete a local MUP route and withdraw it from BGP |
-| `list` | none (supports global `--json`) | List MUP routes originated by this node (`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`) |
+| `list` | none (supports global `--json`) | List MUP routes originated by this node (`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`, `TEID_LEN`, `RQI`, `ROUTE_TARGETS`, `ROUTE_TARGETS_DERIVED`) |
 
 ```bash
 vinbero mup create --route-type t1st --rd 65000:100 --route-targets 65000:100 \
