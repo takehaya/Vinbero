@@ -9,6 +9,12 @@ import (
 )
 
 func (f *fakeHeadend) CreateFdbOwned(bdID uint16, mac net.HardwareAddr, e *bpf.FdbEntry, owner bpf.OwnerTag) error {
+	f.fdbMu.Lock()
+	old := f.fdb[fdbKey{bdID, mac.String()}]
+	f.fdbMu.Unlock()
+	if old != nil && old.IsRemote == 0 && old.IsStatic != 0 && owner != bpf.OwnerRPC {
+		return errors.New("the entry is the operator's")
+	}
 	return f.CreateFdb(bdID, mac, e)
 }
 func (f *fakeHeadend) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner bpf.OwnerTag) error {

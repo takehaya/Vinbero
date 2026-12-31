@@ -61,11 +61,6 @@ type fdbEntrySidOps struct {
 	entries map[string]*bpf.FdbEntry
 }
 
-func (f *fdbEntrySidOps) LocalFdbSeen(_ uint16, mac net.HardwareAddr, _ uint64) bool {
-	e, ok := f.entries[mac.String()]
-	return ok && e.IsRemote == 0
-}
-
 func (f *fdbEntrySidOps) GetFdb(_ uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error) {
 	if e, ok := f.entries[mac.String()]; ok {
 		return e, nil

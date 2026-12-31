@@ -791,14 +791,28 @@ per-EVI RT1 の取り下げに失敗した場合は、その service SID を使�
 送信元を変えずに ES の RD を変える場合は、各経路の新しい広告を出してから古い経路を取り下げます。
 送信元や domain の binding を変更すると、経路が一時的に途切れることがあります。
 VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB 照合まで待ちます。照合間隔は `fdb_aging_seconds` 秒で、既定は 300 秒、0 を指定すると 30 秒です。
-最後に学習した回線が停止するか domain から外れると、その回線で学習したホストの MAC と MAC+IP の経路を取り下げます。
-FDB entry が先に消え、SVI に ARP や NDP の entry が残っていても同じです。
-その回線が稼働している間は、FDB entry がない SVI のホストも MAC+IP の経路に segment の ESI を残します。0 に変えるとホストの移動とみなされ、同じ segment のほかの PE が経路を取り下げるためです。
-このため、PE 内で移動したホストは最初のフレームを送るまで元の segment の ESI で広告され、回線が停止して復旧したときはフレームがなくても MAC+IP の経路が戻ります。
-ESI を 0 にするのは、設定を無効にしたとき、per-ES RT1 が domain を対象に含めていないとき、この設定が有効な segment ではない別の回線や port にホストがいることを FDB が示したときです。
-static entry (`fdb create`) の ESI は常に 0 です。最後に学習した回線の port にある場合、その回線が停止している間は広告しません。回線を削除したときや別の domain に移したときは広告します。
-FDB entry が remote になると、ホストの経路を取り下げ、最後に学習した回線の記録も消します。その remote entry が再学習の前に消えた場合、MAC+IP の経路の ESI は 0 です。
-回線の記録がない場合や、学習した entry が最後に学習した回線もほかの回線も特定できない場合は ESI を 0 にして広告し、該当する bridge domain ごとに 1 度だけ警告します。
+
+広告の可否と ESI は MAC と domain の組ごとに 1 度だけ決めるので、同じホストの MAC 経路とすべての MAC+IP 経路の ESI は一致します。
+ホストは local FDB entry が示す回線にいるとみなします。local entry がなければ、最後の local entry が示した回線にいるとみなします。SVI の neighbour は FDB entry が消えた後も残り、そこで ESI を 0 に変えると移動とみなされて、同じ segment のほかの PE が経路を取り下げるためです。
+
+| ホストの位置 | 回線が稼働中 | 回線が停止、または domain から外れた |
+|--------------|--------------|--------------------------------------|
+| この設定が有効な segment | segment の ESI。per-ES RT1 が domain を含まなければ 0 | 広告しない |
+| そのような segment にいる可能性がある port (後述) | ESI 0 | 広告しない |
+| そのような segment ではない場所 | ESI 0 | ESI 0 |
+| 不明 (domain を有効にしてから local entry がない) | 広告しない | 広告しない |
+
+- FDB entry が port しか示さないことがあります。domain 内で同じ port に複数の回線があると、`fdb create` と bridge 経由の学習ではどの回線かを記録できません。この場合、その port が domain 内に持つすべての回線が同じ 1 つの segment にあるときに限り、ホストはその segment にいるとみなします。それ以外では、その port の該当ホストすべての ESI を 0 にします。ほかの PE からの MAC の引き継ぎと、後述の再広告も同じ規則に従います。
+- port の回線の構成は、同じ segment のすべての PE で揃えてください。1 台だけ異なる回線を混在させると、その PE の ESI 0 の経路がホストを引き取り、その PE を経由しなければ到達できなくなります。
+- static entry (`fdb create`) も表に従うので、segment の回線に固定したホストは segment の ESI を保ちます。回線を削除したり別の domain に移したりすると、固定したホストは segment にいないものとして扱います。`fdb create` と `fdb delete` は次の FDB 照合で反映されます。
+- 位置が不明な SVI の neighbour は segment にいる可能性があるため、最初のフレームが届くまで広告しません。再起動した後、binding を外して付け直した後、`fdb_map` に空きがなく登録できなかった MAC が該当します。single-homed のホストも対象です。一度学習したホストの経路は、この設定がない場合と同じように残ります。このような segment の回線がない domain では、広告を待つことはありません。
+- PE 内で移動したホストの MAC+IP 経路は、最初のフレームが届くまで元の回線に従います。回線が停止して復旧したときは、フレームがなくても経路が戻ります。
+- FDB entry が remote になると、ホストの経路を取り下げます。再学習の前に remote entry が消えた場合は、次の neighbour の通知で、最後の回線にいるホストとして広告します。
+- 設定を無効にすると ESI は 0 になります。ただし、有効な間に segment で学習したホストは、別の場所で学習するまで、回線の停止や domain からの除外に伴って経路を取り下げます。
+
+学習した entry から回線を特定できない場合は、bridge domain ごとに 1 度だけ警告します。
+FDB entry も neighbour もない MAC の記録は、domain ごとに 16,384 件までです。
+
 異なる ESI で sequence number が同じ場合、GoBGP は自 PE の経路を残します。
 受信側の Vinbero は異なる segment の受信経路から選ぶときに、next hop のアドレスが小さい PE を優先します。
 tc モードで segment の port にホストが戻ったときは、引き続き bridge の学習通知がなければ引き継げません。
@@ -844,7 +858,8 @@ Linux bridge に学習情報が残っていても、定期確認では広告を�
 aliasing で転送先となった PE に local entry がないと、End.DT2U がその domain 内で unicast を flooding することがあります。
 競合経路が残る間は再広告できません。graceful restart や long-lived graceful restart で保持した経路も対象です。
 vinberod は確認が一巡するたびに 5 秒待ち、設定が無効な segment も含めて自 PE の広告の UUID を再確認します。
-再広告には、現在も自 PE が広告を管理し、所有者のない動的な local FDB entry から稼働中の回線を一意に特定でき、自 PE がその all-active segment に接続していることが必要です。
+再広告には、現在も自 PE が広告を管理し、上記の規則で local FDB entry から稼働中の回線が決まり、自 PE がその all-active segment に接続していることが必要です。
+entry は所有者のない動的なものに限ります。segment でこの設定が有効なら static entry も対象です。
 IP 付きの経路では、さらに neighbour が残り、IRB の広告準備が整っていることを確認します。
 GoBGP は登録時に、設定した RT と policy 適用後の RT の両方で MAC と tag を照合します。
 広告上の ESI が異なる経路、sticky の経路、sequence number が上限に達した経路があれば再広告を見送ります。

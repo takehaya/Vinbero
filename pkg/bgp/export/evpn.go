@@ -71,8 +71,10 @@ type bdState struct {
 	advertised map[bgp.EVPNMACKey]rt2Origin
 	warnedAC   bool
 	draining   bool
-	// One last circuit per local or localHosts key, removed with it.
-	learnedOn map[bgp.EVPNMACKey]bpf.HeadendL2Key
+	// seen passes to the state that replaces this one at a re-enable.
+	seen *seenHosts
+	// withheld are the MACs whose routes the last decision held back.
+	withheld map[string]struct{}
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
 	waiting *waitingSet[bgp.EVPNMACKey]
@@ -557,7 +559,7 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		// in place (preserving persisted SIDs across rebinds), withdraw the
 		// old routes, and advertise under the new binding.
 		e.withdrawBDRoutesLocked(bdID, prior)
-		e.installBDStateLocked(bdID, b, bridgeIfindex, prior.sid, prior.dt2mSID, loc)
+		e.installBDStateLocked(bdID, b, bridgeIfindex, prior.sid, prior.dt2mSID, loc, prior.seen)
 		return true, nil
 	}
 	// Install the new SIDs before the prior enablement goes, so a failure
@@ -590,14 +592,18 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	}
 	// Replace any existing enablement without dropping persisted records, then
 	// record the newly committed SIDs.
+	var seen *seenHosts
+	if prior != nil {
+		seen = prior.seen
+	}
 	e.disableBDLocked(bdID, keepPersistedRecords)
 	e.records.putBD(dt2uSID, ref.Name, bdID, endpointActionDT2U)
 	e.records.putBD(dt2mSID, ref.Name, bdID, endpointActionDT2M)
-	e.installBDStateLocked(bdID, b, bridgeIfindex, dt2uSID, dt2mSID, loc)
+	e.installBDStateLocked(bdID, b, bridgeIfindex, dt2uSID, dt2mSID, loc, seen)
 	return true, nil
 }
 
-func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridgeIfindex uint32, dt2uSID, dt2mSID netip.Addr, loc locator.Locator) {
+func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridgeIfindex uint32, dt2uSID, dt2mSID netip.Addr, loc locator.Locator, seen *seenHosts) {
 	locPrefix := loc.Prefix.Masked()
 	remoteSrc := locPrefix.Addr().String()
 	e.warnSourceLocatorMismatchLocked(b, bdID, remoteSrc)
@@ -620,6 +626,11 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		advertisedHosts: make(map[bgp.EVPNMACKey]rt2Origin),
 		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
+		seen:            seen,
+		withheld:        make(map[string]struct{}),
+	}
+	if seen == nil {
+		st.seen = &seenHosts{byMAC: make(map[string]lastCircuit)}
 	}
 	if prior := e.bds[bdID]; prior != nil {
 		e.unindexBDRDLocked(bdID, prior.binding.RD)
@@ -880,17 +891,14 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 	if added {
 		st.local[key] = struct{}{}
 		before := st.rt2Count()
-		_ = e.advertiseMACLocked(bdID, st, key)
-		e.advertiseHostsOfMACLocked(bdID, st, key)
+		// The hosts withdrawn while the MAC was remote come back with it.
+		_ = e.putAllLocked(bdID, st, key.MAC, e.decideLocked(bdID, st, key.MAC))
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)
 		}
 		return
 	}
-	delete(st.local, key)
-	delete(st.learnedOn, key)
-	st.waiting.remove(key)
-	delete(st.refused, key)
+	st.forgetMAC(key)
 	if _, ok := st.advertised[key]; !ok {
 		// Never advertised (a failed push, or a MAC we did not originate): skip
 		// the withdraw so we do not touch another owner's same-NLRI path.
@@ -928,25 +936,17 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 		}
 		before := st.rt2Count()
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
-			if e.forgetGoneMACLocked(bdID, st, key) {
-				_ = e.withdrawMACLocked(bdID, st, key)
-			} else if _, local := st.local[key]; local && st.followsCircuit(key) {
-				// "fdb create" pins a learned MAC without an event.
-				_ = e.advertiseMACLocked(bdID, st, key)
-			}
+			e.recheckLocked(bdID, st, key)
 		}
-		e.withdrawGoneHostsLocked(bdID, st)
+		for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
+			e.recheckLocked(bdID, st, key)
+		}
+		e.recheckWithheldLocked(bdID, st)
+		st.trimSeen()
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)
 		}
 	}
-}
-
-// followsCircuit reports whether the advertised RT2 key depends on a circuit
-// of a segment with the option, so that an FDB pass decides it again.
-func (st *bdState) followsCircuit(key bgp.EVPNMACKey) bool {
-	_, tracked := st.learnedOn[key]
-	return tracked || st.advertised[key].esi != (esiID{}) || st.advertisedHosts[key].esi != (esiID{})
 }
 
 func (st *bdState) rt2Count() int {
@@ -963,7 +963,7 @@ func (e *EVPNExporter) bdRT2RoomLocked(st *bdState) bool {
 // through the rest. The caller holds e.mu.
 func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	room := func() bool { return e.bdRT2RoomLocked(st) }
-	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseMACLocked(bdID, st, key) != nil }
+	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseLocked(bdID, st, key, false) != nil }
 	if refillWaiting(st.waiting, room, advertise) {
 		return
 	}
@@ -972,30 +972,16 @@ func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	}
 }
 
-// localMACChecker is the part of the map operations that tells whether a MAC
-// is a local entry of fdb_map; a SidOps without it vouches for every MAC.
-type localMACChecker interface {
-	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
-}
-
 // forgetGoneMACLocked forgets a remembered MAC that is no longer a local
 // entry of fdb_map: it moved to another PE, or was deleted or aged. The
 // watcher does not report each of these, or reports it after another MAC's
 // event, and an RT2 for it draws traffic this PE cannot deliver. A MAC that
 // comes back is announced again. The caller holds e.mu.
 func (e *EVPNExporter) forgetGoneMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) bool {
-	c, ok := e.sidOps.(localMACChecker)
-	if !ok {
+	if row, _ := e.fdbRowLocked(bdID, key.MAC); row.local() {
 		return false
 	}
-	mac, err := net.ParseMAC(key.MAC)
-	if err != nil || c.LocalFdbSeen(bdID, mac, 0) {
-		return false
-	}
-	delete(st.local, key)
-	delete(st.learnedOn, key)
-	st.waiting.remove(key)
-	delete(st.refused, key)
+	st.forgetMAC(key)
 	return true
 }
 
@@ -1032,7 +1018,7 @@ func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 		e.trimBDToLimitLocked(bdID, st, held, heldHosts, limit)
 	}
 	for _, key := range slices.SortedFunc(maps.Keys(st.local), compareMACKeys) {
-		_ = e.advertiseMACLocked(bdID, st, key)
+		_ = e.advertiseLocked(bdID, st, key, false)
 	}
 	e.reconcileHostsLocked(bdID, st, false)
 	e.refillIfRoomLocked(bdID, st)
@@ -1116,14 +1102,10 @@ func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt
 
 // Ordinary learns use AddPath. Only the automatic export and its
 // last rewrite to ESI zero have segment-specific sequence semantics.
-func (e *EVPNExporter) pushMACLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, r bgp.EVPNRoute, was, origin rt2Origin) (rt2Origin, error) {
-	// The last circuit survives opt-out. Check the current option even
-	// when the wire ESI is zero (for example, during A-D fallback).
-	k, tracked := st.learnedOn[key]
-	automatic := tracked && e.ad.segments[e.ad.ports[k.Ifindex][k.VlanId].esi] != nil
+func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, segment bool, was, origin rt2Origin) (rt2Origin, error) {
 	if push, ok := e.evpn.(interface {
 		PushSegmentMAC(bgp.EVPNRoute) (uint32, error)
-	}); ok && (automatic || was.esi != (esiID{})) {
+	}); ok && (segment || was.esi != (esiID{})) {
 		seq, err := push.PushSegmentMAC(r)
 		if err != nil {
 			return origin, err
@@ -1133,24 +1115,25 @@ func (e *EVPNExporter) pushMACLocked(bd uint16, st *bdState, key bgp.EVPNMACKey,
 	return origin, e.evpn.PushEVPNMac(context.Background(), r)
 }
 
-// advertiseMACLocked pushes the RT2 of a MAC the bridge holds, unless it is
-// advertised already with the sequence number it is to carry, no longer
-// local, or the BD's cap is reached. An advertised MAC whose sequence number
-// changed (this PE took it over from another PE) is pushed again in its
-// place. A MAC whose push fails stays in local for the next reconcile. The
-// caller holds e.mu.
-func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) error {
-	if e.forgetGoneMACLocked(bdID, st, key) {
+// putMACLocked makes the MAC-only RT2 key follow decision d. It pushes the
+// RT2 of a MAC the bridge holds, unless it is advertised already with the
+// origin it is to have, no longer local, or the BD's cap is reached. An
+// advertised MAC whose sequence number changed (this PE took it over from
+// another PE) is pushed again in its place. A MAC whose push fails stays in
+// local for the next reconcile. The caller holds e.mu.
+func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision) error {
+	if !d.row.local() {
+		st.forgetMAC(key)
 		return nil
 	}
-	origin, ok := e.originLocked(bdID, st, key)
 	was, dup := st.advertised[key]
-	if !ok {
+	if !d.advertise {
 		if dup {
 			return e.withdrawMACLocked(bdID, st, key)
 		}
 		return nil
 	}
+	origin := e.originOfLocked(bdID, key, d.rt2Decision)
 	if dup && was == origin {
 		return nil
 	}
@@ -1165,10 +1148,10 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		return nil
 	}
 	r := e.macRouteLocked(st, key, origin)
-	if e.reservedMACLocked(st, key) {
+	if d.segment && e.reservedMACLocked(key) {
 		return nil
 	}
-	origin, err := e.pushMACLocked(bdID, st, key, r, was, origin)
+	origin, err := e.pushMACLocked(bdID, key, r, d.segment, was, origin)
 	if err != nil {
 		e.logPushErrorLocked(st, key, "advertise RT2 for local MAC", err,
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC))

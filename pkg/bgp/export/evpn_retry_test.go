@@ -316,8 +316,11 @@ type fdbSidOps struct {
 	local map[string]bool
 }
 
-func (f *fdbSidOps) LocalFdbSeen(_ uint16, mac net.HardwareAddr, _ uint64) bool {
-	return f.local[mac.String()]
+func (f *fdbSidOps) GetFdb(_ uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error) {
+	if f.local[mac.String()] {
+		return &bpf.FdbEntry{Oif: 1}, nil
+	}
+	return nil, errors.New("not found")
 }
 
 // A MAC the cap held back that is no longer a local FDB entry (it moved to

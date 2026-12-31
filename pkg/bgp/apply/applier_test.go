@@ -60,6 +60,7 @@ type fakeHeadend struct {
 
 	fdbMu         sync.Mutex // serializes the repair worker with FDB updates
 	fdb           map[fdbKey]*bpf.FdbEntry
+	moreCircuits  [][bpf.ESILen]byte // segments of port 7's other circuits
 	bdPeers       map[bdPeerKey]*bpf.HeadendEntry
 	bdPeerReverse map[bdPeerKey]bool // writeReverse flag passed per peer
 	// reverse models bd_peer_reverse_map: keyed by {bd, remote PE source}

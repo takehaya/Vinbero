@@ -62,7 +62,7 @@ func repairSetup(t *testing.T) (*EVPNExporter, *repairRecorder, *repairOps) {
 // Change one fact between the snapshot and revalidation. These are legacy
 // exports with a zero wire ESI, where the local evidence matters most.
 func TestAutoESIDelayedRepair(t *testing.T) {
-	for _, test := range []string{"valid", "generation", "drain", "duplicate", "reservation", "cap", "missing", "static", "remote", "owner", "error", "no ESI", "detached", "single active", "wrong port", "wrong VLAN", "wrong BD", "ambiguous", "down", "zero", "opt in", "withdrawn", "queued", "new origin", "IP gone", "IRB unready", "IP queued"} {
+	for _, test := range []string{"valid", "generation", "drain", "duplicate", "reservation", "cap", "missing", "static", "remote", "owner", "error", "no ESI", "detached", "single active", "wrong port", "wrong VLAN", "wrong BD", "ambiguous", "same segment", "down", "zero", "opt in", "withdrawn", "queued", "new origin", "IP gone", "IRB unready", "IP queued"} {
 		t.Run(test, func(t *testing.T) {
 			e, r, ops := repairSetup(t)
 			e.OnLocalMAC(100, adMAC, true)
@@ -111,6 +111,9 @@ func TestAutoESIDelayedRepair(t *testing.T) {
 				e.CircuitChanged(7, 10, 101, adID, true)
 			case "ambiguous":
 				row.PeerIndex = 0
+				e.CircuitChanged(7, 0, 100, esiID{}, true)
+			case "same segment":
+				row.PeerIndex = 0
 				e.CircuitChanged(7, 0, 100, adID, true)
 			case "down":
 				e.CircuitPortChanged(7, false)
@@ -135,7 +138,7 @@ func TestAutoESIDelayedRepair(t *testing.T) {
 				st.waitingHosts.add(k.key)
 			}
 			e.repairMissing(100, st, k, uuid.UUID{1}, r)
-			if (r.attempts == 1) != (test == "valid") {
+			if (r.attempts == 1) != (test == "valid" || test == "same segment") {
 				t.Fatalf("attempts=%d", r.attempts)
 			}
 		})

@@ -63,7 +63,7 @@ type adState struct {
 	bootAD    map[bgp.EVPNADKey]bool
 	bootMAC   map[bgp.EVPNMACKey]bool
 	ports     map[uint32]map[uint16]circuit
-	portBD    map[uint32]map[uint16]int
+	portBD    map[uint32]map[uint16][]uint16 // VLANs of the port's circuits in a BD
 	byBD      map[uint16]map[esiID]int
 	byES      map[esiID]map[uint16]int
 	enabled   map[uint16]int
@@ -139,11 +139,8 @@ func (e *EVPNExporter) ReserveSegmentRoutes(saved *netresource.ManagedBgpRoutes)
 	}
 }
 
-func (e *EVPNExporter) reservedMACLocked(st *bdState, key bgp.EVPNMACKey) bool {
+func (e *EVPNExporter) reservedMACLocked(key bgp.EVPNMACKey) bool {
 	if len(e.ad.bootMAC) == 0 {
-		return false
-	}
-	if _, tracked := st.learnedOn[key]; !tracked {
 		return false
 	}
 	key.RD = vpnid.Canonical(key.RD)
@@ -155,7 +152,7 @@ func newADState() adState {
 		aliasRefs: map[string]int{},
 		heldSIDs:  map[string]recordPolicy{},
 		ports:     make(map[uint32]map[uint16]circuit),
-		portBD:    make(map[uint32]map[uint16]int),
+		portBD:    make(map[uint32]map[uint16][]uint16),
 		byBD:      make(map[uint16]map[esiID]int),
 		byES:      make(map[esiID]map[uint16]int),
 		enabled:   make(map[uint16]int),
@@ -179,6 +176,29 @@ func countAC[K, V comparable](idx map[K]map[V]int, k K, v V, delta int) {
 	}
 }
 
+// portCircuit records or removes circuit {port, vid} of domain bd.
+func (a *adState) portCircuit(port uint32, vid, bd uint16, add bool) {
+	if bd == 0 {
+		return
+	}
+	bds := a.portBD[port]
+	if add {
+		if bds == nil {
+			bds = make(map[uint16][]uint16)
+			a.portBD[port] = bds
+		}
+		bds[bd] = append(bds[bd], vid)
+		return
+	}
+	bds[bd] = slices.DeleteFunc(bds[bd], func(v uint16) bool { return v == vid })
+	if len(bds[bd]) == 0 {
+		delete(bds, bd)
+	}
+	if len(bds) == 0 {
+		delete(a.portBD, port)
+	}
+}
+
 func (a *adState) index(c circuit, delta int) {
 	if c.esi == (esiID{}) {
 		return
@@ -193,7 +213,7 @@ func (a *adState) index(c circuit, delta int) {
 	}
 }
 
-// enabled avoids consulting the FDB for every MAC in unrelated BDs.
+// enabled counts the circuits of a BD on segments with the option.
 func (a *adState) adjust(bd uint16, n int) {
 	a.enabled[bd] += n
 	if a.enabled[bd] == 0 {
@@ -211,11 +231,9 @@ func (e *EVPNExporter) CircuitChanged(port uint32, vid, bd uint16, id esiID, up 
 	if old == next {
 		return
 	}
-	if old.bd != 0 {
-		countAC(e.ad.portBD, port, old.bd, -1)
-	}
-	if bd != 0 {
-		countAC(e.ad.portBD, port, bd, 1)
+	if old.bd != bd {
+		e.ad.portCircuit(port, vid, old.bd, false)
+		e.ad.portCircuit(port, vid, bd, true)
 	}
 	e.ad.index(next, 1)
 	e.ad.index(old, -1)
@@ -258,7 +276,7 @@ func (e *EVPNExporter) circuitsChangedLocked(ids map[esiID]bool, bds map[uint16]
 	}
 	// A change on an untagged or single-homed AC can resolve ambiguity too.
 	for bd := range bds {
-		if st := e.bds[bd]; st != nil && (e.ad.enabled[bd] > 0 || len(st.learnedOn) > 0) {
+		if st := e.bds[bd]; st != nil && e.usesSegmentsLocked(bd, st) {
 			e.reconcileMACsLocked(bd, st)
 		}
 	}
@@ -320,8 +338,9 @@ func (e *EVPNExporter) CheckAutoESI(id esiID, rd string) error {
 			return fmt.Errorf("per-ES RT1 exceeds %d route targets", maxESRouteTargets)
 		}
 		for key := range st.refused {
-			ac, row := e.fdbRowLocked(bd, key.MAC)
-			if row == rowLearned && e.ad.ports[ac.Ifindex][ac.VlanId].esi == id {
+			// Its next decision puts the host on the segment.
+			f, at, _ := e.rt2FactsLocked(bd, st, key.MAC)
+			if c, _, _ := e.circuitLocked(bd, at); f.row != rowRemote && c.esi == id {
 				macs = append(macs, key)
 			}
 		}
@@ -716,17 +735,4 @@ func (e *EVPNExporter) withdrawADLocked(s *adSegment, want map[bgp.EVPNADKey]bgp
 		}
 	}
 	return errors.Join(errs...)
-}
-
-// segmentOriginLocked is the origin a repaired RT2 has on segment id.
-func (e *EVPNExporter) segmentOriginLocked(bd uint16, key bgp.EVPNMACKey, id esiID) rt2Origin {
-	var o rt2Origin
-	s := e.ad.segments[id]
-	if s != nil && s.covered[bd] {
-		o.esi = id
-	}
-	if key.IPAddr == "" || s != nil {
-		o.seq = e.localMACSeqLocked(bd, key)
-	}
-	return o
 }

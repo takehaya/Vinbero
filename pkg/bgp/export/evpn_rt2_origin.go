@@ -1,7 +1,10 @@
 package export
 
 import (
+	"errors"
+	"maps"
 	"net"
+	"slices"
 
 	"go.uber.org/zap"
 
@@ -19,225 +22,396 @@ const (
 	rowStatic  // local, pinned by an operator
 )
 
-// acState is the state of a circuit as one bridge domain sees it.
-type acState uint8
+func (r fdbRow) local() bool { return r == rowLearned || r == rowStatic }
+
+// attachment is what a host's circuit means for its routes. "Segment" is
+// short for a segment with the option.
+type attachment uint8
 
 const (
-	acNone  acState = iota // nothing is remembered
-	acUp                   // in the domain
-	acDown                 // in the domain
-	acGone                 // no such circuit, for example a plain bridge port
-	acMoved                // in another domain
+	atUnseen attachment = iota // no local row since the domain was enabled
+	atPlain                    // on no segment
+	atUp                       // on a segment, the circuit runs
+	atMaybe                    // the circuit runs, and may be on a segment
+	atDown                     // on a segment or atMaybe, but it does not run
+	atLost                     // as atDown, but the circuit left the domain
 )
-
-type acFacts struct {
-	state acState
-	// segment is zero unless the circuit's segment has the option. It is
-	// zero too for a row that cannot tell the circuits of its port apart.
-	segment esiID
-	covered bool // the segment's per-ES A-D route covers the domain
-}
 
 // rt2Facts are the present facts decideRT2 depends on.
 type rt2Facts struct {
-	auto bool // the domain has a circuit on a segment with the option
+	auto bool // the domain has a circuit on a segment
 	row  fdbRow
-	at   acFacts // the circuit a local row names
-	last acFacts // the remembered circuit
-	// here: the row names the remembered circuit. A static row may name
-	// only its port ("fdb create" on a port with several circuits).
-	here bool
+	// at describes the circuit a local row names, and for any other row the
+	// one the host's last local row named.
+	at      attachment
+	segment esiID // with atUp
+	covered bool  // the segment's per-ES A-D route covers the domain
 }
-
-type acMemory uint8
-
-const (
-	memoryKeep acMemory = iota
-	memorySet           // remember the circuit the row names
-	memoryRelease
-)
 
 type rt2Decision struct {
 	advertise bool
 	esi       esiID
-	// sequence puts the MAC's mobility sequence on a MAC+IP route too. The
-	// host has a circuit on a segment with the option, even if esi is zero
-	// for want of A-D coverage or for a pin.
-	sequence bool
-	memory   acMemory
+	// segment: the host is on a running circuit of a segment, even if esi is
+	// zero for want of A-D coverage. Its MAC+IP routes then carry the MAC's
+	// mobility sequence too, and GoBGP adds its routes as a segment's.
+	segment bool
 }
 
-// decideRT2 is the one place that decides whether a local MAC or MAC+IP is
-// advertised, with which ESI, and what becomes of the circuit remembered for
-// it: the last one on a segment with the option that the host was learned
-// on. It reads nothing.
+// decideRT2 is the one place that decides whether this PE advertises a host,
+// and with which ESI. The answer is for the MAC-only route and for every
+// MAC+IP route of the host's MAC, so a host's routes never differ in ESI. It
+// reads nothing.
 //
-// An SVI neighbour outlives the FDB row of its MAC. Advertising it with ESI
-// zero then looks like a move, and the healthy PEs of the segment withdraw
-// their routes. So a missing row alone changes nothing: a host leaves its
-// segment on a learn or a pin elsewhere, on opt-out or on loss of A-D
-// coverage, and is withheld once its circuit is lost (down, removed or in
-// another domain).
+// A host is on the circuit its local FDB row names. Without such a row it is
+// still on the last one: an SVI neighbour outlives the row of its MAC, and
+// advertising it with ESI zero then looks like a move, for which the healthy
+// PEs of the segment withdraw their routes.
 //
-//	FDB row                           remembered  advertise  ESI      memory
-//	(option off, row not read)        none        yes        zero     none
-//	remote                            any         no                  release
-//	absent                            none        yes        zero     none
-//	absent                            up          yes        segment  keep
-//	absent                            lost        no                  keep
-//	learned, same circuit             lost        no                  keep
-//	learned, same circuit             up          yes        segment  set
-//	learned, same circuit, opted out  up          yes        zero     keep
-//	learned, other circuit, up        any         yes        segment  set
-//	learned, other circuit, down      any         no                  set
-//	learned, other, no segment        any         yes        zero     release
-//	static, same circuit or port      up          yes        zero     keep
-//	static, same circuit or port      down        no                  keep
-//	static, same circuit or port      gone        yes        zero     release
-//	static, other                     any         yes        zero     release
+//	FDB row    circuit                              advertise  ESI
+//	remote     any                                  no
+//	any other  on no segment                        yes        zero
+//	any other  on a segment, up                     yes        segment
+//	any other  perhaps on a segment, up             yes        zero
+//	any other  on or perhaps on a segment, down     no
+//	any other  the same, but it left the domain     no
+//	absent     never seen, a segment in the domain  no
+//	absent     never seen, none in the domain       yes        zero
 //
-// "Option off" is a domain without a circuit on a segment with the option,
-// and a host without a remembered circuit. Such a host is treated as if the
-// option did not exist. "segment" is zero after opt-out and while A-D does
-// not cover the domain. "No segment" is a circuit on a segment without the
-// option or in another domain, a plain port, or a port whose circuits the row
-// cannot tell apart. "Gone" is removed or in another domain: a pin there is
-// an ordinary pin on a port without a circuit.
+// "Segment" is one with the option, and its ESI is zero while A-D does not
+// cover the domain. A host on no segment gets what it gets without the
+// option. "Perhaps" is a row that names only its port while the port's
+// circuits differ (bpf.PortSegment) and one is on a segment, and a circuit
+// whose segment gave up the option after the host was seen on it. A pin
+// states where the host is, so what the domain remembers does not count for
+// it: on a circuit that left, or whose segment gave up the option, it is on
+// no segment. "Never seen" is a neighbour whose MAC had no local row since
+// the domain was enabled. It may be on the segment, so it waits for a row.
 //
-// A MAC-only route never gets here without a local row
-// (forgetGoneMACLocked), so the rows for an absent one are for MAC+IP.
+// The MAC-only route ends with its row (forgetGoneMACLocked), so for that
+// route the rows for an absent one do not apply.
 func decideRT2(f rt2Facts) rt2Decision {
-	onSegment := f.row == rowLearned && f.at.segment != esiID{}
 	switch {
-	case !f.auto && f.last.state == acNone:
-		return rt2Decision{advertise: true}
-	case f.row == rowRemote:
-		return rt2Decision{memory: memoryRelease}
-	case f.row == rowAbsent && f.last.state == acNone:
-		return rt2Decision{advertise: true}
-	case f.row == rowAbsent && f.last.state == acUp:
-		return f.last.advertise(memoryKeep)
-	case f.row == rowAbsent,
-		f.here && f.last.state == acDown,
-		f.here && f.last.state != acUp && f.row == rowLearned:
-		return rt2Decision{memory: memoryKeep}
-	case onSegment && f.at.state == acUp:
-		return f.at.advertise(memorySet)
-	case onSegment && f.at.state == acDown:
-		return rt2Decision{memory: memorySet}
-	case f.here && f.last.state == acUp:
-		return rt2Decision{advertise: true, sequence: f.last.segment != esiID{}, memory: memoryKeep}
+	case f.row == rowRemote,
+		f.at == atDown,
+		f.at == atLost,
+		f.at == atUnseen && f.auto:
+		return rt2Decision{}
+	case f.at == atUp && f.covered:
+		return rt2Decision{advertise: true, esi: f.segment, segment: true}
 	default:
-		return rt2Decision{advertise: true, memory: memoryRelease}
+		return rt2Decision{advertise: true, segment: f.at == atUp}
 	}
 }
 
-func (c acFacts) advertise(m acMemory) rt2Decision {
-	d := rt2Decision{advertise: true, sequence: c.segment != esiID{}, memory: m}
-	if c.covered {
-		d.esi = c.segment
+// lastCircuit is what a domain remembers of a MAC: the circuit its last local
+// row named, with or without a segment, and the ESI of its routes.
+type lastCircuit struct {
+	at      bpf.HeadendL2Key
+	segment bool // the circuit was, or perhaps was, on a segment
+	esi     esiID
+}
+
+// maxDeparted bounds the circuits a domain remembers of MACs that have
+// neither an FDB row nor a neighbour any more. They matter when the
+// neighbours are read again, for example after the IRB was taken away.
+const maxDeparted = 1 << 14
+
+// seenHosts holds the last circuit of every MAC of a domain that had a local
+// FDB row. It outlives the row, the neighbour and a re-enable of the domain:
+// a MAC missing here was never seen, apart from maxDeparted.
+type seenHosts struct {
+	byMAC    map[string]lastCircuit
+	segments int // entries with segment set
+}
+
+func (h *seenHosts) set(mac string, next lastCircuit) {
+	last, seen := h.byMAC[mac]
+	if seen && next == last {
+		return
+	}
+	h.count(last, -1)
+	h.count(next, 1)
+	h.byMAC[mac] = next
+}
+
+func (h *seenHosts) remove(mac string) {
+	h.count(h.byMAC[mac], -1)
+	delete(h.byMAC, mac)
+}
+
+func (h *seenHosts) count(c lastCircuit, n int) {
+	if c.segment {
+		h.segments += n
+	}
+}
+
+// hostDecision is decideRT2's answer for one MAC.
+type hostDecision struct {
+	rt2Decision
+	row     fdbRow
+	changed bool // since the last decision, so all routes of the MAC need it
+}
+
+// decideLocked gathers the facts for mac, decides, and remembers the circuit
+// a local row names. A remote row leaves the memory alone.
+func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDecision {
+	f, at, clear := e.rt2FactsLocked(bd, st, mac)
+	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
+	if f.row == rowRemote {
+		return d
+	}
+	_, withheld := st.withheld[mac]
+	d.changed = withheld == d.advertise || d.esi != st.seen.byMAC[mac].esi
+	if d.advertise {
+		delete(st.withheld, mac)
+	} else {
+		st.withheld[mac] = struct{}{}
+	}
+	if f.at != atUnseen {
+		st.seen.set(mac, lastCircuit{at: at, segment: f.at != atPlain, esi: d.esi})
+	}
+	if d.advertise && f.auto && f.row == rowLearned && !clear && !st.warnedAC {
+		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
+		st.warnedAC = true
 	}
 	return d
 }
 
-// originLocked gathers the facts for key, applies the decision to the memory
-// and returns the origin to advertise, or false to withhold the route.
-func (e *EVPNExporter) originLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (rt2Origin, bool) {
-	f, at, known := e.rt2FactsLocked(bd, st, key)
-	d := decideRT2(f)
-	switch d.memory {
-	case memorySet:
-		if st.learnedOn == nil {
-			st.learnedOn = make(map[bgp.EVPNMACKey]bpf.HeadendL2Key)
-		}
-		st.learnedOn[key] = at
-	case memoryRelease:
-		delete(st.learnedOn, key)
-	}
-	if d.advertise && !known && !st.warnedAC {
-		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
-		st.warnedAC = true
-	}
-	o := rt2Origin{esi: d.esi}
-	if key.IPAddr == "" || d.sequence {
-		o.seq = e.localMACSeqLocked(bd, key)
-	}
-	return o, d.advertise
-}
-
-// rt2FactsLocked also returns the circuit the row names, and whether the
-// circuit that decides (for an absent row the remembered one) is known. With
-// the option off it reads nothing, so an ordinary PE pays nothing here.
-func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (f rt2Facts, at bpf.HeadendL2Key, known bool) {
-	last, tracked := st.learnedOn[key]
+// rt2FactsLocked also returns the circuit the facts are about, and whether it
+// is one of the domain's and beyond doubt.
+func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2Facts, at bpf.HeadendL2Key, clear bool) {
 	f.auto = e.ad.enabled[bd] > 0
-	if !f.auto && !tracked {
-		return f, at, true
+	f.row, at = e.fdbRowLocked(bd, mac)
+	last, seen := st.seen.byMAC[mac]
+	if at.Ifindex == 0 {
+		if !seen && !f.row.local() {
+			return f, at, true
+		}
+		at = last.at
 	}
-	lastKnown := false
-	if tracked {
-		f.last, lastKnown = e.acFactsLocked(bd, last)
-	}
-	at, f.row = e.fdbRowLocked(bd, key.MAC)
-	if f.row == rowAbsent {
-		return f, at, lastKnown
-	}
-	f.at, known = e.acFactsLocked(bd, at)
-	f.here = at == last // never with nothing remembered: a local row names a port
+	c, found, clear := e.circuitLocked(bd, at)
+	s := e.ad.segments[c.esi]
+	perhaps := s != nil || !clear && e.portOnSegmentLocked(bd, at.Ifindex) ||
+		f.row != rowStatic && last.segment && (at == last.at || !found && samePort(at, last.at))
 	switch {
-	case f.row == rowStatic:
-		known = true // a pin needs no circuit
-		f.here = f.here || at.VlanId == 0 && at.Ifindex == last.Ifindex
-	case !f.here && at.VlanId == 0 && e.ad.portBD[at.Ifindex][bd] > 1:
-		// A row learned on a port with several circuits has VLAN zero, as
-		// has one learned on the untagged circuit.
-		f.at.segment, f.at.covered, known = esiID{}, false, false
-	}
-	return f, at, known
-}
-
-// acFactsLocked describes circuit k for bd, and reports whether it is one of
-// the domain's.
-func (e *EVPNExporter) acFactsLocked(bd uint16, k bpf.HeadendL2Key) (acFacts, bool) {
-	c, found := e.ad.ports[k.Ifindex][k.VlanId]
-	f := acFacts{state: acUp}
-	switch {
+	case !perhaps:
+		f.at = atPlain
 	case !found:
-		f.state = acGone
-	case c.bd != bd:
-		f.state = acMoved
+		f.at = atLost
 	case !c.up:
-		f.state = acDown
+		f.at = atDown
+	case s == nil:
+		f.at = atMaybe
+	default:
+		f.at, f.segment, f.covered = atUp, c.esi, s.covered[bd]
 	}
-	known := c.bd == bd
-	if s := e.ad.segments[c.esi]; known && s != nil {
-		f.segment, f.covered = c.esi, s.covered[bd]
-	}
-	return f, known
+	return f, at, found && clear
 }
 
-// fdbRowLocked reads the FDB row of mac, and the circuit a local row names.
-func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (bpf.HeadendL2Key, fdbRow) {
+// samePort reports whether a and b can be the same circuit. VLAN zero may
+// stand for any circuit of the port.
+func samePort(a, b bpf.HeadendL2Key) bool {
+	return a.Ifindex == b.Ifindex && (a.VlanId == b.VlanId || a.VlanId == 0 || b.VlanId == 0)
+}
+
+// circuitLocked returns circuit k of domain bd, and whether the domain has
+// it. An FDB row has VLAN zero when its MAC was learned on the untagged
+// circuit, and also when only the port is known, so k then stands for all
+// circuits of the port in the domain. clear is false if they are not all on
+// the same segment or all on none. Its ESI is then zero.
+func (e *EVPNExporter) circuitLocked(bd uint16, k bpf.HeadendL2Key) (c circuit, found, clear bool) {
+	vids := e.ad.ports[k.Ifindex]
+	if k.VlanId != 0 {
+		if c = vids[k.VlanId]; c.bd != bd {
+			return circuit{}, false, true
+		}
+		return c, true, true
+	}
+	on := e.ad.portBD[k.Ifindex][bd]
+	c.bd = bd
+	c.esi, clear = bpf.PortSegment(func(yield func(esiID) bool) {
+		for _, vid := range on {
+			if !yield(vids[vid].esi) {
+				return
+			}
+		}
+	})
+	c.up = slices.ContainsFunc(on, func(vid uint16) bool { return vids[vid].up })
+	return c, len(on) > 0, clear
+}
+
+// portOnSegmentLocked reports whether a circuit of the port in domain bd is
+// on a segment with the option.
+func (e *EVPNExporter) portOnSegmentLocked(bd uint16, port uint32) bool {
+	return slices.ContainsFunc(e.ad.portBD[port][bd], func(vid uint16) bool {
+		return e.ad.segments[e.ad.ports[port][vid].esi] != nil
+	})
+}
+
+// fdbEntryReader is the part of the map operations that reads one fdb_map
+// entry. A SidOps without it vouches for every MAC.
+type fdbEntryReader interface {
+	GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error)
+}
+
+// fdbRowLocked reads the FDB row of mac, and the circuit a local row names,
+// zero for a row without a port.
+func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (fdbRow, bpf.HeadendL2Key) {
 	r, ok := e.sidOps.(fdbEntryReader)
 	if !ok {
-		return bpf.HeadendL2Key{}, rowAbsent
+		return rowLearned, bpf.HeadendL2Key{}
 	}
 	hw, err := net.ParseMAC(mac)
 	if err != nil {
-		return bpf.HeadendL2Key{}, rowAbsent
+		return rowAbsent, bpf.HeadendL2Key{}
 	}
 	f, err := r.GetFdb(bd, hw)
-	switch {
-	case err != nil:
-		return bpf.HeadendL2Key{}, rowAbsent
-	case f.IsRemote != 0:
-		return bpf.HeadendL2Key{}, rowRemote
-	case f.Oif == 0:
-		return bpf.HeadendL2Key{}, rowAbsent
+	if err != nil || f == nil {
+		return rowAbsent, bpf.HeadendL2Key{}
+	}
+	if f.IsRemote != 0 {
+		return rowRemote, bpf.HeadendL2Key{}
 	}
 	k := bpf.HeadendL2Key{Ifindex: f.Oif, VlanId: f.PeerIndex}
 	if f.IsStatic != 0 {
-		return k, rowStatic
+		return rowStatic, k
 	}
-	return k, rowLearned
+	return rowLearned, k
+}
+
+// originOfLocked is the origin decision d gives the route key.
+func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d rt2Decision) rt2Origin {
+	o := rt2Origin{esi: d.esi}
+	if key.IPAddr == "" || d.segment {
+		o.seq = e.localMACSeqLocked(bd, key)
+	}
+	return o
+}
+
+// advertiseLocked decides the host of the RT2 key and brings that route in
+// line, together with the host's other routes when the decision changed.
+// force pushes a MAC+IP route again even if its origin is the same. The
+// caller holds e.mu.
+func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
+	d := e.decideLocked(bd, st, key.MAC)
+	if d.changed {
+		if err := e.putAllLocked(bd, st, key.MAC, d); err != nil || !force {
+			return err
+		}
+	}
+	return e.putLocked(bd, st, key, d, force)
+}
+
+// putAllLocked gives every route of mac the decision d.
+func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDecision) error {
+	var errs []error
+	if key := st.macKey(mac); st.isLocal(key) {
+		errs = append(errs, e.putLocked(bd, st, key, d, false))
+	}
+	if hosts := st.hostsByMAC[mac]; len(hosts) > 0 {
+		for _, key := range slices.SortedFunc(maps.Keys(hosts), compareMACKeys) {
+			errs = append(errs, e.putLocked(bd, st, key, d, false))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision, force bool) error {
+	if key.IPAddr == "" {
+		return e.putMACLocked(bd, st, key, d)
+	}
+	return e.putHostLocked(bd, st, key, d, force)
+}
+
+// recheckLocked decides the host of an advertised RT2 again, for the
+// periodic pass: "fdb create", "fdb delete" and the data plane change a row
+// without an event. As without the option, the pass withdraws a route whose
+// MAC is a remote entry, and leaves the sequence of a host on no segment to
+// the event that announces it. The caller holds e.mu.
+func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) {
+	d := e.decideLocked(bd, st, key.MAC)
+	if d.changed {
+		_ = e.putAllLocked(bd, st, key.MAC, d)
+	}
+	host := key.IPAddr != ""
+	switch {
+	case !host && !d.row.local():
+		st.forgetMAC(key)
+		_ = e.withdrawMACLocked(bd, st, key)
+	case host && (d.row == rowRemote || !st.isLocal(key) && e.usesSegmentsLocked(bd, st)):
+		_ = e.withdrawHostLocked(bd, st, key)
+	case !d.changed && st.isLocal(key) && (!d.advertise || d.segment || st.sentOrigin(key).esi != d.esi):
+		_ = e.putLocked(bd, st, key, d, false)
+	}
+}
+
+// recheckWithheldLocked decides the hosts again whose routes the option holds
+// back. A pin can appear for one without an event.
+func (e *EVPNExporter) recheckWithheldLocked(bd uint16, st *bdState) {
+	for _, mac := range slices.Sorted(maps.Keys(st.withheld)) {
+		if !st.present(mac) {
+			delete(st.withheld, mac)
+		} else if d := e.decideLocked(bd, st, mac); d.changed {
+			_ = e.putAllLocked(bd, st, mac, d)
+		}
+	}
+}
+
+// usesSegmentsLocked reports whether a decision in the domain can depend on
+// a segment with the option. Any other domain keeps the timing it has
+// without the option.
+func (e *EVPNExporter) usesSegmentsLocked(bd uint16, st *bdState) bool {
+	return e.ad.enabled[bd] > 0 || st.seen.segments > 0 || len(st.withheld) > 0
+}
+
+func (st *bdState) macKey(mac string) bgp.EVPNMACKey {
+	return bgp.EVPNMACKey{RD: st.binding.RD, MAC: mac}
+}
+
+// isLocal reports whether the bridge still holds the MAC of a MAC-only key,
+// or the SVI the neighbour of a MAC+IP key.
+func (st *bdState) isLocal(key bgp.EVPNMACKey) bool {
+	local := st.local
+	if key.IPAddr != "" {
+		local = st.localHosts
+	}
+	_, ok := local[key]
+	return ok
+}
+
+func (st *bdState) sentOrigin(key bgp.EVPNMACKey) rt2Origin {
+	if key.IPAddr != "" {
+		return st.advertisedHosts[key]
+	}
+	return st.advertised[key]
+}
+
+// present reports whether mac has a route to advertise or to hold back.
+func (st *bdState) present(mac string) bool {
+	return st.isLocal(st.macKey(mac)) || len(st.hostsByMAC[mac]) > 0
+}
+
+// forgetMAC drops what the exporter follows of a MAC the bridge no longer
+// holds. Its last circuit stays for the MAC+IP routes.
+func (st *bdState) forgetMAC(key bgp.EVPNMACKey) {
+	delete(st.local, key)
+	st.waiting.remove(key)
+	delete(st.refused, key)
+}
+
+// trimSeen keeps the memory of departed MACs within maxDeparted.
+func (st *bdState) trimSeen() {
+	excess := len(st.seen.byMAC) - len(st.local) - len(st.hostsByMAC) - maxDeparted
+	if excess <= 0 {
+		return
+	}
+	for mac := range st.seen.byMAC {
+		if st.present(mac) {
+			continue
+		}
+		st.seen.remove(mac)
+		if excess--; excess == 0 {
+			return
+		}
+	}
 }

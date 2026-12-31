@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -527,8 +528,13 @@ func TestEVPNOrdinaryLearnFromAutomaticSegment(t *testing.T) {
 	}
 }
 
-// Port 7 is the segment circuit in these tests. Port 8 is ordinary.
+// Port 7 is the segment circuit in these tests. Port 8 is ordinary. An entry
+// names only the port, which may have more circuits (moreCircuits).
 func (fh *fakeHeadend) LearnedOnSegment(bd uint16, mac net.HardwareAddr, esi [bpf.ESILen]byte) bool {
 	f := fh.fdb[fdbKey{bd, mac.String()}]
-	return f != nil && f.Oif == 7 && fh.esis[esi] != nil
+	if f == nil || f.Oif != 7 || fh.esis[esi] == nil {
+		return false
+	}
+	got, _ := bpf.PortSegment(slices.Values(append(slices.Clone(fh.moreCircuits), esi)))
+	return got == esi
 }

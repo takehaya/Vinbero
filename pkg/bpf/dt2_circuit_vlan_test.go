@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/google/gopacket"
@@ -407,6 +408,27 @@ func TestXDPLearnerReportsOnlyAMoveToAnotherPort(t *testing.T) {
 	}
 }
 
+func TestPortSegment(t *testing.T) {
+	a, b, none := [ESILen]byte{0, 1}, [ESILen]byte{0, 2}, [ESILen]byte{}
+	for _, tc := range []struct {
+		esis  [][ESILen]byte
+		want  [ESILen]byte
+		clear bool
+	}{
+		{nil, none, true},
+		{[][ESILen]byte{a}, a, true},
+		{[][ESILen]byte{a, a}, a, true},
+		{[][ESILen]byte{none, none}, none, true},
+		{[][ESILen]byte{a, none}, none, false},
+		{[][ESILen]byte{none, a}, none, false},
+		{[][ESILen]byte{a, a, b}, none, false},
+	} {
+		if got, clear := PortSegment(slices.Values(tc.esis)); got != tc.want || clear != tc.clear {
+			t.Errorf("%x: segment %x (clear %t)", tc.esis, got, clear)
+		}
+	}
+}
+
 func TestLearnedOnSegment(t *testing.T) {
 	h := newXDPTestHelper(t)
 	m := h.mapOps
@@ -417,9 +439,19 @@ func TestLearnedOnSegment(t *testing.T) {
 	if !ok || err != nil || !m.LearnedOnSegment(100, mac, esi) || m.LearnedOnSegment(100, mac, [ESILen]byte{0, 2}) {
 		t.Fatalf("unexpected circuit match: %t %v", ok, err)
 	}
+	other := net.HardwareAddr{2, 0, 0, 0, 0, 6}
+	must(t, "row on the tagged circuit", h.objs.FdbMap.Put(buildFdbKey(100, other), &FdbEntry{Oif: 7, PeerIndex: 100}))
+	if m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("matched a circuit the domain does not have")
+	}
 	must(t, "mixed port", m.CreateHeadendL2(7, 100, headendL2TestEntry(100), [ESILen]byte{}))
-	if m.LearnedOnSegment(100, mac, esi) {
+	if m.LearnedOnSegment(100, mac, esi) || m.LearnedOnSegment(100, other, esi) {
 		t.Fatal("ambiguous port treated as shared")
+	}
+	must(t, "delete tagged", m.DeleteHeadendL2(7, 100))
+	must(t, "both circuits on the segment", m.CreateHeadendL2(7, 100, headendL2TestEntry(100), esi))
+	if !m.LearnedOnSegment(100, mac, esi) || !m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("a port with all circuits on the segment does not match")
 	}
 	must(t, "delete tagged", m.DeleteHeadendL2(7, 100))
 	must(t, "remote", h.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{IsRemote: 1, Oif: 7}))

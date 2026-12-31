@@ -909,8 +909,8 @@ func TestAutoESILocalStaticMove(t *testing.T) {
 	e.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.9"), true)
 	row.IsStatic, row.Oif = 1, 8
 	e.CircuitPortChanged(7, false)
-	if len(a.withdrawn) != 0 || len(a.pushed) != 2 || a.pushed[1].ESI != (esiID{}) {
-		t.Fatalf("static move should retain a zero-ESI host: %v", a.events)
+	if o := e.bds[100].advertisedHosts; len(a.withdrawn) != 0 || len(a.pushed) != 1 || len(o) != 1 || a.pushed[0].ESI != adID {
+		t.Fatalf("a pin on the segment's other circuit moved the host: %v", a.events)
 	}
 }
 
@@ -926,6 +926,7 @@ func TestAutoESIRefillAfterMACRetry(t *testing.T) {
 	}
 	e.OnLocalMAC(100, adMAC, true)
 	other := net.HardwareAddr{2, 0, 0, 0, 0, 8}
+	e.sidOps.(*fdbEntrySidOps).entries[other.String()] = &bpf.FdbEntry{Oif: 8}
 	e.OnLocalNeigh(100, other, netip.MustParseAddr("192.0.2.8"), true)
 	if err := e.ConfigureES(adID, adRD, testLocalPE, false, false); err != nil {
 		t.Fatal(err)
@@ -975,7 +976,7 @@ func TestAutoESIStaticOnNewUntaggedCircuit(t *testing.T) {
 	e.CircuitChanged(7, 0, 100, adID, true)
 	row.IsStatic, row.PeerIndex = 1, 0
 	e.OnLocalNeigh(100, adMAC, ip, true)
-	if len(a.withdrawn) != 1 || len(a.pushed) != 2 || a.pushed[1].ESI != (esiID{}) {
+	if len(a.withdrawn) != 1 || len(a.pushed) != 2 || a.pushed[1].ESI != adID {
 		t.Fatalf("static untagged move lost host: %v", a.events)
 	}
 }
@@ -1005,7 +1006,7 @@ func TestAutoESIPreflightStaticPin(t *testing.T) {
 		if err := e.CheckAutoESI(adID, adRD); err != nil {
 			t.Fatal(err)
 		}
-		if len(check.keys) != 1-int(static) {
+		if len(check.keys) != 1 {
 			t.Fatalf("static=%d: conflicting segment keys %v", static, check.keys)
 		}
 	}
@@ -1036,8 +1037,8 @@ func TestAutoESIStaticOnTaggedPort(t *testing.T) {
 			e.WithdrawGoneMACs()
 			e.CircuitChanged(7, 10, 0, esiID{}, false)
 			st := e.bds[100]
-			if len(a.withdrawn) != 0 || st.rt2Count() != 2 || len(st.learnedOn) != 0 {
-				t.Fatalf("static port lost routes or kept old VLAN: %v, %v", a.withdrawn, st.learnedOn)
+			if len(a.withdrawn) != 0 || st.rt2Count() != 2 || len(a.pushed) != 4 {
+				t.Fatalf("static port lost routes: %v", a.events)
 			}
 			for _, r := range a.pushed[2:] {
 				if r.ESI != (esiID{}) {
@@ -1058,7 +1059,8 @@ func TestAutoESIRememberedHostMoves(t *testing.T) {
 	}{
 		{"single homed", esiID{}, false, esiID{}},
 		{"another segment", other, false, other},
-		{"static pin", other, true, esiID{}},
+		{"static pin", other, true, other},
+		{"static pin, single homed", esiID{}, true, esiID{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, a, row := newADExporter(t)
@@ -1089,63 +1091,79 @@ func TestAutoESIRememberedHostMoves(t *testing.T) {
 			if !ok || origin.esi != tc.want || len(a.withdrawn) != 1 || a.withdrawn[0].IPAddr != "" {
 				t.Fatalf("retained wrong location after move: %v %v", st.advertisedHosts, a.withdrawn)
 			}
-			if len(st.learnedOn) > 1 || (tc.want == (esiID{}) && len(st.learnedOn) != 0) {
-				t.Fatalf("stale circuit: %v", st.learnedOn)
-			}
 			e.OnLocalNeigh(100, adMAC, ip, false)
-			if len(st.learnedOn) != 0 {
-				t.Fatal("forgotten neighbour retained a circuit")
+			e.OnLocalNeigh(100, adMAC, ip, true)
+			if o, ok := st.advertisedHosts[k]; !ok || o.esi != tc.want {
+				t.Fatalf("the neighbour came back with %+v (%t)", o, ok)
 			}
 		})
 	}
 }
 
+// The last circuit of a host outlives its FDB row and its neighbour. When the
+// neighbour comes back alone, the host is where it was last seen, and it is
+// withheld once that circuit is lost. A host on no segment is advertised as
+// without the option in every case.
 func TestAutoESIHostMemoryLifetime(t *testing.T) {
-	for _, event := range []string{"remote pass", "remote refresh", "neighbour", "clear", "nil"} {
-		t.Run(event, func(t *testing.T) {
-			e, _, row := newADExporter(t)
-			attachAD(t, e)
-			e.CircuitChanged(7, 10, 100, adID, true)
-			e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
-			if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
-				t.Fatal(err)
-			}
-			st := e.bds[100]
-			ip := netip.MustParseAddr("192.0.2.9")
-			e.OnLocalMAC(100, adMAC, true)
-			e.OnLocalNeigh(100, adMAC, ip, true)
-			if len(st.learnedOn) != 2 {
-				t.Fatal("missing learns")
-			}
-			e.OnLocalMAC(100, adMAC, false)
-			if len(st.learnedOn) != 1 {
-				t.Fatal("MAC deletion must leave just the neighbour")
-			}
-			switch event {
-			case "remote pass":
-				row.IsRemote = 1
-				e.WithdrawGoneMACs()
-			case "remote refresh":
-				row.IsRemote = 1
-				e.OnLocalNeigh(100, adMAC, ip, true)
-			case "neighbour":
-				e.OnLocalNeigh(100, adMAC, ip, false)
-			case "clear":
-				e.ClearBDIRB(100)
-			case "nil":
-				e.SetBDIRB(100, nil)
-			}
-			if len(st.learnedOn) != 0 || len(st.advertisedHosts) != 0 {
-				t.Fatalf("stale circuit or advertisement: %v %v", st.learnedOn, st.advertisedHosts)
-			}
-			delete(e.sidOps.(*fdbEntrySidOps).entries, adMAC.String())
-			e.OnLocalNeigh(100, adMAC, ip, true)
-			for _, r := range st.advertisedHosts {
-				if r.esi != (esiID{}) {
-					t.Fatalf("resurrected old ESI %x", r.esi)
+	irb := &BDIRBExportConfig{Asymmetric: true}
+	for _, home := range []esiID{adID, {}} {
+		for _, event := range []string{"remote pass", "remote refresh", "neighbour", "clear", "nil", "new binding"} {
+			t.Run(fmt.Sprintf("%x/%s", home[1], event), func(t *testing.T) {
+				e, _, row := newADExporter(t)
+				attachAD(t, e)
+				e.CircuitChanged(7, 10, 100, adID, true)
+				e.CircuitChanged(8, 10, 100, home, true)
+				e.SetBDIRB(100, irb)
+				if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
+					t.Fatal(err)
 				}
-			}
-		})
+				row.Oif = 8
+				ip := netip.MustParseAddr("192.0.2.9")
+				e.OnLocalMAC(100, adMAC, true)
+				e.OnLocalNeigh(100, adMAC, ip, true)
+				e.OnLocalMAC(100, adMAC, false)
+				entries := e.sidOps.(*fdbEntrySidOps).entries
+				if event != "remote pass" && event != "remote refresh" {
+					delete(entries, adMAC.String())
+				}
+				switch event {
+				case "remote pass":
+					row.IsRemote = 1
+					e.WithdrawGoneMACs()
+				case "remote refresh":
+					row.IsRemote = 1
+					e.OnLocalNeigh(100, adMAC, ip, true)
+					e.WithdrawGoneMACs()
+				case "neighbour":
+					e.OnLocalNeigh(100, adMAC, ip, false)
+				case "clear":
+					e.ClearBDIRB(100)
+				case "nil":
+					e.SetBDIRB(100, nil)
+				case "new binding":
+					b := evpnTestBinding()
+					b.RD = "65000:7"
+					if err := e.EnableBD(b, 100, 10); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if n := len(e.bds[100].advertisedHosts); n != 0 {
+					t.Fatalf("%d hosts still advertised", n)
+				}
+				delete(entries, adMAC.String())
+				e.SetBDIRB(100, irb)
+				e.OnLocalNeigh(100, adMAC, ip, true)
+				st := e.bds[100]
+				k := bgp.EVPNMACKey{RD: st.binding.RD, MAC: adMAC.String(), IPAddr: ip.String()}
+				if o, ok := st.advertisedHosts[k]; !ok || o.esi != home {
+					t.Fatalf("the neighbour came back with %+v (%t)", o, ok)
+				}
+				e.CircuitPortChanged(8, false)
+				if _, ok := st.advertisedHosts[k]; ok != (home == esiID{}) {
+					t.Fatalf("circuit down: advertised %t", ok)
+				}
+			})
+		}
 	}
 }
 

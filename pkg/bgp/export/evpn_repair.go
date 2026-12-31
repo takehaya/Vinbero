@@ -123,27 +123,37 @@ func (e *EVPNExporter) snapshotRepairKeys(bd uint16, buf []repairKey) (*bdState,
 	return st, keys
 }
 
-// Read only. In particular, do not repair a remote FDB entry here or
-// refresh its age. A remembered neighbour alone is insufficient.
-func (e *EVPNExporter) repairAttachmentLocked(bd uint16, key bgp.EVPNMACKey) (esiID, bool) {
+// repairOriginLocked returns the origin decideRT2 gives a host with a local
+// FDB row on a running circuit of an all-active segment, and that segment,
+// which can be without the option. Read only. In particular, do not repair a
+// remote FDB entry here or refresh its age. A remembered neighbour alone is
+// insufficient.
+func (e *EVPNExporter) repairOriginLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (o rt2Origin, physical esiID, ok bool) {
 	r, ok := e.sidOps.(segmentReader)
 	mac, err := net.ParseMAC(key.MAC)
 	if !ok || err != nil {
-		return esiID{}, false
+		return o, physical, false
 	}
-	f, err := r.GetFdb(bd, mac)
-	if err != nil || f == nil || f.IsRemote != 0 || f.IsStatic != 0 || f.Oif == 0 {
-		return esiID{}, false
+	f, at, _ := e.rt2FactsLocked(bd, st, key.MAC)
+	d := decideRT2(f)
+	c, _, _ := e.circuitLocked(bd, at)
+	if !f.row.local() || !d.advertise || !c.up || c.esi == (esiID{}) {
+		return o, physical, false
 	}
-	ac := e.ad.ports[f.Oif][f.PeerIndex]
-	if !ac.up || ac.bd != bd || ac.esi == (esiID{}) || f.PeerIndex == 0 && e.ad.portBD[f.Oif][bd] > 1 {
-		return esiID{}, false
+	// A pin stands on a segment with the option. An entry of another owner
+	// is not this PE's own learn.
+	if f.row == rowStatic {
+		ok = d.segment
+	} else {
+		_, owned, err := r.GetFdbOwner(bd, mac)
+		ok = err == nil && !owned
 	}
-	if _, owned, err := r.GetFdbOwner(bd, mac); err != nil || owned {
-		return esiID{}, false
+	if !ok {
+		return o, physical, false
 	}
-	es, err := r.GetEsi(ac.esi)
-	return ac.esi, err == nil && es != nil && es.IsLocalAttached() && es.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE)
+	es, err := r.GetEsi(c.esi)
+	ok = err == nil && es != nil && es.IsLocalAttached() && es.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE)
+	return e.originOfLocked(bd, key, d), c.esi, ok
 }
 
 func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey, missing uuid.UUID, r macRepairer) {
@@ -173,12 +183,8 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	if o, ok := sent[key]; !ok || o != candidate.origin {
 		return
 	}
-	physical, ok := e.repairAttachmentLocked(bd, key)
-	if !ok {
-		return
-	}
-	origin := e.segmentOriginLocked(bd, key, physical)
-	if origin.esi != candidate.origin.esi {
+	origin, physical, ok := e.repairOriginLocked(bd, st, key)
+	if !ok || origin.esi != candidate.origin.esi {
 		return
 	}
 	route, ok := e.repairRouteLocked(bd, st, key, origin)

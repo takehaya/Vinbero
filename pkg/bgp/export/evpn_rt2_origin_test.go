@@ -13,104 +13,48 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
-type segKind uint8
-
-const (
-	noSegment segKind = iota
-	uncovered
-	covered
-)
-
-func circuitFacts(s acState, k segKind, id esiID) acFacts {
-	f := acFacts{state: s}
-	if k != noSegment {
-		f.segment, f.covered = id, k == covered
-	}
-	return f
-}
-
 // TestDecideRT2 states the output of decideRT2 for every combination of its
 // inputs. Each combination matches exactly one row, so a changed row shows
 // up here and nowhere else. A nil set matches any value.
 func TestDecideRT2(t *testing.T) {
-	at, last := esiID{0, 1}, esiID{0, 2}
-	states := []acState{acNone, acUp, acDown, acGone, acMoved}
-	kinds := []segKind{noSegment, uncovered, covered}
-	fdb := []fdbRow{rowAbsent, rowRemote, rowLearned, rowStatic}
-	bools := []bool{false, true}
-
-	up, none, down := []acState{acUp}, []acState{acNone}, []acState{acDown}
-	lost := []acState{acDown, acGone, acMoved}
-	notUp := []acState{acNone, acDown, acGone, acMoved}
-	elsewhere, here := []bool{false}, []bool{true}
-	absent, learned, static := []fdbRow{rowAbsent}, []fdbRow{rowLearned}, []fdbRow{rowStatic}
-	plain, onSegment := []segKind{noSegment}, []segKind{uncovered, covered}
-	running, nowhere := []acState{acUp, acDown}, []acState{acNone, acGone, acMoved}
-
-	withhold := func(m acMemory) rt2Decision { return rt2Decision{memory: m} }
-	zero := func(m acMemory) rt2Decision { return rt2Decision{advertise: true, memory: m} }
-	// Without A-D coverage, or for a pin, the ESI is zero and the host keeps
-	// its sequence.
-	noCover := func(m acMemory) rt2Decision { return rt2Decision{advertise: true, sequence: true, memory: m} }
-	segment := func(id esiID, m acMemory) rt2Decision {
-		return rt2Decision{advertise: true, esi: id, sequence: true, memory: m}
-	}
+	id := esiID{0, 1}
+	withhold := rt2Decision{}
+	zero := rt2Decision{advertise: true}
+	no, yes := []bool{false}, []bool{true}
+	local := []fdbRow{rowLearned, rowStatic}
+	here := []fdbRow{rowAbsent, rowLearned, rowStatic}
 
 	table := []struct {
-		name     string
-		off      bool // no automatic segment in the domain, nothing remembered
-		row      []fdbRow
-		here     []bool
-		at       []acState
-		atKind   []segKind
-		last     []acState
-		lastKind []segKind
-		want     rt2Decision
-		seen     int
+		name    string
+		row     []fdbRow
+		at      []attachment
+		auto    []bool
+		covered []bool
+		want    rt2Decision
+		seen    int
 	}{
-		{name: "option off", off: true, want: zero(memoryKeep)},
-		{name: "remote", row: []fdbRow{rowRemote}, want: withhold(memoryRelease)},
-
-		{name: "absent, nothing remembered", row: absent, last: none, want: zero(memoryKeep)},
-		{name: "absent, remembered up, opted out", row: absent, last: up, lastKind: plain, want: zero(memoryKeep)},
-		{name: "absent, remembered up, no A-D", row: absent, last: up, lastKind: []segKind{uncovered}, want: noCover(memoryKeep)},
-		{name: "absent, remembered up", row: absent, last: up, lastKind: []segKind{covered}, want: segment(last, memoryKeep)},
-		{name: "absent, remembered lost", row: absent, last: lost, want: withhold(memoryKeep)},
-
-		{name: "static here", row: static, here: here, last: up, lastKind: onSegment, want: noCover(memoryKeep)},
-		{name: "static here, opted out", row: static, here: here, last: up, lastKind: plain, want: zero(memoryKeep)},
-		{name: "static here, circuit down", row: static, here: here, last: down, want: withhold(memoryKeep)},
-		{name: "static here, circuit gone", row: static, here: here, last: nowhere, want: zero(memoryRelease)},
-		{name: "static elsewhere", row: static, here: elsewhere, want: zero(memoryRelease)},
-
-		{name: "learned here, circuit lost", row: learned, here: here, last: notUp, want: withhold(memoryKeep)},
-		{name: "learned here, opted out", row: learned, here: here, at: running, atKind: plain, last: up, lastKind: plain, want: zero(memoryKeep)},
-		{name: "learned here", row: learned, here: here, at: up, atKind: []segKind{covered}, last: up, want: segment(at, memorySet)},
-		{name: "learned here, no A-D", row: learned, here: here, at: up, atKind: []segKind{uncovered}, last: up, want: noCover(memorySet)},
-		// The row and the memory name one circuit, so these cannot occur.
-		{name: "learned here, one circuit with two segments", row: learned, here: here, at: running, atKind: plain, last: up, lastKind: onSegment, want: noCover(memoryKeep)},
-		{name: "learned here, up and down", row: learned, here: here, at: down, atKind: onSegment, last: up, want: withhold(memorySet)},
-		{name: "learned here, up and gone", row: learned, here: here, at: nowhere, last: up, lastKind: plain, want: zero(memoryKeep)},
-		{name: "learned here, up and gone, on a segment", row: learned, here: here, at: nowhere, last: up, lastKind: onSegment, want: noCover(memoryKeep)},
-
-		{name: "learned on no circuit of the domain", row: learned, here: elsewhere, at: nowhere, want: zero(memoryRelease)},
-		{name: "learned elsewhere, no segment", row: learned, here: elsewhere, at: running, atKind: plain, want: zero(memoryRelease)},
-		{name: "learned elsewhere, on a segment, circuit down", row: learned, here: elsewhere, at: down, atKind: onSegment, want: withhold(memorySet)},
-		{name: "learned elsewhere, on a segment, no A-D", row: learned, here: elsewhere, at: up, atKind: []segKind{uncovered}, want: noCover(memorySet)},
-		{name: "learned elsewhere, on a segment", row: learned, here: elsewhere, at: up, atKind: []segKind{covered}, want: segment(at, memorySet)},
+		{name: "remote", row: []fdbRow{rowRemote}, want: withhold},
+		{name: "on no segment", row: here, at: []attachment{atPlain}, want: zero},
+		{name: "on a segment", row: here, at: []attachment{atUp}, covered: yes, want: rt2Decision{advertise: true, esi: id, segment: true}},
+		{name: "on a segment, no A-D", row: here, at: []attachment{atUp}, covered: no, want: rt2Decision{advertise: true, segment: true}},
+		{name: "perhaps on a segment", row: here, at: []attachment{atMaybe}, want: zero},
+		{name: "circuit down", row: here, at: []attachment{atDown}, want: withhold},
+		{name: "circuit left the domain", row: here, at: []attachment{atLost}, want: withhold},
+		{name: "never seen", row: []fdbRow{rowAbsent}, at: []attachment{atUnseen}, auto: yes, want: withhold},
+		{name: "never seen, no segment in the domain", row: []fdbRow{rowAbsent}, at: []attachment{atUnseen}, auto: no, want: zero},
+		// A local row names a circuit, so these two cannot occur.
+		{name: "local row, never seen", row: local, at: []attachment{atUnseen}, auto: yes, want: withhold},
+		{name: "local row, never seen, no segment in the domain", row: local, at: []attachment{atUnseen}, auto: no, want: zero},
 	}
 	combinations := 0
-	check := func(f rt2Facts, atKind, lastKind segKind) {
+	check := func(f rt2Facts) {
 		combinations++
 		match := -1
 		for i, r := range table {
-			if r.off != (!f.auto && f.last.state == acNone) ||
-				r.row != nil && !slices.Contains(r.row, f.row) ||
-				r.here != nil && !slices.Contains(r.here, f.here) ||
-				r.at != nil && !slices.Contains(r.at, f.at.state) ||
-				r.atKind != nil && !slices.Contains(r.atKind, atKind) ||
-				r.last != nil && !slices.Contains(r.last, f.last.state) ||
-				r.lastKind != nil && !slices.Contains(r.lastKind, lastKind) {
+			if r.row != nil && !slices.Contains(r.row, f.row) ||
+				r.at != nil && !slices.Contains(r.at, f.at) ||
+				r.auto != nil && !slices.Contains(r.auto, f.auto) ||
+				r.covered != nil && !slices.Contains(r.covered, f.covered) {
 				continue
 			}
 			if match >= 0 {
@@ -126,17 +70,11 @@ func TestDecideRT2(t *testing.T) {
 			t.Errorf("%s: %+v\n got %+v\nwant %+v", table[match].name, f, got, table[match].want)
 		}
 	}
-	for _, auto := range bools {
-		for _, row := range fdb {
-			for _, h := range bools {
-				for _, as := range states {
-					for _, ak := range kinds {
-						for _, ls := range states {
-							for _, lk := range kinds {
-								check(rt2Facts{auto: auto, row: row, here: h, at: circuitFacts(as, ak, at), last: circuitFacts(ls, lk, last)}, ak, lk)
-							}
-						}
-					}
+	for _, auto := range []bool{false, true} {
+		for _, row := range []fdbRow{rowAbsent, rowRemote, rowLearned, rowStatic} {
+			for _, at := range []attachment{atUnseen, atPlain, atUp, atMaybe, atDown, atLost} {
+				for _, covered := range []bool{false, true} {
+					check(rt2Facts{auto: auto, row: row, at: at, segment: id, covered: covered})
 				}
 			}
 		}
@@ -146,7 +84,7 @@ func TestDecideRT2(t *testing.T) {
 			t.Errorf("row %q matches nothing", r.name)
 		}
 	}
-	if combinations != 2*4*2*15*15 {
+	if combinations != 2*4*6*2 {
 		t.Errorf("checked %d combinations", combinations)
 	}
 }
@@ -163,73 +101,96 @@ func (c *countingFDB) GetFdb(bd uint16, mac net.HardwareAddr) (*bpf.FdbEntry, er
 }
 
 // TestRT2Facts pins what decideRT2 is given for each situation of the FDB
-// row, the circuits and the remembered circuit. The segment's circuit is
-// 7.10. 7.20 and 9.10 are single-homed.
+// row, the circuits and the last circuit. The segment's circuit is 7.10.
 func TestRT2Facts(t *testing.T) {
-	segment := acFacts{state: acUp, segment: adID, covered: true}
 	static := func(oif uint32, vlan uint16) *bpf.FdbEntry {
 		return &bpf.FdbEntry{Oif: oif, PeerIndex: vlan, IsStatic: 1}
 	}
-	dynamic := func(oif uint32, vlan uint16) *bpf.FdbEntry { return &bpf.FdbEntry{Oif: oif, PeerIndex: vlan} }
-	detach := func(e *EVPNExporter) { e.CircuitChanged(7, 10, 0, esiID{}, false) }
-	rebind := func(e *EVPNExporter) { e.CircuitChanged(7, 10, 101, adID, true) }
+	learned := func(oif uint32, vlan uint16) *bpf.FdbEntry { return &bpf.FdbEntry{Oif: oif, PeerIndex: vlan} }
+	circ := func(oif uint32, vlan, bd uint16, id esiID) func(*EVPNExporter) {
+		return func(e *EVPNExporter) { e.CircuitChanged(oif, vlan, bd, id, true) }
+	}
+	detach := func(oif uint32, vlan uint16) func(*EVPNExporter) {
+		return func(e *EVPNExporter) { e.CircuitChanged(oif, vlan, 0, esiID{}, false) }
+	}
 	down := func(e *EVPNExporter) { e.CircuitPortChanged(7, false) }
-	second := func(e *EVPNExporter) { e.CircuitChanged(7, 20, 100, esiID{}, true) }
-	untagged := []func(*EVPNExporter){func(e *EVPNExporter) { e.CircuitChanged(7, 0, 100, adID, true) }}
 	optOut := func(e *EVPNExporter) {
 		if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
 			t.Fatal(err)
 		}
 	}
+	type steps = []func(*EVPNExporter)
+	// The last circuit was on the segment, or on none.
+	on := func(oif uint32, vlan uint16) *lastCircuit {
+		return &lastCircuit{at: bpf.HeadendL2Key{Ifindex: oif, VlanId: vlan}, segment: true}
+	}
+	off := func(oif uint32, vlan uint16) *lastCircuit {
+		return &lastCircuit{at: bpf.HeadendL2Key{Ifindex: oif, VlanId: vlan}}
+	}
+	other := esiID{0, 7}
+	up := rt2Facts{auto: true, at: atUp, segment: adID, covered: true}
+	with := func(row fdbRow, f rt2Facts) rt2Facts { f.row = row; return f }
+	at := func(a attachment) rt2Facts { return rt2Facts{auto: true, at: a} }
+	// Without a circuit left on the segment, the option is not in the domain.
+	alone := func(a attachment) rt2Facts { return rt2Facts{at: a} }
+
 	for _, tc := range []struct {
-		name       string
-		row        *bpf.FdbEntry
-		remembered *bpf.HeadendL2Key
-		setup      []func(*EVPNExporter)
-		want       rt2Facts
-		known      bool
+		name  string
+		row   *bpf.FdbEntry
+		last  *lastCircuit
+		setup steps
+		want  rt2Facts
+		clear bool
 	}{
-		{"option off", dynamic(7, 10), nil, []func(*EVPNExporter){optOut}, rt2Facts{}, true},
-		{"opted out, remembered", nil, &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){optOut},
-			rt2Facts{last: acFacts{state: acUp}}, true},
-		{"learned", dynamic(7, 10), nil, nil, rt2Facts{auto: true, row: rowLearned, at: segment}, true},
-		{"learned here", dynamic(7, 10), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, nil,
-			rt2Facts{auto: true, row: rowLearned, at: segment, last: segment, here: true}, true},
-		{"learned on another VLAN of the port", dynamic(7, 20), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){second},
-			rt2Facts{auto: true, row: rowLearned, at: acFacts{state: acUp}, last: segment}, true},
-		{"learned, circuit down", dynamic(7, 10), nil, []func(*EVPNExporter){down},
-			rt2Facts{auto: true, row: rowLearned, at: acFacts{state: acDown, segment: adID}}, true},
-		{"learned, circuit in another domain", dynamic(7, 10), nil, []func(*EVPNExporter){rebind, func(e *EVPNExporter) { e.CircuitChanged(8, 10, 100, adID, true) }},
-			rt2Facts{auto: true, row: rowLearned, at: acFacts{state: acMoved}}, false},
-		{"learned on a plain port", dynamic(6, 0), nil, nil, rt2Facts{auto: true, row: rowLearned, at: acFacts{state: acGone}}, false},
-		{"learned on a port with two circuits", dynamic(7, 0), nil, []func(*EVPNExporter){func(e *EVPNExporter) { e.CircuitChanged(7, 0, 100, adID, true) }},
-			rt2Facts{auto: true, row: rowLearned, at: acFacts{state: acUp}}, false},
-		{"learned on the untagged circuit, another one on the port", dynamic(7, 0), &bpf.HeadendL2Key{Ifindex: 7}, untagged,
-			rt2Facts{auto: true, row: rowLearned, at: segment, last: segment, here: true}, true},
-		{"absent, another circuit on the port of the untagged one", nil, &bpf.HeadendL2Key{Ifindex: 7}, untagged,
-			rt2Facts{auto: true, last: segment}, true},
-		{"remote", &bpf.FdbEntry{IsRemote: 1, PeerIndex: 3}, &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, nil,
-			rt2Facts{auto: true, row: rowRemote, at: acFacts{state: acGone}, last: segment}, false},
-		{"static here", static(7, 10), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, nil,
-			rt2Facts{auto: true, row: rowStatic, at: segment, last: segment, here: true}, true},
-		{"static on another VLAN of the port", static(7, 20), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){second},
-			rt2Facts{auto: true, row: rowStatic, at: acFacts{state: acUp}, last: segment}, true},
-		{"static names the port", static(7, 0), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, nil,
-			rt2Facts{auto: true, row: rowStatic, at: acFacts{state: acGone}, last: segment, here: true}, true},
-		{"static names the port, all down", static(7, 0), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){second, down},
-			rt2Facts{auto: true, row: rowStatic, at: acFacts{state: acGone}, last: acFacts{state: acDown, segment: adID}, here: true}, true},
-		{"static names the port, circuit removed", static(7, 0), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){second, detach},
-			rt2Facts{row: rowStatic, at: acFacts{state: acGone}, last: acFacts{state: acGone}, here: true}, true},
-		{"static names another port", static(6, 0), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, nil,
-			rt2Facts{auto: true, row: rowStatic, at: acFacts{state: acGone}, last: segment}, true},
-		{"static, nothing remembered", static(7, 0), nil, nil, rt2Facts{auto: true, row: rowStatic, at: acFacts{state: acGone}}, true},
-		{"absent, up", nil, &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, nil, rt2Facts{auto: true, last: segment}, true},
-		{"absent, down", nil, &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){down},
-			rt2Facts{auto: true, last: acFacts{state: acDown, segment: adID}}, true},
-		{"absent, removed", nil, &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){detach}, rt2Facts{last: acFacts{state: acGone}}, false},
-		{"absent, in another domain", nil, &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, []func(*EVPNExporter){rebind}, rt2Facts{last: acFacts{state: acMoved}}, false},
-		{"absent, nothing remembered", nil, nil, nil, rt2Facts{auto: true}, false},
-		{"no port", dynamic(0, 0), &bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}, nil, rt2Facts{auto: true, last: segment}, true},
+		{"never seen", nil, nil, nil, at(atUnseen), true},
+		{"never seen, opted out", nil, nil, steps{optOut}, alone(atUnseen), true},
+		{"remote, never seen", &bpf.FdbEntry{IsRemote: 1}, nil, nil, with(rowRemote, at(atUnseen)), true},
+		{"remote", &bpf.FdbEntry{IsRemote: 1, PeerIndex: 3}, on(7, 10), nil, with(rowRemote, up), true},
+
+		{"learned", learned(7, 10), nil, nil, with(rowLearned, up), true},
+		{"learned, circuit down", learned(7, 10), nil, steps{down}, with(rowLearned, at(atDown)), true},
+		{"learned, opted out before", learned(7, 10), nil, steps{optOut}, with(rowLearned, alone(atPlain)), true},
+		{"learned, opted out since", learned(7, 10), on(7, 10), steps{optOut}, with(rowLearned, alone(atMaybe)), true},
+		{"learned, opted out since, down", learned(7, 10), on(7, 10), steps{optOut, down}, with(rowLearned, alone(atDown)), true},
+		{"learned on another VLAN of the port", learned(7, 20), on(7, 10), steps{circ(7, 20, 100, esiID{})}, with(rowLearned, at(atPlain)), true},
+		{"learned on a VLAN, only the port remembered", learned(7, 20), on(7, 0), steps{circ(7, 20, 100, esiID{})}, with(rowLearned, at(atPlain)), true},
+		{"learned on a plain port", learned(6, 0), on(7, 10), nil, with(rowLearned, at(atPlain)), false},
+		{"learned, circuit removed", learned(7, 10), on(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atLost)), false},
+		{"learned, circuit in another domain", learned(7, 10), on(7, 10), steps{circ(7, 10, 101, adID)}, with(rowLearned, alone(atLost)), false},
+		{"learned on a removed circuit, last on another port", learned(7, 10), on(8, 10), steps{detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
+		{"learned on a removed circuit, last on no segment", learned(7, 10), off(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
+		{"learned on a removed circuit, only the port remembered", learned(7, 20), on(7, 0), nil, with(rowLearned, at(atLost)), false},
+
+		{"local row without a port", learned(0, 0), nil, nil, with(rowLearned, at(atPlain)), false},
+		{"local row without a port, seen", learned(0, 0), on(7, 10), nil, with(rowLearned, up), true},
+		{"port only, one circuit", learned(7, 0), nil, nil, with(rowLearned, up), true},
+		{"port only, all circuits on the segment", learned(7, 0), nil, steps{circ(7, 0, 100, adID), circ(7, 20, 100, adID)}, with(rowLearned, up), true},
+		{"port only, another circuit on no segment", learned(7, 0), nil, steps{circ(7, 0, 100, adID), circ(7, 20, 100, esiID{})},
+			with(rowLearned, at(atMaybe)), false},
+		{"port only, seen on the segment", learned(7, 0), on(7, 0), steps{circ(7, 0, 100, adID), circ(7, 20, 100, esiID{})},
+			with(rowLearned, at(atMaybe)), false},
+		{"port only, another circuit on another segment", learned(7, 0), nil, steps{circ(7, 20, 100, other)}, with(rowLearned, at(atMaybe)), false},
+		{"port only, another circuit in another domain", learned(7, 0), nil, steps{circ(7, 0, 101, esiID{})}, with(rowLearned, up), true},
+		{"port only, no circuit on a segment", learned(8, 0), nil, steps{circ(8, 10, 100, esiID{}), circ(8, 20, 100, esiID{})}, with(rowLearned, at(atPlain)), true},
+		{"port only, segments without the option", learned(8, 0), nil, steps{circ(8, 10, 100, esiID{}), circ(8, 20, 100, other)}, with(rowLearned, at(atPlain)), false},
+		{"port only, all circuits down", learned(7, 0), nil, steps{circ(7, 20, 100, adID), down}, with(rowLearned, at(atDown)), true},
+		{"port only, circuits differ, down", learned(7, 0), nil, steps{circ(7, 20, 100, esiID{}), down}, with(rowLearned, at(atDown)), false},
+
+		{"static", static(7, 10), nil, nil, with(rowStatic, up), true},
+		{"static, port only", static(7, 0), on(7, 10), nil, with(rowStatic, up), true},
+		{"static, port only, another circuit on no segment", static(7, 0), on(7, 10), steps{circ(7, 20, 100, esiID{})}, with(rowStatic, at(atMaybe)), false},
+		{"static, circuit down", static(7, 10), on(7, 10), steps{down}, with(rowStatic, at(atDown)), true},
+		{"static, circuit removed", static(7, 0), on(7, 10), steps{detach(7, 10)}, with(rowStatic, alone(atPlain)), false},
+		{"static, opted out since, down", static(7, 10), on(7, 10), steps{optOut, down}, with(rowStatic, alone(atPlain)), true},
+		{"static on another port", static(6, 0), on(7, 10), nil, with(rowStatic, at(atPlain)), false},
+
+		{"absent", nil, on(7, 10), nil, up, true},
+		{"absent, opted out", nil, on(7, 10), steps{optOut}, alone(atMaybe), true},
+		{"absent, last on no segment", nil, off(9, 10), nil, at(atPlain), false},
+		{"absent, circuit down", nil, on(7, 10), steps{down}, at(atDown), true},
+		{"absent, circuit removed", nil, on(7, 10), steps{detach(7, 10)}, alone(atLost), false},
+		{"absent, circuit in another domain", nil, on(7, 10), steps{circ(7, 10, 101, adID)}, alone(atLost), false},
+		{"absent, port remembered, another circuit on no segment", nil, on(7, 0), steps{circ(7, 20, 100, esiID{})}, at(atMaybe), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, _, _ := newADExporter(t)
@@ -248,23 +209,31 @@ func TestRT2Facts(t *testing.T) {
 				ops.entries[adMAC.String()] = tc.row
 			}
 			st := e.bds[100]
-			key := bgp.EVPNMACKey{RD: st.binding.RD, MAC: adMAC.String(), IPAddr: "192.0.2.9"}
-			if tc.remembered != nil {
-				st.learnedOn = map[bgp.EVPNMACKey]bpf.HeadendL2Key{key: *tc.remembered}
+			if tc.last != nil {
+				st.seen.set(adMAC.String(), *tc.last)
 			}
-			got, _, known := e.rt2FactsLocked(100, st, key)
-			if got != tc.want || known != tc.known {
-				t.Errorf("facts %+v (known %t)\nwant  %+v (known %t)", got, known, tc.want, tc.known)
+			got, _, clear := e.rt2FactsLocked(100, st, adMAC.String())
+			if got != tc.want || clear != tc.clear {
+				t.Errorf("facts %+v (clear %t)\nwant  %+v (clear %t)", got, clear, tc.want, tc.clear)
 			}
-			if off := !tc.want.auto && tc.remembered == nil; off != (ops.reads == 0) {
+			if ops.reads != 1 {
 				t.Errorf("%d FDB reads", ops.reads)
 			}
 		})
 	}
 }
 
-// Without the A-D coverage of the domain, a remembered circuit supplies the
-// sequence number and no segment.
+// A row the map operations return without an entry is no row.
+func TestRT2FactsNilRow(t *testing.T) {
+	e, _, _ := newADExporter(t)
+	e.sidOps.(*fdbEntrySidOps).entries[adMAC.String()] = nil
+	if row, at := e.fdbRowLocked(100, adMAC.String()); row != rowAbsent || at != (bpf.HeadendL2Key{}) {
+		t.Fatalf("row %d on %+v", row, at)
+	}
+}
+
+// Without the A-D coverage of the domain, the segment supplies the sequence
+// number and no ESI.
 func TestRT2FactsWithoutCoverage(t *testing.T) {
 	e, a, _ := newADExporter(t)
 	a.refused = true
@@ -273,8 +242,9 @@ func TestRT2FactsWithoutCoverage(t *testing.T) {
 	if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
 		t.Fatal(err)
 	}
-	if got, known := e.acFactsLocked(100, bpf.HeadendL2Key{Ifindex: 7, VlanId: 10}); !known || got != (acFacts{state: acUp, segment: adID}) {
-		t.Fatalf("facts %+v, known %t", got, known)
+	want := rt2Facts{auto: true, row: rowLearned, at: atUp, segment: adID}
+	if got, _, clear := e.rt2FactsLocked(100, e.bds[100], adMAC.String()); !clear || got != want {
+		t.Fatalf("facts %+v, clear %t", got, clear)
 	}
 }
 
@@ -368,8 +338,8 @@ func TestAutoESIStaticPinElsewhere(t *testing.T) {
 			pin(h)
 			h.WithdrawGoneMACs()
 			h.want(t, "pinned", esiID{})
-			if n := len(h.bds[100].learnedOn); n != 0 || len(h.a.withdrawn) != 0 {
-				t.Fatalf("%d circuits remembered, events %v", n, h.a.events)
+			if len(h.a.withdrawn) != 0 {
+				t.Fatalf("the pin withdrew the host: %v", h.a.events)
 			}
 			delete(h.entries, adMAC.String())
 			h.OnLocalNeigh(100, adMAC, h.ip, true)
@@ -405,8 +375,9 @@ func TestAutoESIOffLeavesRemoteHostToThePass(t *testing.T) {
 	}
 }
 
-// Opt-out keeps the circuit of a host that was learned with the option on.
-// Its loss still withdraws the host, although the row is gone.
+// Opt-out keeps the circuit of a host that was seen with the option on. Its
+// loss still withdraws the host, although the row is gone, until the host is
+// seen elsewhere.
 func TestAutoESIOptOutKeepsCircuit(t *testing.T) {
 	h := newADHost(t, true)
 	h.learn()
@@ -416,18 +387,25 @@ func TestAutoESIOptOutKeepsCircuit(t *testing.T) {
 	h.want(t, "opted out", esiID{})
 	delete(h.entries, adMAC.String())
 	h.OnLocalNeigh(100, adMAC, h.ip, true)
-	if o, ok := h.bds[100].advertisedHosts[h.kv]; !ok || o.esi != (esiID{}) {
+	st := h.bds[100]
+	if o, ok := st.advertisedHosts[h.kv]; !ok || o.esi != (esiID{}) {
 		t.Fatalf("aged after opt-out: %+v (%t)", o, ok)
 	}
 	h.CircuitPortChanged(7, false)
-	if _, ok := h.bds[100].advertisedHosts[h.kv]; ok {
+	if _, ok := st.advertisedHosts[h.kv]; ok {
 		t.Fatal("still advertised on a lost circuit")
+	}
+	h.entries[adMAC.String()] = &bpf.FdbEntry{Oif: 8, PeerIndex: 10}
+	h.OnLocalMAC(100, adMAC, true)
+	h.want(t, "seen elsewhere", esiID{})
+	if st.seen.segments != 0 || h.usesSegmentsLocked(100, st) {
+		t.Fatalf("the domain still follows circuits: %+v", st.seen)
 	}
 }
 
 // A pass takes back a host whose neighbour entry went while its withdrawal
 // failed, and must not bring it back. After opt-out it still does while the
-// domain remembers a circuit, here the one of the MAC.
+// domain remembers a circuit that was on a segment.
 func TestAutoESIRetriesNeighbourWithdrawal(t *testing.T) {
 	for _, optOut := range []bool{false, true} {
 		h := newADHost(t, true)
@@ -451,7 +429,7 @@ func TestAutoESIRetriesNeighbourWithdrawal(t *testing.T) {
 }
 
 // Neither a MAC nor a host that left its table may be decided again by a
-// pass: that would advertise it anew and remember a circuit without an owner.
+// pass: that would advertise it anew.
 func TestAutoESIPassSkipsForgottenKeys(t *testing.T) {
 	h := newADHost(t, true)
 	h.learn()
@@ -463,8 +441,8 @@ func TestAutoESIPassSkipsForgottenKeys(t *testing.T) {
 	h.a.pushErr = nil
 	pushed := len(h.a.pushed)
 	h.WithdrawGoneMACs()
-	if n := len(h.bds[100].learnedOn); n != 0 || len(h.a.pushed) != pushed {
-		t.Fatalf("remembered %d circuits, pushed %v", n, h.a.pushed[pushed:])
+	if len(h.a.pushed) != pushed {
+		t.Fatalf("pushed %v", h.a.pushed[pushed:])
 	}
 }
 
@@ -484,7 +462,7 @@ func TestAutoESISequence(t *testing.T) {
 	want("on the segment", rt2Origin{esi: adID, seq: 5}, rt2Origin{esi: adID, seq: 5})
 	h.row.IsStatic = 1
 	h.WithdrawGoneMACs()
-	want("pinned on the circuit", rt2Origin{seq: 5}, rt2Origin{seq: 5})
+	want("pinned on the circuit", rt2Origin{esi: adID, seq: 5}, rt2Origin{esi: adID, seq: 5})
 	h.row.Oif, h.row.PeerIndex = 99, 0
 	h.WithdrawGoneMACs()
 	want("pinned elsewhere", rt2Origin{seq: 5}, rt2Origin{})
@@ -557,54 +535,180 @@ func TestAutoESIRetriesPinRewrite(t *testing.T) {
 	h.want(t, "retried", esiID{})
 }
 
-// "fdb delete" and a new learn send the exporter nothing new to act on but
-// the pass, which must return an unpinned host to its segment.
-func TestAutoESIUnpinned(t *testing.T) {
-	h := newADHost(t, true)
-	h.learn()
-	h.row.IsStatic = 1
-	h.WithdrawGoneMACs()
-	h.want(t, "pinned", esiID{})
-	h.row.IsStatic = 0
-	h.WithdrawGoneMACs()
-	h.want(t, "unpinned", adID)
+// "fdb create" may pin a host on its segment, by circuit or by port alone.
+// The host stays on the segment, and so do its routes: ESI zero would be a
+// move, for which the other PEs of the segment withdraw theirs. The pin is
+// withheld while the circuit is down.
+func TestAutoESIPinOnSegment(t *testing.T) {
+	for _, vlan := range []uint16{0, 10} {
+		h := newADHost(t, true)
+		h.learn()
+		pushed := len(h.a.pushed)
+		h.row.IsStatic, h.row.PeerIndex = 1, vlan
+		h.WithdrawGoneMACs()
+		h.want(t, "pinned", adID)
+		h.row.IsStatic, h.row.PeerIndex = 0, 10
+		h.WithdrawGoneMACs()
+		h.want(t, "unpinned", adID)
+		if len(h.a.pushed) != pushed || len(h.a.withdrawn) != 0 {
+			t.Fatalf("vlan %d: the pin sent %v", vlan, h.a.events)
+		}
+		h.row.IsStatic, h.row.PeerIndex = 1, vlan
+		h.CircuitPortChanged(7, false)
+		if n := h.bds[100].rt2Count(); n != 0 {
+			t.Fatalf("vlan %d: %d routes on a circuit that is down", vlan, n)
+		}
+		h.CircuitPortChanged(7, true)
+		h.want(t, "up again", adID)
+	}
 }
 
-// The circuit remembered for a host was known when the host was learned. A
-// second circuit on its port does not take the host off the segment while the
-// row names that circuit. The MAC+IP route stays there through ageing too. The
-// MAC-only route ends with its row, so a later learn on the port has nothing
-// to tell the circuits apart and gets ESI zero.
+// A pin sends no event. The pass finds it also for a host whose neighbour is
+// all this PE had.
+func TestAutoESIPinOfUnseenHost(t *testing.T) {
+	h := newADHost(t, true)
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.WithdrawGoneMACs()
+	st := h.bds[100]
+	if st.rt2Count() != 0 {
+		t.Fatalf("advertised a host nobody saw: %v", h.a.events)
+	}
+	h.entries[adMAC.String()] = &bpf.FdbEntry{Oif: 99, IsStatic: 1}
+	h.WithdrawGoneMACs()
+	if o, ok := st.advertisedHosts[h.kv]; !ok || o != (rt2Origin{}) {
+		t.Fatalf("pinned: %+v (%t)", o, ok)
+	}
+	h.OnLocalNeigh(100, adMAC, h.ip, false)
+	if len(st.withheld) != 0 || st.rt2Count() != 0 {
+		t.Fatalf("withheld %v, %d routes", st.withheld, st.rt2Count())
+	}
+}
+
+// A neighbour whose MAC had no FDB row yet waits for the first one while the
+// domain has a segment with the option, and no longer once it has none.
+func TestAutoESIUnseenHost(t *testing.T) {
+	for name, tc := range map[string]struct {
+		event func(*adHost)
+		want  esiID
+	}{
+		"learned": {func(h *adHost) {
+			h.entries[adMAC.String()] = h.row
+			h.OnLocalMAC(100, adMAC, true)
+		}, adID},
+		"learned on no segment": {func(h *adHost) {
+			h.entries[adMAC.String()] = &bpf.FdbEntry{Oif: 8}
+			h.OnLocalMAC(100, adMAC, true)
+		}, esiID{}},
+		"circuit removed": {func(h *adHost) { h.CircuitChanged(7, 10, 0, esiID{}, false) }, esiID{}},
+		"opted out": {func(h *adHost) {
+			if err := h.EnableES(adID, adRD, testLocalPE); err != nil {
+				t.Fatal(err)
+			}
+		}, esiID{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newADHost(t, true)
+			delete(h.entries, adMAC.String())
+			h.OnLocalNeigh(100, adMAC, h.ip, true)
+			st := h.bds[100]
+			if st.rt2Count() != 0 {
+				t.Fatalf("advertised a host nobody saw: %v", h.a.events)
+			}
+			tc.event(h)
+			if o, ok := st.advertisedHosts[h.kv]; !ok || o.esi != tc.want {
+				t.Fatalf("%+v (%t), want ESI %x", o, ok, tc.want)
+			}
+		})
+	}
+}
+
+// Every address of a host has the ESI of its MAC, also one that the SVI
+// learns while the FDB row is gone.
+func TestAutoESISecondAddress(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	delete(h.entries, adMAC.String())
+	h.OnLocalMAC(100, adMAC, false)
+	v6 := netip.MustParseAddr("2001:db8::9")
+	h.OnLocalNeigh(100, adMAC, v6, true)
+	k := h.kv
+	k.IPAddr = v6.String()
+	st := h.bds[100]
+	if a, b := st.advertisedHosts[h.kv], st.advertisedHosts[k]; a.esi != adID || b != a {
+		t.Fatalf("IPv4 %+v, IPv6 %+v", a, b)
+	}
+}
+
+// The option can be enabled when a host is silent already. It is then where
+// it was last seen.
+func TestAutoESIEnabledOverSilentHosts(t *testing.T) {
+	for _, home := range []uint32{7, 8} {
+		h := newADHost(t, false)
+		h.row.Oif = home
+		h.learn()
+		delete(h.entries, adMAC.String())
+		h.OnLocalMAC(100, adMAC, false)
+		attachAD(t, h.EVPNExporter)
+		want := map[uint32]esiID{7: adID, 8: {}}[home]
+		if o, ok := h.bds[100].advertisedHosts[h.kv]; !ok || o.esi != want || len(h.a.withdrawn) != 1 {
+			t.Fatalf("port %d: %+v (%t), %v", home, o, ok, h.a.events)
+		}
+	}
+}
+
+// The memory of departed MACs is bounded, and present ones are never dropped.
+func TestAutoESIBoundsDepartedHosts(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	st := h.bds[100]
+	for i := range maxDeparted + 10 {
+		st.seen.set(fmt.Sprintf("departed %d", i), lastCircuit{segment: true})
+	}
+	h.WithdrawGoneMACs()
+	if n := len(st.seen.byMAC); n > maxDeparted+2 || n < maxDeparted || st.seen.segments != n {
+		t.Fatalf("%d circuits remembered, %d on a segment", n, st.seen.segments)
+	}
+	if _, ok := st.seen.byMAC[adMAC.String()]; !ok {
+		t.Fatal("dropped a present host")
+	}
+}
+
+// An FDB row with VLAN zero names only the port. The host is on the segment
+// if and only if all circuits of the port in the domain are, whatever it was
+// before, and its routes change together.
 func TestAutoESISecondCircuitOnPort(t *testing.T) {
 	h := newADHost(t, true)
 	h.CircuitChanged(7, 10, 0, esiID{}, false)
 	h.CircuitChanged(7, 0, 100, adID, true)
 	h.row.PeerIndex = 0
 	h.learn()
-	h.want(t, "learned", adID)
+	h.want(t, "one circuit", adID)
 	pushed := len(h.a.pushed)
-	h.CircuitChanged(7, 20, 100, esiID{}, true)
+	h.CircuitChanged(7, 20, 100, adID, true)
 	h.learn()
-	h.want(t, "second circuit", adID)
+	h.want(t, "two circuits on the segment", adID)
 	if len(h.a.pushed) != pushed || len(h.a.withdrawn) != 0 {
-		t.Fatalf("a second circuit moved the host: %v", h.a.events)
+		t.Fatalf("a second circuit on the segment moved the host: %v", h.a.events)
 	}
+	h.CircuitChanged(7, 20, 100, esiID{}, true)
+	h.want(t, "second circuit on no segment", esiID{})
+	// The answer does not depend on what the row went through.
 	delete(h.entries, adMAC.String())
-	h.WithdrawGoneMACs()
 	h.OnLocalNeigh(100, adMAC, h.ip, true)
-	st := h.bds[100]
-	if _, ok := st.advertised[h.mac]; ok || st.advertisedHosts[h.kv].esi != adID || len(h.a.pushed) != pushed {
-		t.Fatalf("aged: MAC %t, MAC+IP %+v, %v", ok, st.advertisedHosts[h.kv], h.a.events)
+	if o := h.bds[100].advertisedHosts[h.kv]; o.esi != (esiID{}) {
+		t.Fatalf("aged: %+v", o)
 	}
 	h.entries[adMAC.String()] = h.row
 	h.learn()
 	h.WithdrawGoneMACs()
-	if mac, ok := st.advertised[h.mac]; !ok || mac.esi != (esiID{}) || st.advertisedHosts[h.kv].esi != adID || len(h.a.pushed) != pushed+1 {
-		t.Fatalf("learned again: MAC %+v (%t), MAC+IP %+v, %v", mac, ok, st.advertisedHosts[h.kv], h.a.events)
-	}
+	h.want(t, "learned again", esiID{})
+	h.CircuitChanged(7, 20, 101, esiID{}, true)
+	h.want(t, "second circuit in another domain", adID)
+	h.CircuitChanged(7, 20, 100, adID, true)
 	h.CircuitPortChanged(7, false)
-	if _, ok := h.bds[100].advertisedHosts[h.kv]; ok {
-		t.Fatal("still advertised on a lost circuit")
+	if n := h.bds[100].rt2Count(); n != 0 {
+		t.Fatalf("%d routes on a lost circuit", n)
 	}
 }
 
@@ -631,8 +735,10 @@ func TestAutoESIPinAfterCircuitLoss(t *testing.T) {
 				lose(h.EVPNExporter)
 				h.learn()
 				h.want(t, name, esiID{})
-				if n := len(h.bds[100].learnedOn); n != 0 {
-					t.Fatalf("%d circuits remembered", n)
+				delete(h.entries, adMAC.String())
+				h.OnLocalNeigh(100, adMAC, h.ip, true)
+				if o, ok := h.bds[100].advertisedHosts[h.kv]; !ok || o.esi != (esiID{}) {
+					t.Fatalf("pin removed: %+v (%t)", o, ok)
 				}
 			})
 		}

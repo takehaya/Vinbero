@@ -807,14 +807,28 @@ If a per-EVI withdrawal fails, the PE reserves its service SID until the last ro
 An ES RD change with the same source publishes each replacement before removing its predecessor.
 Changing the source or rebinding a domain can leave a gap.
 A VLAN move or lost notification can leave the old ESI until the next FDB pass, every `fdb_aging_seconds` (300 seconds by default, 30 seconds when set to zero).
-When the last known circuit goes down or leaves the domain, the exporter withdraws the MAC and MAC+IP routes of the hosts learned on it.
-This applies even if the FDB entry has already disappeared and the SVI still has an ARP or NDP entry.
-While that circuit runs, the MAC+IP route of an SVI host without an FDB entry keeps the segment ESI. Changing it to zero would look like a move, and the other members would withdraw their routes.
-A host that moves within the PE therefore keeps the segment ESI until its first frame, and after a link flap its MAC+IP route returns without one.
-The ESI becomes zero on opt-out, without per-ES coverage, or when the FDB shows the host on another circuit or port that is not on such a segment.
-A static entry (`fdb create`) always uses ESI zero. On the port of the last known circuit it is withheld while that circuit is down, but not once the circuit is deleted or moved to another domain.
-A remote FDB entry withdraws the host and clears its last known circuit. If the remote entry then disappears before the host is learned again, its MAC+IP route uses ESI zero.
-If no circuit is known, or a learned entry identifies neither the last known circuit nor another one, the exporter sends ESI zero and warns once per affected bridge domain.
+
+The exporter decides once per MAC and domain, so the MAC route and all MAC+IP routes of a host carry the same ESI.
+A host is on the circuit its local FDB entry names. Without a local entry it is still on the circuit of its last one, because an SVI neighbour outlives the entry and a change to ESI zero would look like a move: the other members would withdraw their routes.
+
+| The host is on | Circuit up | Circuit down or out of the domain |
+|----------------|------------|-----------------------------------|
+| A segment with this option | Segment ESI, or zero without per-ES coverage | Not advertised |
+| A port that may be on such a segment (see below) | ESI zero | Not advertised |
+| No such segment | ESI zero | ESI zero |
+| Unknown: no local entry since the domain was enabled | Not advertised | Not advertised |
+
+- Some FDB entries name only the port: when the port has several circuits in the domain, `fdb create` and learning through the bridge do not record which one. Such an entry puts the host on a segment if and only if every circuit of that port in the domain is on that same segment. Otherwise every such host on the port uses ESI zero. The takeover of a MAC from another member and the repair described below follow the same rule.
+- Give the port the same circuits on every member. If one member mixes circuits, its ESI-zero routes take the hosts over and they are reachable only through that member.
+- A static entry (`fdb create`) follows the table too, so a host pinned on the segment keeps the segment ESI. Once its circuit is deleted or moved to another domain, the pinned host counts as being on no segment. `fdb create` and `fdb delete` take effect at the next FDB pass.
+- An SVI neighbour that is unknown may be on the segment, so it waits for its first frame. This applies after a restart, after the binding is removed and added again, and to a MAC that `fdb_map` had no room for. It applies to a single-homed host as well. A host seen once keeps its routes as it does without the option. In a domain without a circuit on such a segment, nothing waits.
+- After a move within the PE, the MAC+IP route keeps the old circuit until the first frame. After a link flap it returns without one.
+- A remote FDB entry withdraws the host. If that entry disappears before the host is learned again, the next neighbour event advertises the host on its last circuit.
+- After opt-out the ESI is zero, but a host seen on the segment before is still withdrawn when its circuit goes down or leaves the domain, until it is seen elsewhere.
+
+The exporter warns once per bridge domain if a learned entry does not identify a circuit.
+It remembers at most 16,384 MACs per domain that have neither an FDB entry nor a neighbour.
+
 On equal sequences across different ESIs, GoBGP keeps the local route.
 A Vinbero receiver choosing between remote segments prefers the lower next hop.
 In tc mode a silent bridge refresh still cannot trigger takeover on a segment port.
@@ -859,7 +873,8 @@ After opt-out, RT4 stays advertised when the last circuit goes down.
 If a receiver uses an alias to reach a PE with no local entry, End.DT2U can flood the unicast in that domain.
 A live conflicting route can block recovery indefinitely, including during graceful restart or long-lived graceful restart.
 After each pass vinberod waits five seconds before checking local export UUIDs again, including on segments with the option off.
-Recovery requires a current claim, an unowned dynamic local FDB entry on an unambiguous running circuit and a locally attached all-active segment.
+Recovery requires a current claim, a local FDB entry that the rule above puts on a running circuit, and a locally attached all-active segment there.
+The entry must be dynamic and unowned, or static while the segment has the option.
 IP routes also require a current neighbour and ready IRB export.
 GoBGP checks the MAC and tag against configured and effective targets during installation.
 A different wire ESI, sticky path or maximum sequence blocks repair.
