@@ -1,0 +1,492 @@
+package apply
+
+import (
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/export"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
+)
+
+// segmentMesh is three speakers in a full mesh. PE1 and PE2 attach one
+// all-active segment on port 7 with automatic routes and IRB, and share a
+// host, mobilityMAC with ip. The third only receives, unless a test makes it
+// advertise.
+type segmentMesh struct {
+	t      *testing.T
+	mu     sync.Mutex // the demultiplexer applies one event at a time
+	heard  time.Time  // when the last route arrived anywhere
+	s      [3]*gobgp.Session
+	pe     [2]*esiSpeaker
+	obs    *fakeHeadend
+	ip, v6 netip.Addr
+	peer   func()
+}
+
+const meshNH1, meshNH2 = "2001:db8::1", "2001:db8::2"
+
+func newSegmentMesh(t *testing.T) *segmentMesh {
+	t.Helper()
+	m := &segmentMesh{t: t, ip: netip.MustParseAddr("10.0.0.1"), v6: netip.MustParseAddr("2001:db8:99::1")}
+	var port [3]int
+	for i := range m.s {
+		m.s[i], port[i] = segmentSpeaker(t, i+1)
+	}
+	m.peer = func() {
+		for i := range 3 {
+			for j := i + 1; j < 3; j++ {
+				a, b := fmt.Sprintf("127.0.0.%d", i+1), fmt.Sprintf("127.0.0.%d", j+1)
+				segmentPeer(t, m.s[i], b, a, 0)
+				segmentPeer(t, m.s[j], a, b, port[i])
+			}
+		}
+	}
+	var a *Applier
+	a, m.obs = evpnApplier(t)
+	for i := range m.pe {
+		p := newESISpeakerWith(t, i+1, true, m.s[i].AsEVPNProducer(gobgp.ProducerExport))
+		p.esis[testESI].RedundancyMode = uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE)
+		p.exp.SetBDIRB(100, &export.BDIRBExportConfig{Asymmetric: true})
+		t.Cleanup(p.exp.StartMACRepair(t.Context()))
+		m.pe[i] = p
+	}
+	for i, a := range []*Applier{m.pe[0].a, m.pe[1].a, a} {
+		stop, err := m.s[i].Subscribe(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+			// The demultiplexer drops a node's own routes too.
+			if ev.EVPN != nil && !ev.Source.IsLocal() {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				m.heard = time.Now()
+				a.Apply(ev)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stop)
+	}
+	return m
+}
+
+func (m *segmentMesh) do(f func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f()
+}
+
+// quiet waits until no route has arrived for a while. A frame that crosses
+// the routes of the event before it is another case: the applier then gives
+// the MAC a sequence number GoBGP already holds, and GoBGP refuses it.
+func (m *segmentMesh) quiet() {
+	start := time.Now()
+	for idle := time.Duration(0); idle < 300*time.Millisecond; {
+		time.Sleep(20 * time.Millisecond)
+		m.do(func() { idle = min(time.Since(m.heard), time.Since(start)) })
+	}
+}
+
+// neigh reports the host's neighbour entry on the SVI of p.
+func (m *segmentMesh) neigh(p *esiSpeaker, added bool) {
+	p.exp.OnLocalNeigh(100, hw(m.t), m.ip, added)
+}
+
+// learn has the host send a frame to p, whose SVI knows it.
+func (m *segmentMesh) learn(p *esiSpeaker) {
+	m.do(func() {
+		p.frame(m.t)
+		m.neigh(p, true)
+	})
+}
+
+// local reports whether the host's row on p is a local one.
+func (m *segmentMesh) local(p *esiSpeaker) bool {
+	f, err := p.GetFdb(100, hw(m.t))
+	return err == nil && f.IsRemote == 0
+}
+
+// dropRow removes p's local row, without the events of its removal.
+func (m *segmentMesh) dropRow(p *esiSpeaker) {
+	m.t.Helper()
+	if !m.local(p) {
+		m.t.Fatal("no local row")
+	}
+	if err := p.DeleteFdb(100, hw(m.t)); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+// age is the bridge ageing the row p has, unless the host's move to the other
+// PE replaced it. The SVI keeps the neighbour.
+func (m *segmentMesh) age(p *esiSpeaker) {
+	m.t.Helper()
+	m.quiet()
+	defer m.quiet()
+	m.do(func() {
+		if m.local(p) {
+			m.dropRow(p)
+			p.exp.OnLocalMAC(100, hw(m.t), false)
+			p.a.ReleaseLocalMAC(100, hw(m.t))
+		}
+	})
+}
+
+// pass is the periodic FDB pass of both PEs (netlinkwatch.FDBWatcher): it
+// announces the MACs the bridge learned again, then has the exporter and the
+// applier look for those that went.
+func (m *segmentMesh) pass() {
+	m.do(func() {
+		for _, p := range m.pe {
+			if m.local(p) && p.fdb[fdbKey{100, mobilityMAC}].IsStatic == 0 {
+				p.exp.OnLocalMAC(100, hw(m.t), true)
+			}
+			p.exp.WithdrawGoneMACs()
+			p.a.ReleaseGoneLocalMACs()
+		}
+	})
+}
+
+// addCircuit gives port 7 of p a second circuit in the domain.
+func (m *segmentMesh) addCircuit(p *esiSpeaker, esi [bpf.ESILen]byte) {
+	m.do(func() {
+		p.moreCircuits = append(p.moreCircuits, esi)
+		p.exp.CircuitChanged(7, 20, 100, esi, true)
+	})
+}
+
+// routes are the host's RT2s in the RIB of speaker i, as "next hop, address,
+// ESI on the segment or zero".
+func (m *segmentMesh) routes(i int) []string {
+	var out []string
+	if err := m.s[i].ListRoutes(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+		r := ev.EVPN
+		if r == nil || r.MAC != mobilityMAC {
+			return
+		}
+		out = append(out, meshRoute(r.NextHop, r.IPAddr, r.ESI))
+	}); err != nil {
+		m.t.Fatal(err)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func meshRoute(nh, ip string, esi [bpf.ESILen]byte) string {
+	return fmt.Sprintf("%s %q esi %x", nh, ip, esi)
+}
+
+// host is what a PE advertises for the host: its MAC and its address.
+func (m *segmentMesh) host(nh string, esi [bpf.ESILen]byte) []string {
+	return []string{meshRoute(nh, "", esi), meshRoute(nh, m.ip.String(), esi)}
+}
+
+// want waits until the third speaker holds exactly the given routes and sends
+// the host's frames to via.
+func (m *segmentMesh) want(when string, via []string, routes ...[]string) {
+	m.t.Helper()
+	want := slices.Sorted(slices.Values(slices.Concat(routes...)))
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		got := m.routes(2)
+		var paths []string
+		m.do(func() { paths = segmentPaths(m.obs) })
+		if slices.Equal(got, want) && slices.Equal(paths, via) {
+			return
+		}
+		if time.Now().After(deadline) {
+			m.t.Fatalf("%s:\n got %s\nvia %v\nwant %s\nvia %v\nPE1 holds %v\nPE2 holds %v", when,
+				strings.Join(got, "\n    "), paths, strings.Join(want, "\n     "), via, m.routes(0), m.routes(1))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// settle lets a few passes and one interval of the repair worker go by. GoBGP
+// refuses a route whose sequence number does not beat the other PE's, so a
+// pass may only get it in after the other PE's pass withdrew its own.
+func (m *segmentMesh) settle() {
+	m.pass()
+	time.Sleep(5500 * time.Millisecond)
+	for range 2 {
+		m.pass()
+		m.quiet()
+	}
+}
+
+// displace has the third speaker claim the host for a moment.
+func (m *segmentMesh) displace() {
+	m.t.Helper()
+	other := m.s[2].AsEVPNProducer(gobgp.ProducerExport)
+	r := bgp.EVPNRoute{Type: bgp.EVPNRouteTypeMACIP, RD: "10.0.0.3:100", RTs: []string{"65000:100"}, MAC: mobilityMAC, SRv6SID: "fd00:3:1:10::", NextHop: "2001:db8::3"}
+	if err := other.PushEVPNMac(m.t.Context(), r); err != nil {
+		m.t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if err := other.WithdrawEVPNMac(m.t.Context(), bgp.EVPNMACKey{RD: r.RD, MAC: r.MAC}); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+// TestAutoESIHostMesh follows a host that PE1 and PE2 share through events on
+// PE1, and checks where the third PE ends up sending its frames.
+func TestAutoESIHostMesh(t *testing.T) {
+	const sid1, sid2 = "fd00:1:1:10::", "fd00:2:1:10::"
+	both := []string{sid1, sid2}
+	one, two := []string{sid1}, []string{sid2}
+	zero := [bpf.ESILen]byte{}
+
+	for _, tc := range []struct {
+		name string
+		run  func(m *segmentMesh, pe1, pe2 *esiSpeaker)
+	}{
+		// The neighbour comes back alone, before the applier takes PE2's
+		// route. PE1's link is down, so only PE2 can deliver.
+		{"neighbour again on a lost circuit", func(m *segmentMesh, pe1, _ *esiSpeaker) {
+			m.do(func() {
+				m.dropRow(pe1)
+				pe1.exp.OnLocalMAC(100, hw(m.t), false)
+				pe1.exp.CircuitPortChanged(7, false)
+				m.neigh(pe1, false)
+				m.neigh(pe1, true)
+				pe1.a.ReleaseLocalMAC(100, hw(m.t))
+			})
+			m.settle()
+			m.want("end", two, m.host(meshNH2, testESI))
+		}},
+		{"IRB again on a lost circuit", func(m *segmentMesh, pe1, _ *esiSpeaker) {
+			m.do(func() {
+				m.dropRow(pe1)
+				pe1.exp.OnLocalMAC(100, hw(m.t), false)
+				pe1.exp.CircuitPortChanged(7, false)
+				pe1.exp.ClearBDIRB(100)
+				pe1.exp.SetBDIRB(100, &export.BDIRBExportConfig{Asymmetric: true})
+				m.neigh(pe1, true)
+				pe1.a.ReleaseLocalMAC(100, hw(m.t))
+			})
+			m.settle()
+			m.want("end", two, m.host(meshNH2, testESI))
+		}},
+		// The SVI of PE1 learns the host's second address after the row aged.
+		{"second address without a row", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.do(func() { pe2.exp.OnLocalNeigh(100, hw(m.t), m.v6, true) })
+			v6 := func(nh string) []string { return []string{meshRoute(nh, m.v6.String(), testESI)} }
+			m.want("PE2 has both", both, m.host(meshNH1, testESI), m.host(meshNH2, testESI), v6(meshNH2))
+			m.do(func() {
+				m.dropRow(pe1)
+				pe1.exp.OnLocalMAC(100, hw(m.t), false)
+				pe1.exp.OnLocalNeigh(100, hw(m.t), m.v6, true)
+			})
+			time.Sleep(5500 * time.Millisecond)
+			m.want("end", both, m.host(meshNH1, testESI)[1:], v6(meshNH1), m.host(meshNH2, testESI), v6(meshNH2))
+		}},
+		// A second circuit on no segment takes the port's hosts off the
+		// segment on both members. A host is then at one PE at a time, as it
+		// is without the option.
+		{"mixed port, learned again", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.addCircuit(pe1, zero)
+			m.addCircuit(pe2, zero)
+			m.age(pe1)
+			m.pass()
+			m.do(func() { pe1.frame(m.t) })
+			m.settle()
+			m.want("a frame to PE1", one, m.host(meshNH1, zero))
+			m.do(func() { pe2.frame(m.t) })
+			m.settle()
+			m.want("a frame to PE2", two, m.host(meshNH2, zero))
+		}},
+		{"mixed port, aged and down", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.addCircuit(pe1, zero)
+			m.addCircuit(pe2, zero)
+			m.age(pe1)
+			m.pass()
+			m.do(func() { pe1.frame(m.t) })
+			m.settle()
+			m.age(pe1)
+			m.do(func() { pe1.exp.CircuitPortChanged(7, false) })
+			m.want("PE1's link is down", nil)
+			m.do(func() { pe2.frame(m.t) })
+			m.settle()
+			m.want("the next frame", two, m.host(meshNH2, zero))
+		}},
+		// Only PE1 has the second circuit, so its routes take the host over.
+		// PE2 is back when they go.
+		{"mixed port on one member", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.addCircuit(pe1, zero)
+			m.age(pe1)
+			m.do(func() { pe1.frame(m.t) })
+			m.settle()
+			m.want("a frame to PE1", one, m.host(meshNH1, zero))
+			m.do(func() { pe1.exp.CircuitPortChanged(7, false) })
+			m.settle()
+			m.want("PE1's link is down", two, m.host(meshNH2, testESI))
+		}},
+		// With both circuits on the segment nothing changes.
+		{"port with two circuits on the segment", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.addCircuit(pe1, testESI)
+			m.addCircuit(pe2, testESI)
+			m.age(pe1)
+			m.pass()
+			m.do(func() { pe1.frame(m.t) })
+			m.settle()
+			m.want("end", both, m.host(meshNH1, testESI), m.host(meshNH2, testESI))
+		}},
+		{"port with two circuits on the segment, displaced", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.addCircuit(pe1, testESI)
+			m.addCircuit(pe2, testESI)
+			m.displace()
+			m.settle()
+			m.settle()
+			m.want("end", both, m.host(meshNH1, testESI), m.host(meshNH2, testESI))
+		}},
+		// "fdb create" on the segment's port sends no event.
+		{"pin", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.pin(pe1)
+			m.settle()
+			m.do(func() { pe2.frame(m.t) })
+			m.pass()
+			m.want("end", both, m.host(meshNH1, testESI), m.host(meshNH2, testESI))
+		}},
+		{"pin, displaced", func(m *segmentMesh, pe1, _ *esiSpeaker) {
+			m.pin(pe1)
+			m.pass()
+			m.displace()
+			m.settle()
+			m.settle()
+			m.want("end", both, m.host(meshNH1, testESI), m.host(meshNH2, testESI))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := newSegmentMesh(t)
+			m.peer()
+			m.learn(m.pe[0])
+			m.learn(m.pe[1])
+			// Each PE needs the other's routes, or its own win later.
+			deadline := time.Now().Add(15 * time.Second)
+			for len(m.routes(0)) != 2 || len(m.routes(1)) != 2 {
+				if time.Now().After(deadline) {
+					t.Fatalf("PE1 holds %v, PE2 %v", m.routes(0), m.routes(1))
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			m.want("start", both, m.host(meshNH1, testESI), m.host(meshNH2, testESI))
+			tc.run(m, m.pe[0], m.pe[1])
+		})
+	}
+
+	// Only PE1 knows the host when its port gets the second circuit.
+	t.Run("mixed port, second member learns later", func(t *testing.T) {
+		t.Parallel()
+		m := newSegmentMesh(t)
+		m.peer()
+		pe1, pe2 := m.pe[0], m.pe[1]
+		m.learn(pe1)
+		m.want("start", both, m.host(meshNH1, testESI))
+		m.addCircuit(pe1, zero)
+		m.addCircuit(pe2, zero)
+		m.age(pe1)
+		m.do(func() { pe1.frame(m.t) })
+		m.want("learned again", one, m.host(meshNH1, zero))
+		m.quiet()
+		m.learn(pe2)
+		m.settle()
+		m.want("end", two, m.host(meshNH2, zero))
+	})
+
+	// PE1 starts with its link down. The kernel still has the neighbour, and
+	// reports it before or after the sessions are up. PE1 does not know that
+	// the host is on the segment. Before the sessions, that makes it advertise
+	// the host with ESI zero, and the third speaker can prefer that next hop
+	// until PE1's repair worker finds the host behind PE2. No pass is needed.
+	for _, early := range []bool{true, false} {
+		t.Run(fmt.Sprintf("restart, neighbour before the sessions %t", early), func(t *testing.T) {
+			t.Parallel()
+			m := newSegmentMesh(t)
+			pe1, pe2 := m.pe[0], m.pe[1]
+			pe1.exp.CircuitPortChanged(7, false)
+			m.learn(pe2)
+			if early {
+				m.do(func() { m.neigh(pe1, true) })
+			}
+			m.peer()
+			time.Sleep(time.Second)
+			m.want("PE2 only", two, m.host(meshNH2, testESI))
+			m.do(func() { m.neigh(pe1, true) })
+			m.settle()
+			m.want("end", two, m.host(meshNH2, testESI))
+		})
+	}
+}
+
+// TestAutoESIHostMeshRebind removes PE1's binding and adds it again while the
+// sessions are up. PE1's own row of the host has aged. A bind reads the
+// neighbours before the applier imports PE2's routes again, so PE1 finds the
+// host without any entry. It must not take the host over from PE2, which
+// would keep its local entry and could not repair its routes.
+func TestAutoESIHostMeshRebind(t *testing.T) {
+	const sid2 = "fd00:2:1:10::"
+	for _, up := range []bool{true, false} {
+		t.Run(fmt.Sprintf("link up %t", up), func(t *testing.T) {
+			t.Parallel()
+			m := newSegmentMesh(t)
+			m.peer()
+			pe1, pe2 := m.pe[0], m.pe[1]
+			m.learn(pe1)
+			m.learn(pe2)
+			m.quiet()
+			m.do(func() { pe1.exp.CircuitPortChanged(7, up) })
+			m.age(pe1)
+			m.pass()
+			m.quiet()
+			bindings := pe1.a.vrfBindings
+			b, _ := bindings.Get("evi-100")
+			replay := func() {
+				m.do(func() {
+					if err := pe1.a.ReplayEVPN(func(h bgp.RouteHandler) error { return m.s[0].ListRoutes(bgp.FamilyEVPN, h) }); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			m.do(func() {
+				if err := bindings.Unbind(b.VRFName); err != nil {
+					t.Error(err)
+				}
+				pe1.exp.DisableBD(100)
+			})
+			replay()
+			m.want("unbound", []string{sid2}, m.host(meshNH2, testESI))
+			if _, err := pe1.GetFdb(100, hw(t)); err == nil {
+				t.Fatal("PE1 still has an entry")
+			}
+			m.do(func() {
+				pe1.enable(t)
+				m.neigh(pe1, true)
+				if err := bindings.Bind(b); err != nil {
+					t.Error(err)
+				}
+			})
+			m.quiet()
+			replay()
+			m.settle()
+			via := []string{sid2}
+			if up {
+				via = []string{netip.MustParsePrefix(pe1.exp.SIDsForBD(100)[0]).Addr().String(), sid2}
+			}
+			m.want("bound again", via, m.host(meshNH2, testESI))
+		})
+	}
+}
+
+// pin writes the static entry of "fdb create" on p's port 7.
+func (m *segmentMesh) pin(p *esiSpeaker) {
+	p.fdbMu.Lock()
+	defer p.fdbMu.Unlock()
+	p.fdb[fdbKey{100, mobilityMAC}] = &bpf.FdbEntry{Oif: 7, BdId: 100, IsStatic: 1}
+}

@@ -66,9 +66,11 @@ var ErrL2InterfaceGone = errors.New("the interface was deleted during the create
 // and in the state file together. Every change of either goes through it and
 // runs under its lock: the RPCs, the link watcher and the restore at boot.
 type L2Circuits struct {
-	mu    sync.Mutex
-	maps  l2CircuitMaps
-	store l2CircuitStore // nil: nothing is saved
+	sink      CircuitSink
+	published map[bpf.HeadendL2Key]bool
+	mu        sync.Mutex
+	maps      l2CircuitMaps
+	store     l2CircuitStore // nil: nothing is saved
 	// linkByIndex looks an interface up; found is false when there is none.
 	// Tests replace it.
 	linkByIndex func(ifindex uint32) (link LinkID, found bool, err error)
@@ -165,7 +167,15 @@ func indexOfCircuit(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan ui
 func (c *L2Circuits) Create(ckt L2Circuit) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.createLocked(ckt)
+	if err := c.createLocked(ckt); err != nil {
+		return err
+	}
+	if c.sink != nil {
+		port := ckt.Link.Ifindex
+		l, err := netlink.LinkByIndex(int(port))
+		c.publishLocked(bpf.HeadendL2Key{Ifindex: port, VlanId: ckt.VLAN}, ckt.Entry.BdId, ckt.ESI, err == nil && portRunning(l.Attrs()))
+	}
+	return nil
 }
 
 func (c *L2Circuits) createLocked(ckt L2Circuit) error {
@@ -259,6 +269,7 @@ func (c *L2Circuits) Delete(ifindex uint32, vlan uint16) error {
 		}
 		return err
 	}
+	c.unpublishLocked(bpf.HeadendL2Key{Ifindex: ifindex, VlanId: vlan})
 	if i < 0 {
 		return nil
 	}
@@ -300,6 +311,7 @@ func (c *L2Circuits) DeleteVanished(name string, vlan uint16) (bool, error) {
 	if err := c.maps.DeleteHeadendL2(recs[i].Ifindex, vlan); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return true, err
 	}
+	c.unpublishLocked(bpf.HeadendL2Key{Ifindex: recs[i].Ifindex, VlanId: vlan})
 	recs = slices.Delete(recs, i, i+1)
 	if err := c.store.SaveL2Circuits(recs); err != nil {
 		return true, fmt.Errorf("the circuit is removed from the data plane, but not from the state file (the next start drops it): %w", err)
@@ -322,7 +334,7 @@ func (c *L2Circuits) Flush() (uint32, error) {
 			return 0, fmt.Errorf("the circuits are not flushed: %w", err)
 		}
 	}
-	n, err := c.maps.DeleteHeadendL2Where(func(uint32) bool { return true })
+	n, err := c.deleteMapsLocked(func(uint32) bool { return true })
 	if err != nil {
 		if len(recs) > 0 {
 			err = fmt.Errorf("%w (the state file marks the circuits as being deleted: repeat the flush, or the next start removes them)", err)
@@ -365,7 +377,7 @@ func (c *L2Circuits) hasIfindex(ifindex uint32) bool {
 func (c *L2Circuits) deleteWhere(match func(ifindex uint32) bool) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	n, err := c.maps.DeleteHeadendL2Where(match)
+	n, err := c.deleteMapsLocked(match)
 	if c.store == nil {
 		return n, err
 	}
@@ -527,4 +539,107 @@ func (c *L2Circuits) restore() error {
 func sameMAC(hw net.HardwareAddr, saved string) bool {
 	want, err := net.ParseMAC(saved)
 	return err == nil && bytes.Equal(hw, want)
+}
+
+// CircuitSink receives the boot snapshot and committed changes in order.
+// It runs under the circuit book lock, after map operations release their
+// lifecycle locks, and must not call back into the book.
+type CircuitSink interface {
+	CircuitChanged(port uint32, vid, bd uint16, esi [bpf.ESILen]byte, up bool)
+	CircuitPortChanged(port uint32, up bool)
+}
+
+func (c *L2Circuits) SetCircuitSink(s CircuitSink) error {
+	return c.setCircuitSink(s, netlink.LinkList, netlink.LinkByIndex)
+}
+
+func (c *L2Circuits) setCircuitSink(s CircuitSink, list func() ([]netlink.Link, error), lookup func(int) (netlink.Link, error)) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sink, c.published = nil, nil
+	if s == nil {
+		return nil
+	}
+	entries, err := c.maps.ListHeadendL2()
+	if err != nil {
+		return err
+	}
+	links, err := dumpLinks(list)
+	partial := errors.Is(err, netlink.ErrDumpInterrupted)
+	if partial {
+		c.logger.Warn("interrupted EVPN link dump, looking up missing ports individually", zap.Error(err))
+	} else if err != nil {
+		return err
+	}
+	up := make(map[uint32]bool)
+	for _, l := range links {
+		a := l.Attrs()
+		up[uint32(a.Index)] = portRunning(a)
+	}
+	c.sink, c.published = s, make(map[bpf.HeadendL2Key]bool)
+	for k, e := range entries {
+		ext, err := c.maps.GetHeadendL2Ext(k.Ifindex, k.VlanId)
+		if err != nil {
+			// A later opt-in can retry this snapshot. Drop partial
+			// results before detaching from subsequent circuit changes.
+			for key := range c.published {
+				c.unpublishLocked(key)
+			}
+			c.sink, c.published = nil, nil
+			return err
+		}
+		if _, found := up[k.Ifindex]; partial && !found {
+			link, err := lookup(int(k.Ifindex))
+			switch {
+			case err == nil:
+				up[k.Ifindex] = portRunning(link.Attrs())
+			case errors.As(err, &netlink.LinkNotFoundError{}):
+				up[k.Ifindex] = false
+			default:
+				// An inconclusive lookup must not suppress a live segment.
+				c.logger.Warn("cannot verify circuit port until the next sweep", zap.Uint32("ifindex", k.Ifindex), zap.Error(err))
+				up[k.Ifindex] = true
+			}
+		}
+		c.publishLocked(k, e.BdId, ext.Esi, up[k.Ifindex])
+	}
+	return nil
+}
+
+func (c *L2Circuits) publishLocked(k bpf.HeadendL2Key, bd uint16, esi [bpf.ESILen]byte, up bool) {
+	c.published[k] = true
+	c.sink.CircuitChanged(k.Ifindex, k.VlanId, bd, esi, up)
+}
+
+func (c *L2Circuits) unpublishLocked(k bpf.HeadendL2Key) {
+	if c.published[k] {
+		delete(c.published, k)
+		c.sink.CircuitChanged(k.Ifindex, k.VlanId, 0, [bpf.ESILen]byte{}, false)
+	}
+}
+
+func (c *L2Circuits) deleteMapsLocked(match func(uint32) bool) (int, error) {
+	n, err := c.maps.DeleteHeadendL2Where(match)
+	if n > 0 || err != nil {
+		for k := range c.published {
+			if !match(k.Ifindex) {
+				continue
+			}
+			if err != nil {
+				if _, lookupErr := c.maps.GetHeadendL2(k.Ifindex, k.VlanId); !errors.Is(lookupErr, ebpf.ErrKeyNotExist) {
+					continue
+				}
+			}
+			c.unpublishLocked(k)
+		}
+	}
+	return n, err
+}
+
+func (c *L2Circuits) portChanged(a *netlink.LinkAttrs) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sink != nil {
+		c.sink.CircuitPortChanged(uint32(a.Index), portRunning(a))
+	}
 }

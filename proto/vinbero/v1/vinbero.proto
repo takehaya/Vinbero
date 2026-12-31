@@ -611,10 +611,9 @@ enum EsiRedundancyMode {
   ESI_REDUNDANCY_MODE_ALL_ACTIVE = 2;
   // Recorded but not implemented: the data plane forwards as in ALL_ACTIVE.
   // A non-DF PE stops only BUM toward the segment, as in ALL_ACTIVE, and
-  // still forwards known unicast in both directions. Vinbero advertises no
-  // RT1 itself; remote PEs alias only to RT1s advertised by hand, and a
-  // per-ES RT1 with the Single-Active bit (bgp advertise-evpn-ad
-  // --single-active) stops them aliasing to the segment.
+  // still forwards known unicast in both directions. Automatic RT1 requires
+  // ALL_ACTIVE. A per-ES RT1 with the Single-Active bit (bgp advertise-evpn-ad
+  // --single-active) disables aliasing for the segment.
   ESI_REDUNDANCY_MODE_SINGLE_ACTIVE = 3;
 }
 
@@ -646,7 +645,9 @@ message EthernetSegment {
   // Segment route). When set together with local_attached=true and EVPN
   // auto-advertise on, the daemon originates the RT4 automatically (the
   // ES-Import route target is derived from the ESI). Empty disables RT4
-  // auto-advertise for this ES.
+  // auto-advertise for this ES. With auto_esi_routes, RT4 waits for a
+  // running circuit unless the segment has a point-to-point circuit.
+  // The same RD identifies the per-ES RT1.
   string rd = 6;
   // Omission keeps the previous mode, defaulting to legacy on creation.
   // In RFC mode df_pe_src_addr stays empty. Read the domain rows instead.
@@ -661,6 +662,13 @@ message EthernetSegment {
   bool df_held = 13;
   // Output only. Why an attached RFC segment is still non-DF.
   string df_not_ready_reason = 14;
+  // Advertise both forms of RT1 and name the learned circuit's segment in
+  // RT2. Requires an attached ALL_ACTIVE segment, a Type 1 RD (IPv4:number)
+  // and EVPN auto-advertise.
+  // Omit to preserve the previous setting, off for new segments.
+  optional bool auto_esi_routes = 15;
+  // Output only. Why the segment's automatic routes are incomplete.
+  string auto_esi_routes_error = 16;
 }
 
 message EsCreateRequest {
@@ -683,6 +691,7 @@ message EsListRequest {}
 message EsListResponse {
   repeated EthernetSegment entries = 1;
   bool supports_df_election = 2;
+  bool supports_auto_esi_routes = 3;
 }
 
 message EsSetDfRequest {

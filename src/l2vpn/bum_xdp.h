@@ -195,8 +195,8 @@ struct {
 // in a budget of their own so that a MAC flapping between two ports (a loop,
 // a duplicated MAC) neither fills fdb_event_rb, which would hold back the
 // adds of every BD, nor silences the held reports. The entry moves all the
-// same; a move left out changes nothing the control plane advertises (an RT2
-// names no port), and the reconciliation re-announces every local MAC.
+// same. If the move changes the advertised ESI, reconciliation corrects
+// the RT2 even when the event was suppressed.
 #define FDB_MOVE_EVENTS_PER_CPU 64
 
 struct {

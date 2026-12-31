@@ -183,10 +183,17 @@ transposition の取り出し元も 2 形式で異なります。per-EVI は RT2
 
 ### advertise
 
-送出側は `EVPNController` の `PushEVPNEthernetAD` と `WithdrawEVPNEthernetAD` です。RT2、RT3、RT4 と同じく運用者が明示的に操作する方式であり、`BgpRouteService` の `BgpAdvertiseEvpnAd` と `vinbero bgp advertise-evpn-ad` を提供します。Ethernet Tag が形式を選び、`MAX-ET` なら per-ES として ESI Label extended community（Single-Active bit は `--single-active`）を付けます。それ以外の tag なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。
+手動で広告するには `vinbero bgp advertise-evpn-ad` を使います。Ethernet Tag が形式を選び、`MAX-ET` なら per-ES として ESI Label extended community（Single-Active bit は `--single-active`）を付けます。それ以外の tag なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。
 CLI では `--per-es` で MAX-ET を指定します。per-EVI には `--sid` が必要で、`--ethernet-tag` に数値を指定できます（既定は 0）。1 回の実行でどちらか一方を広告します。
 
-受信側が aliasing を組むには同一 PE から両形式が必要なため、All-Active の PE は 2 本を対で広告します。per-EVI では transposition を使わず、label 0 とフル 128 bit SID で送出します。SID Structure には、SID を払い出した locator（記録がなければ最長一致の登録済み locator）の値を付けます。該当 locator が未登録なら付けません。全 argument を覆う End.DT2 の service prefix がその SID に完全一致で登録済みの場合だけ、Argument 長を残します。それ以外は 0 にします。なお、ローカル ES 状態からの自動送出には ESI と BD の対応付けが必要なため、exporter にはまだ組み込んでいません。
+受信側が aliasing を組むには同一 PE から両形式が必要なため、All-Active の PE は 2 本を対で広告します。per-EVI では transposition を使わず、label 0 とフル 128 bit SID で送出します。SID Structure には、SID を払い出した locator（記録がなければ最長一致の登録済み locator）の値を付けます。該当 locator が未登録なら付けません。全 argument を覆う End.DT2 の service prefix がその SID に完全一致で登録済みの場合だけ、Argument 長を残します。それ以外は 0 にします。
+
+`es create --auto-esi-routes` で自動広告する per-ES RT1 には MAX-ET、NLRI の label 0、label が `0x000030` の all-active の ESI Label community、SID が `::` の End.DT2M L2 Service TLV を載せます。
+各 domain の EVPN export RT を重複を除いて 256 個までまとめます。
+上限を超えると RT4 を残し、A-D 経路を取り下げて再試行します。複数の RD に分けることはできません。
+per-ES A-D 経路がその domain を再び対象に含めるまで、該当する MAC と MAC+IP の RT2 は ESI を 0 にして広告します。per-EVI 経路がなければその PE を介した aliasing は使えません。
+per-EVI RT1 は tag 0 とその domain の export RT を使い、RT2 と同じ End.DT2U SID 全体と SID Structure を載せます。
+この per-EVI RT1 と対応する RT2 では transposition を行わず、すべての label を `0x000030` にします。
 
 ### aliasing
 

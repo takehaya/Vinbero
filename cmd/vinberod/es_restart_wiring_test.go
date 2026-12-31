@@ -36,8 +36,9 @@ func TestGracefulRestartKeepsTheEarlierDF(t *testing.T) {
 	if !strings.Contains(funcBody(t, "initBGPControlPlane("), "bc.applier.KeepEarlierDF(es.KeptDF())") {
 		t.Error("initBGPControlPlane does not hand the segments whose DF the restore kept to the applier")
 	}
-	if !strings.Contains(funcBody(t, "startBGPExporters("), "bc.resumeEthernetSegments(vin.GetResourceManager().EthernetSegments(),") {
-		t.Error("startBGPExporters does not resume the restored segments")
+	first, afterReplay, ok := strings.Cut(funcBody(t, "startBGPExporters("), "bc.evpnCoord.EnableOrWarn(")
+	if !ok || !strings.Contains(first, "bc.resumeEthernetSegments(automatic, lg)") || !strings.Contains(afterReplay, "bc.resumeEthernetSegments(ordinary, lg)") {
+		t.Error("only automatic segments may resume before enabling bridge domains")
 	}
 	if !strings.Contains(funcBodyIn(t, "runtime_state.go", "(bc *bgpComponents) resumeEthernetSegments("), "resumeSegments(recs, bc.applier.ElectRestoredDF,") {
 		t.Error("the restored segments are not elected with ElectRestoredDF, which keeps the hold")
@@ -50,5 +51,18 @@ func TestGracefulRestartKeepsTheEarlierDF(t *testing.T) {
 	_, after, ok := strings.Cut(run, "if !bgpEnabled {")
 	if !ok || !strings.Contains(after[:min(len(after), 300)], "vinbero.ForgetEarlierSegments()") {
 		t.Error("a start without BGP does not ask NewVinbero to forget the earlier run's segment maps")
+	}
+}
+
+// The exporter's installed End.DT2U prefix determines the argument length
+// of a saved operator RT1 or RT2. Only reserve its key before that install.
+func TestAutoESIRestoreOrder(t *testing.T) {
+	boot := funcBody(t, "startBGPRuntime(")
+	for _, call := range []string{"ReserveSegmentRoutes(", "startBGPExporters(", "srv.RestoreBGPRuntimeState(", "release()", "applyBootBGPPeersThenListen(", "startAutoDF()"} {
+		_, tail, ok := strings.Cut(boot, call)
+		if !ok {
+			t.Fatalf("missing or misordered %s", call)
+		}
+		boot = tail
 	}
 }

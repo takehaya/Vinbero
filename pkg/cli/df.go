@@ -63,12 +63,16 @@ func dfIDString(id uint32) string {
 }
 
 func printESList(entries []*v1.EthernetSegment) {
-	headers := []string{"ESI", "LOCAL_ATTACHED", "LOCAL_PE", "DF_PE", "MODE", "RD", "DF_ELECTION", "N", "RANK", "ORIGINS", "BD", "V", "SOURCE", "ROLE", "FALLBACK_ESI", "DF_STATUS"}
+	headers := []string{"ESI", "LOCAL_ATTACHED", "LOCAL_PE", "DF_PE", "MODE", "RD", "DF_ELECTION", "N", "RANK", "ORIGINS", "BD", "V", "SOURCE", "ROLE", "FALLBACK_ESI", "DF_STATUS", "AUTO_ESI_ROUTES"}
 	var rows [][]string
 	for _, e := range entries {
 		base := []string{e.Esi, fmt.Sprint(e.LocalAttached), e.LocalPeSrcAddr, e.DfPeSrcAddr, formatEsiMode(e.RedundancyMode), e.Rd}
+		auto := fmt.Sprint(e.GetAutoEsiRoutes())
+		if e.AutoEsiRoutesError != "" {
+			auto += " (" + e.AutoEsiRoutesError + ")"
+		}
 		if e.DfElection != v1.DfElection_DF_ELECTION_RFC7432 {
-			rows = append(rows, append(base, "legacy", "", "", "", "", "", "", "", "", ""))
+			rows = append(rows, append(base, "legacy", "", "", "", "", "", "", "", "", "", auto))
 			continue
 		}
 		base = append(base, "rfc7432", fmt.Sprint(e.DfCount), fmt.Sprint(e.DfRank), strings.Join(e.Origins, ","))
@@ -79,7 +83,7 @@ func printESList(entries []*v1.EthernetSegment) {
 			status = "ready"
 		}
 		if len(e.DomainDfs) == 0 {
-			rows = append(rows, append(base, "", "", "", "", "", status))
+			rows = append(rows, append(base, "", "", "", "", "", status, auto))
 		}
 		for _, d := range e.DomainDfs {
 			src, role := "vlan", "non-DF"
@@ -92,7 +96,7 @@ func printESList(entries []*v1.EthernetSegment) {
 			if d.LocalDf {
 				role = "DF"
 			}
-			rows = append(rows, append(base[:len(base):len(base)], fmt.Sprint(d.BdId), fmt.Sprint(d.DfId), src, role, d.FallbackEsi, status))
+			rows = append(rows, append(base[:len(base):len(base)], fmt.Sprint(d.BdId), fmt.Sprint(d.DfId), src, role, d.FallbackEsi, status, auto))
 		}
 	}
 	printTable(headers, rows)

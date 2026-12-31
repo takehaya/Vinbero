@@ -2,8 +2,10 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 
 	"go.uber.org/zap"
 
@@ -344,6 +346,12 @@ func (s *Session) addAndTrack(srv *gobgpsrv.BgpServer, path *apiutil.Path, key b
 
 // addAndTrackAs is addAndTrack on behalf of a named producer.
 func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey, producer string) error {
+	return s.addTrackedPath(srv, path, key, producer, addLocalPath)
+}
+
+// A non-nil segmentSeq selects the opt-in MAC operation. Keep every other
+// producer on AddPath, including manual routes with a nonzero ESI.
+func (s *Session) addTrackedPath(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey, producer string, add pathAdder) error {
 	var err error
 	key, err = s.canonicalRouteKey(key)
 	if err != nil {
@@ -384,21 +392,47 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 		release()
 		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
 	}
-	resps, err := srv.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
+	id, err := add(srv, path)
 	if err != nil {
 		release()
 		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
 	}
-	if len(resps) == 0 {
-		release()
-		return fmt.Errorf("advertise %s: gobgp returned no response", key.Prefix)
+	s.recordLocked(key, path, id)
+	if producer == ProducerExport && key.Family == bgp.FamilyEVPN && !segmentPathEffective(srv, path, id) {
+		return errors.Join(bgp.ErrSegmentPolicy, s.deleteTrackedLocked(srv, key))
 	}
-	if resps[0].Error != nil {
-		release()
-		return fmt.Errorf("advertise %s: %w", key.Prefix, resps[0].Error)
-	}
-	s.recordLocked(key, path, resps[0].UUID)
 	return nil
+}
+
+// pathAdder puts a local path in the RIB and returns its UUID.
+type pathAdder func(*gobgpsrv.BgpServer, *apiutil.Path) (uuid.UUID, error)
+
+func addLocalPath(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
+	resps, err := srv.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if len(resps) == 0 {
+		return uuid.Nil, errors.New("gobgp returned no response")
+	}
+	return resps[0].UUID, resps[0].Error
+}
+
+// AddPath returns a UUID even for a filtered path. Check segment discovery
+// and A-D coverage against the effective local path before selecting the ESI.
+// Policy on the way to a particular peer remains an operator responsibility.
+func segmentPathEffective(srv *gobgpsrv.BgpServer, path *apiutil.Path, id uuid.UUID) bool {
+	nlri, ok := path.Nlri.(*gobgppkt.EVPNNLRI)
+	if !ok {
+		return true
+	}
+	switch nlri.RouteTypeData.(type) {
+	case *gobgppkt.EVPNEthernetAutoDiscoveryRoute, *gobgppkt.EVPNEthernetSegmentRoute:
+		attrs := srv.LocalPathAttributes(id)
+		return attrs != nil && reflect.DeepEqual(decodeEVPNRoute(path), decodeEVPNRoute(&apiutil.Path{Nlri: nlri, Attrs: attrs}))
+	default:
+		return true
+	}
 }
 
 // recordLocked records path, which AddPath has just put in the RIB under

@@ -83,3 +83,77 @@ func TestEVPNSequenceNumberDropGivesTheMACUp(t *testing.T) {
 		t.Fatalf("FDB entry points at peer %d, want the PE with sequence number 8 once the other drops to 3", e.PeerIndex)
 	}
 }
+
+func TestEVPNMixedSegmentElection(t *testing.T) {
+	a, fh := evpnApplier(t)
+	low := mobilityRT2("65000:1", "fd00:1:1:d2::", "2001:db8::1", 4)
+	mid := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 4)
+	high := mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 4)
+	low.ESI, mid.ESI, high.ESI = testESI, testESI, testESI
+	applyRT2(a, low)
+	applyRT2(a, mid)
+	if macSID(t, fh, mobilityMAC).String() != mid.SRv6SID {
+		t.Fatal("single segment lost recency")
+	}
+	fallback := *mid
+	fallback.ESI = [10]byte{}
+	applyRT2(a, &fallback)
+	if macSID(t, fh, mobilityMAC).String() != low.SRv6SID {
+		t.Fatal("incumbent did not relinquish a tie on opt-out")
+	}
+	applyRT2(a, high)
+	winner := mobilityRT2("65000:4", "fd00:4:4:d2::", "2001:db8::4", 5)
+	for range 32 {
+		applyRT2(a, winner)
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: winner})
+		if macSID(t, fh, mobilityMAC).String() != low.SRv6SID {
+			t.Fatal("inconsistent tie after withdrawal")
+		}
+	}
+}
+
+func TestEVPNRestoredSequenceFromZero(t *testing.T) {
+	for _, taken := range []bool{false, true} {
+		a, fh := evpnApplier(t)
+		fh.esis[testESI] = &bpf.EsiEntry{LocalAttached: 1}
+		fh.esis[testESI].SetAutoESIRoutes(true)
+		r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)
+		r.ESI = testESI
+		if !taken {
+			learnLocal(fh)
+		}
+		applyRT2(a, r)
+		if taken && !claim(t, a, fh) {
+			t.Fatal("takeover failed")
+		}
+		a.RecordRestoredMACSeq(100, hw(t), 0, 6)
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: r})
+		applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 1))
+		if a.LocalMACSeq(100, hw(t)) != 6 || mobilityEntry(t, fh).IsRemote != 0 {
+			t.Fatalf("restored sequence lost, takeover=%v", taken)
+		}
+		delete(fh.fdb, fdbKey{100, mobilityMAC})
+		a.ReleaseLocalMAC(100, hw(t))
+		a.RecordRestoredMACSeq(100, hw(t), 0, 9)
+		if a.LocalMACSeq(100, hw(t)) != 0 {
+			t.Fatal("late restore after release")
+		}
+	}
+}
+
+func TestEVPNTieAfterLastSegmentWithdrawal(t *testing.T) {
+	a, fh := evpnApplier(t)
+	low := mobilityRT2("65000:1", "fd00:1:1:d2::", "2001:db8::1", 4)
+	recent := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 4)
+	applyRT2(a, low)
+	applyRT2(a, recent)
+	for _, seq := range []uint32{5, 4} {
+		segment := mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", seq)
+		segment.ESI = testESI
+		applyRT2(a, segment)
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: segment})
+		if macSID(t, fh, mobilityMAC).String() != recent.SRv6SID {
+			t.Fatalf("withdrawing sequence %d changed the legacy winner", seq)
+		}
+	}
+}

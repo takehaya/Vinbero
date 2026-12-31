@@ -1106,10 +1106,17 @@ func (a *Applier) freeESPeerIndex(bdID uint16) (uint16, bool) {
 // FDB entry mk when contribution gone withdraws: of those a path still asks
 // for, the one with the latest place.
 func (a *Applier) survivingContrib(mk macDPKey, gone evpnFdbKey) (evpnFdbKey, evpnFdbState, bool) {
+	return a.otherContrib(mk, gone, gone)
+}
+
+// Skip the incumbent when choosing a challenger. A withdrawing route
+// must also be left out of the set that determines the tie breaker.
+func (a *Applier) otherContrib(mk macDPKey, skip, gone evpnFdbKey) (evpnFdbKey, evpnFdbState, bool) {
 	var best evpnFdbKey
 	found := false
+	mixed := a.evpn.mixedSegments(mk, gone)
 	for fk := range a.evpn.macContribs[mk] {
-		if fk != gone && (!found || a.evpn.later(fk, best, mk.bdID)) && a.backed(fk) {
+		if fk != skip && (!found || a.evpn.preferMAC(fk, a.evpn.fdb[fk], best, a.evpn.fdb[best], mk.bdID, mixed)) && a.backed(fk) {
 			best, found = fk, true
 		}
 	}

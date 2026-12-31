@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 	"testing/synctest"
@@ -34,7 +35,7 @@ func TestResumeSegments(t *testing.T) {
 	enabled := map[string]string{}
 	resumeSegments(recs,
 		func(esi [bpf.ESILen]byte) { elected = append(elected, bpf.FormatESI(esi)) },
-		func(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc bool) error {
+		func(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc, _ bool) error {
 			if rfc {
 				t.Fatal("legacy RT4 with a DF community")
 			}
@@ -70,7 +71,7 @@ func TestResumeRFCDF(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rfc bool
-	resumeSegments(recs, nil, func(_ [bpf.ESILen]byte, _ string, _ [bpf.IPv6AddrLen]byte, enabled bool) error {
+	resumeSegments(recs, nil, func(_ [bpf.ESILen]byte, _ string, _ [bpf.IPv6AddrLen]byte, enabled, _ bool) error {
 		rfc = enabled
 		return nil
 	}, zap.NewNop())
@@ -139,4 +140,85 @@ func TestResumeDFAdvertisement(t *testing.T) {
 			}
 		}
 	})
+}
+
+func (*resumedRT4s) PushEVPNEthernetAD(context.Context, bgp.EVPNRoute) error          { return nil }
+func (*resumedRT4s) WithdrawEVPNEthernetAD(context.Context, bgp.EVPNADKey) error      { return nil }
+func (*resumedRT4s) WithdrawEVPNEthernetSegment(context.Context, bgp.EVPNESKey) error { return nil }
+
+func TestAutoESIResumeDF(t *testing.T) {
+	records := []netresource.ManagedEthernetSegment{{
+		ESI: "01:00:00:00:00:00:00:00:02:00", LocalAttached: true, AutoESIRoutes: true,
+		RedundancyMode: "ESI_REDUNDANCY_MODE_ALL_ACTIVE", LocalPeSrcAddr: "fc00:1::1", RD: "10.0.0.1:7",
+	}}
+	if checkRestoredDF(records, false) == nil {
+		t.Fatal("restored automatic segment routes with export disabled")
+	}
+	records[0].DFElection = "rfc7432"
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	ops := bpf.NewMapOperations(objs)
+	id, entry, err := vinbero.SegmentEntry(records[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.CreateEsi(id, entry); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		adv, loc, lg := new(resumedRT4s), locator.NewManager(), zap.NewNop()
+		bc := bgpComponents{
+			applier:      apply.NewApplier(ops, loc, vrfbgp.NewManager(), resumeFIB{}, "LOC1", 65000, lg),
+			evpnExporter: export.NewEVPNExporter(adv, ops, loc, "fc00:1::1", lg),
+		}
+		defer bc.applier.Close()
+		e := bc.evpnExporter
+		e.SetMACMobility(bc.applier)
+		start := e.DeferAutoDF()
+		e.CircuitChanged(7, 10, 100, id, false)
+		bc.resumeEthernetSegments(records, lg)
+		check := func(n int, ready bool) {
+			t.Helper()
+			cur, err := ops.GetEsi(id)
+			if err != nil || !cur.AutoESIRoutes() || cur.IsDF(100) != ready || len(adv.routes) != n {
+				t.Fatalf("RT4 count=%d, want %d, DF ready=%t: %+v %v", len(adv.routes), n, ready, cur, err)
+			}
+		}
+		time.Sleep(4 * time.Second)
+		check(0, false)
+		for i := 1; i <= 2; i++ {
+			e.CircuitPortChanged(7, true)
+			check(i, false)
+			if i == 1 {
+				time.Sleep(4 * time.Second)
+				synctest.Wait()
+				check(i, false)
+				start()
+			}
+			time.Sleep(3 * time.Second)
+			synctest.Wait()
+			check(i, true)
+			e.CircuitPortChanged(7, false)
+			check(i, false)
+		}
+	})
+}
+
+func TestStartEVPNExporterInputs(t *testing.T) {
+	ordinaryRec := netresource.ManagedEthernetSegment{ESI: "01:00:00:00:00:00:00:00:01:00"}
+	autoRec := netresource.ManagedEthernetSegment{ESI: "01:00:00:00:00:00:00:00:02:00", AutoESIRoutes: true}
+
+	// Without a saved automatic segment, a failing input warns and lets export start.
+	e := export.NewEVPNExporter(new(resumedRT4s), nil, locator.NewManager(), "fc00:1::1", zap.NewNop())
+	fail := func() error { return errors.New("circuits failed") }
+	auto, ord, err := startEVPNExporterInputs(e, []netresource.ManagedEthernetSegment{ordinaryRec}, fail)
+	if err != nil || len(auto) != 0 || len(ord) != 1 {
+		t.Fatalf("ordinary startup: %v %v %v", auto, ord, err)
+	}
+	if _, _, err = startEVPNExporterInputs(e, []netresource.ManagedEthernetSegment{ordinaryRec, autoRec}, fail); err == nil {
+		t.Fatal("saved automatic attachment requires circuit replay")
+	}
 }

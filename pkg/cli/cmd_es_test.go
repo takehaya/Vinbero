@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
 )
@@ -19,10 +21,17 @@ func TestEthernetSegmentCommands(t *testing.T) {
 	// df-set and df-clear print the entry the server returns.
 	setDf.resp = &v1.EsSetDfResponse{Updated: &v1.EthernetSegment{}}
 	clearDf.resp = &v1.EsClearDfResponse{Updated: &v1.EthernetSegment{}}
+	list.resp = &v1.EsListResponse{SupportsAutoEsiRoutes: true}
 	checkRequests(t, rpcs, []requestCase{
 		// --mode defaults to ALL_ACTIVE.
 		{name: "create remote ES", rpc: create, args: []string{"es", "create", "--esi", esi},
 			want: &v1.EsCreateRequest{Entries: []*v1.EthernetSegment{{Esi: esi, RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE}}}},
+		{name: "enable automatic segment routes", rpc: create,
+			args: []string{"es", "create", "--esi", esi, "--local-attached", "--local-pe", "fc00:1::1", "--rd", "10.0.0.1:7", "--auto-esi-routes"},
+			want: &v1.EsCreateRequest{Entries: []*v1.EthernetSegment{{Esi: esi, LocalAttached: true, LocalPeSrcAddr: "fc00:1::1", Rd: "10.0.0.1:7", RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE, AutoEsiRoutes: proto.Bool(true)}}}},
+		{name: "explicitly disable automatic segment routes", rpc: create,
+			args: []string{"es", "create", "--esi", esi, "--auto-esi-routes=false"},
+			want: &v1.EsCreateRequest{Entries: []*v1.EthernetSegment{{Esi: esi, RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE, AutoEsiRoutes: proto.Bool(false)}}}},
 		{name: "create attached single-active ES", rpc: create,
 			args: []string{"ethernet-segment", "create", "--esi", esi, "--local-attached", "--local-pe", "fc00:1::1", "--df-pe", "fc00:2::1", "--mode", "SINGLE_ACTIVE", "--rd", "65000:1"},
 			want: &v1.EsCreateRequest{Entries: []*v1.EthernetSegment{{Esi: esi, LocalAttached: true, LocalPeSrcAddr: "fc00:1::1", DfPeSrcAddr: "fc00:2::1", RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE, Rd: "65000:1"}}}},
@@ -66,7 +75,7 @@ func TestEthernetSegmentCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRows(t, out, []map[string]string{
-		{"ESI": esi, "LOCAL_ATTACHED": "true", "LOCAL_PE": "fc00:1::1", "DF_PE": "fc00:2::1", "MODE": "SINGLE_ACTIVE", "RD": "65000:1"},
+		{"ESI": esi, "LOCAL_ATTACHED": "true", "LOCAL_PE": "fc00:1::1", "DF_PE": "fc00:2::1", "MODE": "SINGLE_ACTIVE", "RD": "65000:1", "AUTO_ESI_ROUTES": "false"},
 		{"ESI": "00:11:22:33:44:55:66:77:88:99", "LOCAL_ATTACHED": "false", "LOCAL_PE": "", "DF_PE": "", "MODE": "SINGLE_HOMING", "RD": ""},
 	})
 	checkJSON(t, run, entries, "es", "list")
@@ -105,6 +114,11 @@ func TestDFOptions(t *testing.T) {
 	hl2 := &rpc[v1.HeadendL2CreateRequest, v1.HeadendL2CreateResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2CreateProcedure}
 	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
 	run := vinberoCLI(t, create, hl2, list)
+	for _, flag := range []string{"--auto-esi-routes", "--auto-esi-routes=false"} {
+		if _, _, err := run("es", "create", "--esi", esi, flag); err == nil || !strings.Contains(err.Error(), "upgrade vinberod") || create.calls != 0 {
+			t.Fatalf("old daemon accepted %s: %v", flag, err)
+		}
+	}
 	args := []string{"es", "create", "--esi", esi, "--df-election", "rfc7432"}
 	if _, _, err := run(args...); err == nil || create.calls != 0 {
 		t.Fatal("sent to an old daemon")
@@ -137,14 +151,24 @@ func TestDFStatus(t *testing.T) {
 	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
 	run := vinberoCLI(t, list)
 	for _, reason := range []string{"waiting", "RT4 not advertised", "map write failed"} {
-		entry := &v1.EthernetSegment{Esi: "01:aa:bb:cc:00:00:01:00:05:00", LocalAttached: true, DfElection: v1.DfElection_DF_ELECTION_RFC7432, DfNotReadyReason: reason}
+		entry := &v1.EthernetSegment{Esi: "01:aa:bb:cc:00:00:01:00:05:00", LocalAttached: true, DfElection: v1.DfElection_DF_ELECTION_RFC7432, DfNotReadyReason: reason, AutoEsiRoutes: proto.Bool(true), AutoEsiRoutesError: "RT1 failed"}
 		list.resp = &v1.EsListResponse{Entries: []*v1.EthernetSegment{entry}}
 		for _, domains := range [][]*v1.DomainDf{nil, {{BdId: 1, DfId: 101}}} {
 			entry.DomainDfs = domains
 			out, _, err := run("es", "list")
-			if err != nil || !strings.Contains(out, "DF_STATUS") || !strings.Contains(out, reason) {
+			if err != nil || strings.Index(out, "AUTO_ESI_ROUTES") <= strings.Index(out, "DF_STATUS") || !strings.Contains(out, "true (RT1 failed)") || !strings.Contains(out, reason) {
 				t.Fatalf("reason=%q: %s %v", reason, out, err)
 			}
 		}
+	}
+}
+
+func TestAutoESICreateWarning(t *testing.T) {
+	const esi = "01:aa:bb:cc:00:00:01:00:05:00"
+	create := &rpc[v1.EsCreateRequest, v1.EsCreateResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsCreateProcedure, resp: &v1.EsCreateResponse{Created: []*v1.EthernetSegment{{Esi: esi, AutoEsiRoutesError: "RT1 failed"}}}}
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure, resp: &v1.EsListResponse{SupportsAutoEsiRoutes: true}}
+	out, warn, err := vinberoCLI(t, create, list)("es", "create", "--esi", esi, "--auto-esi-routes")
+	if err != nil || !strings.Contains(warn, "RT1 failed") || !strings.Contains(out, "created: 1") {
+		t.Fatalf("%q %q %v", out, warn, err)
 	}
 }

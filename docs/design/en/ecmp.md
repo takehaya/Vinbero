@@ -205,10 +205,16 @@ The two forms also take the transposition from different places. Per-EVI takes i
 
 ### Advertising
 
-On the sending side, `PushEVPNEthernetAD` and `WithdrawEVPNEthernetAD` in `EVPNController` follow the same operator-explicit style as RT2, RT3 and RT4 via `BgpAdvertiseEvpnAd` in `BgpRouteService` and `vinbero bgp advertise-evpn-ad`. The Ethernet Tag selects the form. With `MAX-ET` the route is per-ES and carries the ESI Label extended community with the Single-Active bit set by `--single-active`; with any other tag it is per-EVI and carries this PE's End.DT2U SID in the SRv6 L2 Service TLV.
+For manual advertisement, use `vinbero bgp advertise-evpn-ad`. The Ethernet Tag selects the form. With `MAX-ET` the route is per-ES and carries the ESI Label extended community with the Single-Active bit set by `--single-active`; with any other tag it is per-EVI and carries this PE's End.DT2U SID in the SRv6 L2 Service TLV.
 On the CLI, use `--per-es` for MAX-ET. For per-EVI, supply `--sid` and optionally a numeric `--ethernet-tag` (default 0). Each invocation advertises one form.
 
-To build aliasing, the receiver needs both forms from the same PE, so an all-active PE advertises the two as a pair. The per-EVI route carries label 0 and the full 128-bit SID without transposition. The SID Structure of the locator that allocated the SID (or, if there is no record, of the longest registered locator that contains the SID) is attached, or omitted if the allocating locator is not registered yet. The Argument length is zero unless an exact End.DT2 service prefix covering all arguments is already installed for that SID. Automatic advertisement from the local ES state is left for later because per-EVI needs a mapping of which BD an ESI belongs to, which is not in the exporter yet.
+To build aliasing, the receiver needs both forms from the same PE, so an all-active PE advertises the two as a pair. The per-EVI route carries label 0 and the full 128-bit SID without transposition. The SID Structure of the locator that allocated the SID (or, if there is no record, of the longest registered locator that contains the SID) is attached, or omitted if the allocating locator is not registered yet. The Argument length is zero unless an exact End.DT2 service prefix covering all arguments is already installed for that SID.
+
+With `es create --auto-esi-routes`, the per-ES route uses MAX-ET, NLRI label zero, an all-active ESI Label community with label `0x000030` and an End.DT2M L2 Service TLV with SID `::`.
+It carries the union of up to 256 distinct EVPN export targets. Above that limit the exporter keeps RT4, withdraws the A-D routes and retries without splitting them across RDs.
+The affected MAC and MAC+IP RT2s carry ESI zero until the per-ES A-D route covers the domain again. A missing per-EVI route prevents aliasing through that PE.
+The per-EVI route uses tag zero, the domain's export targets and the same full End.DT2U SID and SID Structure as its RT2s.
+These per-EVI routes and the corresponding RT2s use `0x000030` for every label, without transposition.
 
 ### Aliasing
 

@@ -1,6 +1,10 @@
 package bpf
 
-import "slices"
+import (
+	"iter"
+	"net"
+	"slices"
+)
 
 // A local fdb_map entry keeps, where a remote one keeps its bd_peer index
 // (PeerIndex), the VLAN of the circuit its MAC is behind, 0 for none. End.DT2U
@@ -75,4 +79,53 @@ func (m *MapOperations) noteCircuitLocked(bd uint16, ifindex uint32, vlan uint16
 		return
 	}
 	m.circuitVlans[p] = vlans
+}
+
+// PortSegment returns the Ethernet Segment of a host known only by its port,
+// which is all a local fdb_map entry with VLAN 0 says. esis are the segments
+// of the port's circuits in the bridge domain. The host is on a segment only
+// if every one of them is on that segment. Otherwise the result is zero, and
+// clear is false when the circuits differ. The RT2 exporter, its repair and
+// LearnedOnSegment all use this rule: a host one of them puts on the segment
+// and another does not would be advertised as moving between its own PEs.
+func PortSegment(esis iter.Seq[[ESILen]byte]) (esi [ESILen]byte, clear bool) {
+	first := true
+	for id := range esis {
+		if !first && id != esi {
+			return [ESILen]byte{}, false
+		}
+		esi, first = id, false
+	}
+	return esi, true
+}
+
+// LearnedOnSegment reports whether the entry LearnFdb wrote puts the MAC on
+// segment esi. It reads the circuit index the learn used. Without one it
+// answers false, so that the takeover counts as a move.
+func (m *MapOperations) LearnedOnSegment(bd uint16, mac net.HardwareAddr, esi [ESILen]byte) bool {
+	m.headendL2Lifecycle.Lock()
+	defer m.headendL2Lifecycle.Unlock()
+	entry, err := m.GetFdb(bd, mac)
+	if err != nil || entry == nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == 0 {
+		return false
+	}
+	vlans := m.circuitVlans[l2PortKey{bd, entry.Oif}]
+	if vlan := entry.PeerIndex; vlan != 0 {
+		if !slices.Contains(vlans, vlan) {
+			return false
+		}
+		vlans = []uint16{vlan}
+	}
+	got, _ := PortSegment(func(yield func([ESILen]byte) bool) {
+		for _, vlan := range vlans {
+			id, err := m.GetHeadendL2Esi(entry.Oif, vlan)
+			if err != nil {
+				id = [ESILen]byte{}
+			}
+			if !yield(id) {
+				return
+			}
+		}
+	})
+	return got == esi && esi != [ESILen]byte{}
 }

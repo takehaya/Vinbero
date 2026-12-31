@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 
 // GetFdb lets the applier tell a local entry from a route's (localFdbReader).
 func (f *fakeHeadend) GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error) {
+	f.fdbMu.Lock()
+	defer f.fdbMu.Unlock()
 	e, ok := f.fdb[fdbKey{bdID, mac.String()}]
 	if !ok {
 		return nil, errors.New("no such entry")
@@ -22,6 +25,8 @@ func (f *fakeHeadend) GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, 
 
 // learnLocal writes the local entry the bridge or the XDP learner writes.
 func learnLocal(fh *fakeHeadend) {
+	fh.fdbMu.Lock()
+	defer fh.fdbMu.Unlock()
 	fh.fdb[fdbKey{100, mobilityMAC}] = &bpf.FdbEntry{Oif: 7, BdId: 100, LastSeen: 1}
 }
 
@@ -363,7 +368,7 @@ func (m *heldRT2Maps) CreateFdbOwned(bd uint16, mac net.HardwareAddr, e *bpf.Fdb
 }
 
 func TestEVPNClaimHeldMAC(t *testing.T) {
-	for _, name := range []string{"no holder", "no owner", "RPC", "plugin", "other AS", "dynamic", "local", "gone", "different peer", "sticky path", "overflow", "duplicate", "learn failure", "local segment", "ordinary"} {
+	for _, name := range []string{"no holder", "no owner", "RPC", "plugin", "other AS", "dynamic", "local", "gone", "different peer", "sticky path", "overflow", "duplicate", "learn failure", "local segment", "automatic segment", "ordinary"} {
 		t.Run(name, func(t *testing.T) {
 			a, fh := evpnApplier(t)
 			maps := &heldRT2Maps{fakeHeadend: fh}
@@ -373,9 +378,10 @@ func TestEVPNClaimHeldMAC(t *testing.T) {
 			if name == "overflow" {
 				r.MobilitySeq = ^uint32(0)
 			}
-			if name == "local segment" {
+			if name == "local segment" || name == "automatic segment" {
 				r.ESI[1] = 1
 				fh.esis[r.ESI] = &bpf.EsiEntry{LocalAttached: 1}
+				fh.esis[r.ESI].SetAutoESIRoutes(name == "automatic segment")
 			}
 			applyRT2(a, r)
 			if name == "sticky path" {
@@ -411,7 +417,7 @@ func TestEVPNClaimHeldMAC(t *testing.T) {
 			}
 			before, owner := *entry, maps.owner
 			called := false
-			success := name == "ordinary" || name == "local segment"
+			success := name == "ordinary" || name == "local segment" || name == "automatic segment"
 			// A fifth move must reach the real claim to be counted.
 			// The preview itself must not count it or consume the RT2.
 			wantPreview := success || name == "duplicate" || name == "learn failure"
@@ -436,10 +442,14 @@ func TestEVPNClaimHeldMAC(t *testing.T) {
 				t.Fatalf("unexpected claim, called learn=%t", called)
 			}
 			if success {
-				if a.LocalMACSeq(100, hw(t)) != 10 || a.MayClaimHeldMAC(100, hw(t), peer) || claim() {
+				want := uint32(10)
+				if name == "automatic segment" {
+					want = 9
+				}
+				if a.LocalMACSeq(100, hw(t)) != want || a.MayClaimHeldMAC(100, hw(t), peer) || claim() {
 					t.Fatal("wrong sequence or repeated claim")
 				}
-				if name == "local segment" && len(a.evpn.mobility.macs[mk].moves) > 0 {
+				if name != "ordinary" && len(a.evpn.mobility.macs[mk].moves) > 0 {
 					t.Fatal("local segment counted as a move")
 				}
 				return
@@ -459,4 +469,72 @@ func TestEVPNClaimHeldMAC(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEVPNRestoredMACSequence(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 4))
+	if !claim(t, a, fh) {
+		t.Fatal("initial takeover failed")
+	}
+	a.RecordRestoredMACSeq(100, hw(t), 5, 7)
+	a.RecordRestoredMACSeq(100, hw(t), 5, 10)
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 6))
+	if a.LocalMACSeq(100, hw(t)) != 7 || mobilityEntry(t, fh).IsRemote != 0 {
+		t.Fatal("sequence 6 displaced the restored local sequence 7")
+	}
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 8))
+	a.RecordRestoredMACSeq(100, hw(t), 7, 9)
+	if a.LocalMACSeq(100, hw(t)) != 0 || mobilityEntry(t, fh).IsRemote != 1 {
+		t.Fatal("late restore revived a released takeover")
+	}
+}
+
+func TestEVPNDuplicateAcrossOptIn(t *testing.T) {
+	a, fh := evpnApplier(t)
+	mk := macDPKey{100, mobilityMAC}
+	m := a.evpn.mobility.get(mk)
+	m.duplicate = true
+	r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 6)
+	applyRT2(a, r)
+	fh.esis[testESI] = &bpf.EsiEntry{LocalAttached: 1}
+	fh.esis[testESI].SetAutoESIRoutes(true)
+	r.ESI = testESI
+	applyRT2(a, r)
+	if claim(t, a, fh) {
+		t.Fatal("opt-in cleared duplicate protection")
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: r})
+	applyRT2(a, r)
+	if !claim(t, a, fh) {
+		t.Fatal("last withdrawal did not clear the duplicate")
+	}
+}
+
+// A local RT2 on a different AC in this BD does not make this learn
+// shared. Legacy AddPath must receive a sequence above the peer's.
+func TestEVPNOrdinaryLearnFromAutomaticSegment(t *testing.T) {
+	a, fh := evpnApplier(t)
+	fh.esis[testESI] = &bpf.EsiEntry{LocalAttached: 1}
+	fh.esis[testESI].SetAutoESIRoutes(true)
+	r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 6)
+	r.ESI = testESI
+	applyRT2(a, r)
+	if !a.ClaimLocalMAC(100, hw(t), func() bool {
+		fh.fdb[fdbKey{100, mobilityMAC}] = &bpf.FdbEntry{Oif: 8, BdId: 100, LastSeen: 1}
+		return true
+	}) || a.LocalMACSeq(100, hw(t)) != 7 {
+		t.Fatal("ordinary AC reused the sequence of a different segment")
+	}
+}
+
+// Port 7 is the segment circuit in these tests. Port 8 is ordinary. An entry
+// names only the port, which may have more circuits (moreCircuits).
+func (fh *fakeHeadend) LearnedOnSegment(bd uint16, mac net.HardwareAddr, esi [bpf.ESILen]byte) bool {
+	f := fh.fdb[fdbKey{bd, mac.String()}]
+	if f == nil || f.Oif != 7 || fh.esis[esi] == nil {
+		return false
+	}
+	got, _ := bpf.PortSegment(slices.Values(append(slices.Clone(fh.moreCircuits), esi)))
+	return got == esi
 }

@@ -52,6 +52,17 @@ type bridgeVlanPort struct {
 // (netlink.ErrDumpInterrupted: the links changed meanwhile) is read.
 const linkDumpAttempts = 5
 
+func dumpLinks(list func() ([]netlink.Link, error)) ([]netlink.Link, error) {
+	var links []netlink.Link
+	var err error
+	for range linkDumpAttempts {
+		if links, err = list(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
+	return links, err
+}
+
 // netlinkBridgeVlanPorts lists the VLAN devices that are ports of a
 // bridge, by their lower device's ifindex and VLAN ID.
 func netlinkBridgeVlanPorts() (map[portVLAN]bridgeVlanPort, error) {
@@ -61,13 +72,7 @@ func netlinkBridgeVlanPorts() (map[portVLAN]bridgeVlanPort, error) {
 // bridgeVlanPortsOf is netlinkBridgeVlanPorts over the dump list, read
 // again while the kernel interrupts it.
 func bridgeVlanPortsOf(list func() ([]netlink.Link, error)) (map[portVLAN]bridgeVlanPort, error) {
-	var links []netlink.Link
-	var err error
-	for range linkDumpAttempts {
-		if links, err = list(); !errors.Is(err, netlink.ErrDumpInterrupted) {
-			break
-		}
-	}
+	links, err := dumpLinks(list)
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}

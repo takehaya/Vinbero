@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -57,7 +58,9 @@ type fakeHeadend struct {
 	// bdPeerUpdateFailures fails the next n in-place updates (UpdateBdPeersOwned) only.
 	bdPeerUpdateFailures atomic.Int32
 
+	fdbMu         sync.Mutex // serializes the repair worker with FDB updates
 	fdb           map[fdbKey]*bpf.FdbEntry
+	moreCircuits  [][bpf.ESILen]byte // segments of port 7's other circuits
 	bdPeers       map[bdPeerKey]*bpf.HeadendEntry
 	bdPeerReverse map[bdPeerKey]bool // writeReverse flag passed per peer
 	// reverse models bd_peer_reverse_map: keyed by {bd, remote PE source}
@@ -105,6 +108,8 @@ func newFakeHeadend() *fakeHeadend {
 }
 
 func (f *fakeHeadend) CreateFdb(bdID uint16, mac net.HardwareAddr, e *bpf.FdbEntry) error {
+	f.fdbMu.Lock()
+	defer f.fdbMu.Unlock()
 	if f.fdbErr != nil {
 		return f.fdbErr
 	}
@@ -113,6 +118,8 @@ func (f *fakeHeadend) CreateFdb(bdID uint16, mac net.HardwareAddr, e *bpf.FdbEnt
 }
 
 func (f *fakeHeadend) DeleteFdb(bdID uint16, mac net.HardwareAddr) error {
+	f.fdbMu.Lock()
+	defer f.fdbMu.Unlock()
 	f.fdbDeletes++
 	if f.fdbDelErr != nil {
 		return f.fdbDelErr

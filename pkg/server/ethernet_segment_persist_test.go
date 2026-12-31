@@ -45,15 +45,21 @@ func (f memEsiMap) SetEsiDfPe(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*
 	return &e, nil
 }
 
+func (r *recordingES) CheckAutoESI([10]byte, string) error { return r.conflict }
+func (r *recordingES) AutoESIError([10]byte) string        { return r.reason }
+
 type recordingES struct {
+	conflict          error
+	fail              error
+	reason            string
 	enabled, disabled int
 	localPE           [bpf.IPv6AddrLen]byte // of the last EnableES
 }
 
-func (r *recordingES) EnableESWithDF(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _ bool) error {
+func (r *recordingES) ConfigureES(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _, _ bool) error {
 	r.enabled++
 	r.localPE = localPE
-	return nil
+	return r.fail
 }
 func (r *recordingES) DisableES([bpf.ESILen]byte) { r.disabled++ }
 func (r *recordingES) RDForESI([bpf.ESILen]byte) (string, bool) {

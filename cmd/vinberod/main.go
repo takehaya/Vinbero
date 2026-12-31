@@ -422,7 +422,7 @@ func initEVPNExporter(
 	bc *bgpComponents,
 	lg *zap.Logger,
 ) {
-	// EVPN auto-advertise (RT2/RT3/RT4) is opt-in via
+	// EVPN auto-advertise (RT1 through RT4) is opt-in via
 	// bgp.global.evpn_auto_advertise. Both evpnCoord and evpnES stay nil
 	// unless EVPN auto-advertise is on, avoiding a typed nil in
 	// server.EvpnEsHook so handlers' nil checks hold.
@@ -430,7 +430,7 @@ func initEVPNExporter(
 		return
 	}
 	// Under its own producer name, for the reason the VRF exporter has one:
-	// an operator's RT2, RT3 or RT4 for the same NLRI is refused rather than
+	// an operator's RT1, RT2, RT3 or RT4 for the same NLRI is refused rather than
 	// silently replaced, and an operator withdraw does not remove the
 	// exporter's route.
 	bc.evpnExporter = export.NewEVPNExporter(
@@ -1303,19 +1303,24 @@ func startBGPRuntime(
 		cfg.Setting.GracefulRestart.Enabled, autoAdvertiseReplayBound,
 		func() error {
 			// Run EVPN boot export before adding BGP peers so retained L2
-			// service SIDs are adopted and local RT2/RT3/RT4 are in GoBGP's RIB
+			// service SIDs are adopted and local RT1/RT2/RT3/RT4 are in GoBGP's RIB
 			// before peers connect and receive End-of-RIB.
 			var expErr error
+			startAutoDF := bc.evpnExporter.DeferAutoDF()
+			release := bc.evpnExporter.ReserveSegmentRoutes(vin.GetResourceManager().RuntimeBgpRoutes())
 			expCleanups, expErr = startBGPExporters(ctx, cfg, vin, vrfBgpMgr, bc, lg)
 			if expErr != nil {
+				release()
 				return expErr
 			}
 			if rerr := srv.RestoreBGPRuntimeState(ctx); rerr != nil {
 				lg.Warn("restoring persisted operator BGP routes / MUP routes / SR policies", zap.Error(rerr))
 			}
+			release()
 			if err := applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted), lg); err != nil {
 				return err
 			}
+			startAutoDF()
 			seedBootBGPPolicyServer(srv.BgpPolicyServer(), policyPlan, srv.BgpPeerServer())
 			return nil
 		}, lg)
@@ -1577,6 +1582,12 @@ func startBGPExporters(
 	// of the existing FDB are NOT captured; VrfBridgeAttach / VrfBgpBind and
 	// the boot pass below replay the existing FDB via the coordinator.
 	if bc.evpnExporter != nil {
+		automatic, ordinary, err := startEVPNExporterInputs(bc.evpnExporter,
+			vin.GetResourceManager().EthernetSegments(),
+			func() error { return vin.L2Circuits().SetCircuitSink(bc.evpnExporter) })
+		if err != nil {
+			return cleanups, err
+		}
 		vin.GetFDBWatcher().SetMACSink(bc.evpnExporter)
 		if nw := vin.GetNeighWatcher(); nw != nil {
 			nw.SetNeighSink(bc.evpnExporter)
@@ -1585,11 +1596,12 @@ func startBGPExporters(
 		// or neighbor event cannot re-advertise a MAC/host after Close has
 		// withdrawn it. Close also empties the BD table, so any callback that
 		// still races in is a no-op (unknown BD); the detach makes that the
-		// common case rather than relying on it. Close (withdraw RT2s/RT3 +
+		// common case rather than relying on it. Close (withdraw RT1 through RT4 +
 		// release SIDs) runs before the BGP session drops, like exporter.Stop
 		// above (LIFO).
 		gracefulRestart := cfg.Setting.GracefulRestart.Enabled
 		cleanups = append(cleanups, func() {
+			_ = vin.L2Circuits().SetCircuitSink(nil)
 			vin.GetFDBWatcher().SetMACSink(nil)
 			if nw := vin.GetNeighWatcher(); nw != nil {
 				nw.SetNeighSink(nil)
@@ -1612,14 +1624,31 @@ func startBGPExporters(
 				exporting = append(exporting, b)
 			}
 		}
+		bc.resumeEthernetSegments(automatic, lg)
 		bc.evpnCoord.EnableOrWarn(exporting...)
+		// Preserve the original start of the DF wait for other segments.
+		bc.resumeEthernetSegments(ordinary, lg)
+		// LIFO: join before detaching sinks or stopping the speaker.
+		cleanups = append(cleanups, bc.evpnExporter.StartMACRepair(ctx))
+	} else {
+		bc.resumeEthernetSegments(vin.GetResourceManager().EthernetSegments(), lg)
 	}
-	// The Ethernet Segments restored from the state file were in esi_map
-	// before the session started, so a received RT4 elected their DF; this
-	// elects it once more, as EsCreate does, and advertises their RT4s. A
-	// segment KeepEarlierDF holds stays held.
-	bc.resumeEthernetSegments(vin.GetResourceManager().EthernetSegments(), lg)
 	return cleanups, nil
+}
+
+func startEVPNExporterInputs(
+	e *export.EVPNExporter,
+	recs []netresource.ManagedEthernetSegment,
+	circuits func() error,
+) (automatic, ordinary []netresource.ManagedEthernetSegment, err error) {
+	for _, r := range recs {
+		if r.AutoESIRoutes {
+			automatic = append(automatic, r)
+		} else {
+			ordinary = append(ordinary, r)
+		}
+	}
+	return automatic, ordinary, e.StartSegmentInputs(len(automatic) != 0, circuits)
 }
 
 // exporterStopper is the shutdown surface of the auto-advertise exporter.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/google/gopacket"
@@ -404,5 +405,69 @@ func TestXDPLearnerReportsOnlyAMoveToAnotherPort(t *testing.T) {
 		if oif, vlan := fdbVlan(t, h, bumTestBD, src); oif != 1 || vlan != 100 {
 			t.Fatalf("%s: entry on oif %d VLAN %d, want 1 and 100", tc.name, oif, vlan)
 		}
+	}
+}
+
+func TestPortSegment(t *testing.T) {
+	a, b, none := [ESILen]byte{0, 1}, [ESILen]byte{0, 2}, [ESILen]byte{}
+	for _, tc := range []struct {
+		esis  [][ESILen]byte
+		want  [ESILen]byte
+		clear bool
+	}{
+		{nil, none, true},
+		{[][ESILen]byte{a}, a, true},
+		{[][ESILen]byte{a, a}, a, true},
+		{[][ESILen]byte{none, none}, none, true},
+		{[][ESILen]byte{a, none}, none, false},
+		{[][ESILen]byte{none, a}, none, false},
+		{[][ESILen]byte{a, a, b}, none, false},
+	} {
+		if got, clear := PortSegment(slices.Values(tc.esis)); got != tc.want || clear != tc.clear {
+			t.Errorf("%x: segment %x (clear %t)", tc.esis, got, clear)
+		}
+	}
+}
+
+func TestLearnedOnSegment(t *testing.T) {
+	h := newXDPTestHelper(t)
+	m := h.mapOps
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 5}
+	esi := [ESILen]byte{0, 1}
+	must(t, "untagged", m.CreateHeadendL2(7, 0, headendL2TestEntry(100), esi))
+	ok, err := m.LearnFdb(100, mac, 7, true)
+	if !ok || err != nil || !m.LearnedOnSegment(100, mac, esi) || m.LearnedOnSegment(100, mac, [ESILen]byte{0, 2}) {
+		t.Fatalf("unexpected circuit match: %t %v", ok, err)
+	}
+	other := net.HardwareAddr{2, 0, 0, 0, 0, 6}
+	must(t, "row on the tagged circuit", h.objs.FdbMap.Put(buildFdbKey(100, other), &FdbEntry{Oif: 7, PeerIndex: 100}))
+	if m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("matched a circuit the domain does not have")
+	}
+	must(t, "circuit of another domain", m.CreateHeadendL2(7, 100, headendL2TestEntry(101), esi))
+	if m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("matched a circuit of another domain")
+	}
+	must(t, "delete it", m.DeleteHeadendL2(7, 100))
+	must(t, "mixed port", m.CreateHeadendL2(7, 100, headendL2TestEntry(100), [ESILen]byte{}))
+	if m.LearnedOnSegment(100, mac, esi) || m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("ambiguous port treated as shared")
+	}
+	must(t, "delete tagged", m.DeleteHeadendL2(7, 100))
+	must(t, "both circuits on the segment", m.CreateHeadendL2(7, 100, headendL2TestEntry(100), esi))
+	if !m.LearnedOnSegment(100, mac, esi) || !m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("a port with all circuits on the segment does not match")
+	}
+	for name, e := range map[string]FdbEntry{"remote": {IsRemote: 1, Oif: 7}, "static": {IsStatic: 1, Oif: 7}} {
+		must(t, name, h.objs.FdbMap.Put(buildFdbKey(100, mac), &e))
+		if m.LearnedOnSegment(100, mac, esi) {
+			t.Fatalf("%s entry treated as learned", name)
+		}
+	}
+	must(t, "learned again", h.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{Oif: 7}))
+	must(t, "delete untagged", m.DeleteHeadendL2(7, 0))
+	must(t, "untagged circuit on no segment", m.CreateHeadendL2(7, 0, headendL2TestEntry(100), [ESILen]byte{}))
+	if m.LearnedOnSegment(100, mac, esi) || !m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("a row that names its circuit follows the others of the port")
 	}
 }
