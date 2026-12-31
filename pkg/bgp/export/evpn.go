@@ -2,6 +2,7 @@ package export
 
 import (
 	"cmp"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -134,6 +135,8 @@ type EVPNExporter struct {
 	// Index them by ESI so deleting one segment only retries its own routes.
 	rt4Retry   map[esiID]map[string]error
 	rt4Adds    map[esiID]error
+	earlyRT4   list.List // link failures in deadline order, one per segment
+	earlyWake  chan struct{}
 	links      map[esiID]*dfLink
 	unreadable bool
 	// es maps a locally-attached Ethernet Segment ID to the RD and address its
@@ -359,6 +362,7 @@ func (e *EVPNExporter) ConfigureESLinks(esi esiID, rd string, localPE [16]byte, 
 		d = &dfLink{lastReason: "initial"}
 		e.links[esi] = d
 	}
+	e.cancelEarlyLocked(esi)
 	d.want = esAdvert{rd: rd, localPE: src, rfc: rfc}
 	d.policy = policy
 	if auto {
@@ -425,6 +429,7 @@ func (e *EVPNExporter) pushRT4Locked(esi esiID, rd string, src netip.Addr, rfc b
 func (e *EVPNExporter) DisableES(esi [bpf.ESILen]byte) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.cancelEarlyLocked(esi)
 	delete(e.links, esi)
 	delete(e.rt4Adds, esi)
 	e.retryESWithdrawalsLocked(esi)
@@ -811,6 +816,7 @@ func (e *EVPNExporter) SIDsForBD(bdID uint16) []string {
 func (e *EVPNExporter) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.earlyRT4.Init()
 	clear(e.links)
 	clear(e.rt4Adds)
 	for id := range e.ad.segments {
@@ -840,6 +846,7 @@ func (e *EVPNExporter) Detach() {
 	clear(e.bds)
 	clear(e.bdsByRD)
 	clear(e.irbCfg)
+	e.earlyRT4.Init()
 	clear(e.links)
 	clear(e.rt4Adds)
 	clear(e.rt4Retry)

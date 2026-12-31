@@ -67,7 +67,8 @@ var ErrL2InterfaceGone = errors.New("the interface was deleted during the create
 // runs under its lock: the RPCs, the link watcher and the restore at boot.
 type L2Circuits struct {
 	sink      CircuitSink
-	published map[bpf.HeadendL2Key]bool
+	published map[bpf.HeadendL2Key]bool // value says whether this circuit contributes a poll reference
+	poll      dfPollPorts
 	mu        sync.Mutex
 	maps      l2CircuitMaps
 	store     l2CircuitStore // nil: nothing is saved
@@ -90,7 +91,7 @@ func NewL2Circuits(maps l2CircuitMaps, store l2CircuitStore, logger *zap.Logger)
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &L2Circuits{maps: maps, store: store, linkByIndex: netlinkLinkByIndex, bridgeVlanPorts: netlinkBridgeVlanPorts, vlanDevice: netlinkVlanDevice, logger: logger}
+	return &L2Circuits{poll: dfPollPorts{changed: make(chan struct{}, 1)}, maps: maps, store: store, linkByIndex: netlinkLinkByIndex, bridgeVlanPorts: netlinkBridgeVlanPorts, vlanDevice: netlinkVlanDevice, logger: logger}
 }
 
 func netlinkLinkByIndex(ifindex uint32) (LinkID, bool, error) {
@@ -178,7 +179,7 @@ func (c *L2Circuits) create(ckt L2Circuit, lookup func(int) (netlink.Link, error
 		port := ckt.Link.Ifindex
 		l, err := lookup(int(port))
 		unknown := err != nil && !errors.As(err, &netlink.LinkNotFoundError{})
-		c.publishLocked(bpf.HeadendL2Key{Ifindex: port, VlanId: ckt.VLAN}, ckt.Entry.BdId, ckt.ESI, err == nil && portRunning(l.Attrs()), unknown)
+		c.publishLocked(bpf.HeadendL2Key{Ifindex: port, VlanId: ckt.VLAN}, ckt.Entry.BdId, ckt.ESI, err == nil && portRunning(l.Attrs()), unknown, ckt.Link)
 	}
 	return nil
 }
@@ -401,11 +402,12 @@ func (c *L2Circuits) deleteWhere(match func(ifindex uint32) bool) (int, error) {
 // circuits, so a rename the daemon saw does not keep the circuit from being
 // restored.
 func (c *L2Circuits) follow(link LinkID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.poll.change(link.Ifindex, 0, link)
 	if c.store == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	recs := c.store.L2Circuits()
 	mac := ""
 	if len(link.MAC) > 0 {
@@ -565,6 +567,7 @@ func (c *L2Circuits) setCircuitSink(s CircuitSink, list func() ([]netlink.Link, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sink, c.published = nil, nil
+	c.poll.reset()
 	if s == nil {
 		return nil
 	}
@@ -589,35 +592,49 @@ func (c *L2Circuits) setCircuitSink(s CircuitSink, list func() ([]netlink.Link, 
 	} else if err != nil {
 		return err
 	}
-	up := make(map[uint32]bool)
+	ports := make(map[uint32]*netlink.LinkAttrs)
 	unknown := make(map[uint32]bool)
 	for _, l := range links {
 		a := l.Attrs()
-		up[uint32(a.Index)] = portRunning(a)
+		ports[uint32(a.Index)] = a
 	}
 	c.sink, c.published = s, make(map[bpf.HeadendL2Key]bool, len(entries))
 	for k, e := range entries {
-		if _, found := up[k.Ifindex]; partial && !found {
+		if _, found := ports[k.Ifindex]; partial && !found {
 			link, err := lookup(int(k.Ifindex))
 			switch {
 			case err == nil:
-				up[k.Ifindex] = portRunning(link.Attrs())
+				ports[k.Ifindex] = link.Attrs()
 			case errors.As(err, &netlink.LinkNotFoundError{}):
-				up[k.Ifindex] = false
+				ports[k.Ifindex] = nil
 			default:
 				// An inconclusive lookup must not suppress a live segment.
 				c.logger.Warn("cannot verify circuit port until the next sweep", zap.Uint32("ifindex", k.Ifindex), zap.Error(err))
 				unknown[k.Ifindex] = true
-				up[k.Ifindex] = true
+				ports[k.Ifindex] = nil
 			}
 		}
-		c.publishLocked(k, e.BdId, esis[k], up[k.Ifindex], unknown[k.Ifindex])
+		a := ports[k.Ifindex]
+		var link LinkID
+		if a != nil {
+			link = LinkID{Ifindex: k.Ifindex, Name: a.Name, MAC: a.HardwareAddr}
+		}
+		c.publishLocked(k, e.BdId, esis[k], unknown[k.Ifindex] || a != nil && portRunning(a), unknown[k.Ifindex], link)
 	}
 	return nil
 }
 
-func (c *L2Circuits) publishLocked(k bpf.HeadendL2Key, bd uint16, esi [bpf.ESILen]byte, up, unknown bool) {
-	c.published[k] = true
+func (c *L2Circuits) publishLocked(k bpf.HeadendL2Key, bd uint16, esi [bpf.ESILen]byte, up, unknown bool, link LinkID) {
+	track := bd != 0 && esi != [bpf.ESILen]byte{}
+	delta := 0
+	if track {
+		delta++
+	}
+	if c.published[k] {
+		delta--
+	}
+	c.poll.change(k.Ifindex, delta, link)
+	c.published[k] = track
 	if unknown {
 		c.sink.CircuitUnknown(k.Ifindex, k.VlanId, bd, esi, up)
 		return
@@ -626,7 +643,10 @@ func (c *L2Circuits) publishLocked(k bpf.HeadendL2Key, bd uint16, esi [bpf.ESILe
 }
 
 func (c *L2Circuits) unpublishLocked(k bpf.HeadendL2Key) {
-	if c.published[k] {
+	if track, ok := c.published[k]; ok {
+		if track {
+			c.poll.change(k.Ifindex, -1, LinkID{})
+		}
 		delete(c.published, k)
 		c.sink.CircuitChanged(k.Ifindex, k.VlanId, 0, [bpf.ESILen]byte{}, false)
 	}

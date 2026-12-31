@@ -123,10 +123,20 @@ func (v *Vinbero) watchOnce(h linkLookup, updates <-chan netlink.LinkUpdate, sub
 	v.resubscribed(h)
 	sweep := time.NewTicker(linkSweepInterval)
 	defer sweep.Stop()
+	var changed <-chan struct{}
+	var poll <-chan time.Time
+	if v.l2 != nil {
+		changed = v.l2.poll.changed
+		poll = v.l2.pollTick()
+	}
 	for {
 		select {
 		case <-done:
 			return false
+		case <-changed:
+			poll = v.l2.pollTick()
+		case <-poll:
+			v.pollDFPorts(h)
 		case <-sweep.C:
 			v.sweepLinks(h)
 		case u, ok := <-updates:
@@ -450,6 +460,10 @@ func (v *Vinbero) portStateChanged(a *netlink.LinkAttrs) {
 	if v.l2 != nil {
 		v.l2.portChanged(a)
 	}
+	v.recordPortLoss(a)
+}
+
+func (v *Vinbero) recordPortLoss(a *netlink.LinkAttrs) {
 	ifindex := uint32(a.Index)
 	if portRunning(a) {
 		delete(v.lostPorts, ifindex)

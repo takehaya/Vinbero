@@ -294,7 +294,7 @@ func (e *EVPNExporter) circuitsChangedLocked(ids map[esiID]bool, bds map[uint16]
 		return
 	}
 	for id := range ids {
-		e.syncADLocked(id)
+		e.syncLinkLocked(id)
 	}
 	// A change on an untagged or single-homed AC can resolve ambiguity too.
 	for bd := range bds {

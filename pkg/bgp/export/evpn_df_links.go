@@ -1,6 +1,7 @@
 package export
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ type dfLink struct {
 	want       esAdvert
 	policy     string
 	lastReason string
+	early      *list.Element
 }
 
 type bridgeCount struct{ total, running, unknown uint32 }
@@ -188,11 +190,95 @@ func (e *EVPNExporter) rt4FailedLocked(id esiID, df adDF, err error) error {
 	return err
 }
 
+// Each link failure gets one extra attempt. Only the transition from
+// installed to pending withdrawal or from absent to pending add arms it.
+// Subsequent failures stay with the one-second and FDB passes.
+type earlyRT4Retry struct {
+	id       esiID
+	withdraw string // empty for an add
+	due      time.Time
+}
+
+func (e *EVPNExporter) syncLinkLocked(id esiID) {
+	prev, installed := e.es[id]
+	adding := e.rt4Adds[id] != nil
+	e.syncADLocked(id)
+	d := e.links[id]
+	if d == nil {
+		return
+	}
+	var rd string
+	switch {
+	case installed && e.rt4Retry[id][prev.rd] != nil:
+		rd = prev.rd
+	case !adding && e.rt4Adds[id] != nil:
+		// The returning link needs an advertisement.
+	default:
+		if e.rt4Adds[id] == nil && e.rt4Retry[id][d.want.rd] == nil {
+			e.cancelEarlyLocked(id)
+		}
+		return
+	}
+	e.cancelEarlyLocked(id)
+	d.early = e.earlyRT4.PushBack(earlyRT4Retry{id, rd, time.Now().Add(100 * time.Millisecond)})
+	if e.earlyRT4.Len() == 1 && e.earlyWake != nil {
+		select {
+		case e.earlyWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (e *EVPNExporter) cancelEarlyLocked(id esiID) {
+	if d := e.links[id]; d != nil && d.early != nil {
+		e.earlyRT4.Remove(d.early)
+		d.early = nil
+	}
+}
+
+func (e *EVPNExporter) earlyPendingLocked(id esiID, withdraw string) bool {
+	d := e.links[id]
+	if e.earlyWake == nil || d == nil || d.early == nil {
+		return false
+	}
+	// A replacement add must get its turn before a retained withdrawal
+	// of the same RD, even if a regular tick falls inside the 100 ms.
+	rd := d.early.Value.(earlyRT4Retry).withdraw
+	return rd == withdraw || rd == "" && d.want.rd == withdraw
+}
+
+// Never retry a whole table on the short timer. An add reconciles the
+// current circuit counts and A-D state. Only the failed RD may be retired.
+func (e *EVPNExporter) runEarlyRT4() <-chan time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for e.earlyRT4.Len() != 0 {
+		r := e.earlyRT4.Front().Value.(earlyRT4Retry)
+		if delay := time.Until(r.due); delay > 0 {
+			return time.After(delay)
+		}
+		e.cancelEarlyLocked(r.id)
+		if r.withdraw == "" {
+			if e.rt4Adds[r.id] != nil {
+				e.syncADLocked(r.id)
+			}
+			continue
+		}
+		s := e.linkStatusLocked(r.id)
+		if e.rt4Retry[r.id][r.withdraw] != nil && (r.withdraw != e.links[r.id].want.rd || s.Tracked && s.Running == 0) {
+			e.withdrawRT4Locked(r.id, r.withdraw)
+		}
+	}
+	return nil
+}
+
 // Only visit pending keys. A successful re-advertisement cancels a pending
 // delete for that same RD before we retry any old withdrawals.
 func (e *EVPNExporter) retryRT4Locked() {
 	for id := range e.rt4Adds {
-		e.syncADLocked(id)
+		if !e.earlyPendingLocked(id, "") {
+			e.syncADLocked(id)
+		}
 	}
 	e.retryRT4WithdrawalsLocked()
 }
@@ -202,14 +288,29 @@ func (e *EVPNExporter) retryRT4Locked() {
 func (e *EVPNExporter) StartRT4Retry(ctx context.Context) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	wake := make(chan struct{}, 1)
+	e.mu.Lock()
+	e.earlyWake = wake
+	e.mu.Unlock()
 	go func() {
 		defer close(done)
+		defer func() {
+			// Once the worker exits, the FDB pass owns all pending keys.
+			e.mu.Lock()
+			e.earlyWake = nil
+			e.mu.Unlock()
+		}()
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
+		early := e.runEarlyRT4()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-wake:
+				early = e.runEarlyRT4()
+			case <-early:
+				early = e.runEarlyRT4()
 			case <-tick.C:
 				e.inputMu.Lock()
 				_ = e.startInputsLocked(false)
