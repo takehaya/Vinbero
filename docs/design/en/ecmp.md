@@ -206,7 +206,9 @@ The two forms also take the transposition from different places. Per-EVI takes i
 ### Advertising
 
 For manual advertisement, use `vinbero bgp advertise-evpn-ad`. The Ethernet Tag selects the form. With `MAX-ET` the route is per-ES and carries the ESI Label extended community with the Single-Active bit set by `--single-active`; with any other tag it is per-EVI and carries this PE's End.DT2U SID in the SRv6 L2 Service TLV.
-On the CLI, use `--per-es` for MAX-ET. For per-EVI, supply `--sid` and optionally a numeric `--ethernet-tag` (default 0). Each invocation advertises one form.
+On the CLI, use `--per-es` for MAX-ET.
+If you also supply `--sid`, the CLI warns that the per-ES advertisement omits the SID.
+For per-EVI, supply `--sid` and optionally a numeric `--ethernet-tag` (default 0). Each invocation advertises one form.
 
 To build aliasing, the receiver needs both forms from the same PE, so an all-active PE advertises the two as a pair. The per-EVI route carries label 0 and the full 128-bit SID without transposition. The SID Structure of the locator that allocated the SID (or, if there is no record, of the longest registered locator that contains the SID) is attached, or omitted if the allocating locator is not registered yet. The Argument length is zero unless an exact End.DT2 service prefix covering all arguments is already installed for that SID.
 

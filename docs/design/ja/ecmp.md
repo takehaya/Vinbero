@@ -184,7 +184,9 @@ transposition の取り出し元も 2 形式で異なります。per-EVI は RT2
 ### advertise
 
 手動で広告するには `vinbero bgp advertise-evpn-ad` を使います。Ethernet Tag が形式を選び、`MAX-ET` なら per-ES として ESI Label extended community（Single-Active bit は `--single-active`）を付けます。それ以外の tag なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。
-CLI では `--per-es` で MAX-ET を指定します。per-EVI には `--sid` が必要で、`--ethernet-tag` に数値を指定できます（既定は 0）。1 回の実行でどちらか一方を広告します。
+CLI では `--per-es` で MAX-ET を指定します。
+`--sid` も指定すると、per-ES の広告にその SID を載せないことを CLI が警告します。
+per-EVI には `--sid` が必要で、`--ethernet-tag` に数値を指定できます（既定は 0）。1 回の実行でどちらか一方を広告します。
 
 受信側が aliasing を組むには同一 PE から両形式が必要なため、All-Active の PE は 2 本を対で広告します。per-EVI では transposition を使わず、label 0 とフル 128 bit SID で送出します。SID Structure には、SID を払い出した locator（記録がなければ最長一致の登録済み locator）の値を付けます。該当 locator が未登録なら付けません。全 argument を覆う End.DT2 の service prefix がその SID に完全一致で登録済みの場合だけ、Argument 長を残します。それ以外は 0 にします。
 
