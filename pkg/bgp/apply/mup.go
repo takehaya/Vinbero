@@ -380,18 +380,12 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, wit
 	}
 }
 
-// After a MUP table has overflowed, a family replay can deliver every
-// discovery route at once. Let the final tracked pass evaluate all sessions
-// once, even on a snapshot error. Keep live delivery and the timing before
-// the first refusal unchanged.
-func (a *Applier) deferMUPDiscoverySweepLocked() bool {
-	return a.capacity.mupOverflow && a.replaying.Load()
-}
-
 // applyMUPISD records (or removes) one path of an Interwork Segment Discovery
 // route in the resolution table, then, when the path the resolution uses
 // changed, re-reconciles every downlink session: an arriving ISD may satisfy
 // a deferred T1ST, a withdrawn one may strand an installed T1ST.
+// During replay the final tracked pass sweeps both kinds of sessions
+// once for all ISD and DSD changes, even if the snapshot failed.
 func (a *Applier) applyMUPISD(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	prefix, err := netip.ParsePrefix(r.Prefix)
 	if err != nil {
@@ -430,7 +424,7 @@ func (a *Applier) applyMUPISD(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, 
 	a.logger.Info("MUP ISD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
 		zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID), zap.Stringer("source", o.source))
-	if changed && !a.deferMUPDiscoverySweepLocked() {
+	if changed && !a.replaying.Load() {
 		a.reconcileAllMUPT1STLocked()
 	}
 }
@@ -535,7 +529,7 @@ func (a *Applier) applyMUPDSD(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, 
 	a.logger.Info("MUP DSD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
 		zap.String("address", r.Address), zap.String("sid", r.SRv6SID), zap.Stringer("source", o.source))
-	if changed && !a.deferMUPDiscoverySweepLocked() {
+	if changed && !a.replaying.Load() {
 		a.reconcileAllMUPT2STLocked()
 	}
 }

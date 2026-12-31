@@ -1022,6 +1022,7 @@ IPv4 and IPv6 share each limit. If a table refuses a new key, Vinbero remembers 
 When a key leaves that table, Vinbero batches releases for 10 seconds and requests a replay of the affected families from the current loc-rib.
 For example, removing an IPv4 ISD can trigger a replay of `mup_ipv6` if the table refused an IPv6 ISD.
 A route withdrawn before replay stays absent. If a table fills up again and refuses a route during replay, the next capacity retry waits for another slot to open.
+A withdrawn T2ST frees its slot only after Vinbero removes its uplink entry.
 `mup_uplink_v4_map` and `mup_uplink_v6_map` each hold 4,096 entries.
 
 Vinbero keeps up to 32 paths per MUP route, one per peer and path ID.

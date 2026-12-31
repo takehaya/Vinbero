@@ -21,7 +21,6 @@ type capacityRetry struct {
 	// Only a release in the table that refused a key can start a retry.
 	perES, perEVI        refusedFamilies // evpnMu
 	isd, dsd, t1st, t2st refusedFamilies // mupMu
-	mupOverflow          bool            // mupMu, set on the first MUP table refusal
 
 	// Batch releases across tables without taking evpnMu and mupMu
 	// together. Never acquire either table lock while holding mu.
@@ -45,7 +44,6 @@ func (c *capacityRetry) refuseMUP(table *refusedFamilies, fam bgp.Family) {
 	case bgp.FamilyMUPIPv6:
 		*table |= refusedMUPv6
 	}
-	c.mupOverflow = true
 }
 
 // retryAfterReleaseLocked moves the table's refused families into one

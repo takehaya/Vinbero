@@ -993,6 +993,7 @@ Vinbero が追跡する ISD と DSD はそれぞれ 1,024 件、T1ST と T2ST �
 その表に空きができると、記録した family の loc-rib を読み直します。Vinbero は最初に空きができてから 10 秒間の再試行を 1 回にまとめます。
 たとえば、IPv6 の ISD を取り込めなかった後に IPv4 の ISD が削除されると、`mup_ipv6` の loc-rib を読み直します。
 読み直す前に撤回された経路は取り込みません。再び上限に達して取り込めなかった経路は、次に空きができるまで待ちます。
+T2ST を撤回しても、Vinbero が uplink のエントリを削除するまで、その T2ST の枠は空きません。
 `mup_uplink_v4_map` と `mup_uplink_v6_map` の上限はそれぞれ 4,096 件です。
 
 Vinbero は MUP の経路ごとに、peer と path ID の組み合わせを区別して最大 32 本の path を保持します。

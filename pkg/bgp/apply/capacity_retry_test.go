@@ -231,7 +231,7 @@ func TestCapacityRetryOnlyForUsableNewKeys(t *testing.T) {
 			a.Apply(ev)
 		}
 		a.Apply(withdrawn(capacityISD(1)))
-		if a.capacity.timer != nil || a.capacity.mupOverflow {
+		if a.capacity.timer != nil {
 			t.Fatal("an import denial, invalid SID, known key or per-key path limit counted as a table refusal")
 		}
 		time.Sleep(time.Minute)
@@ -370,6 +370,40 @@ func TestCapacityRetryScopedReplay(t *testing.T) {
 				time.Sleep(10 * time.Second)
 				requests.check(t, bgp.FamilyMUPIPv4)
 			})
+		})
+	}
+}
+
+// A replay for a binding change can deliver all discovery routes even
+// before any capacity refusal. The tracked pass after delivery must cover
+// every session, including when the snapshot ended with an error.
+func TestMUPReplayDefersDiscoverySweeps(t *testing.T) {
+	for _, listErr := range []error{nil, errors.New("snapshot interrupted")} {
+		t.Run(fmt.Sprintf("interrupted=%t", listErr != nil), func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			defer a.Close()
+			for i := range 3 {
+				a.Apply(mupT1ST("65000:2", capacityAddr(i)+"/32", "192.0.2.1", uint32(i+1), 9, ""))
+				a.Apply(capacityT2ST(i + 3))
+			}
+			err := a.ReplayAndReconcile(func(scope ReplayScope) error {
+				return scope(func() error {
+					a.Apply(mupISD("65000:1", "192.0.2.1/32", capacitySID, bgp.SIDStructure{}))
+					a.Apply(mupDSD("65000:3", "10.0.0.1", 1, 1, capacitySID))
+					if len(fh.v4created) != 0 || len(fh.mupUplink) != 0 {
+						t.Error("discovery swept sessions inside the replay scope")
+					}
+					return listErr
+				})
+			})
+			if !errors.Is(err, listErr) {
+				t.Fatalf("replay returned %v, want %v", err, listErr)
+			}
+			for i := range 3 {
+				if fh.v4created[capacityAddr(i)+"/32"] == nil || fh.mupUplink[mupUplinkKey{0, capacityAddr(i + 3), uint32(i + 4), 32}] == nil {
+					t.Errorf("tracked pass missed downlink or uplink %d", i)
+				}
+			}
 		})
 	}
 }
