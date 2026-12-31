@@ -301,8 +301,7 @@ DEFINE_ENDPOINT_DUAL_WITH(tailcall_endpoint_end_dt2m,
 
 // End.M.GTP6.D converts GTP-U with a segment left. Any other packet is
 // handled here, once, and not in the conversion, which CALL_WITH_CONST_L3
-// copies for the three VLAN depths: the lookup in there pushes the stack
-// chain over the 480-byte budget.
+// copies for the three VLAN depths.
 SEC("xdp")
 int tailcall_endpoint_end_m_gtp6_d(struct xdp_md *ctx)
 {

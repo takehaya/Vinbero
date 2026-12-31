@@ -281,6 +281,10 @@ static __always_inline int process_end_m_gtp6_d(
     if (bpf_xdp_adjust_head(ctx, (int)gtp_strip))
         return XDP_DROP;
 
+    // Restoring compares nchunks with every chunk number, as saving did.
+    // Hidden from the compiler, which would keep the results of the first
+    // round on the stack: some 140 bytes.
+    barrier_var(nchunks);
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
     if (gtp6d_restore_outer_headers(data, data_end, l3_offset, nchunks, scratch) != 0)
