@@ -149,7 +149,7 @@ config が宣言する member は、別の master があっても config の dev
 warning には、port を記録どおりの device に戻すコマンド (`join`) と、起動のたびに戻すための config の項目 (`in_config`) を示します。
 起動後は、起動時の config と設定が違っていても、現在の VRF が unreachable default を使わない場合に `vrf create` コマンドに `--no-unreachable-default` が付きます。
 外した member は、戻さないかぎり、次に host を再起動した後も外れたままです。
-`vinbero vrf show` は外した member を表示します (`VrfShow` の `dropped_members`)。コマンドか config で port をいずれかの device に入れるか、vinberod を次に起動するまで表示します。この一覧は保存しないため、次の起動の後は、外したときの log にしか残りません。
+`vinbero vrf show` は外した member を表示します (`VrfShow` の `dropped_members`)。コマンドか config で port をいずれかの device に入れるか、`vinbero vrf bridge-member-remove` でその bridge から外すか、vinberod を次に起動するまで表示します。この一覧は保存しないため、次の起動の後は、外したときの log にしか残りません。
 手作業 (`ip link set master`) で戻した port は記録されず、次に host を再起動した後は外れたままです。記録されている port は、`vinbero --json vrf show` の `members` で確認できます。
 
 AC が別の VRF にあるあいだは、コマンドで戻しても次の host の再起動までしか続きません。再起動後も戻すには、次のいずれかを行ってください。

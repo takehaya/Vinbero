@@ -322,7 +322,7 @@ Connect Go の JSON コーデックは既定で `protojson.UnmarshalOptions{Disc
 | `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | `vrf_name` に L2 bridge facet（`Bridge{name, bd_id, members}`、`ifindex` 未設定必須）を接続し、FDBWatcher に登録して更新後の `vrf` を [`dropped_members`](persistence.md#作成や-attach-のやり直し) 付きで返す |
 | `VrfBridgeDetach` | `VrfBridgeDetachRequest` / `VrfBridgeDetachResponse` | `vrf_name` の bridge を削除。IRB facet、exporter 以外の SID 参照、実行時追加 port が残っていれば `failed_precondition` |
 | `VrfBridgeMemberAdd` | `VrfBridgeMemberAddRequest` / `VrfBridgeMemberAddResponse` | `interface_name` を attached bridge に enslave して `state.json` へ記録し、更新後の `vrf` を返す |
-| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | 実行時追加 port を bridge から解放し記録を削除。設定ファイル由来の member は `failed_precondition` |
+| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | port を bridge から外し、その bridge の `dropped_members` からも削除。設定ファイル由来の member は `failed_precondition` |
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | `name` に ingress AC（`VrfAc{interface_name, vlan, remove_with_interface}`）を追加し、未作成 VRF なら作成して `vrf` を返す |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | `name` から指定の ingress AC を削除 |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | グローバル ingress policy（`VrfPolicy{default_deny, deny_action}`、`default_deny` 必須、`deny_action` は `"drop"` 既定または `"pass"`）を全体置換 |

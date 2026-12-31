@@ -988,6 +988,36 @@ func TestJoinOfAPortWithItsACElsewhere(t *testing.T) {
 	}
 }
 
+func TestRemoveBridgeMemberKeepsDroppedVRFPort(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	m.state.Bridges = []ManagedBridge{{Name: "blue"}}
+	m.state.VRFs = []ManagedVrf{{Name: "blue", Members: []string{"sp0"}}}
+	m.mu.Lock()
+	m.leavePlannedLocked(memberPlan{left: []leftPort{{
+		list: memberList{device: "blue"},
+		port: memberPort{name: "sp0", link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0"}}},
+		vrfs: []string{"tenant-b"},
+	}}})
+	m.mu.Unlock()
+	if err := m.RemoveBridgeMember("blue", "sp0"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.DroppedMembers(); len(got) != 1 || got[0].Device != "blue" || got[0].Name != "sp0" {
+		t.Errorf("dropped VRF member lost on bridge removal: %v", got)
+	}
+	// Before StartComplete, a failed start must leave the original
+	// VRF member on disk without adding it to the bridge.
+	saved, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vrfs, bridges := saved.RecordedMembers()
+	if !slices.Equal(vrfs["blue"], []string{"sp0"}) || len(bridges["blue"]) != 0 {
+		t.Errorf("saved VRF members %v, bridge members %v", vrfs, bridges)
+	}
+}
+
 // The start's list of dropped members forgets a port that joined a device,
 // whatever happens to it later, and those of a deleted device.
 func TestDroppedMemberIsForgotten(t *testing.T) {
@@ -1000,6 +1030,11 @@ func TestDroppedMemberIsForgotten(t *testing.T) {
 		name, kind string
 		then       func(*testing.T, *ResourceManager)
 	}{
+		{"removed under its other name", "bridge member", func(t *testing.T, m *ResourceManager) {
+			if err := m.RemoveBridgeMember("br-a", "sp0"); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"joined under its other name", "bridge member", join},
 		{"joined without the recorded name", "bridge member", func(t *testing.T, m *ResourceManager) {
 			port, err := netlink.LinkByName("sp0")

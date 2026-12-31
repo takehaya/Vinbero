@@ -440,7 +440,10 @@ func (m *ResourceManager) leaveLocked(l memberList, p memberPort, why, reason st
 		if !slices.Contains(names, n) {
 			return false
 		}
-		m.leftMembers = append(m.leftMembers, leftMember{DroppedMember{Device: l.device, Name: n, Reason: reason}, l.runtime, names})
+		m.leftMembers = append(m.leftMembers, leftMember{
+			DroppedMember: DroppedMember{Device: l.device, Name: n, Reason: reason},
+			bridge:        l.bridge, runtime: l.runtime, names: names,
+		})
 		return true
 	})
 	if len(m.leftMembers) == before {
@@ -458,13 +461,14 @@ type DroppedMember struct{ Device, Name, Reason string }
 // port.
 type leftMember struct {
 	DroppedMember
+	bridge  bool
 	runtime bool
 	names   []string
 }
 
 // DroppedMembers returns the dropped members, without the ports that another
-// record kept at the start (StartComplete) or that joined a device since
-// (portJoinedLocked).
+// record kept at the start, that joined a device since, or that were
+// explicitly removed from the bridge.
 func (m *ResourceManager) DroppedMembers() []DroppedMember {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -535,7 +539,9 @@ func (m *ResourceManager) withLeftMembersLocked() *ManagedState {
 	lists := memberLists(&s)
 	recorded := recordedNames(lists)
 	for _, left := range m.leftMembers {
-		i := slices.IndexFunc(lists, func(l memberList) bool { return l.device == left.Device && l.runtime == left.runtime })
+		i := slices.IndexFunc(lists, func(l memberList) bool {
+			return l.device == left.Device && l.bridge == left.bridge && l.runtime == left.runtime
+		})
 		if i >= 0 && !recorded[left.Name] {
 			*lists[i].names = append(slices.Clip(*lists[i].names), left.Name)
 		}

@@ -322,7 +322,7 @@ Schema: `proto/vinbero/v1/vinbero.proto` (13 RPCs). Single management surface fo
 | `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | Attaches L2 `Bridge{name, bd_id, members}` (`ifindex` unset) to `vrf_name`, registers with FDBWatcher, and returns updated `vrf` with [`dropped_members`](persistence.md#a-repeated-create-or-attach) |
 | `VrfBridgeDetach` | `VrfBridgeDetachRequest` / `VrfBridgeDetachResponse` | Deletes the attached kernel bridge. Returns `failed_precondition` if an IRB facet, non-exporter SID reference, or runtime-added member port remains |
 | `VrfBridgeMemberAdd` | `VrfBridgeMemberAddRequest` / `VrfBridgeMemberAddResponse` | Enslaves `interface_name` to the VRF's bridge, persists it in `state.json`, and returns updated `vrf` |
-| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | Releases a runtime-added port from the bridge and forgets it; rejects config-owned members with `failed_precondition` |
+| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | Removes a port from the bridge and clears its entry in the bridge's `dropped_members`. Rejects config-owned members with `failed_precondition` |
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | Adds ingress AC (`VrfAc{interface_name, vlan, remove_with_interface}`) to `name`, creating the VRF if absent, and returns `vrf` |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | Removes the specified ingress AC from `name` |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | Replaces the global ingress policy (`VrfPolicy{default_deny, deny_action}`; `default_deny` required, `deny_action` `"drop"` default or `"pass"`) |
