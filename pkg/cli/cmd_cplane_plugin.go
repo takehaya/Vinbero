@@ -14,7 +14,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
-	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -187,8 +186,8 @@ func cplaneSubcommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					if tickMs > 0 && time.Duration(tickMs)*time.Millisecond < cplane.MinTickInterval {
-						fmt.Fprintf(os.Stderr, "Warning: --tick-ms %d rounded up to %d ms\n", tickMs, cplane.MinTickInterval.Milliseconds())
+					if tickMs > 0 && time.Duration(tickMs)*time.Millisecond < v1.MinTickInterval {
+						fmt.Fprintf(os.Stderr, "Warning: --tick-ms %d rounded up to %d ms\n", tickMs, v1.MinTickInterval.Milliseconds())
 					}
 					for _, cp := range behaviors {
 						if cp < vrfbgp.MinClaimedEndpointBehavior || cp > vrfbgp.MaxClaimedEndpointBehavior {

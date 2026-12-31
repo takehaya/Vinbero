@@ -144,7 +144,7 @@ type Registration struct {
 // A tick is a call into the guest under the same budget as an event, so a
 // plugin asking for a millisecond would spend the daemon's time rather
 // than its own.
-const MinTickInterval = 100 * time.Millisecond
+const MinTickInterval = v1.MinTickInterval
 
 // Manager owns the running control-plane plugins.
 type Manager struct {
