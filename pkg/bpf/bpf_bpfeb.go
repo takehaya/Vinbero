@@ -217,17 +217,6 @@ type BpfFdbHeldBudget struct {
 	Pad   uint32
 }
 
-type BpfFdbHeldReport struct {
-	_         structs.HostLayout
-	At        uint64
-	Ifindex   uint32
-	VlanId    uint16
-	PeerIndex uint8
-	Kind      uint8
-	Esi       [10]uint8
-	_         [6]byte
-}
-
 type BpfFdbKey struct {
 	_    structs.HostLayout
 	BdId uint16
