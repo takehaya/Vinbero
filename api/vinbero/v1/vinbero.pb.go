@@ -4749,11 +4749,12 @@ type Vrf struct {
 	// start that finds none. Server-reported (VrfShow).
 	TableHeldOpen string  `protobuf:"bytes,11,opt,name=table_held_open,json=tableHeldOpen,proto3" json:"table_held_open,omitempty"`
 	Irb           *VrfIrb `protobuf:"bytes,12,opt,name=irb,proto3" json:"irb,omitempty"` // Symmetric EVPN IRB facet; unset = none
-	// Members the daemon's start dropped from the record of this VRF's device or
-	// bridge, because the port belongs elsewhere. Unless a command or the config
-	// joins one again, it stays out after a reboot of the host too. Listed until
-	// a record names the port again or the daemon starts again. Server-reported
-	// (VrfShow).
+	// Members the daemon dropped from the record of this VRF's device or bridge
+	// at its start, or in a repeated VrfCreate or VrfBridgeAttach that did not
+	// name them, because the port belongs elsewhere. Unless a command or the
+	// config joins one again, it stays out after a reboot of the host too. Listed
+	// until the port joins a device again or the daemon starts again.
+	// Server-reported (VrfCreate, VrfBridgeAttach, VrfShow).
 	DroppedMembers []*DroppedMember `protobuf:"bytes,13,rep,name=dropped_members,json=droppedMembers,proto3" json:"dropped_members,omitempty"`
 }
 

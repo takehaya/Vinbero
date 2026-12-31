@@ -164,11 +164,13 @@ func TestReconcileKeepsPortRenamedAgain(t *testing.T) {
 			m, k, prog := boundPort(t)
 			m.SetPortCheck(func(uint32) (bool, error) { return true, nil })
 			k.links = map[string]uint32{"tap0": 10, "mid": 20}
-			if _, err := m.AddAC("other", AC{"mid", 0}); err != nil {
-				t.Fatal(err)
-			}
 			m.MarkRuntimeAC("tenant", AC{"tap0", 0}, withInterface)
-			m.MarkRuntimeAC("other", AC{"mid", 0}, withInterface)
+			for _, ac := range []AC{{"mid", 0}, {"mid", 5}} {
+				if _, err := m.AddAC("other", ac); err != nil {
+					t.Fatal(err)
+				}
+				m.MarkRuntimeAC("other", ac, withInterface)
+			}
 			if err := m.Reconcile(k.resolve, prog); err != nil {
 				t.Fatal(err)
 			}
@@ -184,16 +186,99 @@ func TestReconcileKeepsPortRenamedAgain(t *testing.T) {
 			m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap1": {"tap2", 10}, "mid": {"tap9", 20}})
 			tenant, _ := m.IDForName("tenant")
 			other, _ := m.IDForName("other")
-			want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: tenant, {Ifindex: 20}: other}
+			want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: tenant, {Ifindex: 20}: other, {Ifindex: 20, VlanId: 5}: other}
 			if !maps.Equal(prog.mapping, want) {
 				t.Errorf("mapping = %v, want %v", prog.mapping, want)
 			}
-			for vrf, ac := range map[string]AC{"tenant": {"tap2", 0}, "other": {"tap9", 0}} {
-				if acs := m.byName[vrf].ACs; !slices.Contains(acs, ac) {
-					t.Errorf("ACs of %s = %v, want %v", vrf, acs, ac)
+			for vrf, want := range map[string][]AC{"tenant": {{"tap2", 0}}, "other": {{"tap9", 0}, {"tap9", 5}}} {
+				if acs := m.byName[vrf].ACs; !slices.Equal(acs, want) {
+					t.Errorf("ACs of %s = %v, want %v", vrf, acs, want)
 				}
 			}
 		})
+	}
+}
+
+// A runtime AC of the global VRF follows a port that the reconcile left out as
+// not attached: the map does not have it, which reads like vrf_id 0. Under
+// default-deny the port needs its entry.
+func TestReconcileMapsGlobalPortLeftOut(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"tap0": 10}}
+	m, prog, attached := NewManager(), &fakeProg{}, true
+	m.ifindexExists = k.exists
+	m.SetPortCheck(func(uint32) (bool, error) { return attached, nil })
+	if _, err := m.AddAC(GlobalVRFName, AC{"tap0", 0}); err != nil {
+		t.Fatal(err)
+	}
+	m.MarkRuntimeAC(GlobalVRFName, AC{"tap0", 0}, false)
+	if err := m.Reconcile(k.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	k.links, attached = map[string]uint32{"tap1": 10}, false
+	prog.onIngress = func() {
+		prog.onIngress, attached = nil, true
+		m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap0": {"tap1", 10}})
+	}
+	if err := m.Reconcile(k.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: GlobalVRFID}; !maps.Equal(prog.mapping, want) {
+		t.Errorf("mapping = %v, want %v", prog.mapping, want)
+	}
+}
+
+// The lookup of a port's tenant follows every change, and the underlay is none.
+func TestTenantsOf(t *testing.T) {
+	m, _, _ := boundPort(t)
+	want := func(name string, vlan uint16, tenants ...string) {
+		t.Helper()
+		if got := m.TenantsOf([]string{"altname", name}, 0, vlan); !slices.Equal(got, tenants) {
+			t.Errorf("tenants of {%s, %d} = %q, want %q", name, vlan, got, tenants)
+		}
+	}
+	want("tap0", 0, "tenant")
+	want("tap0", 5)
+	for vrf, ac := range map[string]AC{"other": {"tap0", 5}, GlobalVRFName: {"tap1", 0}} {
+		if _, err := m.AddAC(vrf, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want("tap0", 5, "other")
+	want("tap1", 0)
+	m.RemoveAC("tenant", AC{"tap0", 0})
+	want("tap0", 0)
+}
+
+// The map has a port by its ifindex, so XDP finds the VRF of an AC of the
+// config also after the port was renamed. An AC on the new name adds its own.
+func TestTenantsOfRenamedPort(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"tap0": 10, "tap1": 11, "up0": 12}}
+	m, prog := NewManager(), &fakeProg{}
+	m.ifindexExists = k.exists
+	for ac, vrf := range map[AC]string{{"tap0", 0}: "tenant", {"tap1", 0}: "other", {"up0", 0}: GlobalVRFName} {
+		if _, err := m.AddAC(vrf, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Reconcile(k.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		index int
+		vlan  uint16
+		want  []string
+	}{
+		{"new", 10, 0, []string{"tenant"}},
+		{"tap0", 10, 0, []string{"tenant"}},
+		{"tap1", 10, 0, []string{"tenant", "other"}},
+		{"new", 10, 5, nil},
+		{"new", 12, 0, nil},
+		{"new", 13, 0, nil},
+	} {
+		if got := m.TenantsOf([]string{tc.name}, tc.index, tc.vlan); !slices.Equal(got, tc.want) {
+			t.Errorf("tenants of {%s, %d, %d} = %q, want %q", tc.name, tc.index, tc.vlan, got, tc.want)
+		}
 	}
 }
 

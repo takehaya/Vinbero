@@ -178,6 +178,8 @@ func TestRecreateBridgeTakesRecordedMembers(t *testing.T) {
 			if _, bridges := m.RecordedMembers(); !slices.Equal(bridges["br-re"], []string{"re-a0", "re-gone0", "re-new0", "re-rt0"}) {
 				t.Errorf("RecordedMembers = %v", bridges)
 			}
+			const reason = "it has another master, br-op"
+			wantDropped(t, m, DroppedMember{"br-re", "re-moved0", reason}, DroppedMember{"br-re", "re-rtmvd0", reason})
 		})
 	}
 }
@@ -237,6 +239,7 @@ func TestRecreateVrfTakesRecordedMembers(t *testing.T) {
 	if got, _ := m.GetVrfByName("vrf-re"); !slices.Equal(got.Members, []string{"rv-a0"}) {
 		t.Errorf("recorded members = %v, want [rv-a0]", got.Members)
 	}
+	wantDropped(t, m, DroppedMember{"vrf-re", "rv-moved0", "it has another master, br-op"})
 }
 
 // A tracked bridge whose device is gone keeps its identity: its members do

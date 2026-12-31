@@ -2,7 +2,7 @@ package netresource
 
 import (
 	"errors"
-	"maps"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -56,6 +56,38 @@ func startOver(t *testing.T, m *ResourceManager, cfg ConfigPorts) (*ResourceMana
 	}
 	next.StartComplete()
 	return next, logs
+}
+
+// createAgain repeats the create or attach of the record's device, with these
+// members in the request, and returns the warnings it logged.
+func createAgain(m *ResourceManager, record string, members ...string) (*observer.ObservedLogs, error) {
+	core, logs := observer.New(zap.WarnLevel)
+	m.logger = zap.New(core)
+	var err error
+	if record == "VRF member" {
+		_, err = m.CreateVrf("tenant-a", 101, members, nil, false)
+	} else {
+		_, err = m.CreateBridge("br-a", 100, members, "tenant-a")
+	}
+	return logs, err
+}
+
+// joinsByRecord are the two calls that join a port because a record names it,
+// by the same rules: the next start, and a create or attach repeated during
+// this one, as the config's are.
+var joinsByRecord = map[string]func(t *testing.T, m *ResourceManager, record string, cfg ConfigPorts) (*ResourceManager, *observer.ObservedLogs){
+	"start": func(t *testing.T, m *ResourceManager, _ string, cfg ConfigPorts) (*ResourceManager, *observer.ObservedLogs) {
+		return startOver(t, m, cfg)
+	},
+	"create again": func(t *testing.T, m *ResourceManager, record string, cfg ConfigPorts) (*ResourceManager, *observer.ObservedLogs) {
+		m.SetConfigPorts(cfg)
+		logs, err := createAgain(m, record)
+		if err != nil {
+			t.Fatalf("create again: %v", err)
+		}
+		m.StartComplete()
+		return m, logs
+	},
 }
 
 func recordsOf(m *ResourceManager, port string) (devices []string) {
@@ -164,7 +196,7 @@ func TestStartLeavesPortWithItsMaster(t *testing.T) {
 }
 
 // A port without a master is not joined when its AC is another VRF's.
-func TestStartLeavesPortOfOtherVRF(t *testing.T) {
+func TestJoinByRecordLeavesPortOfOtherVRF(t *testing.T) {
 	port := func(t *testing.T) string { addDummy(t, "sp0"); return "sp0" }
 	saved := func(acs map[string][]ManagedAC) func(*testing.T, *ResourceManager) ConfigPorts {
 		return func(t *testing.T, m *ResourceManager) ConfigPorts { saveACs(t, m, acs); return ConfigPorts{} }
@@ -197,6 +229,8 @@ func TestStartLeavesPortOfOtherVRF(t *testing.T) {
 			{name: "AC of a VLAN device", acs: inB(ManagedAC{Interface: "sp0", VLAN: 7}), port: vlanPort},
 			{name: "both ACs of a VLAN device", port: vlanPort,
 				acs: saved(map[string][]ManagedAC{"tenant-b": {{Interface: "sp0", VLAN: 7}, {Interface: "sp0.7"}}})},
+			{name: "outer VLAN of a stacked VLAN device", port: stackedPort, acs: inB(ManagedAC{Interface: "sp0", VLAN: 7})},
+			{name: "inner VLAN of a stacked VLAN device", port: stackedPort, acs: inB(ManagedAC{Interface: "sp0.7", VLAN: 9})},
 			// One AC in the recorded VRF does not outweigh one in another.
 			{name: "own AC, and another VRF's on an altname", port: altPort,
 				acs: saved(map[string][]ManagedAC{"tenant-a": {{Interface: "sp0"}}, "tenant-b": {{Interface: "sp0-alternative"}}})},
@@ -207,50 +241,61 @@ func TestStartLeavesPortOfOtherVRF(t *testing.T) {
 			{name: "VLAN of another VRF, untagged AC of the recorded", port: vlanPort,
 				acs: saved(map[string][]ManagedAC{"tenant-a": {{Interface: "sp0.7"}}, "tenant-b": {{Interface: "sp0", VLAN: 7}}})},
 		} {
-			t.Run(r.name+"/"+tc.name, func(t *testing.T) {
-				withTestNetns(t)
-				m := newTestManager(t)
-				name := tc.port(t)
-				recordPort(t, m, r.name, name)
-				setMaster(t, name, "")
-				if !tc.noDevice {
-					if _, err := m.CreateVrf("tenant-b", 102, nil, nil, false); err != nil {
-						t.Fatal(err)
+			for call, join := range joinsByRecord {
+				t.Run(r.name+"/"+tc.name+"/"+call, func(t *testing.T) {
+					withTestNetns(t)
+					m := newTestManager(t)
+					name := tc.port(t)
+					recordPort(t, m, r.name, name)
+					setMaster(t, name, "")
+					if !tc.noDevice {
+						if _, err := m.CreateVrf("tenant-b", 102, nil, nil, false); err != nil {
+							t.Fatal(err)
+						}
 					}
-				}
-				next, logs := startOver(t, m, tc.acs(t, m))
-				inConfig := "add " + name + " to " + r.key + " of VRF tenant-a"
-				if r.device == "br-a" && !tc.noDevice {
-					inConfig += "; or add br-a to members of VRF tenant-b and run the join command"
-				}
-				if logs.FilterField(zap.Strings("ac_vrf", []string{"tenant-b"})).FilterField(zap.String("in_config", inConfig)).Len() != 1 {
-					t.Errorf("no warning names tenant-b and %q: %+v", inConfig, logs.All())
-				}
-				wantDropped(t, next, DroppedMember{Device: r.device, Name: name, Reason: "its AC is in VRF tenant-b"})
-				checkLeft(t, next, logs, name, r.device, r.join, 0)
-			})
+					next, logs := join(t, m, r.name, tc.acs(t, m))
+					inConfig := "add " + name + " to " + r.key + " of VRF tenant-a"
+					if r.device == "br-a" && !tc.noDevice {
+						inConfig += "; or add br-a to members of VRF tenant-b and run the join command"
+					}
+					if logs.FilterField(zap.Strings("ac_vrf", []string{"tenant-b"})).FilterField(zap.String("in_config", inConfig)).Len() != 1 {
+						t.Errorf("no warning names tenant-b and %q: %+v", inConfig, logs.All())
+					}
+					wantDropped(t, next, DroppedMember{Device: r.device, Name: name, Reason: "its AC is in VRF tenant-b"})
+					checkLeft(t, next, logs, name, r.device, r.join, 0)
+				})
+			}
 		}
 	}
 }
 
 func vlanPort(t *testing.T) string {
-	parent := addDummy(t, "sp0")
-	if err := netlink.LinkAdd(&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "sp0.7", ParentIndex: parent.Attrs().Index}, VlanId: 7}); err != nil {
+	addDummy(t, "sp0")
+	return addVLAN(t, "sp0", 7)
+}
+
+func stackedPort(t *testing.T) string { return addVLAN(t, vlanPort(t), 9) }
+
+func addVLAN(t *testing.T, parent string, vlan int) string {
+	name := fmt.Sprintf("%s.%d", parent, vlan)
+	if err := netlink.LinkAdd(&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: name, ParentIndex: linkIndex(t, parent)}, VlanId: vlan}); err != nil {
 		t.Skipf("VLAN device: %v", err)
 	}
-	return "sp0.7"
+	return name
 }
 
 // Every other recorded port is joined, as after a reboot of the host. The
 // devices are gone and the ports have no master then.
-func TestStartJoinsRecordedMembers(t *testing.T) {
+func TestJoinByRecordTakesRecordedMembers(t *testing.T) {
 	acs := func(vrf string, ac ManagedAC) func(*testing.T, *ResourceManager) {
 		return func(t *testing.T, m *ResourceManager) { saveACs(t, m, map[string][]ManagedAC{vrf: {ac}}) }
 	}
 	untagged := ManagedAC{Interface: "sp0"}
 	for _, tc := range []struct {
 		name  string
-		only  string // the kind of device the case is about; "" for all
+		only  string                  // the kind of device the case is about; "" for all
+		port  func(*testing.T) string // nil is sp0
+		start bool                    // the case is one of a start
 		setup func(*testing.T, *ResourceManager)
 	}{
 		{name: "no AC", setup: func(*testing.T, *ResourceManager) {}},
@@ -262,6 +307,7 @@ func TestStartJoinsRecordedMembers(t *testing.T) {
 				"tenant-a": {untagged, {Interface: "sp0", VLAN: 6}}, "tenant-b": {{Interface: "sp0", VLAN: 7}}, "tenant-c": {{Interface: "sp0", VLAN: 8}},
 			})
 		}},
+		{name: "inner VLAN of stacked devices on the lowest port", port: stackedPort, setup: acs("tenant-b", ManagedAC{Interface: "sp0", VLAN: 9})},
 		{name: "AC in a VRF on the same table", only: "tenant-a", setup: func(t *testing.T, m *ResourceManager) {
 			if _, err := m.CreateVrf("tenant-b", 101, nil, nil, false); err != nil {
 				t.Fatal(err)
@@ -274,7 +320,8 @@ func TestStartJoinsRecordedMembers(t *testing.T) {
 			}
 			acs("tenant-b", untagged)(t, m)
 		}},
-		{name: "bridge recorded without an owner", only: "br-a", setup: func(t *testing.T, m *ResourceManager) {
+		// A repeated attach names the owner.
+		{name: "bridge recorded without an owner", only: "br-a", start: true, setup: func(t *testing.T, m *ResourceManager) {
 			m.state.Bridges[0].VRF = ""
 			acs("tenant-b", untagged)(t, m)
 		}},
@@ -283,21 +330,167 @@ func TestStartJoinsRecordedMembers(t *testing.T) {
 			if tc.only != "" && tc.only != r.device {
 				continue
 			}
-			t.Run(tc.name+"/"+r.name, func(t *testing.T) {
-				withTestNetns(t)
-				m := newTestManager(t)
-				addDummy(t, "sp0")
-				recordPort(t, m, r.name, "sp0")
-				tc.setup(t, m)
-				delLink(t, "br-a")
-				delLink(t, "tenant-a")
-				if got := masterOf(t, "sp0"); got != 0 {
-					t.Fatalf("sp0 has master %d before the start", got)
+			for call, join := range joinsByRecord {
+				if tc.start && call != "start" {
+					continue
 				}
-				next, _ := startOver(t, m, ConfigPorts{})
-				wantOnlyIn(t, next, "sp0", r.device)
-			})
+				t.Run(tc.name+"/"+r.name+"/"+call, func(t *testing.T) {
+					withTestNetns(t)
+					m := newTestManager(t)
+					port := "sp0"
+					if tc.port != nil {
+						port = tc.port(t)
+					} else {
+						addDummy(t, port)
+					}
+					recordPort(t, m, r.name, port)
+					tc.setup(t, m)
+					delLink(t, "br-a")
+					delLink(t, "tenant-a")
+					if got := masterOf(t, port); got != 0 {
+						t.Fatalf("%s has master %d before the start", port, got)
+					}
+					next, logs := join(t, m, r.name, ConfigPorts{})
+					wantOnlyIn(t, next, port, r.device)
+					if logs.Len() != 0 {
+						t.Errorf("warnings = %+v", logs.All())
+					}
+				})
+			}
 		}
+	}
+}
+
+// After the start a create goes by the ACs there are then: the config can
+// declare one that a command removed. It drops a recorded port that is
+// another tenant's by now, which does not fail it. The ports its request names
+// join whatever their ACs, under each of their names.
+func TestCreateAgainAfterTheStart(t *testing.T) {
+	for _, r := range memberRecords {
+		t.Run(r.name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			addDummy(t, "sp0")
+			addDummy(t, "sp1")
+			recordPort(t, m, r.name, "sp0")
+			m.SetConfigPorts(ConfigPorts{ACs: []ConfigAC{{VRF: "tenant-b", Interface: "sp0"}}})
+			acs := map[acKey]string{}
+			m.SetACLookup(acsOf(acs))
+			m.StartComplete()
+			again := func(members ...string) *observer.ObservedLogs {
+				t.Helper()
+				logs, err := createAgain(m, r.name, members...)
+				if err != nil {
+					t.Fatalf("create again with %v: %v", members, err)
+				}
+				return logs
+			}
+			setMaster(t, "sp0", "")
+			if logs := again(); logs.Len() != 0 {
+				t.Errorf("warnings = %+v", logs.All())
+			}
+			wantOnlyIn(t, m, "sp0", r.device)
+
+			delLink(t, "sp0")
+			if err := netlink.LinkAddAltName(addDummy(t, "sp0"), "sp0-alternative"); err != nil {
+				t.Skipf("altnames: %v", err)
+			}
+			acs[acKey{"sp0", 0}] = "tenant-b"
+			if logs, err := createAgain(m, r.name, "lo"); err == nil || logs.Len() != 0 {
+				t.Errorf("a create the kernel refuses: %v, warnings %+v", err, logs.All())
+			}
+			wantDropped(t, m)
+			if in := recordsOf(m, "sp0"); !slices.Equal(in, []string{r.device}) {
+				t.Errorf("after a create that failed sp0 is recorded in %v", in)
+			}
+
+			logs := again("sp1")
+			wantOnlyIn(t, m, "sp1", r.device)
+			wantDropped(t, m, DroppedMember{Device: r.device, Name: "sp0", Reason: "its AC is in VRF tenant-b"})
+			if in := recordsOf(m, "sp0"); masterOf(t, "sp0") != 0 || len(in) != 0 || logs.FilterField(zap.String("member", "sp0")).Len() != 1 || logs.Len() != 1 {
+				t.Errorf("sp0 has master %d, is recorded in %v, warnings %+v", masterOf(t, "sp0"), in, logs.All())
+			}
+
+			for _, name := range []string{"sp0", "sp0-alternative"} {
+				if logs := again(name); logs.Len() != 0 {
+					t.Errorf("a create that names %s warned: %+v", name, logs.All())
+				}
+				wantDropped(t, m)
+				if in := recordsOf(m, "sp0"); !slices.Equal(in, []string{r.device}) || masterOf(t, "sp0") != linkIndex(t, r.device) {
+					t.Errorf("after a create that names %s sp0 has master %d and is recorded in %v", name, masterOf(t, "sp0"), in)
+				}
+				setMaster(t, "sp0", "")
+			}
+		})
+	}
+}
+
+// The start joins a member of the config whatever its ACs, and so does a create
+// after it, which leaves the port in another master, as it does without an AC.
+func TestCreateAgainTakesMemberOfTheConfig(t *testing.T) {
+	for _, r := range memberRecords {
+		t.Run(r.name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			if err := netlink.LinkAddAltName(addDummy(t, "sp0"), "sp0-alternative"); err != nil {
+				t.Skipf("altnames: %v", err)
+			}
+			recordPort(t, m, r.name, "sp0")
+			setMaster(t, "sp0", "")
+			m.SetConfigPorts(ConfigPorts{Members: map[string][]string{r.device: {"sp0-alternative"}}})
+			m.SetACLookup(acsOf(map[acKey]string{{"sp0", 0}: "tenant-b"}))
+			m.StartComplete()
+			logs, err := createAgain(m, r.name)
+			if err != nil || logs.Len() != 0 {
+				t.Errorf("create again: %v, warnings %+v", err, logs.All())
+			}
+			wantOnlyIn(t, m, "sp0", r.device)
+			addOtherBridge(t, "br-op")
+			setMaster(t, "sp0", "br-op")
+			if _, err := createAgain(m, r.name); err != nil {
+				t.Fatal(err)
+			}
+			if got := masterOf(t, "sp0"); got != linkIndex(t, "br-op") {
+				t.Errorf("a create took sp0 from br-op, its master is %d", got)
+			}
+			wantDropped(t, m, DroppedMember{Device: r.device, Name: "sp0", Reason: "it has another master, br-op"})
+		})
+	}
+}
+
+// What the config declares and a command took away since the start does not
+// let the bridge have the port of another VRF. Nor does a bridge record of an
+// earlier version, without the owner: the request names it.
+func TestCreateAgainGoesByWhatThereIsNow(t *testing.T) {
+	for name, setup := range map[string]func(*ResourceManager){
+		"IRB": func(m *ResourceManager) {
+			m.SetConfigPorts(ConfigPorts{IRBs: []ConfigIRB{{Bridge: "br-a", Owner: "tenant-a", L3VRF: "tenant-b"}}})
+		},
+		"VRF device on the same table": func(m *ResourceManager) {
+			m.SetConfigVrfDevices([]ConfigVrfDevice{{Name: "tenant-b", TableID: 101}})
+		},
+		"bridge in the VRF device": func(m *ResourceManager) {
+			m.SetConfigPorts(ConfigPorts{Members: map[string][]string{"tenant-b": {"br-a"}}})
+		},
+		"record without an owner": func(m *ResourceManager) { m.state.Bridges[0].VRF = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			addDummy(t, "sp0")
+			recordPort(t, m, "bridge member", "sp0")
+			setMaster(t, "sp0", "")
+			setup(m)
+			m.SetACLookup(acsOf(map[acKey]string{{"sp0", 0}: "tenant-b"}))
+			m.StartComplete()
+			if _, err := createAgain(m, "bridge member"); err != nil {
+				t.Fatal(err)
+			}
+			if got := masterOf(t, "sp0"); got != 0 {
+				t.Errorf("sp0 of tenant-b has master %d", got)
+			}
+			wantDropped(t, m, DroppedMember{Device: "br-a", Name: "sp0", Reason: "its AC is in VRF tenant-b"})
+		})
 	}
 }
 
@@ -361,8 +554,11 @@ func TestConfigGlobalACReleasesThePort(t *testing.T) {
 		}}},
 		configPorts: ConfigPorts{ACs: []ConfigAC{{VRF: "global", Interface: "sp0"}}},
 	}
-	if got, want := m.portOwnersLocked().acs, map[acKey]string{{"sp1", 0}: "tenant-b"}; !maps.Equal(got, want) {
-		t.Errorf("tenant ACs = %v, want %v", got, want)
+	owners := m.portOwnersLocked()
+	for port, want := range map[string]string{"sp0": "", "sp1": "tenant-b"} {
+		if got := strings.Join(owners.vrfsOf([]string{port}, 0, 0), " "); got != want {
+			t.Errorf("tenant with the AC of %s = %q, want %q", port, got, want)
+		}
 	}
 }
 
@@ -378,6 +574,75 @@ func TestJoinCommandKeepsTheOptOut(t *testing.T) {
 	}
 }
 
+// A bridge can be the member of one VRF device only, so with ACs in two
+// others the config cannot keep the port in it that way.
+func TestRejoinOfPortWithACsOfTwoVRFs(t *testing.T) {
+	m := &ResourceManager{state: &ManagedState{VRFs: []ManagedVrf{{Name: "tenant-b", TableID: 102}, {Name: "tenant-c", TableID: 103}}}}
+	port := memberPort{name: "sp0", link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0"}}}
+	want := zap.String("in_config", "add sp0 to bridge.members of VRF tenant-a")
+	if got := m.rejoinLocked(memberList{device: "br-a", vrf: "tenant-a", bridge: true}, port, []string{"tenant-b", "tenant-c"}); !slices.Contains(got, want) {
+		t.Errorf("fields = %+v, want %+v", got, want)
+	}
+}
+
+// Until the start is complete the file has the dropped members, but not one
+// that another record kept.
+func TestFileKeepsDroppedMembersUntilComplete(t *testing.T) {
+	left := func(name string) leftMember {
+		return leftMember{DroppedMember: DroppedMember{Device: "tenant-b", Name: name}, names: []string{name}}
+	}
+	m := &ResourceManager{
+		state: &ManagedState{
+			Bridges: []ManagedBridge{{Name: "br-a", Members: []string{"sp0"}}},
+			VRFs:    []ManagedVrf{{Name: "tenant-b", Members: []string{"sp2"}}},
+		},
+		leftMembers: []leftMember{left("sp0"), left("sp1")},
+	}
+	if got, want := m.withLeftMembersLocked().VRFs[0].Members, []string{"sp2", "sp1"}; !slices.Equal(got, want) {
+		t.Errorf("the file has the members %v, want %v", got, want)
+	}
+	m.startComplete = true
+	if got := m.withLeftMembersLocked().VRFs[0].Members; !slices.Equal(got, []string{"sp2"}) {
+		t.Errorf("after the start the file has the members %v", got)
+	}
+}
+
+// acsOf is an AC lookup over acs.
+func acsOf(acs map[acKey]string) ACLookup {
+	return func(names []string, _ int, vlan uint16) (vrfs []string) {
+		for _, name := range names {
+			if vrf := acs[acKey{name, vlan}]; vrf != "" {
+				vrfs = append(vrfs, vrf)
+			}
+		}
+		return vrfs
+	}
+}
+
+// XDP on the lowest port of stacked VLAN devices sees the outer tag, never the
+// inner one, and XDP on the device between them the inner one.
+func TestACsOfStackedVLANDevices(t *testing.T) {
+	links := []netlink.Link{
+		&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0", Index: 1, NetNsID: -1}},
+		&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "sp0.7", Index: 2, ParentIndex: 1, NetNsID: -1}, VlanId: 7},
+		&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "sp0.7.9", Index: 3, ParentIndex: 2, NetNsID: -1}, VlanId: 9},
+		// Made anew between the lookups: its parent is above it.
+		&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "loop", Index: 4, ParentIndex: 4, NetNsID: -1}, VlanId: 7},
+	}
+	byIndex := linkByIndex
+	t.Cleanup(func() { linkByIndex = byIndex })
+	linkByIndex = func(i int) (netlink.Link, error) { return links[i-1], nil }
+	o := portOwners{vrfsOf: acsOf(map[acKey]string{
+		{"sp0.7.9", 0}: "own", {"sp0.7", 9}: "inner", {"sp0", 7}: "outer",
+		{"sp0", 9}: "no-1", {"sp0", 0}: "no-2", {"sp0.7", 0}: "no-3", {"sp0.7", 7}: "no-4", {"loop", 7}: "loop",
+	})}
+	for i, want := range map[int][]string{2: {"own", "inner", "outer"}, 3: {"loop"}} {
+		if got, err := o.acVRFsOf(links[i]); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: %v (%v), want %v", links[i].Attrs().Name, got, err, want)
+		}
+	}
+}
+
 // The parent of a VLAN device moved in from another network namespace is an
 // ifindex of that one.
 func TestACOfVLANDeviceWithForeignParent(t *testing.T) {
@@ -386,7 +651,7 @@ func TestACOfVLANDeviceWithForeignParent(t *testing.T) {
 	linkByIndex = func(int) (netlink.Link, error) {
 		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0", Index: 5}}, nil
 	}
-	o := portOwners{acs: map[acKey]string{{"sp0", 7}: "tenant-b"}}
+	o := portOwners{vrfsOf: acsOf(map[acKey]string{{"sp0", 7}: "tenant-b"})}
 	for nsid, want := range map[int][]string{-1: {"tenant-b"}, 3: nil} {
 		vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "v7", ParentIndex: 5, NetNsID: nsid}, VlanId: 7}
 		if got, err := o.acVRFsOf(vlan); err != nil || !slices.Equal(got, want) {
@@ -632,25 +897,31 @@ func TestStartJoinsPortOfBridgeInTheVRF(t *testing.T) {
 // Two devices record the port and neither has it: the one of the VRF with its
 // AC keeps it, though it is not the last to declare it.
 func TestStartSettlesSharedMemberByAC(t *testing.T) {
-	withTestNetns(t)
-	m := newTestManager(t)
-	addDummy(t, "sp0")
-	recordPort(t, m, "bridge member", "sp0")
-	setMaster(t, "sp0", "")
-	m.state.VRFs[0].Name = "tenant-b"
-	m.state.VRFs[0].Members = []string{"sp0"}
-	delLink(t, "tenant-a")
-	saveACs(t, m, map[string][]ManagedAC{"tenant-a": {{Interface: "sp0"}}})
-	next, logs := startOver(t, m, ConfigPorts{})
-	wantOnlyIn(t, next, "sp0", "br-a")
-	if logs.Len() != 1 || logs.FilterMessageSnippet("its AC is in another VRF").FilterField(zap.String("kept_in", "br-a")).Len() != 1 {
-		t.Errorf("warnings = %+v", logs.All())
+	for _, name := range []string{"sp0", "sp0-alternative"} {
+		t.Run(name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			if err := netlink.LinkAddAltName(addDummy(t, "sp0"), "sp0-alternative"); err != nil {
+				t.Skipf("altnames: %v", err)
+			}
+			recordPort(t, m, "bridge member", "sp0")
+			setMaster(t, "sp0", "")
+			m.state.VRFs[0].Name = "tenant-b"
+			m.state.VRFs[0].Members = []string{name}
+			delLink(t, "tenant-a")
+			saveACs(t, m, map[string][]ManagedAC{"tenant-a": {{Interface: "sp0"}}})
+			next, logs := startOver(t, m, ConfigPorts{})
+			wantOnlyIn(t, next, "sp0", "br-a")
+			if logs.Len() != 1 || logs.FilterMessageSnippet("its AC is in another VRF").FilterField(zap.String("kept_in", "br-a")).Len() != 1 {
+				t.Errorf("warnings = %+v", logs.All())
+			}
+			wantDropped(t, next)
+			if err := next.RemoveBridgeMember("br-a", "sp0"); err != nil {
+				t.Fatal(err)
+			}
+			wantDropped(t, next)
+		})
 	}
-	wantDropped(t, next)
-	if err := next.RemoveBridgeMember("br-a", "sp0"); err != nil {
-		t.Fatal(err)
-	}
-	wantDropped(t, next)
 }
 
 // Both devices can have a port with the AC it has, a bridge and the L3 VRF of
@@ -730,6 +1001,16 @@ func TestDroppedMemberIsForgotten(t *testing.T) {
 		then       func(*testing.T, *ResourceManager)
 	}{
 		{"joined under its other name", "bridge member", join},
+		{"joined without the recorded name", "bridge member", func(t *testing.T, m *ResourceManager) {
+			port, err := netlink.LinkByName("sp0")
+			if err == nil {
+				err = netlink.LinkDelAltName(port, "sp0-alternative")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			join(t, m)
+		}},
 		{"joined and removed", "runtime bridge member", func(t *testing.T, m *ResourceManager) {
 			join(t, m)
 			if err := m.RemoveBridgeMember("br-a", "sp0"); err != nil {

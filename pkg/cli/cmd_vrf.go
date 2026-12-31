@@ -63,6 +63,7 @@ func vrfCommand() *cli.Command {
 					for _, v := range resp.Msg.Created {
 						fmt.Printf("vrf %s created (vrf_id=%d table_id=%d ifindex=%d)\n",
 							v.GetName(), v.GetVrfId(), v.GetTableId(), v.GetIfindex())
+						printDroppedMembers(v)
 					}
 					// The per-VRF lines above are the success output; hand
 					// printOperationResult only the errors so it does not
@@ -120,6 +121,7 @@ func vrfCommand() *cli.Command {
 					b := resp.Msg.GetVrf().GetBridge()
 					fmt.Printf("vrf %s: bridge %s attached (bd_id=%d ifindex=%d)\n",
 						resp.Msg.GetVrf().GetName(), b.GetName(), b.GetBdId(), b.GetIfindex())
+					printDroppedMembers(resp.Msg.GetVrf())
 					return nil
 				},
 			},
@@ -325,15 +327,21 @@ func vrfCommand() *cli.Command {
 							fmt.Printf("vrf %s: member ports without an AC, whose encapsulation the VRF table drops: %s\n",
 								v.GetName(), strings.Join(m, ", "))
 						}
-						for _, d := range v.GetDroppedMembers() {
-							fmt.Printf("vrf %s: the last start of vinberod dropped %s from the members of %s: %s; "+
-								"join it again by command or in the config if it belongs there\n", v.GetName(), d.GetInterfaceName(), d.GetDevice(), d.GetReason())
-						}
+						printDroppedMembers(v)
 					}
 					return nil
 				},
 			},
 		},
+	}
+}
+
+// printDroppedMembers prints the ports that are no members of the VRF's device
+// or bridge any more because they belong elsewhere.
+func printDroppedMembers(v *v1.Vrf) {
+	for _, d := range v.GetDroppedMembers() {
+		fmt.Printf("vrf %s: vinberod dropped %s from the members of %s: %s; join it again by command or in the config if it belongs there\n",
+			v.GetName(), d.GetInterfaceName(), d.GetDevice(), d.GetReason())
 	}
 }
 

@@ -41,10 +41,12 @@ type ResourceManager struct {
 	closeGuard TableCloseGuard
 	// configDevices are the config's VRF devices (SetConfigVrfDevices).
 	configDevices []ConfigVrfDevice
-	// configPorts is what the config says about ports (SetConfigPorts).
+	// configPorts is what the config says about ports (SetConfigPorts), and
+	// acLookup finds the ACs there are now (SetACLookup).
 	configPorts ConfigPorts
-	// leftMembers are the members the start dropped from the records
-	// (DroppedMembers). Until startComplete the state file keeps them
+	acLookup    ACLookup
+	// leftMembers are the members the start, or a create repeated since,
+	// dropped from the records (DroppedMembers). Until startComplete the state file keeps them
 	// (withLeftMembersLocked).
 	leftMembers   []leftMember
 	startComplete bool
