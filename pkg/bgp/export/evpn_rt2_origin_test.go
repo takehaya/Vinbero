@@ -659,6 +659,15 @@ func TestAutoESIWithheldHostLeaves(t *testing.T) {
 	if n := len(h.bds[100].unsettled); n != 0 {
 		t.Fatalf("%d MACs held back", n)
 	}
+	// "fdb delete" does not report the entry.
+	h.entries[adMAC.String()] = h.row
+	h.OnLocalMAC(100, adMAC, true)
+	delete(h.entries, adMAC.String())
+	h.WithdrawGoneMACs()
+	h.WithdrawGoneMACs()
+	if st := h.bds[100]; len(st.unsettled) != 0 || len(st.local) != 0 {
+		t.Fatalf("held back %v, local %v", st.unsettled, st.local)
+	}
 }
 
 // A push that fails while a pass or an event brings the routes in line is

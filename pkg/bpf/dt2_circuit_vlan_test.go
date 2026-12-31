@@ -458,14 +458,16 @@ func TestLearnedOnSegment(t *testing.T) {
 	if !m.LearnedOnSegment(100, mac, esi) || !m.LearnedOnSegment(100, other, esi) {
 		t.Fatal("a port with all circuits on the segment does not match")
 	}
+	for name, e := range map[string]FdbEntry{"remote": {IsRemote: 1, Oif: 7}, "static": {IsStatic: 1, Oif: 7}} {
+		must(t, name, h.objs.FdbMap.Put(buildFdbKey(100, mac), &e))
+		if m.LearnedOnSegment(100, mac, esi) {
+			t.Fatalf("%s entry treated as learned", name)
+		}
+	}
+	must(t, "learned again", h.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{Oif: 7}))
 	must(t, "delete untagged", m.DeleteHeadendL2(7, 0))
 	must(t, "untagged circuit on no segment", m.CreateHeadendL2(7, 0, headendL2TestEntry(100), [ESILen]byte{}))
 	if m.LearnedOnSegment(100, mac, esi) || !m.LearnedOnSegment(100, other, esi) {
 		t.Fatal("a row that names its circuit follows the others of the port")
-	}
-	must(t, "delete tagged", m.DeleteHeadendL2(7, 100))
-	must(t, "remote", h.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{IsRemote: 1, Oif: 7}))
-	if m.LearnedOnSegment(100, mac, esi) {
-		t.Fatal("remote entry treated as local")
 	}
 }
