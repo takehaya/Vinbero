@@ -649,7 +649,7 @@ vinbero srp list
 | `create` | `--route-type`（必須: `isd \| dsd \| t1st \| t2st`）、`--rd`（必須）、`--route-targets`、`--prefix`、`--address`、`--teid`、`--teid-len`（既定 `32`）、`--qfi`、`--rqi`（保持のみで T1ST NLRI には非載置）、`--endpoint`、`--source`、`--segment-id2`、`--segment-id4`、`--sid`、`--next-hop`（任意、既定 `bgp.global.next_hop`） | ローカル MUP 経路を作成して BGP へ広告する |
 | `update` | `create` と同一 | ローカル MUP 経路を置換して再広告する |
 | `delete` | `--route-type`（必須）、`--rd`（必須）、`--prefix`（`isd`/`t1st`）、`--address`（`dsd`）、`--teid`（`t2st` 用、`t1st` は `rd + prefix` がキーのため無視）、`--teid-len`（既定 `32`）、`--endpoint`（`t2st`） | ローカル MUP 経路を削除して BGP から撤回する |
-| `list` | なし（グローバル `--json` 対応） | このノードが広告している MUP 経路を一覧表示する（`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`, `TEID_LEN`, `RQI`, `ROUTE_TARGETS`, `ROUTE_TARGETS_DERIVED`） |
+| `list` | なし（グローバル `--json` 対応） | このノードが広告している MUP 経路を一覧表示する（`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`, `TEID_LEN`, `RQI`, `ROUTE_TARGETS`, `ROUTE_TARGETS_DERIVED`）。SID がない場合や route target が空の場合は、該当する列に `-` を表示する |
 
 ```bash
 vinbero mup create --route-type t1st --rd 65000:100 --route-targets 65000:100 \

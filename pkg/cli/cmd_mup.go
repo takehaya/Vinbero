@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -91,10 +90,10 @@ func mupCommand() *cli.Command {
 							mupListLocator(r),
 							fmt.Sprintf("%d", r.GetTeid()),
 							r.GetNextHop(),
-							r.GetSrv6Sid(),
+							orDash(r.GetSrv6Sid()),
 							fmt.Sprint(r.GetTeidLen()),
 							fmt.Sprint(r.GetRqi()),
-							strings.Join(r.GetRouteTargets(), ","),
+							joinOrDash(r.GetRouteTargets()),
 							fmt.Sprint(r.GetRouteTargetsDerived()),
 						})
 					}

@@ -66,6 +66,7 @@ func TestMupList(t *testing.T) {
 	}
 	list := &rpc[v1.MupListRequest, v1.MupListResponse]{procedure: vinberov1connect.MupServiceMupListProcedure,
 		resp: &v1.MupListResponse{Routes: []*v1.BgpMupRoute{route("isd", 0), route("dsd", 0), route("t1st", 0x1234), route("t2st", 100)}}}
+	list.resp.Routes[2].Srv6Sid = ""
 	list.resp.Routes[2].Rqi = 1
 	list.resp.Routes[3].TeidLen = 30
 	list.resp.Routes[3].RouteTargetsDerived = true
@@ -78,7 +79,7 @@ func TestMupList(t *testing.T) {
 	checkRows(t, out, []map[string]string{
 		{"TYPE": "isd", "RD": "65000:isd", "PREFIX/ADDR/ENDPOINT": "10.0.0.0/24", "TEID": "0", "NEXT_HOP": "fc00::1", "SID": "fd00::isd"},
 		{"TYPE": "dsd", "RD": "65000:dsd", "PREFIX/ADDR/ENDPOINT": "192.0.2.10", "SID": "fd00::dsd"},
-		{"TYPE": "t1st", "PREFIX/ADDR/ENDPOINT": "10.0.0.0/24", "TEID": "4660", "RQI": "1"},
+		{"TYPE": "t1st", "PREFIX/ADDR/ENDPOINT": "10.0.0.0/24", "TEID": "4660", "SID": "-", "RQI": "1", "ROUTE_TARGETS": "-", "ROUTE_TARGETS_DERIVED": "false"},
 		{"TYPE": "t2st", "PREFIX/ADDR/ENDPOINT": "192.0.2.20", "TEID": "100", "TEID_LEN": "30", "ROUTE_TARGETS": "65000:1,65000:2", "ROUTE_TARGETS_DERIVED": "true"},
 	})
 	checkJSON(t, run, list.resp.Routes, "mup", "list")
