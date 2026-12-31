@@ -148,7 +148,10 @@ weight は 1 始まりの自然な値で扱い、netlink の境界で変換し�
 
 `HeadendGroupService` で group の状態を参照できます。`vinbero headend-group list` が一覧を、`vinbero headend-group get <group-id>` が member の segment list、weight、policy、生死状態を返します。BGP と control plane plugin が作った group が対象です。この service に書き込み API はありません。
 
-prefix は group 側に記録されていないため、`headend_v4_map` と `headend_v6_map` を全 VRF にわたって走査し、`group_id` が一致する trigger エントリから逆引きします。applier のメモリ状態に依存しないため、書き手や再起動の有無にかかわらず同じ結果が得られます。`bd_peer_map` だけが参照する EVPN aliasing group の prefix は空です。表示形式は global VRF が prefix のみ、他 VRF が `10.2.0.0/24 vrf tenant-a` のように VRF 名付きです。該当 VRF が存在しない場合は `vrf_id=N` と表示します。
+prefix は group 側に記録されていないため、`headend_v4_map` と `headend_v6_map` を全 VRF にわたって走査し、`group_id` が一致する trigger エントリから逆引きします。applier のメモリ状態に依存しないため、書き手や再起動の有無にかかわらず同じ結果が得られます。
+trigger をまだ書き込んでいない group では、prefix が空のことがあります。
+`bd_peer_map` だけが参照する EVPN aliasing group の prefix は空です。
+表示形式は global VRF が prefix のみ、他 VRF が `10.2.0.0/24 vrf tenant-a` のように VRF 名付きです。該当 VRF が存在しない場合は `vrf_id=N` と表示します。
 
 liveness は、prober の報告がまだ無い状態と、実際に全 path が生存している状態を区別して出力します。データプレーン上はどちらも全 path を使うため挙動は同じですが、トラフィック転送の根拠を切り分ける際に意味が異なるためです。
 
