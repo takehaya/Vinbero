@@ -12,6 +12,21 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
+const defaultDFWait = 3 * time.Second
+
+// WithEVPNDFWait sets the RFC 7432 wait for all local segments.
+func WithEVPNDFWait(wait time.Duration) Option {
+	return func(a *Applier) {
+		if wait <= 0 {
+			return
+		}
+		if wait < 100*time.Millisecond {
+			a.logger.Warn("bgp.global.evpn_df_wait below 100ms can allow duplicate BUM delivery before peers process RT4", zap.Duration("wait", wait))
+		}
+		a.dfWait = wait
+	}
+}
+
 // Guarded by esMu. Keep the same timer until the first rank is installed.
 type dfTimers map[[bpf.ESILen]byte]*dfWait
 
@@ -33,22 +48,22 @@ func (d dfTimers) cancel(esi [bpf.ESILen]byte) {
 // RT4Sent starts the RFC 7432 section 8.5 wait only after a successful
 // local advertisement. The caller serializes advertisements with deletion.
 func (a *Applier) RT4Sent(esi [bpf.ESILen]byte) {
-	a.RT4SentFrom(esi, netip.Addr{})
+	a.RT4SentFrom(esi, netip.Addr{}, false)
 }
 
 // RT4SentFrom ties an exporter callback to the address the speaker accepted.
 // A link event may finish after an operator write replaced that address.
-func (a *Applier) RT4SentFrom(esi [bpf.ESILen]byte, origin netip.Addr) {
+func (a *Applier) RT4SentFrom(esi [bpf.ESILen]byte, origin netip.Addr, returning bool) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
 	if w := a.evpn.esWriting; w != nil && w.esi == esi {
 		w.rt4Sent, w.rt4Origin = true, origin
 		return
 	}
-	a.rt4SentLocked(esi, origin)
+	a.rt4SentLocked(esi, origin, returning)
 }
 
-func (a *Applier) rt4SentLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
+func (a *Applier) rt4SentLocked(esi [bpf.ESILen]byte, origin netip.Addr, returning bool) {
 	if w := a.evpn.dfTimers[esi]; w != nil {
 		if w.reset {
 			w.resume, w.origin = true, origin
@@ -60,10 +75,10 @@ func (a *Applier) rt4SentLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
 		}
 		a.evpn.dfTimers.cancel(esi)
 	}
-	a.startDFWaitLocked(esi, origin)
+	a.startDFWaitLocked(esi, origin, returning)
 }
 
-func (a *Applier) startDFWaitLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
+func (a *Applier) startDFWaitLocked(esi [bpf.ESILen]byte, origin netip.Addr, returning bool) {
 	entry, err := a.fdbBd.GetEsi(esi)
 	// An in-flight push can finish after the operator removed the entry.
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -75,7 +90,17 @@ func (a *Applier) startDFWaitLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
 	if err == nil && origin.IsValid() && origin != netip.AddrFrom16(entry.LocalPeSrcAddr) {
 		return
 	}
-	a.scheduleDFLocked(esi, &dfWait{origin: origin}, 3*time.Second)
+	wait, delay := &dfWait{origin: origin}, a.dfWait
+	// The previous rank proves discovery completed. Under esMu, a peer
+	// origin either participates now or triggers an immediate new election
+	// after publication. Reflected copies of our own origin count once.
+	if returning && err == nil && a.evpn.esHeld[esi] == nil && len(a.evpn.esOrigins.candidates(esi, origin)) == 1 {
+		if a.publishRankLocked(esi, entry, 1, 0) {
+			return
+		}
+		wait.elapsed, delay = true, time.Second
+	}
+	a.scheduleDFLocked(esi, wait, delay)
 }
 
 func (a *Applier) scheduleDFLocked(esi [bpf.ESILen]byte, wait *dfWait, delay time.Duration) {
@@ -111,52 +136,60 @@ func (a *Applier) retryResetLocked(esi [bpf.ESILen]byte, wait *dfWait) {
 	if w := a.evpn.esWriting; w != nil && w.esi == esi {
 		return
 	}
-	if a.clearRankLocked(esi) != nil {
+	if _, err := a.clearRankLocked(esi); err != nil {
 		return
 	}
 	a.evpn.dfTimers.cancel(esi)
 	if wait.resume {
-		a.startDFWaitLocked(esi, wait.origin)
+		a.startDFWaitLocked(esi, wait.origin, false)
 	}
 }
 
 // RT4Failed also clears a rank reused on replacement. With no timer, an
 // incoming RT4 cannot make the segment ready before a successful push.
 func (a *Applier) RT4Failed(esi [bpf.ESILen]byte) error {
+	_, err := a.RT4Lost(esi)
+	return err
+}
+
+// RT4Lost reports whether the loss cleared an elected rank outside a
+// restart hold. A cold start, unfinished wait or failed reset cannot prove
+// that discovery has completed.
+func (a *Applier) RT4Lost(esi [bpf.ESILen]byte) (bool, error) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
 	if w := a.evpn.esWriting; w != nil && w.esi == esi {
 		w.rt4Lost, w.rt4Sent = true, false
-		return nil
+		return false, nil
 	}
 	return a.rt4FailedLocked(esi)
 }
 
-func (a *Applier) rt4FailedLocked(esi [bpf.ESILen]byte) error {
+func (a *Applier) rt4FailedLocked(esi [bpf.ESILen]byte) (bool, error) {
 	if w := a.evpn.dfTimers[esi]; w != nil && w.reset {
 		w.resume = false
-		return nil
+		return false, nil
 	}
 	a.evpn.dfTimers.cancel(esi)
-	err := a.clearRankLocked(esi)
+	ready, err := a.clearRankLocked(esi)
 	if err != nil {
 		a.logger.Warn("clear EVPN DF rank, will retry", zap.String("esi", bpf.FormatESI(esi)), zap.Error(err))
 		a.scheduleDFLocked(esi, &dfWait{reset: true}, time.Second)
 	}
-	return err
+	return ready && err == nil && a.evpn.esHeld[esi] == nil, err
 }
 
-func (a *Applier) clearRankLocked(esi [bpf.ESILen]byte) error {
+func (a *Applier) clearRankLocked(esi [bpf.ESILen]byte) (bool, error) {
 	entry, err := a.fdbBd.GetEsi(esi)
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil || entry == nil || entry.DfMode != bpf.DFRFC7432 || entry.DfReady == 0 {
-		return err
+		return false, err
 	}
 	next := *entry
 	next.DfReady, next.DfCount, next.DfRank = 0, 0, 0
-	return a.writeRankLocked(esi, &next)
+	return true, a.writeRankLocked(esi, &next)
 }
 
 // DFOrigins returns the live candidate list. During graceful restart the
@@ -178,6 +211,9 @@ func (a *Applier) DFOrigins(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) ([]netip.
 			reason = "map write failed"
 		default:
 			reason = "waiting"
+			if a.dfWait != defaultDFWait {
+				reason += " (" + a.dfWait.String() + ")"
+			}
 		}
 	}
 	return a.evpn.esOrigins.candidates(esi, netip.AddrFrom16(entry.LocalPeSrcAddr)), held && entry.DfReady != 0 && reason == "", reason
@@ -208,15 +244,21 @@ func (a *Applier) electRFCLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, loca
 	if a.evpn.esHeld[esi] != nil || (wait != nil && wait.reset) || (entry.DfReady == 0 && (wait == nil || !wait.elapsed)) {
 		return
 	}
+	if a.publishRankLocked(esi, entry, uint8(len(origins)), uint8(slices.Index(origins, local))) {
+		a.evpn.dfTimers.cancel(esi)
+	}
+}
+
+func (a *Applier) publishRankLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, count, rank uint8) bool {
 	next := *entry
-	next.DfReady, next.DfCount, next.DfRank = 1, uint8(len(origins)), uint8(slices.Index(origins, local))
+	next.DfReady, next.DfCount, next.DfRank = 1, count, rank
 	if next != *entry {
 		if err := a.writeRankLocked(esi, &next); err != nil {
 			a.logger.Error("publish EVPN DF rank", zap.String("esi", bpf.FormatESI(esi)), zap.Error(err))
-			return
+			return false
 		}
 	}
-	a.evpn.dfTimers.cancel(esi)
+	return true
 }
 
 func (a *Applier) writeRankLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) error {

@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestLoad_BGPPeerDefaults pins that per-peer timer defaults survive the
@@ -536,6 +537,28 @@ func TestValidatePeersAndAuth_DuplicateTrimmedKeychainName(t *testing.T) {
 	for _, bad := range []string{"::ffff:0.0.0.0", "::ffff:224.0.0.1"} {
 		if err := (&BGPPeerConfig{Neighbor: bad}).Validate(); err == nil {
 			t.Fatalf("BGPPeerConfig(%s).Validate() = nil, want error", bad)
+		}
+	}
+}
+
+func TestEVPNDFWaitConfig(t *testing.T) {
+	cfg, err := Load("bgp: {}")
+	if err != nil || cfg.BGP.Global.EVPNDFWait != 3*time.Second {
+		t.Fatalf("default DF wait: cfg=%v err=%v", cfg, err)
+	}
+	const prefix = "bgp:\n  global:\n    evpn_df_wait: "
+	for value, want := range map[string]time.Duration{"200ms": 200 * time.Millisecond, "1ms": time.Millisecond, "3s": 3 * time.Second} {
+		cfg, err := Load(prefix + value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.BGP.Global.EVPNDFWait; got != want {
+			t.Errorf("wait %s did not load as %s", value, want)
+		}
+	}
+	for _, bad := range []string{"0s", "-1s", "200", "never"} {
+		if _, err := Load(prefix + bad); err == nil {
+			t.Errorf("accepted evpn_df_wait %q", bad)
 		}
 	}
 }

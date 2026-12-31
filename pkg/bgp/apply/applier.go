@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -107,6 +108,7 @@ type Applier struct {
 	localASN    uint32
 	srPolicy    *srPolicyTable
 	evpn        *evpnTable
+	dfWait      time.Duration
 	// prober mirrors the programmed ECMP groups into the liveness prober
 	// (default: no-op). Swapped in via SetProber before the session starts.
 	prober prober.Registry
@@ -241,6 +243,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		vpnGroups:    newVPNGroupTable(dp, localASN, logger),
 		rt5GW:        newRT5GWState(),
 		evpn:         newEVPNTable(),
+		dfWait:       defaultDFWait,
 		mupT1ST:      make(map[mupT1STKey]*mupSessionState),
 		mupT2ST:      make(map[mupT2STKey]*mupSessionState),
 		mupISD:       make(map[mupISDKey]*mupISDEntry),

@@ -162,7 +162,7 @@ func TestDFLinkOriginAfterReadFailure(t *testing.T) {
 		// The exporter acknowledged the old address while the map was
 		// unreadable. Only the election can detect the mismatch now.
 		f.esiGetErr = errors.New("map unavailable")
-		a.RT4SentFrom(testESI, netip.MustParseAddr("2001:db8::1"))
+		a.RT4SentFrom(testESI, netip.MustParseAddr("2001:db8::1"), true)
 		a.evpn.esMu.Lock()
 		f.esiGetErr = nil
 		a.evpn.esMu.Unlock()
@@ -266,7 +266,7 @@ type dfWirePE struct {
 
 func dfWireID(k int) [10]byte { return [10]byte{0, 2, 1, 2, 3, 4, byte(k + 1)} }
 
-func newDFMesh(t *testing.T, size int, maps []*bpf.MapOperations) []dfWirePE {
+func newDFMesh(t *testing.T, size int, maps []*bpf.MapOperations, opts ...Option) []dfWirePE {
 	t.Helper()
 	peers := make([]dfWirePE, size)
 	for i := range peers {
@@ -278,7 +278,7 @@ func newDFMesh(t *testing.T, size int, maps []*bpf.MapOperations) []dfWirePE {
 		if maps != nil {
 			dp = maps[i]
 		}
-		p.applier = NewApplier(dp, loc, vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		p.applier = NewApplier(dp, loc, vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), opts...)
 		t.Cleanup(p.applier.Close)
 		addr := netip.MustParseAddr(fmt.Sprintf("2001:db8::%d", i+1))
 		p.exporter = export.NewEVPNExporter(p.session.AsEVPNProducer(gobgp.ProducerExport), nil, loc, addr.String(), zap.NewNop())
@@ -478,6 +478,19 @@ func TestDFLinkManualDF(t *testing.T) {
 }
 
 func TestDFLinkWire(t *testing.T) {
+	t.Run("200ms", func(t *testing.T) {
+		const wait = 200 * time.Millisecond
+		p := newDFMesh(t, 2, nil, WithEVPNDFWait(wait))
+		waitDFMesh(t, p, "start", 1, 2)
+		p[0].links(false)
+		waitDFMesh(t, p, "PE2 took over", 2)
+		start := time.Now()
+		p[0].links(true)
+		waitDFMesh(t, p, "PE1 returned", 1, 2)
+		if time.Since(start) < wait {
+			t.Fatal("PE1 became ready before the configured wait")
+		}
+	})
 	t.Run("pair", func(t *testing.T) {
 		p := newDFMesh(t, 2, nil)
 		waitDFMesh(t, p, "start", 1, 2)

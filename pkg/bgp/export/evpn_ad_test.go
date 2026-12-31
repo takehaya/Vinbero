@@ -501,9 +501,9 @@ type recordingADDF struct {
 	sent, failed, legacy int
 }
 
-func (d *recordingADDF) LegacyRT4Changed(esiID, netip.Addr) { d.legacy++ }
-func (d *recordingADDF) RT4SentFrom(esiID, netip.Addr)      { d.sent++ }
-func (d *recordingADDF) RT4Failed(esiID) error              { d.failed++; return nil }
+func (d *recordingADDF) LegacyRT4Changed(esiID, netip.Addr)  { d.legacy++ }
+func (d *recordingADDF) RT4SentFrom(esiID, netip.Addr, bool) { d.sent++ }
+func (d *recordingADDF) RT4Lost(esiID) (bool, error)         { d.failed++; return false, nil }
 
 func TestAutoESIRetiringRT4Failure(t *testing.T) {
 	e, a, _ := newADExporter(t)

@@ -152,8 +152,8 @@ func TestRFCDFLinkDuringHold(t *testing.T) {
 		e := f.esis[testESI]
 		e.DfMode, e.DfCount, e.DfRank, e.DfReady = bpf.DFRFC7432, 3, 2, 1
 		e.DfPeSrcAddr = [16]byte{}
-		if err := a.RT4Failed(testESI); err != nil {
-			t.Fatal(err)
+		if ready, err := a.RT4Lost(testESI); err != nil || ready {
+			t.Fatalf("held rank qualified for immediate return: ready=%t err=%v", ready, err)
 		}
 		check := func(reason string) {
 			t.Helper()
@@ -168,7 +168,8 @@ func TestRFCDFLinkDuringHold(t *testing.T) {
 		check("RT4 not advertised")
 		counter := &dfReadCounter{fdbBdOps: a.fdbBd}
 		a.fdbBd = counter
-		a.RT4Sent(testESI)
+		// Even a return classified before the hold cannot skip discovery.
+		a.RT4SentFrom(testESI, netip.AddrFrom16(e.LocalPeSrcAddr), true)
 		check("waiting")
 		time.Sleep(3 * time.Second)
 		check("waiting for graceful restart")
@@ -327,4 +328,159 @@ func TestRFCDFHoldWithoutPeerInventory(t *testing.T) {
 	if e.DfCount != 2 || e.DfRank != 1 {
 		t.Fatalf("EOR kept old rank: %+v", e)
 	}
+}
+
+func TestRFCDFWaitWarning(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core), WithEVPNDFWait(100*time.Millisecond))
+	if logs.Len() != 0 {
+		t.Fatal("warned at the recommended minimum")
+	}
+	WithEVPNDFWait(time.Millisecond)(a)
+	if logs.FilterMessageSnippet("evpn_df_wait").Len() != 1 || a.dfWait != time.Millisecond {
+		t.Fatal("short wait should warn once and still take effect")
+	}
+}
+
+func rfcLink(t *testing.T, n int, auto, boot bool, wait time.Duration) *esiSpeaker {
+	t.Helper()
+	p := newESISpeaker(t, n, auto)
+	if wait > 0 {
+		WithEVPNDFWait(wait)(p.a)
+	}
+	if boot {
+		start := p.exp.DeferAutoDF()
+		defer start()
+	}
+	e := p.esis[testESI]
+	e.DfMode = bpf.DFRFC7432
+	if err := p.exp.ConfigureES(testESI, fmt.Sprintf("10.0.0.%d:1", n), e.LocalPeSrcAddr, true, auto); err != nil {
+		t.Fatal(err)
+	}
+	if boot {
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if e.DfReady != 0 || p.a.evpn.dfTimers[testESI] != nil {
+			t.Fatal("boot replay spent the wait before the speaker was ready")
+		}
+	}
+	return p
+}
+
+func TestRFCDFSoleReturn(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		for _, boot := range []bool{false, true} {
+			t.Run(fmt.Sprintf("auto=%t/boot=%t", auto, boot), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					p := rfcLink(t, 1, auto, boot, 0)
+					e := p.esis[testESI]
+					time.Sleep(2999 * time.Millisecond)
+					synctest.Wait()
+					if e.DfReady != 0 {
+						t.Fatal("empty membership skipped discovery")
+					}
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+					if !e.IsDF(100) {
+						t.Fatal("default wait did not expire at three seconds")
+					}
+					p.exp.CircuitPortChanged(7, false)
+					if e.DfReady != 0 {
+						t.Fatal("rank survived loss")
+					}
+					p.exp.CircuitPortChanged(7, true)
+					if !e.IsDF(100) || e.DfRank != 0 || e.DfCount != 1 || p.a.evpn.dfTimers[testESI] != nil {
+						t.Fatalf("sole PE did not resume synchronously: %+v", e)
+					}
+				})
+			})
+		}
+	}
+}
+
+func peerOrigin(n int) bgp.RouteEvent {
+	ev := esPath(fmt.Sprintf("10.0.0.%d:1", n), "192.0.2.10", 1)
+	ev.EVPN.IPAddr = fmt.Sprintf("2001:db8::%d", n)
+	ev.EVPN.DFEC = true
+	return ev
+}
+
+func TestRFCDFReturnPeerTiming(t *testing.T) {
+	for _, wait := range []time.Duration{0, 200 * time.Millisecond} {
+		t.Run(wait.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				left, right := rfcLink(t, 1, false, false, wait), rfcLink(t, 2, false, false, wait)
+				l, r := left.esis[testESI], right.esis[testESI]
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				left.exp.CircuitPortChanged(7, false)
+				left.a.Apply(peerOrigin(1)) // reflected local origin
+				left.exp.CircuitPortChanged(7, true)
+				if !l.IsDF(101) {
+					t.Fatal("reflected self counted as a peer")
+				}
+				// A new origin during the skipped wait re-elects immediately.
+				left.a.Apply(peerOrigin(2))
+				right.a.Apply(peerOrigin(1))
+				for _, v := range []uint32{100, 101} {
+					if l.IsDF(v) == r.IsDF(v) || l.IsDF(v) != (v == 100) {
+						t.Fatalf("late peer, V=%d: left=%+v right=%+v", v, l, r)
+					}
+				}
+				left.exp.CircuitPortChanged(7, false)
+				gone := peerOrigin(1)
+				gone.IsWithdraw = true
+				right.a.Apply(gone)
+				left.exp.CircuitPortChanged(7, true)
+				if !r.IsDF(100) || l.DfReady != 0 {
+					t.Fatal("known peer should remain DF until the advertisement arrives")
+				}
+				if wait == 0 {
+					wait = 3 * time.Second
+				} else if _, _, reason := left.a.DFOrigins(testESI, l); reason != "waiting (200ms)" {
+					t.Fatalf("configured wait missing from es list: %q", reason)
+				}
+				time.Sleep(50 * time.Millisecond)
+				right.a.Apply(peerOrigin(1))
+				if r.IsDF(100) || !r.IsDF(101) {
+					t.Fatal("ready peer did not cede at receipt")
+				}
+				time.Sleep(wait - 51*time.Millisecond)
+				synctest.Wait()
+				if l.DfReady != 0 {
+					t.Fatal("returning PE elected too early")
+				}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				if !l.IsDF(100) || l.IsDF(101) {
+					t.Fatal("returning PE missed the configured deadline")
+				}
+			})
+		})
+	}
+}
+
+func TestRFCDFReturnDuringDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := rfcLink(t, 1, false, false, 0)
+		p.exp.CircuitPortChanged(7, false)
+		p.exp.CircuitPortChanged(7, true)
+		e := p.esis[testESI]
+		if _, _, reason := p.a.DFOrigins(testESI, e); reason != "waiting" {
+			t.Fatal("flap skipped incomplete discovery")
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		p.exp.CircuitPortChanged(7, false)
+		p.a.SetESBook(&retryRankBook{fakeDFBook: &fakeDFBook{fh: p.fakeHeadend}})
+		p.exp.CircuitPortChanged(7, true)
+		if _, _, reason := p.a.DFOrigins(testESI, e); reason != "map write failed" {
+			t.Fatalf("failed immediate publication: %q", reason)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !e.IsDF(100) {
+			t.Fatal("failed immediate rank write did not retry")
+		}
+	})
 }
