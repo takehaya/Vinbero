@@ -854,6 +854,7 @@ link の状態変化に伴う RT4 の広告や取り下げに失敗した場合�
 - BD 全体に 1 つの DF 判定が適用される場合があります。ESI を持つ回線が停止して自 PE が DF から外れると、ほかの port で通信が続いていても、そこにリモート BUM が届かなくなります。回線を登録していない bridge member や、流れているフレームと VLAN が異なる AC も対象です。
 - `rfc7432` では、ほかの PE は RT4 を受け取るとすぐに復旧した PE に担当を戻します。segment に PE が 1 台しかない場合でも、回線が復旧するたびに RT4 を再広報してから約 3 秒待って転送を始めます。これより短い間隔で停止と復旧を繰り返すと、その PE の担当する service に BUM が届かない状態が続きます。graceful restart 中は、前回の状態の保持が終わるまで転送を再開できません。
 - `legacy` では回線が停止しても自 PE を DF と表示することがあります。復旧後、RT4 が伝わるまでの間に BUM が重複したり CE に戻ったりすることがあります。
+- `legacy` では、回線の状態に応じて自分の RT4 を取り下げたり再広報したりしたときに `esi_map` の読み書きに失敗すると、1 秒ごとに DF 選出を再試行します。他の PE の RT4 を受信したときの選出に失敗した場合は、次の選出の機会まで待ちます。手動指定した DF によっては、読み書きが復旧するまで DF が不在になります。回線が復旧した PE が RT4 の広報に失敗すると、1 秒ごとの再試行で広報に成功するまで、2 台の PE が BUM を転送することがあります。
 - `legacy` では、いずれかの PE が回線の停止や復旧に伴って RT4 を取り下げたり再広報したりすると、手動指定した DF が変わることがあります。回線の状態が変わっても手動指定を維持するには、全 PE で `--df-link-tracking off` を指定するか、全 PE で `--rd` を省略して RT4 を使わずに運用します。どちらの場合も回線の停止に応じた DF の自動交代は行いません。
 - v0.2.1 の PE は自分の回線が停止しても RT4 を取り下げません。DF になり得るすべての PE を更新してください。
 
@@ -1036,7 +1037,7 @@ DF 選出の設定は PE 間で揃えてください。
     state file には手動指定したアドレスが残ります。
     再起動時には選出結果をもとに表示を更新し、復元した指定については交代のログを出しません。
   - EVPN auto-advertise が有効で `rd` を持つ segment は、自 PE の RT4 を使って他 PE が選出するため、RT4 の送出成否にかかわらず常に election に任せます。起動時・`es create` 時・RT4 受信時に選出します。ただし `local_pe_src_addr` が routable でない segment は RT4 が広報されず、他 PE はこの PE を除いて選出します。この PE 自身は自アドレスを含めて最小を選び、自アドレスが IPv4-mapped なら DF を書きません。EVPN を運ばない BGP session 環境では全 PE が自分を選んでしまうため、`rd` を付けないでください。
-  - 手動広報した RT4 (`bgp advertise-evpn-es`) は考慮しないため、手動広報する segment には手動 DF を設定しないでください。`es create`、`es df-set`、`es df-clear` の応答と `es list` は election 後の `esi_map` 上の DF を返し、state file には operator 指定の DF を保持します。
+  - 手動広報した RT4 (`bgp advertise-evpn-es`) は考慮しないため、手動広報する segment には手動 DF を設定しないでください。`es create`、`es df-set`、`es df-clear` の応答と `es list` は election 後の `esi_map` 上の DF を返し、state file には operator 指定の DF を保持します。保存中は、変更がすでに `esi_map` に反映されていても、`es list` には変更前の確定した segment が表示されます。
 - `local_pe_src_addr` と RT4 広報の検証規則は次のとおりです。
   - `rd` 付きで `es create` した segment の自動広報 RT4 では、NLRI の originating router IP と next hop の両方に `local_pe_src_addr` を設定し、`bgp.global.next_hop` は使いません。前述のとおり、RT4 による split horizon の判定では、この next hop と外側の送信元を照合します。route reflector で next hop を書き換えると `legacy` の DF 選出と両方式の split-horizon に影響します。
   - `es create` で `local_pe_src_addr` を変更すると、アドレスが NLRI の一部で自動置換されないため、`rd` の変更有無にかかわらず旧アドレスの RT4 を撤去してから新 RT4 を広告します。

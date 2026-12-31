@@ -308,7 +308,10 @@ func TestEsListDuringCreate(t *testing.T) {
 		// Create still holds opMu while the state file is being saved.
 		done := make(chan error, 1)
 		go func() {
-			_, err := s.EsList(t.Context(), connect.NewRequest(&v1.EsListRequest{}))
+			list, err := s.EsList(t.Context(), connect.NewRequest(&v1.EsListRequest{}))
+			if err == nil && len(list.Msg.Entries) != 0 {
+				err = errors.New("list showed an uncommitted create")
+			}
 			done <- err
 		}()
 		select {
@@ -360,8 +363,15 @@ func TestManualDFResponseSnapshot(t *testing.T) {
 	}
 	wrote = false
 	list, err := s.EsList(t.Context(), connect.NewRequest(&v1.EsListRequest{}))
-	if !wrote || err != nil || len(list.Msg.Entries) != 1 || list.Msg.Entries[0].ReplacedDfPeSrcAddr != "" {
+	// The write ran after the list took its snapshot. Its new DF and
+	// cleared replacement belong together in the next list.
+	if !wrote || err != nil || len(list.Msg.Entries) != 1 || list.Msg.Entries[0].DfPeSrcAddr != "fc00::1" || list.Msg.Entries[0].ReplacedDfPeSrcAddr != "fc00::2" {
 		t.Errorf("write during list = %t, list: %v %v", wrote, list, err)
+	}
+	s.evpn = s.evpn.(dfStatusHook).EvpnEsHook
+	list, err = s.EsList(t.Context(), connect.NewRequest(&v1.EsListRequest{}))
+	if err != nil || len(list.Msg.Entries) != 1 || list.Msg.Entries[0].DfPeSrcAddr != "fc00::3" || list.Msg.Entries[0].ReplacedDfPeSrcAddr != "" {
+		t.Errorf("list after write: %v %v", list, err)
 	}
 }
 
@@ -506,5 +516,126 @@ func TestDFLinkList(t *testing.T) {
 	}
 	if x := list(); !x.Rt4Advertised || !strings.Contains(x.Rt4Pending, "session busy") || x.DfNotReadyReason != "RT4 withdrawal pending" || len(x.Origins) != 0 {
 		t.Fatalf("only the previous origin is still advertised: %v", x)
+	}
+}
+
+func TestEsListCommittedDF(t *testing.T) {
+	s, a, _, store := dfTestServer(t)
+	s.segments.SetRT4AutoAdvertise(true)
+	const raw = "01:00:00:00:00:00:00:00:01:00"
+	id, _ := bpf.ParseESI(raw)
+	if _, err := s.createOne(&v1.EthernetSegment{Esi: raw, LocalAttached: true, LocalPeSrcAddr: "fc00::2", Rd: "10.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EsSetDf(t.Context(), connect.NewRequest(&v1.EsSetDfRequest{Esi: raw, DfPeSrcAddr: "fc00::2"})); err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeEthernetSegment, RD: "65000:2", ESI: id, ESImportRT: "01:00:00:00:00:01", NextHop: "fc00::1",
+	}})
+
+	check := func() {
+		t.Helper()
+		resp, err := s.EsList(t.Context(), connect.NewRequest(&v1.EsListRequest{}))
+		if err != nil || len(resp.Msg.Entries) != 1 {
+			t.Fatalf("list: %v %v", resp, err)
+		}
+		e := resp.Msg.Entries[0]
+		if e.DfPeSrcAddr != "fc00::1" || e.ReplacedDfPeSrcAddr != "fc00::2" || e.Rd != "10.0.0.1:1" || e.GetDfLinkTracking() != "auto" {
+			t.Errorf("wanted the committed segment during and after rollback, got %v", e)
+		}
+	}
+	check()
+	store.setSave(func() error {
+		check()
+		return errors.New("disk full")
+	})
+	if _, err := s.EsSetDf(t.Context(), connect.NewRequest(&v1.EsSetDfRequest{Esi: raw, DfPeSrcAddr: "fc00::3"})); err == nil {
+		t.Fatal("expected save failure")
+	}
+	check()
+	store.setSave(func() error {
+		check()
+		return errors.New("disk full")
+	})
+	if _, err := s.deleteOne(id); err == nil {
+		t.Fatal("expected delete to roll back")
+	}
+	check()
+	// A segment with no current DF cannot report a displaced choice.
+	out := &v1.EthernetSegment{}
+	describeLegacyDF(&bpf.EsiEntry{LocalAttached: 1}, out, a.ReplacedDF(id))
+	if out.ReplacedDfPeSrcAddr != "" {
+		t.Fatal("reported a replacement without a current DF")
+	}
+}
+
+// Deliver a peer RT4 just as a command reads its replacement status.
+type dfReadHook struct {
+	dfController
+	apply func()
+}
+
+func (h dfReadHook) WithDFReplacements(read func(func([bpf.ESILen]byte) [16]byte)) {
+	h.apply()
+	h.dfController.WithDFReplacements(read)
+}
+
+func TestDFReplyDuringElection(t *testing.T) {
+	s, a, _, _ := dfTestServer(t)
+	const raw = "01:00:00:00:00:00:00:00:01:00"
+	id, _ := bpf.ParseESI(raw)
+	if _, err := s.createOne(&v1.EthernetSegment{Esi: raw, LocalAttached: true, LocalPeSrcAddr: "fc00::2"}); err != nil {
+		t.Fatal(err)
+	}
+	s.df = dfReadHook{a, func() {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeEthernetSegment, RD: "65000:2", ESI: id, ESImportRT: "01:00:00:00:00:01", NextHop: "fc00::1",
+		}})
+	}}
+	resp, err := s.EsSetDf(t.Context(), connect.NewRequest(&v1.EsSetDfRequest{Esi: raw, DfPeSrcAddr: "fc00::2"}))
+	if err != nil || resp.Msg.Updated.DfPeSrcAddr != "fc00::1" || resp.Msg.Updated.ReplacedDfPeSrcAddr != "fc00::2" {
+		t.Fatalf("inconsistent reply: %v %v", resp, err)
+	}
+}
+
+type dfReplyMaps struct {
+	*bpf.MapOperations
+	fail bool
+}
+
+func (m *dfReplyMaps) GetEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	if m.fail {
+		return nil, errors.New("map unavailable")
+	}
+	return m.MapOperations.GetEsi(esi)
+}
+
+func TestDFReplyReadOutage(t *testing.T) {
+	s, _, _, store := dfTestServer(t)
+	maps := &dfReplyMaps{MapOperations: s.mapOps}
+	book := vinbero.NewEthernetSegments(maps, store, nil)
+	a := apply.NewApplier(maps, locator.NewManager(), vrfbgp.NewManager(), esNoFIB{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	a.SetESBook(book)
+	s.SetSegments(book)
+	s.SetOperatorWrite(a.WriteOperatorES)
+	s.SetOperatorDFWrite(a.WriteOperatorDF)
+	s.df = a
+	const raw = "01:00:00:00:00:00:00:00:01:00"
+	id, _ := bpf.ParseESI(raw)
+	if _, err := s.createOne(&v1.EthernetSegment{Esi: raw, LocalAttached: true, LocalPeSrcAddr: "fc00::2"}); err != nil {
+		t.Fatal(err)
+	}
+	store.setSave(func() error {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeEthernetSegment, RD: "65000:2", ESI: id, ESImportRT: "01:00:00:00:00:01", NextHop: "fc00::1",
+		}})
+		maps.fail = true
+		return nil
+	})
+	resp, err := s.EsSetDf(t.Context(), connect.NewRequest(&v1.EsSetDfRequest{Esi: raw, DfPeSrcAddr: "fc00::2"}))
+	if err != nil || resp.Msg.Updated.DfPeSrcAddr != "fc00::1" || resp.Msg.Updated.ReplacedDfPeSrcAddr != "fc00::2" {
+		t.Fatalf("lost the successful election during a read outage: %v %v", resp, err)
 	}
 }

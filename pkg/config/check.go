@@ -58,9 +58,13 @@ func parseDocument(s string) (*yaml.Node, error) {
 // over null keys. It names at most maxReported of them and counts the rest,
 // so the error stays small however many a file holds.
 func checkDocument(doc *yaml.Node) error {
+	return checkValues(doc.Content, configType)
+}
+
+func checkValues(nodes []*yaml.Node, t reflect.Type) error {
 	c := checker{seen: map[visit]bool{}, reported: map[*yaml.Node]bool{}}
-	for _, root := range doc.Content {
-		c.value(root, configType, nil)
+	for _, root := range nodes {
+		c.value(root, t, nil)
 	}
 	if len(c.errs) == 0 {
 		return nil
@@ -69,6 +73,22 @@ func checkDocument(doc *yaml.Node) error {
 		c.errs = append(c.errs, fmt.Sprintf("and %d more", c.omitted))
 	}
 	return errors.New("invalid config:\n  " + strings.Join(c.errs, "\n  "))
+}
+
+// EmptyPluginSlot is one startup policy. Validate before decoding so that
+// null keys and duplicate keys written through aliases cannot disappear.
+type EmptyPluginSlot struct {
+	MapType string `yaml:"map_type"`
+	Slot    uint32 `yaml:"slot"`
+	Action  string `yaml:"action"`
+}
+
+func (s *EmptyPluginSlot) UnmarshalYAML(n *yaml.Node) error {
+	type record EmptyPluginSlot
+	if err := checkValues([]*yaml.Node{n}, reflect.TypeFor[record]()); err != nil {
+		return err
+	}
+	return n.Decode((*record)(s))
 }
 
 // maxReported is the number of problems checkDocument names in its error.

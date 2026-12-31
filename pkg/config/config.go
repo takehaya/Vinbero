@@ -648,6 +648,9 @@ func (c *Config) BpfConstants() map[string]any {
 }
 
 type SettingConfig struct {
+	// Decode each record at startup so a malformed one cannot hide later slots.
+	EmptyPluginSlots yaml.Node `yaml:"empty_plugin_slots,omitempty"`
+
 	Entries         EntriesConfig       `yaml:"entries,omitempty"`
 	EnableStats     bool                `yaml:"enable_stats,omitempty" default:"false"`
 	StatePath       string              `yaml:"state_path,omitempty"`                      // Path for resource state file (default: /var/lib/vinbero/state.json)
