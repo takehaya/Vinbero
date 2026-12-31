@@ -276,7 +276,7 @@ func TestCapacityRetryDuringFailedReplay(t *testing.T) {
 		a.Apply(mupT1ST("65000:2", ue, capacityAddr(0), 1, 9, ""))
 		a.Apply(capacityT2ST(0))
 		listErr := errors.New("snapshot interrupted")
-		err := a.ReplayAndReconcile(func(scope ReplayScope) error {
+		err := a.ReplayFamiliesAndReconcile([]bgp.Family{bgp.FamilyMUPIPv4}, func(scope ReplayScope) error {
 			return scope(func() error {
 				a.Apply(capacityISD(0))
 				a.Apply(mupDSD("65000:3", "10.0.0.1", 1, 1, capacitySID))
@@ -473,6 +473,54 @@ func TestCapacityRetrySummarizesReplayRefusals(t *testing.T) {
 	a.Apply(extra)
 	if logs.Len() != 1 {
 		t.Error("live refusal missing its own warning")
+	}
+}
+
+// Another replay can admit a route while the batch is waiting. Keep
+// uncovered families and any release after a refusal within the snapshot.
+func TestCapacityRetryInterveningReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		alsoV6, releaseDuring bool
+		want                  []bgp.Family
+	}{
+		{name: "admitted"},
+		{name: "other family", alsoV6: true, want: []bgp.Family{bgp.FamilyMUPIPv6}},
+		{name: "new release", releaseDuring: true, want: []bgp.Family{bgp.FamilyMUPIPv4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, _ := evpnApplier(t)
+				defer a.Close()
+				var requests capacityRequests
+				a.SetCapacityRetry(requests.record)
+				fillCapacity(a, maxMUPDiscoveryRoutes, capacityISD)
+				extra := capacityISD(maxMUPDiscoveryRoutes)
+				a.Apply(extra)
+				if tc.alsoV6 {
+					v6 := mupISD("65000:1", "2001:db8::/64", capacitySID, bgp.SIDStructure{})
+					v6.Family = bgp.FamilyMUPIPv6
+					a.Apply(v6)
+				}
+				a.Apply(withdrawn(capacityISD(0)))
+				time.Sleep(time.Second)
+				err := a.ReplayFamiliesAndReconcile([]bgp.Family{bgp.FamilyMUPIPv4}, func(scope ReplayScope) error {
+					return scope(func() error {
+						a.Apply(extra)
+						if tc.releaseDuring {
+							a.Apply(capacityISD(maxMUPDiscoveryRoutes + 1))
+							a.Apply(withdrawn(capacityISD(1)))
+						}
+						return nil
+					})
+				})
+				if err != nil || a.mupISD[mupISDKey{rd: extra.MUP.RD, prefix: extra.MUP.Prefix}] == nil {
+					t.Fatalf("intervening replay did not admit the waiting route, err %v", err)
+				}
+				time.Sleep(9 * time.Second)
+				requests.check(t, tc.want...)
+			})
+		})
 	}
 }
 

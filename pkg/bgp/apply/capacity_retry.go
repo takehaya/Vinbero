@@ -64,6 +64,7 @@ type capacityRetry struct {
 	pending   capacityBatch // waiting for the timer or callback
 	requested capacityBatch // handed to the replayer
 	rejected  capacityBatch // refused during this scoped delivery
+	renewed   capacityBatch // released after a refusal in that same delivery
 	refusals  int
 	delay     [capacityTables]time.Duration
 	timer     *time.Timer
@@ -118,6 +119,10 @@ func (a *Applier) finishCapacityReplay(families []bgp.Family, err error) {
 			}
 		}
 	}
+	c.renewed = capacityBatch{}
+	if c.pending == (capacityBatch{}) {
+		c.stopTimerLocked()
+	}
 	n := c.refusals
 	c.refusals, c.rejected = 0, capacityBatch{}
 	c.mu.Unlock()
@@ -134,7 +139,11 @@ func (c *capacityRetry) settleLocked(delivered refusedFamilies, first, last capa
 		// A clean snapshot also settles old refusals for which no
 		// slot has opened yet. Keep refusals from this delivery.
 		c.refused[i] &^= delivered &^ c.rejected[i]
-		retried := c.requested[i]&delivered != 0
+		// An intervening snapshot also covers a batch still waiting.
+		// A slot opened after a refusal needs another snapshot.
+		covered := c.pending[i] & delivered &^ c.renewed[i]
+		c.pending[i] &^= covered
+		retried := c.requested[i]&delivered != 0 || covered != 0
 		c.requested[i] &^= delivered
 		// Both MUP families share one limit and one delay.
 		if retried && c.rejected[i]&delivered != 0 {
@@ -170,13 +179,19 @@ func (a *Applier) retryAfterReleaseLocked(table capacityTable) {
 			// will only update the stored delay when delivery ends.
 			delay = c.doubledDelayLocked(table)
 		}
-		c.timer = time.AfterFunc(delay, func() {
+		var timer *time.Timer
+		timer = time.AfterFunc(delay, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			if c.timer != timer {
+				return // a completed replay cancelled this batch
+			}
 			c.timer = nil
 			a.flushCapacityRetryLocked()
 		})
+		c.timer = timer
 	}
+	c.renewed[table] |= c.refused[table] & c.rejected[table]
 	c.pending[table] |= c.refused[table]
 	c.refused[table] = 0
 }
@@ -223,6 +238,10 @@ func (c *capacityRetry) stop() {
 	defer c.mu.Unlock()
 	c.closed = true
 	c.pending = capacityBatch{}
+	c.stopTimerLocked()
+}
+
+func (c *capacityRetry) stopTimerLocked() {
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
