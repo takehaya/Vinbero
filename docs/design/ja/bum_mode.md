@@ -72,6 +72,7 @@ xdp モードの BD ではカーネルの bridge が MAC を学習しません�
 tc モード（fallback を含みます）でも watcher は `fdb_event_rb` を読み、ホストが戻っても bridge が通知を出さない場合に備えます。
 AC の port 自体をその BD の bridge に所属させてください。
 Ethernet Segment 上では、`--auto-esi-routes` が有効で、受信 RT2 の ESI が回線の 0 以外の ESI と一致するときだけ、XDP がその送信元 MAC を通知します。
+この設定が有効なら、どちらのモードでも、core から動的に学習した remote entry をホストからのフレームで local entry に戻せます。
 通知を取りこぼした場合は、条件を満たす次のフレームか bridge の学習通知が必要です。
 
 エージングの動作もモードで異なります。tc モードでは bridge が保持するローカル MAC を既定 300 秒の bridge エージングで消し、RT2 を取り下げます。bridge にない MAC（リモート通信のみのホストを XDP が再学習したもの）は、`fdb_aging_seconds: 0` でも 300 秒未使用で消して RT2 を取り下げます。xdp モードの MAC は bridge に載りません。そのため `fdb_aging_seconds: 0` のときは vinberod が 30 秒ごとに確認し、300 秒未使用のローカル MAC を消して RT2 を取り下げ、あわせて通知漏れを補います。

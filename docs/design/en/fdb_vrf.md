@@ -129,6 +129,7 @@ A source MAC with the group bit set (broadcast or multicast) is not learned, and
 In tc mode XDP can report a returning MAC held by an RT2 even if the bridge silently refreshes its entry.
 The AC port must belong to the BD's bridge.
 On an Ethernet Segment the report also requires `--auto-esi-routes` and an RT2 with the same nonzero ESI.
+With this option, a local frame can also reclaim a dynamic remote entry learned from the core in either mode.
 In both modes End.DT2U preserves a dynamic local entry for 30 seconds after the last local learn if the circuit has this option and the outer source matches a member's RT4 next hop.
 
 ### BPF maps

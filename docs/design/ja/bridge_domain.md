@@ -244,7 +244,7 @@ tag は回線に固有であり、それを知っているのは回線を持つ 
 
 XDP のローカル学習はリモートエントリを上書きしません。End.DT2 で PE3 の先にいると学習した MAC の記録が、H.Encaps.L2 側のローカル学習で壊されるのを防ぐためです。ローカルフレームはリモートエントリの経過時間も更新しないため、自 PE へ移ってきたホストのフレームがリモートエントリを生かし続けることはありません。
 
-control plane が MAC を引き継ぐ契機はモードで異なります。xdp モードの BD では学習で置き換えられない MAC の通知を使い、tc モードの BD では bridge の通知か、受信 RT2 に対する XDP の通知を使います。引き継ぎが起きない場合、`fdb_aging_seconds` が 0 より大きければ動的に学習したリモートエントリは ageing で消え、ホストの次のフレームでローカルとして学習されます。
+control plane が MAC を引き継ぐ契機はモードで異なります。xdp モードの BD では学習で置き換えられない MAC の通知を使い、tc モードの BD では bridge の通知か、受信 RT2 に対する XDP の通知を使います。`--auto-esi-routes` が有効な segment では、どちらのモードでも、ホストから再びフレームが届くと XDP の通知で動的な remote entry を local entry に戻せます。引き継ぎが起きない場合、`fdb_aging_seconds` が 0 より大きければ動的に学習したリモートエントリは ageing で消え、ホストの次のフレームでローカルとして学習されます。
 
 `fdb_aging_seconds: 0` の場合、動的に学習したリモートエントリは ageing で消えません。control plane による引き継ぎ、背後 peer の削除、または別 PE の RT2 による上書きまで残り続け、BD の `max_learned_macs` の枠を 1 つ消費します。BGP や control plane plugin が登録したリモートエントリは静的です。`fdb_aging_seconds` にかかわらず ageing の対象外で、この枠も使いません。動的に学習したリモートエントリで枠が埋まった BD は新しいローカル MAC を `fdb_map` に取り込みません。その結果、xdp モードでは該当 MAC 宛てのフレームが flood され、どちらのモードでもその MAC の RT2 は広告されません。
 

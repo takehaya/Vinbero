@@ -742,12 +742,15 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   tc モード（tc への fallback を含みます）では、送信元 MAC に静的な remote entry があると、どの Ethernet Segment にも属さない AC と、以下の条件を満たす segment の AC で XDP が通知します。
   - watcher がこの通知を使うには、AC の port 自体を BD の bridge に所属させてください。たとえば AC が `{eth0, 100}` なら `eth0` を bridge に入れます。`eth0.100` を bridge に入れる構成は非対応です。
   - watcher は AC が今もその BD に属し、bridge port が稼働中で学習有効・転送状態・非ロックであり該当 VLAN を通すことを確認します。bridge 自身や各 port の MAC、および permanent・static・sticky・外部学習のエントリは対象外です。
-  - applier が引き継ぐのは、自 AS の EVPN が受信した RT2 が通知先 peer 宛ての静的 remote エントリを現在も保持している場合だけです。core から学習した動的エントリは従来どおり bridge の学習通知か ageing を待ちます。
-- 自 PE の Ethernet Segment では、`--auto-esi-routes` を有効にしていて、remote entry の ESI が回線の 0 以外の ESI と一致するときだけ、XDP がこの tc モードの通知を送ります。
+  - applier が引き継ぐのは、自 AS の EVPN が受信した RT2 が通知先 peer 宛ての静的 remote エントリを現在も保持している場合だけです。
+- 自 PE の Ethernet Segment では、`--auto-esi-routes` を有効にしていて、静的な remote entry の ESI が回線の 0 以外の ESI と一致するときだけ、XDP がその RT2 に対する tc モードの通知を送ります。
   watcher は通知にある port と VLAN を記録します。VLAN が 0 以外なら、同じ BD の回線が 1 つの port に複数あっても回線を特定できます。
   タグなしの回線では VLAN に 0 を記録するため、後述の port しか分からない場合の規則に従います。
-  設定が無効な場合や ESI が 0 または別の値の場合は、これまでどおり bridge が学習を通知したときだけその segment で MAC を引き継ぎます。
-- xdp モードの BD での引き継ぎ: ローカル port から届いたフレームの送信元 MAC に、XDP 学習で上書きできない remote エントリ (受信 RT2 または core 学習) があると、data plane が MAC ごとに 1 秒あたり 1 回、CPU ごとに 1 秒あたり 64 回まで通知し、kernel bridge 学習時と同じ手順で引き継ぎます。core 学習エントリは local エントリで上書きし、RT2 エントリは applier が譲ります。引き継がない場合 (sticky RT2 や operator エントリなど) はエントリが残り、次の通知可能タイミング以降にフレームを受けると再通知します。core から学習した動的な remote entry には、回線と照合できる RT2 の ESI がありません。segment の port では、XDP はこの entry を通知しません。
+  設定が無効な場合や ESI が 0 または別の値の場合は、これまでどおり bridge が学習を通知したときだけその segment で RT2 から MAC を引き継ぎます。
+- xdp モードの BD では、ローカル port から届いたフレームの送信元 MAC を受信 RT2 が保持していると、XDP が通知します。applier は bridge の学習通知と同じ条件で引き継ぎを判断します。sticky RT2 や運用者が設定した entry はそのまま残します。
+- 送信元 MAC を core から動的に学習していた場合、segment に属さない回線では xdp モードで、`--auto-esi-routes` が有効な segment ではどちらのモードでも XDP が通知します。
+  この設定が有効な segment では、watcher が回線を再確認して port と VLAN を記録します。tc モードでは前述の bridge の条件も確認します。
+  置き換えるのは、通知された peer 宛てで所有者のいない動的な entry だけです。通知後に core から学習した entry や受信 RT2 が設定した entry は残します。
 - 目標収束時間とレート制限: 通常負荷では条件を満たす最初のフレーム受信から 1 秒以内の引き継ぎを目標とします。どちらのモードも通知上限は同一 BD・同一 MAC ごとに 1 回/秒、CPU ごとに 64 回/秒です。制限や ring buffer 不足で届かなかった場合は、次の該当フレームか bridge 学習通知で再試行します。照合だけでは取りこぼしを検出できません。
 - アクセス網の前提: ループがないことが前提です。All-Active segment では CE から各 PE へのリンクを 1 つの LAG にまとめ、両 PE の該当 circuit に同じ ESI を設定してください。未設定だと両 PE がフレームを移動と数えて重複扱いになります。また、転送状態の AC にフレームが回り込むと戻ったホストと区別できず移動と誤認することがあります。
 - 下記の共有 segment の場合を除き、受信 RT2 が sticky の場合や sequence number が自 PE の値より大きい場合は local FDB entry を上書きします。
@@ -811,7 +814,7 @@ bridge の転送状態や VLAN への所属は判定に使いません。
 
 `bgp.global.evpn_auto_advertise` を有効にし、予約値以外の ESI と Type 1 の RD (IPv4 アドレスと番号) を指定して、自 PE が接続する segment を作ります。
 同じ segment でも PE ごとに異なる RD を指定します。
-例えば `bgp.global.next_hop = 2001:db8:ffff::1` の場合は `vinbero es create --esi 03:02:00:00:00:00:01:00:00:01 --local-attached --local-pe 2001:db8:ffff::1 --rd 10.0.0.1:7 --mode ALL_ACTIVE --auto-esi-routes` を実行します。
+例えば locator が `2001:db8:1::/48` で `bgp.global.next_hop = 2001:db8:ffff::1` の場合は `vinbero es create --esi 03:02:00:00:00:00:01:00:00:01 --local-attached --local-pe 2001:db8:1:: --rd 10.0.0.1:7 --mode ALL_ACTIVE --auto-esi-routes` を実行します。
 各 AC にも同じ ESI を指定し (`hl2 create --esi`)、広告する bridge domain ごとに異なる RD を使ってください。
 既定では無効です。更新時に指定を省くと設定が残り、`--auto-esi-routes=false` で無効に戻せます。
 
@@ -854,7 +857,7 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 | 不明 (local entry がなく、最後にそのような segment で学習したホストでもない) | ESI 0。ほかの PE がその MAC を広告していれば広告しない | 同じ |
 
 - FDB の VLAN が 0 のときは port しか分かりません。タグなしの回線と VLAN が不明な回線のどちらも 0 になります。
-  同じ domain の回線が 1 つの port に複数あると、`fdb create`、bridge 経由の学習、xdp モードの通知による MAC の引き継ぎでは VLAN に 0 を記録します。
+  同じ domain の回線が 1 つの port に複数あると、`fdb create`、bridge 経由の学習、xdp モードの通知で RT2 から MAC を引き継ぐ場合では VLAN に 0 を記録します。
   この場合、その port の domain 内の回線がすべて同じ segment にあるときに限り、ホストはその segment にいるとみなします。
   それ以外ではホストの ESI は 0 になり、タグなしの回線で ESI が一致する RT2 から MAC を引き継ぐと sequence number が増えます。
   後述の再広告も同じ規則に従います。
@@ -885,10 +888,11 @@ core から届いたフレームでは学習時刻を更新しません。両方
 segment 外の PE から届いたときは最初のフレームで置き換えられます。
 この PE を通るホストの送信間隔が 30 秒以上になると、local entry が remote に変わり、次の FDB 照合で RT2 を取り下げることがあります。
 RT4 の next hop とカプセル化の送信元が異なる場合や、回線が複数ある port で entry に回線の VLAN が残っていない場合も同様です。
+この設定が有効な segment では、どちらのモードでもホストから再びフレームが届けば、bridge がすでに MAC を学習していても local entry に戻せます。
 VLAN が 0 のとき、End.DT2U は同じ BD のタグなし回線があればその回線で判定します。
 同じ port に別の BD の回線があっても、その回線を理由に local entry を残すことはありません。
-アップグレード時に vinberod は保存済みの回線の BD を ESI の補助 table に書き戻します。
-古いバージョンで pin しただけで保存記録のない回線では、この判定を有効にするために回線を作り直してください。
+vinberod は起動のたびに `state.json` に記録した回線から `headend_l2_ext_map` を作り直します。この map は pin しません。
+pin した `headend_l2_map` にしか残っていない回線は再起動で segment との対応が失われます。ESI を指定して回線を作り直してください。
 
 30 秒はローカルで最後に FDB entry を学習した時点から数えます。
 tc モードでは netlink の再購読後などに watcher が bridge の FDB を読み直すと、学習時刻が更新されることがあります。
@@ -903,17 +907,14 @@ split horizon には local bias を使います。Arg.FE2 による絞り込み�
 
 自動広告を有効にする前に、同じ segment に接続するすべての PE を更新してください。
 CE 側で回線を束ねてループを防ぎ、各 PE で DF 選出と split horizon の設定を揃えます。
-PE ごとに `--local-pe` (RT4) と `bgp.global.next_hop` (RT2) に、到達可能な同じ IPv6 アドレスを指定してください。
-ほかの PE が同じ segment 上のホストを識別できるよう、route reflector で next hop を書き換えないでください。
-`--local-pe` と `bgp.global.next_hop` が異なると、`es create --auto-esi-routes` と `es list` に警告が出ます。
-segment は作成できますが、ほかの PE が ESI 0 の広告をホストの移動とみなすことがあります。
-
-外側の送信元は別に確認してください。
-BGP が設定する headend は `bgp.global.source_locator` の基底アドレスを外側の送信元に使います。
+RT1 と RT2 の `bgp.global.next_hop` には、PE の loopback interface に設定した到達可能な IPv6 アドレスを使います。locator の範囲外から選んでください。
+RT4 の `--local-pe` にはカプセル化の送信元を指定します。BGP が設定する headend では `bgp.global.source_locator` の基底アドレスです。
 受信側が SID から送信元を特定できるように、binding の `default_locator` と基底アドレスを揃えます。
-End.DT2U で学習直後の local entry を残すには、RT4 と RT2 の next hop にもこの基底アドレスを使い、到達できることを確認してください。
-next hop を locator の範囲外に置く必要がある場合、これらの headend から届くフレームの送信元は RT4 のメンバーと一致しません。
-同じ segment の別の PE が送ったフレームでも、End.DT2U は送信元 MAC を remote として学習します。
+route reflector で next hop を書き換えないでください。
+この構成では 2 つのアドレスが異なるため、`es create --auto-esi-routes` と `es list` に警告が出ます。ほかの PE が ESI 0 の RT2 をホストの移動とみなすことがあります。
+
+End.DT2U が segment のメンバーを判定する際に使うのは RT4 の next hop だけです。
+これが外側の送信元と異なると、同じ segment の別の PE が送ったフレームでも送信元 MAC を remote として学習することがあります。
 この場合に `bd_peer_reverse_map` で代わりに判定できるのは split horizon だけです。同じ domain 内で送信元ごとに識別できる共有 segment は 1 つだけです。
 Vinbero は local bias を使うので、他社製品と接続する前に双方向の転送を検証してください。
 保守時間中に重複する手動広告を取り下げ、予備を含む全 PE で有効にします。受信側で RT4、per-ES RT1 の対象、alias、MAC 経路を確認してから通信を再開します。

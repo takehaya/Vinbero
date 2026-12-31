@@ -126,6 +126,7 @@ broadcast や multicast など group bit が立った送信元 MAC は学習し�
 tc モードでは bridge が通知なしで entry を更新しても、XDP が受信 RT2 の持つ MAC の復帰を通知できます。
 AC の port を BD の bridge に所属させてください。
 Ethernet Segment 上では、`--auto-esi-routes` が有効で、受信 RT2 の ESI が回線の 0 以外の ESI と一致することも必要です。
+この設定が有効なら、どちらのモードでも、core から動的に学習した remote entry をホストからのフレームで local entry に戻せます。
 どちらのモードでも、この設定が有効な回線で外側の送信元が同じ segment のメンバーの RT4 の next hop と一致すると、End.DT2U は最後にローカルで学習してから 30 秒間、動的な local entry を残します。
 
 ### BPF map

@@ -76,6 +76,7 @@ In an xdp mode BD, the kernel bridge does not learn MACs, so XDP learning and lo
 In tc mode, including fallback, the watcher reads `fdb_event_rb` even when the bridge refreshes a returning host's entry silently.
 The AC port itself must belong to the BD's bridge.
 On an Ethernet Segment, XDP reports a source held by an RT2 only if `--auto-esi-routes` is enabled and the RT2 has the same nonzero ESI.
+With this option, a local frame can also reclaim a dynamic remote entry learned from the core in either mode.
 A missed report needs another eligible frame or live bridge learn.
 
 Aging differs between modes as well. In a tc mode BD, local MACs the bridge holds are removed by the bridge's own aging (300 seconds by default), and that notification withdraws the RT2. MACs the bridge does not hold, which XDP relearned for hosts that talk only to remote ones, are removed once they go unused for 300 seconds, even with `fdb_aging_seconds: 0`, and their RT2 is withdrawn. MACs of an xdp mode BD never reach the bridge, so with `fdb_aging_seconds: 0` vinberod removes, every 30 seconds, the local MACs of that BD that have gone unused for 300 seconds and withdraws their RT2, making up missed events at the same time.

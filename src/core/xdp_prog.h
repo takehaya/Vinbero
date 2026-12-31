@@ -756,7 +756,7 @@ struct bd_peer_l2_ext_val {
 // Reuses headend_l2_key so Go-side updates parallel headend_l2_map.
 struct headend_l2_ext_val {
     __u8 esi[ESI_LEN];
-    __u16 bd_id;                  // circuit domain, zero on older pins until restore
+    __u16 bd_id;                  // circuit domain, rebuilt with the unpinned extension
     __u32 df_id;                  // configured override, zero for automatic
 } __attribute__((packed));
 
