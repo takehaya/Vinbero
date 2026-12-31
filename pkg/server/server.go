@@ -575,6 +575,9 @@ func (s *Server) Setup() {
 	s.vrfBgpMgr.VRF().SetLogger(s.logger)
 	vrfServer := NewVrfServer(s.vrfBgpMgr.VRF(), s.mapOps, s.resMgr, s.mapOps, s.vrfBgpMgr, s.resMgr, s.fdbWatcher, s.evpnCoord, evpnReplay, vrfMu, grantLease)
 	vrfServer.SetIRBOps(s.resMgr)
+	if s.resMgr != nil {
+		vrfServer.SetDroppedMembers(s.resMgr.DroppedMembers)
+	}
 	if s.vrfExporter != nil {
 		vrfServer.SetExporter(s.vrfExporter)
 	}

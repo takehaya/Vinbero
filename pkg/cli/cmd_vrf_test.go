@@ -191,7 +191,8 @@ func TestVrfShow(t *testing.T) {
 		Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true), DenyAction: "drop"},
 		Vrfs: []*v1.Vrf{
 			{Name: "vrf100", VrfId: 3, TableId: 100, Ifindex: 12, Acs: []*v1.VrfAc{{InterfaceName: "eth0"}, {InterfaceName: "eth0", Vlan: 100}}, MembersWithoutAc: []string{"eth2", "eth3"}},
-			{Name: "evi-100", VrfId: 4, TableId: 7, Bridge: &v1.Bridge{Name: "br100", BdId: 100}, Irb: &v1.VrfIrb{L3Vrf: "vrf100", AnycastMac: "02:00:00:00:01:00"}},
+			{Name: "evi-100", VrfId: 4, TableId: 7, Bridge: &v1.Bridge{Name: "br100", BdId: 100}, Irb: &v1.VrfIrb{L3Vrf: "vrf100", AnycastMac: "02:00:00:00:01:00"},
+				DroppedMembers: []*v1.DroppedMember{{InterfaceName: "eth7", Device: "br100", Reason: "its AC is in VRF vrf300"}}},
 			{Name: "vrf300", VrfId: 5, TableId: 300, Ifindex: 14, TableHeldOpen: "End.DT4 SID fc00::4/128"},
 		},
 	}
@@ -201,7 +202,7 @@ func TestVrfShow(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-	if len(lines) != 8 || lines[0] != "policy: default_deny=true deny_action=drop" {
+	if len(lines) != 9 || lines[0] != "policy: default_deny=true deny_action=drop" {
 		t.Fatalf("vrf show:\n%s", out)
 	}
 	checkRows(t, strings.Join(lines[1:6], "\n"), []map[string]string{
@@ -212,6 +213,7 @@ func TestVrfShow(t *testing.T) {
 	})
 	wantLines(t, strings.Join(lines[6:], "\n"),
 		"vrf vrf100: member ports without an AC, whose encapsulation the VRF table drops: eth2, eth3",
+		"vrf evi-100: the last start of vinberod dropped eth7 from the members of br100: its AC is in VRF vrf300; join it again",
 		"vrf vrf300: table 300 is open, without the unreachable default, for the End.DT4 SID fc00::4/128")
 	checkJSON(t, run, r.show.resp, "vrf", "show")
 }
