@@ -208,17 +208,29 @@ func TestMobilityPermutations(t *testing.T) {
 	}
 }
 
-// Both PEs learned before the session came up. A nonzero ESI from a
-// different implementation must not suppress the legacy local route.
+// Both PEs learned before the session came up. A tie leaves the local
+// zero-ESI advertisement in place even when the peer has a lower next
+// hop. Cover both an absent mobility community and an explicit sequence.
 func TestMobilityTieOptionOff(t *testing.T) {
-	for _, nextHop := range []string{"2001:db8::2", "2001:db8::0"} {
-		t.Run(nextHop, func(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		localHop string
+		peerESI  [10]byte
+		seq      uint32
+	}{
+		{"peer segment, lower peer", "2001:db8::2", autoESITestID, 0},
+		{"peer segment, higher peer", "2001:db8::0", autoESITestID, 0},
+		{"peer segment, explicit tie", "2001:db8::2", autoESITestID, 4},
+		{"zero ESIs, no community", "2001:db8::2", [10]byte{}, 0},
+		{"zero ESIs, explicit tie", "2001:db8::2", [10]byte{}, 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			a, port := startAutoESISpeaker(t, 1, true)
 			b, _ := startAutoESISpeaker(t, 2, false)
 			local := autoESITestRoute(1, mobilityTestMAC, "", [10]byte{})
-			local.NextHop = nextHop
-			other := autoESITestRoute(2, mobilityTestMAC, "", autoESITestID)
-			other.NextHop = "2001:db8::1"
+			local.NextHop, local.MobilitySeq = tt.localHop, tt.seq
+			other := autoESITestRoute(2, mobilityTestMAC, "", tt.peerESI)
+			other.NextHop, other.MobilitySeq = "2001:db8::1", tt.seq
 			other.AutoESIRoutes = false
 			exp := a.AsEVPNProducer(ProducerExport).(*evpnProducerSession)
 			peer := b.AsEVPNProducer(ProducerOperator)
@@ -232,6 +244,13 @@ func TestMobilityTieOptionOff(t *testing.T) {
 			mobilityTestHub(t, a, nil, 2)
 			mobilityTestConnect(t, b, 2, port, nil)
 			waitUntil(t, "both advertisements", func() bool { return mobilityTestCount(a) == 1 && mobilityTestCount(b) == 1 })
+			for _, speaker := range []*Session{a, b} {
+				mobilityTestCheck(t, speaker.ListRoutes(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+					if r := ev.EVPN; r != nil && r.MAC == mobilityTestMAC && r.MobilitySeq != tt.seq {
+						t.Errorf("received %s sequence %d, want %d", r.RD, r.MobilitySeq, tt.seq)
+					}
+				}))
+			}
 			mobilityTestCheck(t, peer.WithdrawEVPNMac(t.Context(), bgp.EVPNMACKey{RD: other.RD, MAC: other.MAC}))
 			waitUntil(t, "peer withdrawal", func() bool { return mobilityTestCount(a) == 0 })
 			if current, live := exp.MACPublication(k, local.ESI); !live || current != id || mobilityTestCount(b) != 1 {
