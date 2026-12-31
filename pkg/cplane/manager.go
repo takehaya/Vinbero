@@ -144,7 +144,7 @@ type Registration struct {
 // A tick is a call into the guest under the same budget as an event, so a
 // plugin asking for a millisecond would spend the daemon's time rather
 // than its own.
-const MinTickInterval = 100 * time.Millisecond
+const MinTickInterval = v1.MinTickInterval
 
 // Manager owns the running control-plane plugins.
 type Manager struct {
@@ -864,7 +864,7 @@ func (m *Manager) heldGrantsExcept(name string) []heldGrants {
 	m.mu.Unlock()
 
 	// A plugin whose prune or restore failed is out of m.plugins but still
-	// holds its state and claim in the maps until an operator forgets it, so
+	// holds its state and claim until the registration is removed, so
 	// its slots and locators stay reserved. Otherwise another plugin could
 	// take the same grant and collide with that residual state. Reusing the
 	// same name is the upgrade path and does not conflict with itself.
@@ -1554,8 +1554,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 //     installed over that state with the wrong meaning.
 //   - The plugin is removed from the running registry and recorded as
 //     unrestored with this reason, so it is reported once, not as both
-//     running and unrestored, and Forget is the operator's way to give up
-//     on it.
+//     running and unrestored. Unregister retries the cleanup.
 func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, removed int, cause error) error {
 	m.teardown(ctx, p)
 	// Include any escalation that arrived during adoption.
@@ -1957,10 +1956,19 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 // When the store cannot drop it, everything stays held and Forget can be retried.
 //
 // It is the counterpart of Unregister for something that never ran. The
-// state it left in the maps is not touched. Plugins with tracked local SIDs
-// must use Unregister, which can clean up without loading their WASM. Forget
-// remains available for legacy state that has no SID inventory.
+// state it left in the maps is not touched. Plugins with tracked forwarding
+// state must use Unregister, which can clean up without loading their WASM.
 func (m *Manager) Forget(name string) error {
+	return m.forget(name, false)
+}
+
+// ForceForget allows an operator to release the claims of an unrestored
+// plugin when its headends cannot be removed. All other guards still apply.
+func (m *Manager) ForceForget(name string) error {
+	return m.forget(name, true)
+}
+
+func (m *Manager) forget(name string, force bool) error {
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
 
@@ -1997,7 +2005,15 @@ func (m *Manager) Forget(name string) error {
 	if owners[bpf.OwnerPluginBundle(name)] {
 		return fmt.Errorf("cplane: %w: %q holds forwarding inventory; Unregister it to clean up", ErrPluginInUse, name)
 	}
-	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
+	owner := bpf.OwnerPluginBundle(name)
+	hasHeadends, readErr := m.headend.HasOwner(owner)
+	if readErr != nil && !force {
+		return readErr
+	}
+	if hasHeadends && !force {
+		return fmt.Errorf("%w: unregister %q to remove its headends", ErrPluginInUse, name)
+	}
+	if m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
 		return fmt.Errorf("cplane: %w: %q still holds local SID inventory; Unregister it to clean up its state",
 			ErrPluginInUse, name)
 	}
@@ -2019,6 +2035,13 @@ func (m *Manager) Forget(name string) error {
 	m.mu.Lock()
 	delete(m.plugins, name)
 	m.mu.Unlock()
+	if readErr != nil {
+		m.logger.Warn("forced forget left any headends and their owner records in place because ownership could not be read",
+			zap.String("plugin", name), zap.String("owner", string(owner)), zap.Error(readErr))
+	} else if hasHeadends {
+		m.logger.Warn("forced forget left headends or their owner records in the maps",
+			zap.String("plugin", name), zap.String("owner", string(owner)))
+	}
 	m.logger.Info("forgot a control-plane plugin that could not be restored",
 		zap.String("plugin", name))
 	return nil

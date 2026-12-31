@@ -410,6 +410,9 @@ func TestUnrestoredForwardingCannotBeForgottenOrDelegated(t *testing.T) {
 	if err := m.Forget("compose"); !errors.Is(err, ErrPluginInUse) {
 		t.Fatalf("forgot owned forwarding inventory: %v", err)
 	}
+	if err := m.ForceForget("compose"); !errors.Is(err, ErrPluginInUse) {
+		t.Fatalf("forced forget bypassed non-headend inventory: %v", err)
+	}
 	policy, err := parseInputPolicy(compositionPolicy(), nil)
 	if err != nil {
 		t.Fatal(err)

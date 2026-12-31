@@ -148,6 +148,9 @@ Connect Go の JSON コーデックは既定で `protojson.UnmarshalOptions{Disc
 
 ### 一括操作と OperationError による部分成功
 
+`SidFunctionCreate` の `sid_functions` や `HeadendL2Create` の `headend_l2s` を省略するか空の配列を送ると、RPC は HTTP `200 OK` を返しますが、何も登録しません。
+vinberod はそのリクエストごとに `create request without entries; nothing done` という警告を 1 回記録します。項目を送ったつもりなら、配列のフィールド名を確認してください。
+
 `repeated` な入力を受け取る一括操作 RPC（`SidFunctionCreate`、`Headendv4Create`、`VrfCreate`、`LocatorCreate`、`VrfBgpBind`、`BgpAdvertise*`、`SrPolicyCreate`、`MupCreate` など）は、一部またはすべての項目が失敗しても RPC 自体は HTTP `200 OK` で応答し、失敗した項目を `OperationError` の配列（`errors`）に格納します。
 
 `proto/vinbero/v1/enums.proto` における `OperationError` の定義は `trigger_prefix`（string、tag 1）と `reason`（string、tag 2）の 2 フィールドです。`trigger_prefix` には、prefix 以外をキーとするリソースでは VRF 名、locator 名、ESI、BD ID、`(table_id, vlan_id)`、`(interface_name, vlan_id)`、BGP NLRI キーなどの識別子が入ります。
@@ -319,7 +322,7 @@ Connect Go の JSON コーデックは既定で `protojson.UnmarshalOptions{Disc
 | `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | `vrf_name` に L2 bridge facet（`Bridge{name, bd_id, members}`、`ifindex` 未設定必須）を接続し、FDBWatcher に登録して更新後の `vrf` を [`dropped_members`](persistence.md#作成や-attach-のやり直し) 付きで返す |
 | `VrfBridgeDetach` | `VrfBridgeDetachRequest` / `VrfBridgeDetachResponse` | `vrf_name` の bridge を削除。IRB facet、exporter 以外の SID 参照、実行時追加 port が残っていれば `failed_precondition` |
 | `VrfBridgeMemberAdd` | `VrfBridgeMemberAddRequest` / `VrfBridgeMemberAddResponse` | `interface_name` を attached bridge に enslave して `state.json` へ記録し、更新後の `vrf` を返す |
-| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | 実行時追加 port を bridge から解放し記録を削除。設定ファイル由来の member は `failed_precondition` |
+| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | port を bridge から外し、その bridge の `dropped_members` からも削除。設定ファイル由来の member は `failed_precondition` |
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | `name` に ingress AC（`VrfAc{interface_name, vlan, remove_with_interface}`）を追加し、未作成 VRF なら作成して `vrf` を返す |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | `name` から指定の ingress AC を削除 |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | グローバル ingress policy（`VrfPolicy{default_deny, deny_action}`、`default_deny` 必須、`deny_action` は `"drop"` 既定または `"pass"`）を全体置換 |
@@ -512,7 +515,7 @@ NLRI キーは `isd` が `rd + prefix`、`dsd` が `rd + address`、`t1st` が `
 | `CplanePluginList` | `CplanePluginListRequest` / `CplanePluginListResponse` | 稼働中の control-plane plugin 名一覧を `plugins` に返す |
 | `CplanePluginStats` | `CplanePluginStatsRequest` / `CplanePluginStatsResponse` | `name`（空は全件）の稼働統計（`plugins`）と起動失敗して保持中の `unrestored`（`waiting_drains` 含む）を返す |
 | `CplanePluginPublications` | `CplanePluginPublicationsRequest` / `stream CplanePluginPublicationsResponse` | 唯一の server-streaming RPC。`name` の publication の不変スナップショット（`state`: `absent`/`pending`/`current`/`stale` と最大 128 件/チャンクの `publications`）を返す。同時 8 本・書き込み期限 60 秒 |
-| `CplanePluginForget` | `CplanePluginForgetRequest` / `CplanePluginForgetResponse` | 起動不能のまま store に残る `name` の記録と behavior / 委譲予約を破棄（map 内の状態は触らない） |
+| `CplanePluginForget` | `CplanePluginForgetRequest` / `CplanePluginForgetResponse` | 復元に失敗した plugin の登録 `name` を store から削除し、behavior の claim と委譲を解放する。管理対象の転送状態が残っていれば `failed_precondition` を返す。`force`（省略時は `false`）を `true` にすると、headend の owner map を読めなくても headend と owner の記録を残して登録を破棄できる。他の検査は省略しない。`force` に対応していない manager に `force: true` を指定すると `unimplemented` を返す |
 
 `CplanePluginRegisterRequest` には `name`（コロン不可）、`wasm`、`config`（opaque byte 列）、`families`（`"ipv4_unicast"` は拒否）、`endpoint_behaviors`、`capabilities`（`"headend"`、`"advertise"`、`"local_sid"`、`"mup"`、`"evpn"`、`"sr_policy"`、`"publish"`）、`tick_interval_ms`、`scope`（`CplanePluginScope`）、`input`（`CplaneInputPolicy`）、`backend`（`"wasm"` または `"native"`）、`native_id`、`native_version` を指定します。なお `proto/vinbero/v1/cplane_plugin.proto` は RPC service ではなく、host と guest 間でやり取りする内部 ABI メッセージ（`PluginEventBatch`、`PluginEventStatus`、`PluginApplyChunk`、`PluginGrants`、`PluginQuery`、`PluginQueryResult`、および `CplanePluginPublications` が再利用する `PluginPublication`）を定義しています。
 

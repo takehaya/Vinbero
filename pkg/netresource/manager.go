@@ -50,6 +50,9 @@ type ResourceManager struct {
 	// (withLeftMembersLocked).
 	leftMembers   []leftMember
 	startComplete bool
+	// A removal can clear the last note before its own save succeeds.
+	// Remember the startup save independently of the remaining notes.
+	startDropped bool
 	// memberByName looks up the port RemoveBridgeMember releases; nil is
 	// netlink.LinkByName. Tests use it to remove the port right after the
 	// lookup.

@@ -649,7 +649,7 @@ Unlike raw `bgp advertise-mup`, `--next-hop` is optional on `mup create` and `mu
 | `create` | `--route-type` (required: `isd \| dsd \| t1st \| t2st`), `--rd` (required), `--route-targets`, `--prefix`, `--address`, `--teid`, `--teid-len` (default `32`), `--qfi`, `--rqi` (stored locally, not carried in the T1ST NLRI), `--endpoint`, `--source`, `--segment-id2`, `--segment-id4`, `--sid`, `--next-hop` (optional, defaults to `bgp.global.next_hop`) | Define a local MUP route and advertise it into BGP |
 | `update` | same as `create` | Replace a local MUP route and re-advertise it |
 | `delete` | `--route-type` (required), `--rd` (required), `--prefix` (`isd`/`t1st`), `--address` (`dsd`), `--teid` (`t2st`; ignored for `t1st`, which is keyed on `rd + prefix`), `--teid-len` (default `32`), `--endpoint` (`t2st`) | Delete a local MUP route and withdraw it from BGP |
-| `list` | none (supports global `--json`) | List MUP routes originated by this node (`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`) |
+| `list` | none (supports global `--json`) | List MUP routes originated by this node (`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`, `TEID_LEN`, `RQI`, `ROUTE_TARGETS`, `ROUTE_TARGETS_DERIVED`). The table prints `-` for a missing SID or an empty route target list |
 
 ```bash
 vinbero mup create --route-type t1st --rd 65000:100 --route-targets 65000:100 \
@@ -671,7 +671,7 @@ Attaches and detaches XDP and TC programs on network interfaces without restarti
 |---|---|---|
 | `attach` | `--name` (required), `--mode` (`driver \| generic \| offload`, defaults to `internal.bpf.device_mode`; supports global `--json`) | Attach XDP and TC programs to an interface (persisted across daemon restarts) |
 | `detach` | `--name` (required) | Detach programs from an interface attached via `device attach` |
-| `list` | none (supports global `--json`) | List attached interfaces (`NAME`, `IFINDEX`, `MODE`, `SOURCE` as `config` or `api`, `RX_VLAN_OFFLOAD` as `off`, `turned-off`, `on`, `software`, or `unknown`) |
+| `list` | `--json-array` for a bare array, global `--json` for an object with a `devices` array | List attached interfaces (`NAME`, `IFINDEX`, `MODE`, `SOURCE` as `config` or `api`, `RX_VLAN_OFFLOAD` as `off`, `turned-off`, `on`, `software`, or `unknown`) |
 
 ```bash
 vinbero device attach --name eth3 --mode generic
@@ -747,7 +747,7 @@ Allocates, updates, reads, and frees standalone `plugin_aux` indices independent
 | `get` | `--map-type` (required), `--slot` (required), `--index` (required) | Show owner, `has_aux_type`, and raw hex bytes for an aux index |
 | `free` | `--map-type` (required), `--slot` (required), `--index` (required) | Release an aux index back to the allocator |
 | `purge` | `--map-type` (required), `--slot` (required) | Free aux indices owned by `(map-type, slot)` that no SID uses (reports any in-use indices kept) |
-| `list` | `--map-type` (optional), `--slot` (honored only with `--match-slot`), `--match-slot` (bool) | List live aux indices and owners (`INDEX`, `OWNER`) |
+| `list` | `--map-type` (optional), `--slot` (honored only with `--match-slot`), `--match-slot` (bool) | List live aux indices and owners (`INDEX`, `OWNER`). Global `--json` prints an array |
 
 ```bash
 vinbero plugin aux alloc --map-type endpoint --slot 32 --json '{"prefix":"2001:db8::/32"}'
@@ -768,7 +768,7 @@ Registering a `--name` that is already running upgrades that instance in place.
 | `list` | none (supports global `--json`) | List registered control-plane plugin names, including stopped ones (unrestored plugins appear in `stats`) |
 | `stats` | `--name` (optional single plugin; supports global `--json`) | Report running/stopped status, dropped/restart/quarantine counts, quotas, WASM memory pages, Scopes, input/output status, unrestored plugins, and draining local SIDs |
 | `publications` | `--name` (required) | Stream a snapshot of a plugin's publication state and quoted key/value pairs |
-| `forget` | `--name` (required) | Remove an unrestored plugin from the store and release its claimed behaviors and withheld MUP/EVPN routes without touching BPF map entries |
+| `forget` | `--name` (required), `--force` | Remove an unrestored plugin from the store and release its claimed behaviors and withheld MUP/EVPN routes. Use `unregister` to clean up forwarding state. If headend cleanup fails, `--force` leaves headends and their owner records in the maps. All other checks still apply |
 
 All flags accepted by `plugin cplane register`:
 

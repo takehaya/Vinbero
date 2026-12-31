@@ -649,7 +649,7 @@ vinbero srp list
 | `create` | `--route-type`（必須: `isd \| dsd \| t1st \| t2st`）、`--rd`（必須）、`--route-targets`、`--prefix`、`--address`、`--teid`、`--teid-len`（既定 `32`）、`--qfi`、`--rqi`（保持のみで T1ST NLRI には非載置）、`--endpoint`、`--source`、`--segment-id2`、`--segment-id4`、`--sid`、`--next-hop`（任意、既定 `bgp.global.next_hop`） | ローカル MUP 経路を作成して BGP へ広告する |
 | `update` | `create` と同一 | ローカル MUP 経路を置換して再広告する |
 | `delete` | `--route-type`（必須）、`--rd`（必須）、`--prefix`（`isd`/`t1st`）、`--address`（`dsd`）、`--teid`（`t2st` 用、`t1st` は `rd + prefix` がキーのため無視）、`--teid-len`（既定 `32`）、`--endpoint`（`t2st`） | ローカル MUP 経路を削除して BGP から撤回する |
-| `list` | なし（グローバル `--json` 対応） | このノードが広告している MUP 経路を一覧表示する（`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`） |
+| `list` | なし（グローバル `--json` 対応） | このノードが広告している MUP 経路を一覧表示する（`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`, `TEID_LEN`, `RQI`, `ROUTE_TARGETS`, `ROUTE_TARGETS_DERIVED`）。SID がない場合や route target が空の場合は、該当する列に `-` を表示する |
 
 ```bash
 vinbero mup create --route-type t1st --rd 65000:100 --route-targets 65000:100 \
@@ -671,7 +671,7 @@ daemon を再起動せずにネットワーク interface へ XDP / TC プログ�
 |---|---|---|
 | `attach` | `--name`（必須）、`--mode`（`driver \| generic \| offload`、既定は `internal.bpf.device_mode`、グローバル `--json` 対応） | interface に XDP と TC プログラムを attach する（daemon 再起動後も保持） |
 | `detach` | `--name`（必須） | `device attach` で取り付けた interface からプログラムを detach する |
-| `list` | なし（グローバル `--json` 対応） | attach 済み interface 一覧を表示する（`NAME`, `IFINDEX`, `MODE`, `SOURCE` は `config` または `api`、`RX_VLAN_OFFLOAD` は `off`, `turned-off`, `on`, `software`, `unknown`） |
+| `list` | `--json-array` で配列のみ、グローバル `--json` で `devices` 配列を持つ object | attach 済み interface 一覧を表示する（`NAME`, `IFINDEX`, `MODE`, `SOURCE` は `config` または `api`、`RX_VLAN_OFFLOAD` は `off`, `turned-off`, `on`, `software`, `unknown`） |
 
 ```bash
 vinbero device attach --name eth3 --mode generic
@@ -747,7 +747,7 @@ SID 作成と分離して `plugin_aux` index を確保・更新・参照・解�
 | `get` | `--map-type`（必須）、`--slot`（必須）、`--index`（必須） | aux index の所有者、BTF aux 型有無、および生バイト列（hex）を表示する |
 | `free` | `--map-type`（必須）、`--slot`（必須）、`--index`（必須） | aux index をアロケータへ返却する |
 | `purge` | `--map-type`（必須）、`--slot`（必須） | 指定 `(map-type, slot)` が所有するうち、どの SID からも参照されていない aux index を一括解放する |
-| `list` | `--map-type`（任意）、`--slot`（任意、`--match-slot` 併用時のみ有効）、`--match-slot`（bool） | 確保中の aux index と所有者一覧を表示する（`INDEX`, `OWNER`） |
+| `list` | `--map-type`（任意）、`--slot`（任意、`--match-slot` 併用時のみ有効）、`--match-slot`（bool） | 確保中の aux index と所有者一覧を表示する（`INDEX`, `OWNER`）。グローバル `--json` で配列を出力する |
 
 ```bash
 vinbero plugin aux alloc --map-type endpoint --slot 32 --json '{"prefix":"2001:db8::/32"}'
@@ -768,7 +768,7 @@ WebAssembly または組み込み native 実装の制御プレーン plugin を�
 | `list` | なし（グローバル `--json` 対応） | 登録済み制御プレーン plugin 名を一覧表示する（停止中を含む。復元失敗分は `stats` に表示） |
 | `stats` | `--name`（任意、1 件に絞り込み、グローバル `--json` 対応） | 稼働状態、ドロップ・再起動・隔離件数、クォータ使用量、WASM メモリページ、Scopes、入出力状態、復元失敗 plugin、およびドレイン中ローカル SID を表示する |
 | `publications` | `--name`（必須） | plugin が公開している状態と key/value ペアのスナップショットをストリーム出力する |
-| `forget` | `--name`（必須） | 復元に失敗した plugin をストアから削除し、保留していた endpoint behavior と MUP / EVPN 経路の保持を解放する（BPF map の残存エントリは触らない） |
+| `forget` | `--name`（必須）、`--force` | 復元に失敗した plugin を store から削除し、endpoint behavior の claim と MUP / EVPN 経路の保留を解除する。転送状態の撤去には `unregister` を使う。headend の撤去に失敗した場合は、`--force` で headend と owner の記録を map に残したまま登録を破棄できる。他の検査は省略しない |
 
 `plugin cplane register` の全 flag は次のとおりです。
 

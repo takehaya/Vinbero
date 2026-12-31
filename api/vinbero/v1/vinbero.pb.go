@@ -4783,7 +4783,8 @@ type Vrf struct {
 	// at its start, or in a repeated VrfCreate or VrfBridgeAttach that did not
 	// name them, because the port belongs elsewhere. Unless a command or the
 	// config joins one again, it stays out after a reboot of the host too. Listed
-	// until the port joins a device again or the daemon starts again.
+	// until the port joins a device again, VrfBridgeMemberRemove removes
+	// it from this bridge, or the daemon starts again.
 	// Server-reported (VrfCreate, VrfBridgeAttach, VrfShow).
 	DroppedMembers []*DroppedMember `protobuf:"bytes,13,rep,name=dropped_members,json=droppedMembers,proto3" json:"dropped_members,omitempty"`
 }

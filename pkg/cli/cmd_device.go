@@ -57,11 +57,17 @@ func deviceCommand() *cli.Command {
 			{
 				Name:  "list",
 				Usage: "List the interfaces the data plane is attached to",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "json-array", Usage: "Print the devices as a JSON array without the devices wrapper"},
+				},
 				Action: func(c *cli.Context) error {
 					resp, err := clientsFromContext(c).Device.DeviceList(context.Background(),
 						connect.NewRequest(&v1.DeviceListRequest{}))
 					if err != nil {
 						return err
+					}
+					if c.Bool("json-array") {
+						return printJSON(resp.Msg.Devices)
 					}
 					if useJSON(c) {
 						return printJSON(resp.Msg)

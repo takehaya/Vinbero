@@ -976,3 +976,24 @@ func TestReconcile_RecordedTemplateNameRepairs(t *testing.T) {
 		t.Errorf("Reconcile after the detach and the delete: %v", err)
 	}
 }
+
+func TestJoinCommandFollowsLiveUnreachableDefault(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		m := newTestManager(t)
+		m.SetConfigUnreachableDefault(map[string]bool{"blue": !live})
+		m.state.VRFs = []ManagedVrf{{Name: "blue", TableID: 101, NoUnreachableDefault: &live}}
+		command := func() string {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.joinCommandLocked(memberList{device: "blue"}, memberPort{link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0"}}})
+		}
+		const flag = " --no-unreachable-default"
+		if got := command(); strings.HasSuffix(got, flag) != !live {
+			t.Errorf("during startup with config opt-out %t: %q", !live, got)
+		}
+		m.StartComplete()
+		if got := command(); strings.HasSuffix(got, flag) != live {
+			t.Errorf("after startup with live opt-out %t: %q", live, got)
+		}
+	}
+}

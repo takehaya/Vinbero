@@ -1294,11 +1294,8 @@ func TestValidatePluginCollection_BTF_MissingOK(t *testing.T) {
 	}
 }
 
-// A write to a dispatch/aux integrity map (tailcall_ctx_map, sid_aux_map,
-// sid_function_map, or a PROG_ARRAY) is an RO write that additionally
-// carries ErrPluginIntegrityMapWrite, so the warn-mode caller cannot
-// downgrade it: a plugin that writes these forges the action the aux
-// discriminator reads.
+// A write to an integrity map carries ErrPluginIntegrityMapWrite as
+// well as ErrPluginROWrite, so warn mode cannot downgrade it.
 func TestValidatePluginROWrites_IntegrityMapWriteIsAlwaysFatal(t *testing.T) {
 	for _, m := range []string{"tailcall_ctx_map", "sid_aux_map", "sid_function_map", "fdb_map", "bd_peer_map", "bd_peer_reverse_map", "esi_peer_map", "mup_uplink_v4_map", "mup_uplink_v6_map"} {
 		lead := asm.Instructions{
