@@ -1031,7 +1031,7 @@ func TestAutoESISilentHostTied(t *testing.T) {
 func TestAutoESITieEnds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newTiedHost(t)
-		h.work(t, "no row", repairPause) // starts no wait
+		h.work(t, "no row, which starts no wait", repairPause)
 		for range 2 { // two members restart, one after the other
 			h.remote(esiID{})
 			h.work(t, "a member restarts", tieWait)
