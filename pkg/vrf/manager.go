@@ -2345,9 +2345,10 @@ func (m *Manager) retiredACLocked(key runtimeACKey, old uint32, res resolvedACs,
 // A watcher may have deleted or renamed ports while the map was being
 // written. Discard obsolete names so a new AC cannot inherit their
 // ifindexes, and keep the new names on ports still in the map. It reports
-// whether an AC went with its former port after its name had resolved to
-// another one, whose entry no AC may claim now. The AC's name can be another
-// AC's new one (two ports swapped names).
+// whether the map is wrong for the names as they are now: an AC went with its
+// former port after its name had resolved to another one, whose entry no AC
+// may claim now, or to a port the map does not have in its VRF. The AC's name
+// can be another AC's new one (two ports swapped names).
 func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, target *deviceTarget) (unclaimed bool) {
 	programmed := res.programmed
 	for _, s := range snaps {
@@ -2375,15 +2376,39 @@ func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, ta
 			if _, runtime := m.runtimeACs[key]; !runtime || idx == 0 || idx == s.programmed[ac] {
 				continue
 			}
+			was := programmed[key]
+			programmed[key] = idx
 			port := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
-			if id, mapped := m.mapping[port]; mapped && id == s.id {
-				was := programmed[key]
-				unclaimed = unclaimed || was != 0 && was != idx && was != s.programmed[ac]
-				programmed[key] = idx
+			if id, mapped := m.mapping[port]; !mapped || id != s.id {
+				// The map has the AC's port in another VRF, or not at all.
+				unclaimed = true
+				m.unclaimLocked(programmed, s.name, port)
+				continue
 			}
+			unclaimed = unclaimed || was != 0 && was != idx && was != s.programmed[ac]
 		}
 	}
 	return unclaimed
+}
+
+// unclaimLocked gives the ACs of other VRFs that resolved to the port the
+// ifindex they had before. The port is owner's: they matched a name it had in
+// between. The next run would keep them on it, and the owner's AC out of its
+// own port, if the port has yet another name by then. It walks every AC, once
+// for each AC that follows a rename into another VRF's entry. Caller holds
+// m.mu.
+func (m *Manager) unclaimLocked(programmed map[runtimeACKey]uint32, owner string, port bpf.IngressACKey) {
+	for key, idx := range programmed {
+		if idx != port.Ifindex || key.ac.VLAN != port.VlanId || key.vrf == owner {
+			continue
+		}
+		if before, known := m.programmed[key]; known {
+			programmed[key] = before
+		} else {
+			// Being added: the next run fails if its interface is not there.
+			delete(programmed, key)
+		}
+	}
 }
 
 // dropGoneACs removes the ACs that went with their interface and reports

@@ -2,7 +2,9 @@ package vrf
 
 import (
 	"errors"
+	"fmt"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -112,6 +114,112 @@ func TestReconcileClearsPortWhoseNameWasSwappedAway(t *testing.T) {
 	}
 	id, _ := m.IDForName("tenant")
 	if want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: id, {Ifindex: 20}: id}; !maps.Equal(prog.mapping, want) {
+		t.Errorf("mapping = %v, want %v", prog.mapping, want)
+	}
+}
+
+// As above, with another VRF's AC on the name one of the ports has in between:
+// the map has that port in the other VRF when the name is gone from it.
+func TestReconcileMovesPortBackFromAnotherVRF(t *testing.T) {
+	for name, between := range map[string]map[string]uint32{
+		"third port had the name": {"tmp": 10, "mid": 20, "tap0": 30},
+		"two ports":               {"mid": 10, "tap1": 20, "free": 30},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, k, prog := boundPort(t)
+			m.SetPortCheck(func(uint32) (bool, error) { return true, nil })
+			k.links = map[string]uint32{"tap0": 10, "tap1": 20, "free": 30}
+			for tenant, ac := range map[string]AC{"tenant": {"tap1", 0}, "other": {"mid", 0}} {
+				if _, err := m.AddAC(tenant, ac); err != nil {
+					t.Fatal(err)
+				}
+				m.MarkRuntimeAC(tenant, ac, false)
+			}
+			if err := m.Reconcile(k.resolve, prog); err != nil {
+				t.Fatal(err)
+			}
+			k.links = between
+			prog.onIngress = func() {
+				prog.onIngress = nil
+				k.links = map[string]uint32{"tap1": 10, "tap0": 20, "free": 30}
+				m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap0": {"tap1", 10}, "tap1": {"tap0", 20}})
+			}
+			if err := m.Reconcile(k.resolve, prog); err != nil {
+				t.Fatal(err)
+			}
+			id, _ := m.IDForName("tenant")
+			if want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: id, {Ifindex: 20}: id}; !maps.Equal(prog.mapping, want) {
+				t.Errorf("mapping = %v, want %v", prog.mapping, want)
+			}
+		})
+	}
+}
+
+// The port has yet another name when the run after the write resolves, which
+// the watcher reports later. Its AC keeps the port and follows, and so does
+// the AC that matched the interim name, on the port it had before.
+func TestReconcileKeepsPortRenamedAgain(t *testing.T) {
+	for _, withInterface := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove_with_interface=%t", withInterface), func(t *testing.T) {
+			m, k, prog := boundPort(t)
+			m.SetPortCheck(func(uint32) (bool, error) { return true, nil })
+			k.links = map[string]uint32{"tap0": 10, "mid": 20}
+			if _, err := m.AddAC("other", AC{"mid", 0}); err != nil {
+				t.Fatal(err)
+			}
+			m.MarkRuntimeAC("tenant", AC{"tap0", 0}, withInterface)
+			m.MarkRuntimeAC("other", AC{"mid", 0}, withInterface)
+			if err := m.Reconcile(k.resolve, prog); err != nil {
+				t.Fatal(err)
+			}
+			k.links = map[string]uint32{"mid": 10, "tap9": 20}
+			prog.onIngress = func() {
+				prog.onIngress = nil
+				m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap0": {"tap1", 10}})
+				k.links = map[string]uint32{"tap2": 10, "tap9": 20}
+			}
+			if err := m.Reconcile(k.resolve, prog); err != nil {
+				t.Fatal(err)
+			}
+			m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap1": {"tap2", 10}, "mid": {"tap9", 20}})
+			tenant, _ := m.IDForName("tenant")
+			other, _ := m.IDForName("other")
+			want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: tenant, {Ifindex: 20}: other}
+			if !maps.Equal(prog.mapping, want) {
+				t.Errorf("mapping = %v, want %v", prog.mapping, want)
+			}
+			for vrf, ac := range map[string]AC{"tenant": {"tap2", 0}, "other": {"tap9", 0}} {
+				if acs := m.byName[vrf].ACs; !slices.Contains(acs, ac) {
+					t.Errorf("ACs of %s = %v, want %v", vrf, acs, ac)
+				}
+			}
+		})
+	}
+}
+
+// An AC being added matched only the interim name of another VRF's port: the
+// add fails, as for any interface that is not there, and the port stays.
+func TestReconcileFailsNewACOfInterimName(t *testing.T) {
+	m, k, prog := boundPort(t)
+	m.SetPortCheck(func(uint32) (bool, error) { return true, nil })
+	tenant, _ := m.IDForName("tenant")
+	k.links = map[string]uint32{"mid": 10}
+	prog.onIngress = func() {
+		prog.onIngress = nil
+		k.links = map[string]uint32{"tap1": 10}
+		m.RenameRuntimeACsLater(map[string]InterfaceRename{"tap0": {"tap1", 10}})
+	}
+	if _, err := m.AddAC("other", AC{"mid", 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, prog); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("reconcile with the new AC: %v", err)
+	}
+	m.RemoveAC("other", AC{"mid", 0}) // the rollback of VrfAcAdd
+	if err := m.Reconcile(k.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[bpf.IngressACKey]uint32{{Ifindex: 10}: tenant}; !maps.Equal(prog.mapping, want) {
 		t.Errorf("mapping = %v, want %v", prog.mapping, want)
 	}
 }
