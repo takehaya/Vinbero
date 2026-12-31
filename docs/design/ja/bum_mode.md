@@ -54,7 +54,8 @@ devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD モードか�
 
 組み立てのたびに番号を振り、slot のキーにその番号を埋め込みます。差し替え前に、今回 devmap に入れた slot 集合と番号を `bum_slots_map[bd_id]` へ書き込みます。差し替えの最中に処理されたフレームが番号と集合を別々の版から読んでも、誤った宛先へ送ることはありません。devmap に含まれない番号はキー不一致で tc モード経路へ回り、集合から漏れた slot コピーは plan に項目がないため egress プログラムが破棄します。
 
-ingress プログラムは、この集合の slot だけを該当番号のキーで devmap から検索します。1 つでも見つからなければ、差し替え中かデバイス登録解除でエントリが消えた別版の devmap です。plan にない slot のコピーを出さないよう、このフレームは tc モード経路へ回して `BUM_XDP_FALLBACK` を数えます。集合が空の BD は slot エントリを持たない `bum_local_map[bd_id]` で broadcast します。作成前やローカル AC 不在などで devmap がない BD も tc モード経路にフォールバックし、`BUM_XDP_FALLBACK` を数えます。組み立て時にすでにデバイスが消えている AC は警告なしで外します。AC や uplink slot の追加中にデバイスが消えた場合は警告を出し、そのエントリを外して処理を続けます。存在するデバイスを追加できない場合は後述の組み立て失敗として扱います。
+ingress プログラムは、この集合の slot だけを該当番号のキーで devmap から検索します。1 つでも見つからなければ、差し替え中かデバイス登録解除でエントリが消えた別版の devmap です。plan にない slot のコピーを出さないよう、このフレームは tc モード経路へ回して `BUM_XDP_FALLBACK` を数えます。集合が空の BD は slot エントリを持たない `bum_local_map[bd_id]` で broadcast します。作成前やローカル AC 不在などで devmap がない BD も tc モード経路にフォールバックし、`BUM_XDP_FALLBACK` を数えます。組み立て時にすでに device が消えている AC は外し、消失を検出した最初の 1 回だけ BD ID と ifindex を警告 log に記録します。
+AC や uplink slot の追加中にデバイスが消えた場合は警告を出し、そのエントリを外して処理を続けます。存在するデバイスを追加できない場合は後述の組み立て失敗として扱います。
 
 xdp モードで正しく扱えない次の 5 種類の BD には、control plane は devmap を作りません。
 
@@ -180,7 +181,8 @@ peer への経路が複数 uplink に分かれる ECMP 環境でも、xdp モー
 - front door の分類（`ingress_vrf_map` と `ingress_policy_map`）が変わったときです。AC の `vrf_id` が変わるとコピーの引き方が変わるためです。
 - IRB gateway や policy の変更時にも全 BD が対象です。member の link 状態や MTU が変わったときは、影響を受ける BD だけが対象です。
 
-BD の devmap 組み立てに失敗したときは、その BD の devmap を外して tc モード経路へ切り替えます。map 作成、メンバー追加、元 map や VRF map の読み込み、uplink probe、差し替えのいずれの失敗もこれに該当します。古い devmap には外れた AC や旧 peer 構成が残っている一方、tc モード経路はフレームごとに map を読むためです。失敗前に引けた slot の next hop はその場合も managed にし、外した BD は 30 秒ごとの再試行で再構築します。消えたデバイスは devmap から外すだけとし、復帰時に再試行で戻します。全 BD の再構築で `headend_l2_map`、IRB map、または devmap 外側 map を読めなかったときは、全 BD の devmap を外して同様に再試行します。
+BD の devmap 組み立てに失敗したときは、その BD の devmap を外して tc モード経路へ切り替えます。map 作成、メンバー追加、元 map や VRF map の読み込み、uplink probe、差し替えのいずれの失敗もこれに該当します。古い devmap には外れた AC や旧 peer 構成が残っている一方、tc モード経路はフレームごとに map を読むためです。失敗前に引けた slot の next hop はその場合も managed にし、外した BD は 30 秒ごとの再試行で再構築します。消えた device は devmap から外し、復帰時に再試行で戻します。
+全 BD の再構築で `headend_l2_map`、IRB map、または devmap 外側 map を読めなかったときは、全 BD の devmap を外して同様に再試行します。
 
 再構築しても devmap 内容が変わらず実エントリも残っている BD では、map 差し替えを行わず neighbour エントリの維持だけを行います。デバイス登録解除時にカーネルが devmap からエントリを消すため、存在確認は毎回行います。これにより、無応答 gateway などで破棄が続いても毎秒の再構築負荷は低く抑えられます。外した slot の再試行も同じ仕組みです。なお、組み立て直し前に落ちたコピーは戻らないため、経路変更直後は少数のフレームがカウンタに計上されて破棄されることがあります。
 
