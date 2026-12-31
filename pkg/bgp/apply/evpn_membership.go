@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
@@ -47,16 +48,80 @@ func esRouteKey(ev bgp.RouteEvent) esPathKey {
 func (a *Applier) LegacyRT4Changed(esi [bpf.ESILen]byte, origin netip.Addr) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
+	if a.evpn.linkRetries == nil {
+		return // closed
+	}
+	a.cancelLegacyRetryLocked(esi)
 	if w := a.evpn.esWriting; w != nil && w.esi == esi {
-		// Elect against the final entry, including on rollback.
-		a.noteESElectionLocked(esi)
+		w.legacyOrigin = origin
+		return
+	}
+	a.tryLegacyLinkLocked(esi, origin)
+}
+
+// A new pointer is a new generation. Stop alone cannot prevent a fired
+// callback waiting for esMu from running after a newer operator choice.
+type legacyRetry struct {
+	origin netip.Addr
+	timer  *time.Timer
+}
+
+func (a *Applier) cancelLegacyRetryLocked(esi [bpf.ESILen]byte) {
+	if r := a.evpn.linkRetries[esi]; r != nil {
+		r.timer.Stop()
+		delete(a.evpn.linkRetries, esi)
+	}
+}
+
+func (a *Applier) scheduleLegacyRetryLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
+	if a.evpn.linkRetries == nil {
+		return
+	}
+	r := &legacyRetry{origin: origin}
+	a.evpn.linkRetries[esi] = r
+	r.timer = time.AfterFunc(time.Second, func() {
+		a.evpn.esMu.Lock()
+		defer a.evpn.esMu.Unlock()
+		if a.evpn.linkRetries[esi] != r {
+			return
+		}
+		delete(a.evpn.linkRetries, esi)
+		a.tryLegacyLinkLocked(esi, r.origin)
+	})
+}
+
+func matchesLegacyLink(entry *bpf.EsiEntry, origin netip.Addr) bool {
+	return entry != nil && entry.IsLocalAttached() && entry.DfMode != bpf.DFRFC7432 &&
+		netip.AddrFrom16(entry.LocalPeSrcAddr) == origin
+}
+
+// A missing or changed attachment retires a pending retry immediately.
+// A provisional entry during an operator write says nothing about rollback.
+func (a *Applier) checkLegacyRetryLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, err error) {
+	r := a.evpn.linkRetries[esi]
+	if r == nil || a.evpn.esWriting != nil && a.evpn.esWriting.esi == esi {
+		return
+	}
+	if errors.Is(err, ebpf.ErrKeyNotExist) || err == nil && !matchesLegacyLink(entry, r.origin) {
+		a.cancelLegacyRetryLocked(esi)
+	}
+}
+
+// Retry the election only. The RT4 has already been sent or withdrawn.
+func (a *Applier) tryLegacyLinkLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
+	if w := a.evpn.esWriting; w != nil && w.esi == esi {
+		// This timer predates the write. Only rollback can keep it.
+		a.scheduleLegacyRetryLocked(esi, origin)
 		return
 	}
 	entry, err := a.fdbBd.GetEsi(esi)
-	if err != nil || entry == nil || entry.DfMode == bpf.DFRFC7432 || netip.AddrFrom16(entry.LocalPeSrcAddr) != origin {
-		return
+	retry := err != nil && !errors.Is(err, ebpf.ErrKeyNotExist)
+	if err == nil && matchesLegacyLink(entry, origin) {
+		retry = a.electDF(esi, entry)
 	}
-	a.electDF(esi, entry)
+	if retry {
+		a.scheduleLegacyRetryLocked(esi, origin)
+	}
 }
 
 // applyEVPNEthernetSegment retains each RT4 path separately: replay is
@@ -194,6 +259,7 @@ func (a *Applier) esRoomFreedLocked(esi [bpf.ESILen]byte) {
 // holds esMu.
 func (a *Applier) refreshESLocal(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
 	entry, err := a.fdbBd.GetEsi(esi)
+	a.checkLegacyRetryLocked(esi, entry, err)
 	switch {
 	case err == nil && entry != nil && entry.LocalAttached != 0:
 		a.attachedLocked(esi)

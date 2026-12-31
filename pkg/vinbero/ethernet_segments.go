@@ -64,6 +64,7 @@ type EthernetSegments struct {
 	operatorDF map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
 	// The RD and link policy are control-plane settings absent from esi_map.
 	export  map[[bpf.ESILen]byte]segmentExport
+	command *segmentWrite
 	rt4Auto bool
 	logger  *zap.Logger
 }
@@ -126,6 +127,111 @@ func (s *EthernetSegments) warnAddrElectionCannotUse(esi, field, addr string) {
 
 type segmentExport struct{ rd, policy string }
 
+// SegmentSettings are the control-plane fields of an entry in a list.
+type SegmentSettings struct {
+	RD, Policy string
+	ReplacedDF [16]byte
+}
+
+type segmentWrite struct {
+	esi                   [bpf.ESILen]byte
+	entry                 *bpf.EsiEntry
+	settings              SegmentSettings
+	err                   error
+	elected, beforeChange *bpf.EsiEntry
+	finished              bool
+}
+
+func (s *EthernetSegments) settingsLocked(esi [bpf.ESILen]byte, replaced [16]byte) SegmentSettings {
+	cfg := s.export[esi]
+	return SegmentSettings{cfg.rd, cmp.Or(cfg.policy, "auto"), replaced}
+}
+
+// BeginOperatorWrite keeps the committed entry available to lists while
+// the caller saves a change and replays elections. The caller serializes
+// operator writes and calls the returned function once to finish. It returns
+// the election result that survived the write, if any.
+func (s *EthernetSegments) BeginOperatorWrite(esi [bpf.ESILen]byte, replaced [16]byte) func() [16]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, err := s.previous(esi)
+	w := &segmentWrite{esi: esi, entry: prev, settings: s.settingsLocked(esi, replaced), err: err}
+	s.command = w
+	return func() [16]byte {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// Leave room for an election between commit and the reply.
+		w.finished = true
+		w.entry, w.beforeChange = nil, nil
+		if e := w.elected; e != nil && e.IsLocalAttached() && e.DfMode != bpf.DFRFC7432 {
+			return e.DfPeSrcAddr
+		}
+		return [16]byte{}
+	}
+}
+
+// An operator change overwrites earlier elections. A successful rollback
+// restores the election that was live when the book took its rollback copy.
+// The operator's own write can never count as an election, even if undo fails.
+func (s *EthernetSegments) changedLocked(esi [bpf.ESILen]byte) {
+	if w := s.command; w != nil && w.esi == esi {
+		w.beforeChange, w.elected = w.elected, nil
+	}
+}
+
+func (s *EthernetSegments) rolledBackLocked(esi [bpf.ESILen]byte) {
+	if w := s.command; w != nil && w.esi == esi {
+		w.elected = w.beforeChange
+	}
+}
+
+// ReplyEntry reads the live entry for the command response. If a map
+// outage extends through the reply, use the last successful election
+// over the command's own entry if there was one. Only the response
+// may consume this result, and the next command always supersedes it.
+func (s *EthernetSegments) ReplyEntry(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, err := s.maps.GetEsi(esi)
+	if w := s.command; w != nil && w.finished && w.esi == esi {
+		s.command = nil
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) && w.elected != nil {
+			return w.elected, nil
+		}
+	}
+	return entry, err
+}
+
+// ListSnapshot reads committed entries and their settings together. A save
+// in progress may already have changed esi_map, even for creates and deletes.
+func (s *EthernetSegments) ListSnapshot(replaced func([bpf.ESILen]byte) [16]byte) (map[[bpf.ESILen]byte]*bpf.EsiEntry, map[[bpf.ESILen]byte]SegmentSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lister, ok := s.maps.(esiLister)
+	if !ok {
+		return nil, nil, errors.New("cannot list Ethernet Segments")
+	}
+	entries, err := lister.ListEsi()
+	if err != nil {
+		return nil, nil, err
+	}
+	settings := make(map[[bpf.ESILen]byte]SegmentSettings, len(entries))
+	for esi := range entries {
+		settings[esi] = s.settingsLocked(esi, replaced(esi))
+	}
+	if h := s.command; h != nil && !h.finished {
+		if h.err != nil {
+			return nil, nil, h.err
+		}
+		if h.entry == nil {
+			delete(entries, h.esi)
+		} else {
+			entries[h.esi], settings[h.esi] = h.entry, h.settings
+		}
+	}
+	return entries, settings, nil
+}
+
 // ExportSettings returns the configured RD even while the route is down.
 func (s *EthernetSegments) ExportSettings(esi [bpf.ESILen]byte) (rd, policy string) {
 	s.mu.Lock()
@@ -187,7 +293,10 @@ func (s *EthernetSegments) Get(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
 func (s *EthernetSegments) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.maps.SetEsiDfPe(esi, df)
+	entry, err := s.maps.SetEsiDfPe(esi, df)
+	if w := s.command; err == nil && w != nil && w.esi == esi {
+		w.elected = entry
+	}
 	return err
 }
 
@@ -313,7 +422,11 @@ func (s *EthernetSegments) replace(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) (*
 			entry.IsLocalAttached() && prev.IsLocalAttached() && entry.LocalPeSrcAddr == prev.LocalPeSrcAddr {
 			entry.DfReady, entry.DfCount, entry.DfRank = prev.DfReady, prev.DfCount, prev.DfRank
 		}
-		return prev, s.maps.CreateEsi(esi, entry)
+		err := s.maps.CreateEsi(esi, entry)
+		if err == nil {
+			s.changedLocked(esi)
+		}
+		return prev, err
 	}
 	if prev == nil {
 		return nil, nil
@@ -321,6 +434,7 @@ func (s *EthernetSegments) replace(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) (*
 	if err := s.maps.DeleteEsi(esi); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return nil, err
 	}
+	s.changedLocked(esi)
 	return prev, nil
 }
 
@@ -339,6 +453,7 @@ func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *bpf.EsiEntry, cau
 	if err != nil {
 		return fmt.Errorf("%w; putting the previous Ethernet Segment back failed: %v", cause, err)
 	}
+	s.rolledBackLocked(esi)
 	return cause
 }
 
@@ -445,6 +560,7 @@ func (s *EthernetSegments) SetDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte)
 		if _, uerr := s.maps.SetEsiDfPe(esi, prevDF); uerr != nil {
 			return nil, fmt.Errorf("%w; putting the previous one back failed: %v", cause, uerr)
 		}
+		s.rolledBackLocked(esi)
 		return nil, cause
 	}
 	s.recordDFLocked(esi, df)
@@ -465,6 +581,7 @@ func (s *EthernetSegments) setDFEntry(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]
 	if err != nil {
 		return prev.DfPeSrcAddr, nil, err
 	}
+	s.changedLocked(esi)
 	if record {
 		s.recordDFLocked(esi, df)
 	}
