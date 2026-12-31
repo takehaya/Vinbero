@@ -708,7 +708,7 @@ bridge facet を持ち kernel device も AC も持たない VRF には host rout
 route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI) と RT2、RT3 の各経路を neighbor ごとに保持し、ADD-PATH 有効時は path ごとに保持します。RT4 も neighbor ごとに数えます。
 
 - RT2 と RT3 は NLRI ごとに 1 本を選んで data plane に反映します。
-- RT1 は追跡中の全経路を数えます。追跡する NLRI は per-ES が 8,192 件、per-EVI が 4,096 件までで、空きができても上限を超えた経路は自動で取り込み直しません。per-ES 経路が 1 本でも PE を指している間はその PE を segment に接続中とみなし、per-EVI 経路が指す接続中 PE を aliasing の member にします。ただし、いずれかの PE の per-ES 経路に Single-Active が立っていれば aliasing を行いません。詳細は [ecmp.md](./ecmp.md) を参照してください。
+- RT1 は追跡中の全経路を数えます。追跡する NLRI は per-ES が 8,192 件、per-EVI が 4,096 件までです。上限に達して新しい NLRI を取り込めなかった場合、その表に空きができると Vinbero は EVPN の loc-rib を読み直します。10 秒間に何件空いても読み直しは 1 回です。per-ES 経路が 1 本でも PE を指している間はその PE を segment に接続中とみなし、per-EVI 経路が指す接続中 PE を aliasing の member にします。ただし、いずれかの PE の per-ES 経路に Single-Active が立っていれば aliasing を行いません。詳細は [ecmp.md](./ecmp.md) を参照してください。
 
 選択と切り替え、およびリソース解放の規則は次のとおりです。
 
@@ -989,7 +989,10 @@ import policy が拒否した更新を GoBGP が新しい TEID 付きの撤回�
 SDK の MUP controller も TEID が 0 の T1ST を使いません。
 
 Vinbero が追跡する ISD と DSD はそれぞれ 1,024 件、T1ST と T2ST はそれぞれ 4,096 件までです。
-空きができても上限を超えた経路は自動で取り込み直しません。
+どの上限も IPv4 と IPv6 の合計に適用します。表が満杯で新しい経路を取り込めなかった場合、Vinbero はその経路の family を記録します。
+その表に空きができると、記録した family の loc-rib を読み直します。Vinbero は最初に空きができてから 10 秒間の再試行を 1 回にまとめます。
+たとえば、IPv6 の ISD を取り込めなかった後に IPv4 の ISD が削除されると、`mup_ipv6` の loc-rib を読み直します。
+読み直す前に撤回された経路は取り込みません。再び上限に達して取り込めなかった経路は、次に空きができるまで待ちます。
 `mup_uplink_v4_map` と `mup_uplink_v6_map` の上限はそれぞれ 4,096 件です。
 
 Vinbero は MUP の経路ごとに、peer と path ID の組み合わせを区別して最大 32 本の path を保持します。

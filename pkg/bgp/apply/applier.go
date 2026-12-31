@@ -188,10 +188,11 @@ type Applier struct {
 	// reports its failures by its return value. unicastRetry is the same
 	// for ReconcileUnicast (see SetUnicastRetry).
 	trackedRetry, unicastRetry retryRequest
-	// onCapacityFreed asks for a tracked pass, or a replay of VPN families,
-	// at once and outside the retry's cool-down, when room a failed write or
-	// a refused route waits for was freed (see SetCapacityRetry).
+	// onCapacityFreed requests a tracked pass or a replay outside the
+	// retry cool-down when a removal makes room for a failed write or
+	// a refused route (see SetCapacityRetry).
 	onCapacityFreed atomic.Pointer[func([]bgp.Family)]
+	capacity        capacityRetry
 	// onEarlierFDBRemoved is called when EVPN FDB entries of the earlier
 	// run were removed without a route that rewrote them: by the restart
 	// sweep or its retry, or with a segment peer that went before the
@@ -317,6 +318,7 @@ func (a *Applier) Close() {
 	if a == nil {
 		return
 	}
+	a.capacity.stop()
 	a.vpnMu.Lock()
 	if a.vpnGroups != nil {
 		a.vpnGroups.stopRefusedReplay()
@@ -536,11 +538,13 @@ func (a *Applier) SetTrackedRetry(f func()) {
 // tracked: f is called with their families and asks for a replay of those,
 // which runs the tracked pass after it. An RT4 refused at a membership limit
 // asks for an EVPN replay the same way, once there is room for it (see
-// evpnTable.esRefusedForeign). Either way the work runs now, not at
-// the end of a retry cool-down. f must not block or call back into the
-// applier. What was freed before it is set is handed to f when it is set.
+// evpnTable.esRefusedForeign). RT1 and MUP table releases are batched
+// for ten seconds (capacityRetry). Requests bypass the retry cool-down.
+// f must not block or call back into the applier. Any requests already
+// due when f is set are handed to it then.
 func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
 	a.onCapacityFreed.Store(&f)
+	a.flushCapacityRetry()
 	a.vpnMu.Lock()
 	a.flushVPNFreedLocked()
 	a.vpnMu.Unlock()

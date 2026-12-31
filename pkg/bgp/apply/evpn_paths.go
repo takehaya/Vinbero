@@ -83,7 +83,8 @@ func (t *evpnTable) findPath(k evpnRouteKey, src bgp.PathSource) (int, bool) {
 
 // replacePath records r as the route src announces for k, or that src announces
 // none when r is nil, and returns the one it announced before (nil without one).
-func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRoute, llgrStale bool) *bgp.EVPNRoute {
+func (a *Applier) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRoute, llgrStale bool) *bgp.EVPNRoute {
+	t := a.evpn
 	var old *bgp.EVPNRoute
 	i, known := t.findPath(k, src)
 	if known {
@@ -101,6 +102,9 @@ func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNR
 			trimDrainedIndex(&t.paths, &t.large.paths)
 			trimDrainedIndex(&t.places, &t.large.places)
 			t.countAD(k, -1)
+			if k.typ == bgp.EVPNRouteTypeEthernetAD {
+				a.retryAfterReleaseLocked(a.capacity.refusedAD(k))
+			}
 		}
 	case r != nil:
 		if len(t.paths[k]) == 0 {
@@ -194,12 +198,17 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 	} else if bdID, err = a.resolveEVPNRoute(k, r); err != nil {
 		a.logEVPNUnusable(ev, err)
 		r = nil
+	} else if k.typ == bgp.EVPNRouteTypeEthernetAD && a.evpn.adTableFull(k) {
+		// Only an otherwise usable new NLRI needs another chance.
+		*a.capacity.refusedAD(k) = refusedEVPN
+		a.logEVPNUnusable(ev, errors.New("the Ethernet A-D table is full"))
+		return
 	}
 	change := placeKept
 	if k.typ == bgp.EVPNRouteTypeMACIP && r != nil {
 		change = a.placeChange(k, r, bdID)
 	}
-	old := a.evpn.replacePath(k, ev.Source, r, ev.LLGRStale)
+	old := a.replacePath(k, ev.Source, r, ev.LLGRStale)
 	switch {
 	case k.perES():
 		a.syncEVPNPerES(k, ev.Source, old, r, withdrawnPE, ev.LLGRStale)
@@ -303,9 +312,6 @@ func (a *Applier) resolveEVPNRoute(k evpnRouteKey, r *bgp.EVPNRoute) (uint16, er
 		// contribution it is.
 		if r.ESI == ([bpf.ESILen]byte{}) || r.NextHop == "" {
 			return 0, errors.New("it has no ESI or no next hop")
-		}
-		if a.evpn.adTableFull(k) {
-			return 0, errors.New("the Ethernet A-D table is full")
 		}
 	}
 	if k.perES() {

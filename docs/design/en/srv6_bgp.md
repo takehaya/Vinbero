@@ -725,7 +725,7 @@ A VRF with a bridge facet and neither a kernel device nor ACs takes no host rout
 With two route reflectors, routes for the same NLRI arrive once per neighbor. The applier remembers RT1 (per-ES and per-EVI), RT2 and RT3 routes per neighbor (per path with ADD-PATH), and counts RT4 per neighbor as well.
 
 - For RT2 and RT3, one route per NLRI is chosen and applied to the data plane.
-- Vinbero counts all tracked RT1 routes, up to 8,192 per-ES and 4,096 per-EVI NLRIs. Freeing a slot does not trigger replay of excess routes. As long as any per-ES route points at a PE, that PE is treated as attached to the segment, and among PEs referenced by per-EVI routes, the attached ones become aliasing members unless any PE's per-ES route sets Single-Active. See [ecmp.md](./ecmp.md).
+- Vinbero counts all tracked RT1 routes, up to 8,192 per-ES and 4,096 per-EVI NLRIs. If a table refuses a new NLRI at its limit, freeing a slot in that table schedules an EVPN replay. Vinbero batches these requests over 10 seconds. As long as any per-ES route points at a PE, that PE is treated as attached to the segment, and among PEs referenced by per-EVI routes, the attached ones become aliasing members unless any PE's per-ES route sets Single-Active. See [ecmp.md](./ecmp.md).
 
 Selection, failover and resource cleanup follow these rules:
 
@@ -1018,7 +1018,10 @@ The same rule applies when GoBGP turns an update rejected by import policy into 
 The SDK's MUP controller also ignores T1STs with TEID 0.
 
 Vinbero tracks up to 1,024 ISDs, 1,024 DSDs, 4,096 T1STs and 4,096 T2STs.
-Freeing a slot does not automatically replay routes rejected at the limit.
+IPv4 and IPv6 share each limit. If a table refuses a new key, Vinbero remembers the family of the refused route.
+When a key leaves that table, Vinbero batches releases for 10 seconds and requests a replay of the affected families from the current loc-rib.
+For example, removing an IPv4 ISD can trigger a replay of `mup_ipv6` if the table refused an IPv6 ISD.
+A route withdrawn before replay stays absent. If a table fills up again and refuses a route during replay, the next capacity retry waits for another slot to open.
 `mup_uplink_v4_map` and `mup_uplink_v6_map` each hold 4,096 entries.
 
 Vinbero keeps up to 32 paths per MUP route, one per peer and path ID.
