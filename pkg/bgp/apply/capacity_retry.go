@@ -67,6 +67,7 @@ type capacityRetry struct {
 	rejected  capacityBatch // refused during this scoped delivery
 	renewed   capacityBatch // released after a refusal in that same delivery
 	refusals  int
+	scope     refusedFamilies // families in the current replay
 	delay     [capacityTables]time.Duration
 	timer     *time.Timer
 	closed    bool
@@ -88,15 +89,25 @@ func (a *Applier) refuseCapacityLocked(table capacityTable, family bgp.Family) b
 	return false
 }
 
+// beginReplay makes the scope available to releases during delivery.
+// A replay can admit one MUP family and refuse the other at the same limit.
+func (c *capacityRetry) beginReplay(families []bgp.Family) refusedFamilies {
+	var mask refusedFamilies
+	for _, fam := range families {
+		mask |= capacityFamily(fam)
+	}
+	c.mu.Lock()
+	c.scope = mask
+	c.mu.Unlock()
+	return mask
+}
+
 // finishCapacityReplay runs under the demux view lock. Only a completed
 // read can settle a request, even if the family's snapshot was empty.
 // Only a refusal in the table that asked for the replay extends its delay.
-func (a *Applier) finishCapacityReplay(families []bgp.Family, err error) {
-	var delivered refusedFamilies
-	if err == nil {
-		for _, fam := range families {
-			delivered |= capacityFamily(fam)
-		}
+func (a *Applier) finishCapacityReplay(delivered refusedFamilies, err error) {
+	if err != nil {
+		delivered = 0
 	}
 	c := &a.capacity
 	if delivered&refusedEVPN != 0 {
@@ -120,6 +131,7 @@ func (a *Applier) finishCapacityReplay(families []bgp.Family, err error) {
 			}
 		}
 	}
+	c.scope = 0
 	c.renewed = capacityBatch{}
 	n := c.refusals
 	c.refusals, c.rejected = 0, capacityBatch{}
@@ -193,7 +205,8 @@ func (a *Applier) retryAfterReleaseLocked(table capacityTable) {
 	c.pending[table] |= released &^ c.due[table]
 	if c.timer == nil {
 		delay := max(capacityRetryMin, c.delay[table])
-		if c.requested[table] != 0 && c.rejected[table] != 0 {
+		retried := (c.requested[table] | c.due[table]) & c.scope
+		if retried != 0 && c.rejected[table] != 0 {
 			// This replay has already refused a key, but settleLocked
 			// will only update the stored delay when delivery ends.
 			delay = c.doubledDelayLocked(table)

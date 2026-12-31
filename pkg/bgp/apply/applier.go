@@ -512,8 +512,9 @@ func (a *Applier) ReplayFamiliesAndReconcile(families []bgp.Family, replay func(
 	scope := func(deliver func() error) error {
 		a.replaying.Store(true)
 		defer a.replaying.Store(false)
+		covered := a.capacity.beginReplay(families)
 		err := deliver()
-		a.finishCapacityReplay(families, err)
+		a.finishCapacityReplay(covered, err)
 		return err
 	}
 	var errs []error

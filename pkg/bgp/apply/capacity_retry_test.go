@@ -795,3 +795,75 @@ func TestCapacityRetrySnapshotRefusal(t *testing.T) {
 		})
 	}
 }
+
+// IPv6 hits the limit during a replay. Its next wait doubles only if
+// that replay also covers the expired IPv4 request in the same table.
+func TestCapacityRetryExpiredBatchSharedLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		coverV4     bool
+		requestedV4 bool
+		wait        time.Duration
+	}{
+		{name: "both families", coverV4: true, wait: 20 * time.Second},
+		{name: "IPv6 only", wait: 10 * time.Second},
+		{name: "IPv6 with IPv4 already requested", requestedV4: true, wait: 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, _ := evpnApplier(t)
+				defer a.Close()
+				var requests capacityRequests
+				a.SetCapacityRetry(requests.record)
+				old := mupISD("65000:1", "2001:db8::/64", capacitySID, bgp.SIDStructure{})
+				old.Family = bgp.FamilyMUPIPv6
+				a.Apply(old)
+				fillCapacity(a, maxMUPDiscoveryRoutes, capacityISD)
+				v4 := capacityISD(maxMUPDiscoveryRoutes - 1)
+				if tc.requestedV4 {
+					// The worker has already chosen IPv6 for this replay.
+					// A queued IPv4 request will run in a later pass.
+					a.Apply(withdrawn(capacityISD(1)))
+					time.Sleep(10 * time.Second)
+					requests.check(t, bgp.FamilyMUPIPv4)
+					a.Apply(capacityISD(1))
+					a.Apply(v4)
+				}
+				a.Apply(withdrawn(capacityISD(0)))
+				time.Sleep(9 * time.Second)
+
+				fams := []bgp.Family{bgp.FamilyMUPIPv6}
+				if tc.coverV4 {
+					fams = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6}
+				} else {
+					a.Apply(v4)
+				}
+				err := a.ReplayFamiliesAndReconcile(fams, func(scope ReplayScope) error {
+					return scope(func() error {
+						if tc.coverV4 {
+							a.Apply(v4)
+						}
+						v6 := mupISD("65000:1", "2001:db8:1::/64", capacitySID, bgp.SIDStructure{})
+						v6.Family = bgp.FamilyMUPIPv6
+						a.Apply(v6)
+						time.Sleep(2 * time.Second)
+						requests.check(t)
+						old.MUP.SRv6SID = "::"
+						a.Apply(old)
+						return nil
+					})
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !tc.coverV4 {
+					requests.check(t, bgp.FamilyMUPIPv4)
+				}
+				time.Sleep(tc.wait - time.Second)
+				requests.check(t)
+				time.Sleep(time.Second)
+				requests.check(t, bgp.FamilyMUPIPv6)
+			})
+		})
+	}
+}
