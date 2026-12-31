@@ -106,7 +106,7 @@ container 内に自ノードの uSID が連続して並ぶ場合があります�
 
 - 再検索先が撤去保持中の SID なら破棄します。現在の SID と action および `aux_index` がともに一致する場合はループ内で shift を継続します。回数上限は F3216 で 5 回（最大 6 uSID）、F4816 で 4 回、F3232 で 2 回です。
 - 別のローカルエントリに一致した場合は、その action と aux で tailcall context を書き換えて対応 slot へ tail call します。別の uN でも terminal behavior でも同様です。slot が空の場合や context 書き込みに失敗した場合は fail-closed で破棄します。
-- SRH のないパケットには例外があります。一致エントリが uN、uA、uT、uB6、REPLACE-C-SID のいずれでもなく、inner プロトコルも IPIP、IPv6、Ethernet でなく、`segments` 付き End.M.GTP6.D 宛ての GTP-U でもない場合は、no-SRH dispatcher と同じく tail call せずカーネルへ渡します。tail call 先の組み込み slot も SRH なしパケットの上位ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor かつ inner が IPIP または IPv6 なら decap し、それ以外はカーネルへ渡しますが、カーネルが転送する tunnel payload は `DECAP_PROTO_DROP` として破棄します。ほかの組み込み slot は SRH の有無で分岐するか、Next Header が type 4 の Routing header でなければ破棄します。plugin の slot にも SRH なしパケットが届くため、`DISPATCH_NOSRH` または Next Header と Routing Type の両方で判定してください。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ破棄します。
+- SRH のないパケットには例外があります。一致エントリが uN、uA、uT、uB6、REPLACE-C-SID のいずれでもなく、inner プロトコルも IPIP、IPv6、Ethernet でなく、`segments` 付き End.M.GTP6.D 宛ての GTP-U でもない場合は、no-SRH dispatcher と同じく tail call せずカーネルへ渡します。tail call 先の組み込み slot も SRH なしパケットの上位ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor かつ inner が IPIP または IPv6 なら decap し、それ以外はカーネルへ渡しますが、送り返されるだけの tunnel payload は `DECAP_PROTO_DROP` として破棄します（[container の終端処理](#container-の終端処理)）。ほかの組み込み slot は SRH の有無で分岐するか、Next Header が type 4 の Routing header でなければ破棄します。plugin の slot にも SRH なしパケットが届くため、`DISPATCH_NOSRH` または Next Header と Routing Type の両方で判定してください。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ破棄します。
 - 自ノードのどの SID にも一致しなければ転送します。
 
 uA はこのループを持ちません。RFC 9800 Sec.4.1.2 のとおり adjacency へ転送するため、同じ uA が 2 回並べば adjacency を 2 回通過します。
@@ -125,8 +125,9 @@ neighbour 未解決を表す `BPF_FIB_LKUP_RET_NO_NEIGH` だけは扱いを分�
 
 Argument が 0 なら、uN は End、uA は End.X、uT は End.T の処理に進みます。
 SRH がないか Segments Left が 0 なら、通常は kernel が次の header を処理します ([RFC 8986 §4.1.1](https://www.rfc-editor.org/rfc/rfc8986.html#section-4.1.1))。
-ただし、SID が IPv4、IPv6、Ethernet の payload を decapsulate しないと、kernel がパケットをそのまま SID を含む経路へ転送することがあります。
-Vinbero はその場合にパケットを drop し (`DECAP_PROTO_DROP`)、この node のアドレスあてなど、kernel が転送しない場合は kernel に渡します。
+ただし、SID が IPv4、IPv6、Ethernet の payload を decapsulate しないと、kernel がパケットをそのまま送信元の node へ送り返すことがあります。
+フレームに VLAN tag がなく、port で引いた経路が同じ port から送信元の MAC アドレスへ戻る場合、Vinbero はパケットを drop します (`DECAP_PROTO_DROP`)。
+それ以外のパケットは kernel に渡します。port で経路を引いても、パケットの行き先は判断できないためです。たとえば、port の上の VLAN device が属する VRF のアドレスを SID にしている場合があります。
 classic の End、End.AN、End.T、End.X、End.B6、End.B6.Encaps、End.M.GTP6.D、End.M.GTP6.D.Di と、進める C-SID が残っていない NEXT-C-SID、REPLACE-C-SID でこの判定を行います。
 USP は従来どおり SRH を取り除いて kernel に渡します。
 
@@ -270,8 +271,8 @@ vinbero sid create --action END_B6_ENCAPS_REPLACE --trigger-prefix fd00:aaaa:b00
   --usid-block-len 32 --csid-len 32 --src-addr fc00:2::1 --segments fc00:4::1
 ```
 
-- `END_B6_ENCAPS_NEXT`（105）は uA と同じく node と function をまとめて消費します。prefix 長は F3216 で `/64`、F4816 で `/80`、F3232 で `/96` です。最初の例では SRH の有無や Segments Left 0 にかかわらず、内側 DA が `fd00:aaaa:b002:d006:b003:d004::` から `fd00:aaaa:b003:d004::` へ進みます。Argument が全ゼロなら通常の `End.B6.Encaps` に進み、次 segment がなければパケットをカーネルへ渡します。ただし SRH の有無にかかわらず、カーネルが転送する tunnel payload（IPv4、IPv6、Ethernet）は classic End と同じく `DECAP_PROTO_DROP` として破棄します。
-- `END_B6_ENCAPS_REPLACE`（106）の prefix 長は block 長と C-SID 長の和です。index に従って SRH から次の C-SID を読み、終端の次に 128 bit SID があればそれを内側 DA に書きます。SRH がない場合と列末尾ではカーネルへ渡しますが、SRH の有無にかかわらず、カーネルが転送する tunnel payload は `DECAP_PROTO_DROP` として破棄します。
+- `END_B6_ENCAPS_NEXT`（105）は uA と同じく node と function をまとめて消費します。prefix 長は F3216 で `/64`、F4816 で `/80`、F3232 で `/96` です。最初の例では SRH の有無や Segments Left 0 にかかわらず、内側 DA が `fd00:aaaa:b002:d006:b003:d004::` から `fd00:aaaa:b003:d004::` へ進みます。Argument が全ゼロなら通常の `End.B6.Encaps` に進み、次 segment がなければパケットをカーネルへ渡します。ただし SRH の有無にかかわらず、送り返されるだけの tunnel payload（IPv4、IPv6、Ethernet）は classic End と同じく `DECAP_PROTO_DROP` として破棄します。
+- `END_B6_ENCAPS_REPLACE`（106）の prefix 長は block 長と C-SID 長の和です。index に従って SRH から次の C-SID を読み、終端の次に 128 bit SID があればそれを内側 DA に書きます。SRH がない場合と列末尾ではカーネルへ渡しますが、SRH の有無にかかわらず、送り返されるだけの tunnel payload は `DECAP_PROTO_DROP` として破棄します。
 
 policy の指定方法はどちらも `End.B6.Encaps` と同じです。送信元 IPv6 アドレスと 1〜10 個の segment を指定します。既定 mode は `H_ENCAPS` で、`H_ENCAPS_RED` を選ぶと segment 1 個時に外側 SRH を省きます。`--flavor`、`--nexthop`、`--oif`、`--vrf-name` は指定しません。
 

@@ -221,7 +221,7 @@ SRv6 パケットを指定した nexthop に転送するクロスコネクトで
 
 - PSP（Penultimate Segment Pop）は SL=1 のときに SRH を除去して転送します。
 - USP（Ultimate Segment Pop）は SL=0 のときに SRH を除去し、次のヘッダの処理を kernel に任せます。
-- USD (Ultimate Segment Decapsulation) は SL=0 で IPv4 か IPv6 の payload から外側の header を取り除きます。SID あての ICMPv6 echo request などは kernel に渡します。Ethernet フレームを包んだパケットを kernel がそのまま転送する場合は、USD がないときと同じく drop します (`DECAP_PROTO_DROP`)。
+- USD (Ultimate Segment Decapsulation) は SL=0 で IPv4 か IPv6 の payload から外側の header を取り除きます。SID あての ICMPv6 echo request などは kernel に渡します。Ethernet フレームを包んだパケットが送信元の node へ送り返されるだけの場合は、USD がないときと同じく drop します (`DECAP_PROTO_DROP`)。
 
 global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone（`fe80::1%eth0` や ifindex なら `%2`）または `oif` で指定します。該当するパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります。詳細は [adjacency への転送](forwarding_model.md#adjacency-への転送) を参照してください。Get と List は zone を外した `nexthop` と ifindex の `oif` を返します。
 
