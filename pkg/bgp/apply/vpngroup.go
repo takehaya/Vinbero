@@ -1077,6 +1077,7 @@ func (a *Applier) ReconcileTracked() error {
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 
+	a.flushCapacityRetry()
 	if vpnFailed+mupFailed+evpnFailed+srFailed > 0 {
 		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed, SRPolicy: srFailed}
 	}

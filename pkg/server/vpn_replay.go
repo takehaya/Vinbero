@@ -90,13 +90,19 @@ type vpnReplayer struct {
 	// attempts counts the failed attempts of the current series, and series
 	// changes with every request, so the worker restarts its delay.
 	attempts int
-	series   uint64
-	wake     chan struct{}
-	running  bool
-	// gaveUpAt is when the last series gave up (zero after a request that
-	// is not failure-caused); see vpnReplayFailureCooldown.
-	gaveUpAt time.Time
-	now      func() time.Time
+	// A capacity replay gets a fresh snapshot budget. If it reads
+	// successfully but the same tracked pass still fails, keep the
+	// number of consecutive write failures across those requests.
+	writeAttempts int
+	writeSeries   uint64 // first snapshot series sharing this write budget
+	series        uint64
+	wake          chan struct{}
+	running       bool
+	// A family replay requested during the cool-down may retry the
+	// snapshot, but cannot lift or extend the pause for failed writes.
+	cooldownReplay bool
+	gaveUpAt       time.Time
+	now            func() time.Time
 	// cooldownEnd runs the tracked pass, and the owed replays, when the
 	// cool-down ends; nil when nothing waits for that.
 	cooldownEnd *time.Timer
@@ -139,7 +145,7 @@ func (r *vpnReplayer) request(families []bgp.Family) {
 		r.dirty[fam] = struct{}{}
 	}
 	r.gaveUpAt = time.Time{}
-	r.startLocked()
+	r.startLocked(false)
 }
 
 // requestTrackedAfterFailure asks for the tracked pass alone because a write
@@ -175,7 +181,7 @@ func (r *vpnReplayer) requestTrackedLocked() {
 	}
 	r.gaveUpAt = time.Time{}
 	r.dirtyTracked = true
-	r.startLocked()
+	r.startLocked(false)
 }
 
 // cooldownOverLocked is called with a worker running and the cool-down not
@@ -188,8 +194,10 @@ func (r *vpnReplayer) cooldownOverLocked() {
 		return
 	}
 	r.gaveUpAt = time.Time{}
-	r.attempts = 0
+	r.cooldownReplay = false
+	r.attempts, r.writeAttempts = 0, 0
 	r.series++
+	r.writeSeries = r.series
 }
 
 // coolingLocked reports whether the last series gave up less than the
@@ -206,11 +214,13 @@ func (r *vpnReplayer) coolingLocked() bool {
 // not wait out the cool-down. The tracked pass alone does not restart a series
 // that runs: it joins it, with the series' budget, but without waiting out the
 // backoff.
-// A replay instead starts a series of its own, as request does, since the
-// routes it delivers again are delivered by nothing else. The tracked pass
-// alone starts one when none runs, except within the cool-down, where it is
-// one attempt whose failure starts the cool-down again; asked for after the
-// cool-down ended, while that attempt still runs, it starts a series.
+// A replay gets its own budget for reading the snapshot, since nothing
+// else delivers the routes. Within the cool-down, its tracked pass runs
+// with the snapshot but a failed write still waits for the original deadline.
+// The tracked pass alone starts a series when none runs, except within
+// the cool-down, where it gets one attempt. If that fails the cool-down
+// starts again. A request after the pause starts a new series even if
+// that attempt still runs.
 func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
 	if len(families) == 0 && r.tracked == nil {
 		return
@@ -225,8 +235,7 @@ func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
 			r.dirty[fam] = struct{}{}
 			r.owed[fam] = false
 		}
-		r.gaveUpAt = time.Time{}
-		r.startLocked()
+		r.startLocked(true)
 		return
 	}
 	r.dirtyTracked = true
@@ -246,7 +255,7 @@ func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
 		// is a series like any other, which a failure joins.
 		r.gaveUpAt = time.Time{}
 	}
-	r.startLocked()
+	r.startLocked(false)
 	if once {
 		r.attempts = r.maxRetries
 	}
@@ -301,9 +310,18 @@ func (r *vpnReplayer) stop() {
 // startLocked starts a fresh series, which also does what waited for the end
 // of a cool-down (the owed replays, and the tracked pass, which every pass
 // includes): what was waiting for a retry runs now with the new request, the
-// delay and the attempt count restart, and a worker waiting out a backoff is
-// woken.
-func (r *vpnReplayer) startLocked() {
+// worker wakes from backoff and the snapshot gets a fresh budget.
+// A capacity replay preserves a running series of failed writes.
+func (r *vpnReplayer) startLocked(capacityReplay bool) {
+	r.series++
+	if !capacityReplay || !r.running || !r.gaveUpAt.IsZero() {
+		r.writeAttempts = 0
+		r.writeSeries = r.series
+	}
+	r.cooldownReplay = capacityReplay && r.coolingLocked()
+	if capacityReplay && !r.cooldownReplay {
+		r.gaveUpAt = time.Time{}
+	}
 	for fam := range r.retry {
 		r.dirty[fam] = struct{}{}
 	}
@@ -311,7 +329,6 @@ func (r *vpnReplayer) startLocked() {
 	r.dirtyTracked = r.dirtyTracked || r.retryTracked
 	r.retryTracked = false
 	r.attempts = 0
-	r.series++
 	r.cancelCooldownEndLocked()
 	if !r.running {
 		// With a worker running they are in its hands already.
@@ -336,14 +353,49 @@ func (r *vpnReplayer) owedDueLocked() {
 // replayed records that the replay of families did not leave those in again
 // to be replayed, so they are owed no more. One asked for since the replay
 // started stays owed.
-func (r *vpnReplayer) replayed(families, again []bgp.Family) {
+func (r *vpnReplayer) replayed(families, again []bgp.Family, againTracked bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !againTracked {
+		r.writeAttempts = 0
+	}
 	for _, fam := range families {
 		if r.owed[fam] && !slices.Contains(again, fam) {
 			delete(r.owed, fam)
 		}
 	}
+}
+
+// handOffFailureLocked counts a failed write against its own budget.
+// It reports whether a newer request will retry the work and whether
+// write retries paused while a snapshot still has a retry budget.
+func (r *vpnReplayer) handOffFailureLocked(series uint64, again []bgp.Family, againTracked bool) (handedOff, pausedWrites bool) {
+	// A snapshot retry can outlast the pause. Its failure belongs
+	// to the old series, even if no live write woke the new one.
+	if r.cooldownReplay && !r.coolingLocked() {
+		r.cooldownOverLocked()
+	}
+	// A new capacity request can arrive during the pass. Its new
+	// snapshot budget does not erase an in-flight write failure.
+	if againTracked && series >= r.writeSeries {
+		r.writeAttempts++
+	}
+	handedOff = r.series != series
+	if handedOff {
+		for _, fam := range again {
+			r.dirty[fam] = struct{}{}
+		}
+		r.dirtyTracked = r.dirtyTracked || againTracked
+	}
+	// If the snapshot is also out of retries, recordFailure handles
+	// both together. Otherwise start the write pause independently.
+	retryRead := handedOff || (len(again) != 0 && r.attempts < r.maxRetries)
+	if retryRead && r.writeAttempts > r.maxRetries && r.gaveUpAt.IsZero() {
+		r.gaveUpAt = r.now()
+		r.cooldownReplay = true
+		pausedWrites = true
+	}
+	return handedOff, pausedWrites
 }
 
 func (r *vpnReplayer) recordFailure(
@@ -360,18 +412,30 @@ func (r *vpnReplayer) recordFailure(
 		r.mu.Unlock()
 		return true
 	}
-	if r.series != series {
-		for _, fam := range again {
-			r.dirty[fam] = struct{}{}
-		}
-		r.dirtyTracked = r.dirtyTracked || againTracked
+	handedOff, pausedWrites := r.handOffFailureLocked(series, again, againTracked)
+	if pausedWrites {
+		// Log after releasing the worker lock, including on a handoff.
+		defer r.logger.Error("pausing retries of failed writes during loc-rib replay",
+			zap.Int("retries", r.maxRetries), zap.Int("still_failing", failing),
+			zap.Duration("cooldown", r.cooldown), zap.Error(err))
+	}
+	if handedOff {
 		r.mu.Unlock()
 		return false
 	}
 	r.attempts++
-	if r.attempts > r.maxRetries {
+	if againTracked && len(again) == 0 {
+		r.attempts = max(r.attempts, r.writeAttempts)
+	}
+	// Only reading the snapshot gets a retry budget during the
+	// pause. Leave unread families with the worker or its timer,
+	// exactly as at an ordinary give-up, but keep the deadline.
+	paused := r.cooldownReplay
+	if r.attempts > r.maxRetries || (paused && len(again) == 0) {
 		r.attempts = 0
-		r.gaveUpAt = r.now()
+		if !paused {
+			r.gaveUpAt = r.now()
+		}
 		// Work requested during the last attempt without starting a series
 		// (requestAfterFree) still runs, once: its failure gives up at once.
 		// Every such attempt runs the tracked pass and takes the owed replays
@@ -391,6 +455,9 @@ func (r *vpnReplayer) recordFailure(
 			r.running = false
 		}
 		r.mu.Unlock()
+		if paused && len(again) == 0 {
+			return !pending
+		}
 		r.logger.Error("giving up this series of retries of failed writes",
 			zap.Int("retries", r.maxRetries), zap.Int("still_failing", failing),
 			zap.Any("families", again), zap.Bool("tracked", againTracked),
@@ -422,6 +489,9 @@ func (r *vpnReplayer) takeReplayBatch(series *uint64, delay *time.Duration) repl
 		r.running = false
 		return replayBatch{done: true}
 	}
+	if r.cooldownReplay && !r.coolingLocked() {
+		r.cooldownOverLocked()
+	}
 	if r.series != *series {
 		*series, *delay = r.series, r.retryMin
 	}
@@ -430,9 +500,20 @@ func (r *vpnReplayer) takeReplayBatch(series *uint64, delay *time.Duration) repl
 			r.running = false
 			return replayBatch{done: true}
 		}
+		if r.cooldownReplay {
+			// A failed snapshot must not keep the worker asleep
+			// past the deadline for retrying tracked writes.
+			*delay = min(*delay, r.cooldown-r.now().Sub(r.gaveUpAt))
+		}
 		return replayBatch{wait: true}
 	}
 	families, tracked := r.takeDirtyLocked()
+	if r.cooldownReplay && len(families) == 0 {
+		// A separate requestAfterFree(nil) arrived during the replay.
+		// It gets the same single attempt as when the worker is idle.
+		r.cooldownReplay = false
+		r.attempts = r.maxRetries
+	}
 	select {
 	case <-r.wake:
 	default:
@@ -450,7 +531,7 @@ func (r *vpnReplayer) executeReplayBatch(batch replayBatch, series uint64, delay
 		err = r.tracked()
 	}
 	again, againTracked, failing := classifyReplayError(err, batch.families)
-	r.replayed(batch.families, again)
+	r.replayed(batch.families, again, againTracked)
 	if len(again) == 0 && !againTracked {
 		if len(batch.families) > 0 {
 			r.logger.Info("replayed loc-rib",
