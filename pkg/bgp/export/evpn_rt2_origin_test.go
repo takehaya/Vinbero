@@ -23,7 +23,7 @@ func TestDecideRT2(t *testing.T) {
 	withhold := rt2Decision{}
 	zero := rt2Decision{advertise: true}
 	no, yes := []bool{false}, []bool{true}
-	here := []fdbRow{rowAbsent, rowLearned, rowStatic}
+	here := []fdbRow{rowAbsent, rowTied, rowLearned, rowStatic}
 
 	table := []struct {
 		name    string
@@ -66,7 +66,7 @@ func TestDecideRT2(t *testing.T) {
 			t.Errorf("%s: %+v\n got %+v\nwant %+v", table[match].name, f, got, table[match].want)
 		}
 	}
-	for _, row := range []fdbRow{rowAbsent, rowRemote, rowLearned, rowStatic} {
+	for _, row := range []fdbRow{rowAbsent, rowRemote, rowTied, rowLearned, rowStatic} {
 		for _, at := range []attachment{atPlain, atUnknown, atUp, atMaybe, atDown, atLost} {
 			for _, covered := range []bool{false, true} {
 				check(rt2Facts{row: row, at: at, segment: id, covered: covered})
@@ -78,7 +78,7 @@ func TestDecideRT2(t *testing.T) {
 			t.Errorf("row %q matches nothing", r.name)
 		}
 	}
-	if combinations != 4*6*2 {
+	if combinations != 5*6*2 {
 		t.Errorf("checked %d combinations", combinations)
 	}
 }
