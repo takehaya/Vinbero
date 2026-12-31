@@ -97,15 +97,8 @@ func firstUnroutable(key string) bool {
 // path is recorded under the {RD, EthernetTag, MAC, IPAddr} key so a
 // later WithdrawEVPNMac removes that exact path without clobbering sibling
 // MAC-only or dual-stack MAC+IP paths for the same MAC.
-func (s *Session) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
-	return s.pushEVPNMacAs(ctx, r, "")
-}
-
-func (s *Session) pushEVPNMacAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
-	if producer == ProducerExport && r.AutoESIRoutes {
-		return s.pushMAC(r, producer, addSegmentMAC(&r.MobilitySeq))
-	}
-	return s.pushMAC(r, producer, addLocalPath)
+func (s *Session) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
+	return s.pushMAC(r, "", addLocalPath)
 }
 
 // PushSegmentMAC reports the sequence actually installed on a new learn
@@ -828,8 +821,8 @@ func (e *evpnProducerSession) CheckSegmentKeys(id [10]byte, rd string, evis []st
 	return nil
 }
 
-func (e *evpnProducerSession) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
-	return e.session.pushEVPNMacAs(ctx, r, e.producer)
+func (e *evpnProducerSession) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
+	return e.session.pushMAC(r, e.producer, addLocalPath)
 }
 
 func (e *evpnProducerSession) WithdrawEVPNMac(ctx context.Context, key bgp.EVPNMACKey) error {
