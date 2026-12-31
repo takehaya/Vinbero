@@ -252,6 +252,11 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
   If the port is gone, or has left this bridge and still has that MAC as its own address, vinberod removes the port's dynamic local entry from `fdb_map`.
   If the port has moved to a replacement bridge registered for the same BD, vinberod keeps the entry and ignores the old bridge's delete.
   A MAC that XDP learned on a live port outside the bridge stays if it differs from that port's own address.
+- While two bridges are registered for the same BD, vinberod checks which bridge the port belongs to before acting on a delete for a learned MAC.
+  If the port has moved to the other bridge, vinberod keeps the local FDB entry and its RT2.
+  If a remote route has already replaced the local entry, vinberod leaves that route in place and withdraws the old local advertisement.
+  If the port is gone, normal deletion applies.
+  If the lookup fails for another reason, vinberod logs a warning and keeps the entry, which can still age out.
 - Both ageing passes keep a local MAC while the bridge holds it on the port recorded in `fdb_map`. If the host moves to another bridge port, the old entry ages normally even if XDP does not watch the new port. Ageing withdraws the RT2. The bridge can report the MAC again when it relearns it or when vinberod replays the FDB.
 - When the bridge expires a MAC, vinberod keeps its local entry and RT2 if `fdb_map` was refreshed within the last 30 seconds. This covers hosts that send only to remote hosts through XDP. A bridge FDB replay also refreshes the timestamp. Without further updates, the entry ages out.
 - For an older entry on the same port, bridge expiry withdraws the RT2. If XDP learns the MAC again, the next ageing cycle restores the RT2.
