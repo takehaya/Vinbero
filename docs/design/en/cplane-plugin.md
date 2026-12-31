@@ -158,7 +158,8 @@ A plugin declares its claimed codepoints at registration. Routes carrying a clai
 - Codepoint 0 means no behavior and cannot be claimed.
 - Standardized codepoints cannot be claimed. The receiver builds entries from the service SID without inspecting the codepoint, so behaviors Vinbero does not originate such as End.DT46 and End.DX4 work today; allowing claims on standard codepoints would divert ordinary L3VPN routes away from the built-in applier. Standard codepoints belong to Vinbero, and plugins use unassigned codepoints.
 - Choose plugin codepoints from the IANA Private Use range `0x8000` to `0x87FF`; this document and the examples use `0x8001`. Ranges `0x8800` to `0xFFFE` (IANA Reserved) and `0xFFFF` (Opaque) are outside Private Use, though registration accepts them because the claim check uses a deny list rejecting 0, standard codepoints, and codepoints held by other plugins.
-  A VRF binding accepts only `0x8000` through `0xFFFE` for a plugin's `endpoint_behavior`, even if `--behavior` accepted the claim. Zero selects the built-in behavior.
+  A VRF binding accepts only `0x8000` through `0xFFFE` for a plugin's `endpoint_behavior`, and zero selects the built-in behavior.
+  If a claim succeeds outside the plugin range, the CLI warns that the VRF binding cannot use that codepoint.
 
 Claims also constrain advertisements. A plugin's SID TLV endpoint behavior must be either a claimed codepoint or the family default. The default is 0 or its explicit codepoint (End.DT4 for vpnv4, End.DT6 for vpnv6), matching Vinbero's wire encoding. Composition declarations cannot write 0, so an explicit default is treated identically to 0. Because the receiver routes deliveries by codepoint, permitting unclaimed codepoints would let a plugin steer routes to another plugin or attach a behavior absent from the data plane.
 

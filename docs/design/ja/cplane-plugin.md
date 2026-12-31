@@ -161,7 +161,8 @@ plugin は登録時に claim する codepoint を宣言します。claim 済み�
 - codepoint 0 は behavior なしを意味するため claim できません。
 - 標準化済みの codepoint は claim できません。受信側は codepoint を見ずに service SID から entry を作るため、Vinbero が originate しない End.DT46 や End.DX4 も正しく扱えています。これらを claim 可能にすると通常の L3VPN 経路が built-in から外れてしまいます。標準 codepoint は Vinbero が扱い、plugin には未割り当ての codepoint を使うのが運用上の規則です。
 - plugin 用の codepoint は IANA の Private Use 範囲 (0x8000〜0x87FF) から選びます。本書と example でも 0x8001 を使います。0x8800〜0xFFFE は IANA の Reserved、0xFFFF は Opaque であり、private 用途の範囲外です。ただし claim 検査は 0、標準 codepoint、他 plugin が保持中の codepoint を弾く拒否リスト方式のため、これらの値も登録自体は通ります。
-  `--behavior` で claim できても、VRF binding の `endpoint_behavior` に plugin 用として指定できる値は `0x8000`～`0xFFFE` です。0 は組み込みの動作を選びます。
+  VRF binding の `endpoint_behavior` に plugin 用として指定できる値は `0x8000`～`0xFFFE` です。0 は組み込みの動作を選びます。
+  この範囲外の値を `--behavior` で claim できた場合、CLI はその値を VRF binding に使えないことを警告します。
 
 claim は plugin が広告する側も制限します。plugin の広告が SID TLV に載せられる endpoint behavior は、登録で claim した codepoint か、family の既定値だけです。既定値は 0 か明示コードポイント (vpnv4 は End.DT4、vpnv6 は End.DT6) で、Vinbero 自身の VPN 広告と同じ wire 表現になります。composition の宣言では 0 を書けないため、明示した既定値も 0 と同じく扱います。受信側はこの codepoint で配送先を決めます。claim していない codepoint を許すと、別 plugin へ経路を流したり data plane にない behavior を付けたりできてしまいます。
 

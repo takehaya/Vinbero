@@ -15,6 +15,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // cplaneSubcommand builds `vbctl plugin cplane`, which manages the
@@ -188,6 +189,11 @@ func cplaneSubcommand() *cli.Command {
 					}
 					if tickMs > 0 && time.Duration(tickMs)*time.Millisecond < cplane.MinTickInterval {
 						fmt.Fprintf(os.Stderr, "Warning: --tick-ms %d rounded up to %d ms\n", tickMs, cplane.MinTickInterval.Milliseconds())
+					}
+					for _, cp := range behaviors {
+						if cp < vrfbgp.MinClaimedEndpointBehavior || cp > vrfbgp.MaxClaimedEndpointBehavior {
+							fmt.Fprintf(os.Stderr, "Warning: --behavior %#x cannot be used as a VRF binding's endpoint_behavior\n", cp)
+						}
 					}
 					verb := "Registered"
 					if resp.Msg.GetReplaced() {
