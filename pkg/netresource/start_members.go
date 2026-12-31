@@ -586,7 +586,11 @@ func (m *ResourceManager) joinCommandLocked(l memberList, p memberPort) string {
 	for _, v := range m.state.VRFs {
 		if v.Name == l.device {
 			cmd := fmt.Sprintf("vinbero vrf create --name %s --table-id %d --members %s", v.Name, v.TableID, port)
-			if m.startOptOutLocked(v) {
+			no := v.OptedOut()
+			if !m.startComplete {
+				no = m.startOptOutLocked(v)
+			}
+			if no {
 				cmd += " --no-unreachable-default"
 			}
 			return cmd

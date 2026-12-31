@@ -146,6 +146,7 @@ They go by the ACs in effect at that time, including changes made by command sin
 #### Joining a dropped member again
 
 The warning has the command that joins the port to the recorded device again (`join`), and the config entry that does so at every start (`in_config`).
+After startup, the `vrf create` command includes `--no-unreachable-default` if the current VRF opts out, even if its setting differs from the startup config.
 A dropped member that is not joined again stays out after the next host reboot too.
 `vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until the port joins a device again by command or config, or vinberod starts again. The list is not saved, so after that start only the log of the earlier one names them.
 A port put back by hand (`ip link set master`) is not recorded and stays out after the next host reboot. The recorded ports are the `members` in `vinbero --json vrf show`.
