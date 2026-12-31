@@ -327,6 +327,10 @@ func (a *Applier) Close() {
 	// before reuse, including holds in a shared allocator on reload.
 	if a.evpn != nil {
 		a.evpn.esMu.Lock()
+		for esi := range a.evpn.linkRetries {
+			a.cancelLegacyRetryLocked(esi)
+		}
+		a.evpn.linkRetries = nil
 		for esi := range a.evpn.dfTimers {
 			a.evpn.dfTimers.cancel(esi)
 		}

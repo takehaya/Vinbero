@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vinbero"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
@@ -24,6 +26,7 @@ type sharedEsiMap struct {
 	mu      sync.Mutex
 	m       map[[bpf.ESILen]byte]bpf.EsiEntry
 	between func()
+	fail    string
 }
 
 func (s *sharedEsiMap) CreateEsi(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
@@ -46,6 +49,13 @@ func (s *sharedEsiMap) DeleteEsi(esi [bpf.ESILen]byte) error {
 func (s *sharedEsiMap) GetEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fail == "read outage" {
+		return nil, errors.New("map unavailable")
+	}
+	if s.fail == "replay read" {
+		s.fail = ""
+		return nil, errors.New("read failed")
+	}
 	e, ok := s.m[esi]
 	if !ok {
 		return nil, fmt.Errorf("lookup esi: %w", ebpf.ErrKeyNotExist)
@@ -65,6 +75,10 @@ func (s *sharedEsiMap) SetEsiDfPe(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte
 	e.DfPeSrcAddr = df
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fail == "replay write" {
+		s.fail = ""
+		return nil, errors.New("write failed")
+	}
 	s.m[esi] = *e
 	return e, nil
 }
@@ -716,4 +730,122 @@ func (f *fakeHeadend) WriteDFRank(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
 		*cur = *e
 	}
 	return err
+}
+
+type dfSaveStore struct {
+	records []netresource.ManagedEthernetSegment
+	save    func() error
+}
+
+func (s *dfSaveStore) EthernetSegments() []netresource.ManagedEthernetSegment {
+	return slices.Clone(s.records)
+}
+
+func (s *dfSaveStore) SaveEthernetSegments(records []netresource.ManagedEthernetSegment) error {
+	if s.save != nil {
+		if err := s.save(); err != nil {
+			return err
+		}
+	}
+	s.records = records
+	return nil
+}
+
+func TestLegacyDFReplacementAfterSave(t *testing.T) {
+	for _, fault := range []string{"rollback", "replay read", "replay write", "read outage"} {
+		t.Run(fault, func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			book.SetRT4AutoAdvertise(true)
+			core, logs := observer.New(zap.InfoLevel)
+			a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+			a.SetESBook(book)
+			local := netip.MustParseAddr("2001:db8::4").As16()
+			manual := netip.MustParseAddr("2001:db8::5").As16()
+			if err := a.WriteOperatorES(testESI, func() error {
+				return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local}, "10.0.0.1:1")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			set := func(df [16]byte) error {
+				_, err := book.SetDF(testESI, df)
+				return err
+			}
+			peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::2")}
+			failure := errors.New("save failed")
+			wantLogs := 0
+			if fault == "rollback" {
+				if err := a.WriteOperatorDF(testESI, func() error { return set(manual) }); err != nil {
+					t.Fatal(err)
+				}
+				store.save = func() error { return failure }
+				err := a.WriteOperatorDF(testESI, func() error {
+					// The peer wins before SetDF reads the value it will put back.
+					a.Apply(peer)
+					return set(local)
+				})
+				if !errors.Is(err, failure) {
+					t.Fatalf("expected rollback, got %v", err)
+				}
+				wantLogs = 1
+			} else {
+				store.save = func() error {
+					a.Apply(peer)
+					shared.fail = fault
+					return nil
+				}
+				if err := a.WriteOperatorDF(testESI, func() error { return set(manual) }); err != nil {
+					t.Fatal(err)
+				}
+				if fault == "read outage" {
+					shared.fail = ""
+				}
+				if shared.fail != "" {
+					t.Fatal("missed replay failure")
+				}
+			}
+			for _, df := range []string{"2001:db8::2", "2001:db8::1"} {
+				entry, err := shared.GetEsi(testESI)
+				if err != nil || entry.DfPeSrcAddr != netip.MustParseAddr(df).As16() || a.ReplacedDF(testESI) != manual ||
+					logs.FilterMessage("EVPN election replaced manual DF").Len() != wantLogs {
+					t.Fatalf("want elected %s, replaced %x, %d logs, got %+v %v %x %v", df, manual, wantLogs, entry, err, a.ReplacedDF(testESI), logs.All())
+				}
+				a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::1")})
+			}
+		})
+	}
+}
+
+func TestLegacyDFReplacementSameAddressAndClear(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		p := newESISpeaker(t, 1, false)
+		e := p.esis[testESI]
+		book := &fakeDFBook{fh: p.fakeHeadend, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: e.LocalPeSrcAddr}}
+		p.a.SetESBook(book)
+		if err := p.a.WriteOperatorDF(testESI, func() error { e.DfPeSrcAddr = e.LocalPeSrcAddr; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		p.a.LegacyRT4Changed(testESI, netip.AddrFrom16(e.LocalPeSrcAddr))
+		if p.a.ReplacedDF(testESI) != ([16]byte{}) {
+			t.Fatal("electing the manual DF reported a replacement")
+		}
+		write := p.a.WriteOperatorDF
+		if remove {
+			write = p.a.WriteOperatorES
+		}
+		if err := write(testESI, func() error {
+			delete(book.operator, testESI)
+			e.DfPeSrcAddr = [16]byte{}
+			if remove {
+				delete(p.esis, testESI)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := p.a.evpn.replacedDF[testESI]; exists {
+			t.Fatalf("replacement log still armed after clearing the manual DF (delete=%v)", remove)
+		}
+	}
 }

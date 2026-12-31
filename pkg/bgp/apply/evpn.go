@@ -310,6 +310,8 @@ type evpnTable struct {
 	// made this run. Its first replacement leaves the old address here
 	// until another operator write. Restored choices never arm the log.
 	replacedDF map[[bpf.ESILen]byte][16]byte
+	// linkRetries holds failed link elections under esMu. Close sets it to nil.
+	linkRetries map[[bpf.ESILen]byte]*legacyRetry
 	// esOpMu makes the operator's writes (operatorWrite) one at a time,
 	// each with the election it runs again after it, so that esWriting is
 	// the one write in flight. Election never takes it.
@@ -488,6 +490,7 @@ func newEVPNTable() *evpnTable {
 		floods:      make(map[evpnPeerKey]*evpnPeerState),
 		macsByES:    make(map[esDestKey]map[evpnFdbKey]struct{}),
 		esMembers:   make(map[[bpf.ESILen]byte]map[string]struct{}),
+		linkRetries: make(map[[bpf.ESILen]byte]*legacyRetry),
 		replacedDF:  make(map[[bpf.ESILen]byte][16]byte),
 		esPaths:     make(map[esPathKey]esPeerKey),
 		esRefs:      make(map[esPeerKey]int),
@@ -1838,6 +1841,7 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
+	a.cancelLegacyRetryLocked(esi)
 	a.reelectDFLocked(esi)
 }
 
@@ -1878,6 +1882,7 @@ type esWrite struct {
 	// followed by a return must clear the old rank before waiting again.
 	rt4Lost, rt4Sent bool
 	rt4Origin        netip.Addr
+	legacyOrigin     netip.Addr
 	// wasElected is whether esElected held esi when the write began.
 	wasElected bool
 	// members are the RT4 member PEs the elections meanwhile saw.
@@ -1900,6 +1905,14 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 	w := &esWrite{esi: esi}
 	a.evpn.esMu.Lock()
 	_, w.wasElected = a.evpn.esElected[esi]
+	replaced, armed := a.evpn.replacedDF[esi]
+	wasActive := armed && replaced == ([16]byte{})
+	var finish func() [16]byte
+	if book, ok := a.evpn.esBook.(interface {
+		BeginOperatorWrite([bpf.ESILen]byte, [16]byte) func() [16]byte
+	}); ok {
+		finish = book.BeginOperatorWrite(esi, replaced)
+	}
 	a.evpn.esWriting = w
 	a.evpn.esMu.Unlock()
 
@@ -1908,6 +1921,22 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
 	a.evpn.esWriting = nil
+	if finish != nil {
+		defer func() {
+			live := finish()
+			if w.elected && live != ([16]byte{}) {
+				a.reportDFReplacementLocked(esi, live, netip.AddrFrom16(live), err != nil && wasActive)
+			}
+		}()
+	}
+	if err == nil {
+		a.cancelLegacyRetryLocked(esi)
+	}
+	if w.legacyOrigin.IsValid() {
+		// A link change during the save belongs to the final entry. The
+		// election below cancels this retry unless its read or write fails.
+		a.scheduleLegacyRetryLocked(esi, w.legacyOrigin)
+	}
 	if w.rt4Lost {
 		_ = a.rt4FailedLocked(esi)
 	}
@@ -1920,6 +1949,10 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 		entry := a.syncESAttachmentLocked(esi)
 		if w.elected {
 			a.restoreESElectedLocked(w, entry)
+			// The restored DF may itself be the result of an election
+			// that ran before the book captured its rollback value.
+			a.electDFOnEntry(esi, entry, wasActive)
+		} else if matchesLegacyLink(entry, w.legacyOrigin) {
 			a.electDF(esi, entry)
 		}
 		return err
@@ -2010,7 +2043,8 @@ func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) erro
 		} else {
 			delete(a.evpn.esElected, esi)
 		}
-		if elected {
+		a.checkLegacyRetryLocked(esi, e, err)
+		if elected || a.evpn.linkRetries[esi] != nil {
 			a.electDF(esi, e)
 		}
 	})
@@ -2057,13 +2091,20 @@ func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 }
 
 // electDF publishes a rank among RT4 origins in RFC mode. Legacy
-// elects the lowest next hop for the whole segment. Caller holds esMu.
-func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
+// elects the lowest next hop for the whole segment. It returns true only on a
+// transient legacy write failure. Caller holds esMu.
+func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) bool {
+	return a.electDFOnEntry(esi, entry, false)
+}
+
+// On rollback the manual choice may already have been replaced before
+// the book saved the entry. Use its pre-write status for the log.
+func (a *Applier) electDFOnEntry(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, wasActive bool) bool {
 	// Noted also when the entry read is not attached: an operator's write
 	// in flight may have removed the entry it puts back when it fails.
 	a.noteESElectionLocked(esi)
 	if entry == nil || entry.LocalAttached == 0 {
-		return // not locally attached (or unread): membership recorded only, no map write
+		return false // not locally attached (or unread): membership recorded only, no map write
 	}
 	local := netip.AddrFrom16(entry.LocalPeSrcAddr)
 	// The server requires a local PE source when an ES is locally attached, but
@@ -2073,13 +2114,13 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	if !local.Is6() || local.Is4In6() || local.IsUnspecified() {
 		a.logger.Error("EVPN ES locally attached but local PE source is not a usable IPv6; skipping DF election",
 			zap.String("local", local.String()))
-		return
+		return false
 	}
 
 	a.warnDFModeLocked(esi, entry.DfMode == bpf.DFRFC7432)
 	if entry.DfMode == bpf.DFRFC7432 {
 		a.electRFCLocked(esi, entry, local)
-		return
+		return false
 	}
 	cands := append([]netip.Addr{local}, a.otherESMembers(esi, local)...)
 	slices.SortFunc(cands, func(x, y netip.Addr) int { return x.Compare(y) })
@@ -2102,26 +2143,30 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	if err := a.writeDF(esi, df.As16()); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			// es delete removed the segment after it was read.
+			a.checkLegacyRetryLocked(esi, nil, err)
 			a.logger.Debug("EVPN DF not written: the Ethernet Segment is gone", zap.String("df", df.String()))
-			return
+			return false
 		}
 		a.logger.Error("set EVPN DF",
 			zap.String("df", df.String()), zap.Error(err))
-		return
+		return true
 	}
-	// A hold can end by restoring the manual rule itself. Merely
-	// electing the same address again does not restore that rule.
-	if keepingManual && a.evpn.replacedDF[esi] != ([16]byte{}) {
-		delete(a.evpn.replacedDF, esi)
+	if w := a.evpn.esWriting; w == nil || w.esi != esi {
+		a.cancelLegacyRetryLocked(esi)
+		// Only restoring the manual rule itself clears a replacement.
+		if keepingManual && a.evpn.replacedDF[esi] != ([16]byte{}) {
+			delete(a.evpn.replacedDF, esi)
+		}
 	}
 	if warn {
 		a.logger.Warn("EVPN DF kept as the operator set it, another PE, while no RT4 of another PE is there: this PE forwards no BUM to the segment; if that PE is down, give the DF with es df-set or es df-clear",
 			zap.String("esi", bpf.FormatESI(esi)), zap.String("df", df.String()))
-		return
+		return false
 	}
-	if !a.reportDFReplacementLocked(esi, previous, df) {
+	if !a.reportDFReplacementLocked(esi, previous, df, wasActive) {
 		a.logger.Info(msg, zap.String("df", df.String()), zap.Int("candidates", len(cands)))
 	}
+	return false
 }
 
 // ReplacedDF returns the displaced manual choice even if a later
@@ -2132,7 +2177,16 @@ func (a *Applier) ReplacedDF(esi [bpf.ESILen]byte) [16]byte {
 	return a.evpn.replacedDF[esi]
 }
 
-func (a *Applier) reportDFReplacementLocked(esi [bpf.ESILen]byte, previous [16]byte, elected netip.Addr) bool {
+// WithDFReplacements lets the segment table snapshot the marks with
+// esi_map. As for election, esMu comes before the segment table mutex.
+// The lookup is valid only during read. Do not call back into the applier.
+func (a *Applier) WithDFReplacements(read func(lookup func([bpf.ESILen]byte) [16]byte)) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	read(func(esi [bpf.ESILen]byte) [16]byte { return a.evpn.replacedDF[esi] })
+}
+
+func (a *Applier) reportDFReplacementLocked(esi [bpf.ESILen]byte, previous [16]byte, elected netip.Addr, wasActive bool) bool {
 	if w := a.evpn.esWriting; w != nil && w.esi == esi {
 		return false
 	}
@@ -2145,7 +2199,7 @@ func (a *Applier) reportDFReplacementLocked(esi [bpf.ESILen]byte, previous [16]b
 		return false
 	}
 	a.evpn.replacedDF[esi] = recorded
-	if !fresh || previous != recorded {
+	if !fresh || !wasActive && previous != recorded {
 		return false
 	}
 	a.logger.Info("EVPN election replaced manual DF", zap.String("esi", bpf.FormatESI(esi)),

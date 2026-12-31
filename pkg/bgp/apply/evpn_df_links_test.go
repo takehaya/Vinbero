@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -398,6 +399,202 @@ func waitDFMesh(t *testing.T, peers []dfWirePE, step string, live ...int) {
 			t.Fatalf("%s live=%v got %v", step, live, observed)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+type legacyLinkWire struct{ *esiSpeaker }
+
+func (w legacyLinkWire) PushEVPNEthernetSegment(_ context.Context, r bgp.EVPNRoute) error {
+	return w.queue(r, false)
+}
+
+func (w legacyLinkWire) WithdrawEVPNEthernetSegment(context.Context, bgp.EVPNESKey) error {
+	return w.queue(*w.updates[len(w.updates)-1].EVPN, true)
+}
+
+type failingDFBook struct {
+	*fakeDFBook
+	failures int
+}
+
+func (b *failingDFBook) WriteDF(id [bpf.ESILen]byte, df [16]byte) error {
+	if b.failures > 0 {
+		b.failures--
+		return errors.New("DF write failed")
+	}
+	return b.fakeDFBook.WriteDF(id, df)
+}
+
+func TestLegacyDFLinkRecovery(t *testing.T) {
+	for _, fault := range []string{"read", "write", "repeated"} {
+		t.Run(fault, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				wire := legacyLinkWire{&esiSpeaker{}}
+				p, q := newESISpeakerWith(t, 1, false, wire), newESISpeaker(t, 2, false)
+				one, two := p.esis[testESI], q.esis[testESI]
+				book := &failingDFBook{fakeDFBook: &fakeDFBook{fh: p.fakeHeadend, advertised: true}}
+				p.a.SetESBook(book)
+				stop := p.exp.StartRT4Retry(t.Context())
+				defer stop()
+				synctest.Wait()
+				p.a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::2")})
+				q.a.Apply(wire.updates[0])
+				p.exp.CircuitPortChanged(7, false)
+				q.a.Apply(wire.updates[1])
+				if two.DfPeSrcAddr != two.LocalPeSrcAddr {
+					t.Fatal("PE2 did not take over")
+				}
+				if err := p.a.WriteOperatorDF(testESI, func() error {
+					book.operator = map[[bpf.ESILen]byte][16]byte{testESI: two.LocalPeSrcAddr}
+					return p.a.writeDF(testESI, two.LocalPeSrcAddr)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				switch fault {
+				case "read":
+					p.esiGetErr = errors.New("read failed")
+				case "write":
+					book.failures = 1
+				case "repeated":
+					book.failures = 3
+				}
+				p.exp.CircuitPortChanged(7, true)
+				p.a.evpn.esMu.Lock()
+				p.esiGetErr = nil
+				attempts := book.failures + 1
+				p.a.evpn.esMu.Unlock()
+				q.a.Apply(wire.updates[2])
+				for range attempts {
+					p.a.evpn.esMu.Lock()
+					noDF := one.DfPeSrcAddr == two.LocalPeSrcAddr && two.DfPeSrcAddr == one.LocalPeSrcAddr
+					p.a.evpn.esMu.Unlock()
+					if !noDF {
+						t.Fatal("expected no forwarder until map recovery")
+					}
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				if one.DfPeSrcAddr != one.LocalPeSrcAddr || two.DfPeSrcAddr != one.LocalPeSrcAddr || book.failures != 0 {
+					t.Fatalf("want only PE1 forwarding after recovery, DFs %x, %x", one.DfPeSrcAddr, two.DfPeSrcAddr)
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if len(wire.updates) != 3 {
+					t.Fatalf("expected add, withdraw, add only, got %d updates", len(wire.updates))
+				}
+			})
+		})
+	}
+}
+
+func TestLegacyDFLinkRetryLifetime(t *testing.T) {
+	for _, change := range []string{"manual", "rollback", "delete/recreate", "origin", "rfc7432", "detach", "missing", "superseded", "close"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newESISpeaker(t, 1, false)
+				e := p.esis[testESI]
+				origin := netip.AddrFrom16(e.LocalPeSrcAddr)
+				manual := netip.MustParseAddr("2001:db8::2").As16()
+				e.DfPeSrcAddr = manual
+				counter := &dfReadCounter{fdbBdOps: p.a.fdbBd}
+				p.a.fdbBd = counter
+				p.esiGetErr = errors.New("read failed")
+				p.a.LegacyRT4Changed(testESI, origin)
+				p.a.evpn.esMu.Lock()
+				p.esiGetErr = nil
+				switch change {
+				case "origin":
+					e.LocalPeSrcAddr = netip.MustParseAddr("2001:db8::3").As16()
+				case "rfc7432":
+					e.DfMode, e.DfRank, e.DfCount = bpf.DFRFC7432, 1, 2
+				case "detach":
+					e.LocalAttached = 0
+				case "missing":
+					delete(p.esis, testESI)
+				}
+				p.a.evpn.esMu.Unlock()
+				switch change {
+				case "manual", "rollback":
+					failure := errors.New("save failed")
+					err := p.a.WriteOperatorDF(testESI, func() error {
+						time.Sleep(time.Second)
+						synctest.Wait()
+						if e.DfPeSrcAddr != manual {
+							t.Fatal("timer elected during a save")
+						}
+						if change == "rollback" {
+							return failure
+						}
+						return nil
+					})
+					if (change == "rollback") != errors.Is(err, failure) {
+						t.Fatal(err)
+					}
+				case "delete/recreate":
+					if err := p.a.WriteOperatorES(testESI, func() error { delete(p.esis, testESI); return nil }); err != nil {
+						t.Fatal(err)
+					}
+					p.esis[testESI] = e
+				case "superseded":
+					p.a.LegacyRT4Changed(testESI, netip.MustParseAddr("2001:db8::3"))
+				case "close":
+					p.a.Close()
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				want := manual
+				if change == "rollback" {
+					want = e.LocalPeSrcAddr
+				}
+				if e.DfPeSrcAddr != want || (change == "rfc7432" && e.DfCount != 2) {
+					t.Fatalf("wrong election after %s: %+v", change, e)
+				}
+				reads := counter.reads.Load()
+				if change == "close" && reads != 1 {
+					t.Fatal("timer read after Close")
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if counter.reads.Load() != reads {
+					t.Fatal("retry did not stop")
+				}
+			})
+		})
+	}
+}
+
+// A new link notification during a save is owed even if replay against
+// the committed or restored entry fails. An older timer is not.
+func TestLegacyDFLinkDeferredRetry(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newESISpeaker(t, 1, false)
+				e := p.esis[testESI]
+				manual := netip.MustParseAddr("2001:db8::2").As16()
+				e.DfPeSrcAddr = manual
+				book := &failingDFBook{fakeDFBook: &fakeDFBook{fh: p.fakeHeadend, advertised: true}, failures: 1}
+				p.a.SetESBook(book)
+				err := p.a.WriteOperatorDF(testESI, func() error {
+					p.a.LegacyRT4Changed(testESI, netip.AddrFrom16(e.LocalPeSrcAddr))
+					if book.failures == 0 {
+						t.Fatal("link callback elected against a provisional entry")
+					}
+					if rollback {
+						return errors.New("save failed")
+					}
+					return nil
+				})
+				if (err != nil) != rollback || book.failures != 0 {
+					t.Fatalf("missing replay, err=%v", err)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if e.DfPeSrcAddr != e.LocalPeSrcAddr {
+					t.Fatal("lost the link election after a failed replay")
+				}
+			})
+		})
 	}
 }
 
