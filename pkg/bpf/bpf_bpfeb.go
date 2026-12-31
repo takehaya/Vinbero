@@ -604,9 +604,6 @@ type BpfVariableSpecs struct {
 	BumModeDefault      *ebpf.VariableSpec `ebpf:"bum_mode_default"`
 	BumXdpEnabled       *ebpf.VariableSpec `ebpf:"bum_xdp_enabled"`
 	BumXdpNative        *ebpf.VariableSpec `ebpf:"bum_xdp_native"`
-	EmptyEndpointSlots  *ebpf.VariableSpec `ebpf:"empty_endpoint_slots"`
-	EmptyHeadendV4Slots *ebpf.VariableSpec `ebpf:"empty_headend_v4_slots"`
-	EmptyHeadendV6Slots *ebpf.VariableSpec `ebpf:"empty_headend_v6_slots"`
 	EnableStats         *ebpf.VariableSpec `ebpf:"enable_stats"`
 	FibLookupGlobalAuto *ebpf.VariableSpec `ebpf:"fib_lookup_global_auto"`
 	FibLookupTbid       *ebpf.VariableSpec `ebpf:"fib_lookup_tbid"`
@@ -800,9 +797,6 @@ type BpfVariables struct {
 	BumModeDefault      *ebpf.Variable `ebpf:"bum_mode_default"`
 	BumXdpEnabled       *ebpf.Variable `ebpf:"bum_xdp_enabled"`
 	BumXdpNative        *ebpf.Variable `ebpf:"bum_xdp_native"`
-	EmptyEndpointSlots  *ebpf.Variable `ebpf:"empty_endpoint_slots"`
-	EmptyHeadendV4Slots *ebpf.Variable `ebpf:"empty_headend_v4_slots"`
-	EmptyHeadendV6Slots *ebpf.Variable `ebpf:"empty_headend_v6_slots"`
 	EnableStats         *ebpf.Variable `ebpf:"enable_stats"`
 	FibLookupGlobalAuto *ebpf.Variable `ebpf:"fib_lookup_global_auto"`
 	FibLookupTbid       *ebpf.Variable `ebpf:"fib_lookup_tbid"`

@@ -228,7 +228,7 @@ static __always_inline int process_headend_v4(
     bpf_tail_call(ctx, &headend_v4_progs, entry->mode);
 
     if (irb)
-        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+        return xdp_drop_ctx(ctx, STATS_SLOT_EMPTY_DROP);
     return slot_empty_verdict(ctx, l3_offset, DISPATCH_HEADEND_V4, vrf_id);
 }
 
@@ -267,7 +267,7 @@ static __always_inline int process_headend_v6(
     bpf_tail_call(ctx, &headend_v6_progs, entry->mode);
 
     if (irb)
-        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+        return xdp_drop_ctx(ctx, STATS_SLOT_EMPTY_DROP);
     return slot_empty_verdict(ctx, l3_offset, DISPATCH_HEADEND_V6, vrf_id);
 }
 

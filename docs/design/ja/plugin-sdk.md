@@ -593,8 +593,8 @@ plugin の処理が必須なら `drop` を選びます。`linux` を選べるの
 | `endpoint` の SID (入口からの dispatch、SRH の有無を問わない) | 到着したままのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は続く global VRF の headend 判定に進み、encap する entry に一致すれば encap し (その entry の slot も空なら headend の行に従います)、一致しなければ `XDP_PASS` で kernel へ渡します |
 | `endpoint` の SID (前の local SID からの再 dispatch) | drop (`LOCAL_HANDOFF_DROP`) |
 | `headend_v4` / `headend_v6` (global VRF) | encap 無しのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は `XDP_PASS` で kernel へ |
-| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` で kernel へ渡し、kernel が受信デバイスと ip rule に従って経路を引きます。AC が VRF device に enslave されていない場合や、l3mdev rule より前の rule がある場合は、main table やその rule が選ぶ table を引くことがあります。`irb_routed` のパケットは drop (`PKT_PARSE_DROP`) し、asymmetric IRB から L3 転送に切り替わったパケットも対象です |
-| `headend_l2` (mode がその slot の BD peer への既知 unicast) | drop (`PKT_PARSE_DROP`)。同じ peer への BUM の複製は組み込みの H.Encaps.L2 で送られる |
+| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` で kernel へ渡し、kernel が受信デバイスと ip rule に従って経路を引きます。AC が VRF device に enslave されていない場合や、l3mdev rule より前の rule がある場合は、main table やその rule が選ぶ table を引くことがあります。IRB のパケットは、asymmetric IRB から L3 転送に切り替わった場合も `SLOT_EMPTY_DROP` で破棄します |
+| `headend_l2` (mode がその slot の BD peer への既知 unicast) | `SLOT_EMPTY_DROP` で破棄します。同じ peer への BUM の複製は組み込みの H.Encaps.L2 で送ります |
 
 ### 登録済み plugin の一覧 (`plugin list`)
 

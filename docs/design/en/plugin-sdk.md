@@ -589,8 +589,8 @@ The table shows the default, `auto`. The L2, IRB and local SID handoff results a
 | `endpoint` SID (from ingress, SRH or no-SRH) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward the packet as it arrived; otherwise it continues past the SID stage, where a covering global-VRF headend entry may encapsulate it (if that entry's slot is empty too, the headend rows apply) or it goes to the kernel with `XDP_PASS` |
 | `endpoint` SID (re-dispatched from an earlier local SID) | Dropped (`LOCAL_HANDOFF_DROP`) |
 | `headend_v4` / `headend_v6` (global VRF) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward it unencapsulated; otherwise `XDP_PASS` to the kernel |
-| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` to the kernel, which routes the packet by the ingress device and ip rules: an AC that is not enslaved to its VRF device, or an ip rule before the l3mdev rule, can select the main table or another. Packets marked `irb_routed` are dropped (`PKT_PARSE_DROP`), asymmetric IRB falling back to L3 routing included |
-| `headend_l2` (known unicast to a BD peer whose mode is the slot) | Dropped (`PKT_PARSE_DROP`); BUM copies to that peer still use built-in H.Encaps.L2 |
+| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` to the kernel, which routes the packet by the ingress device and ip rules: an AC that is not enslaved to its VRF device, or an ip rule before the l3mdev rule, can select the main table or another. XDP drops IRB packets with `SLOT_EMPTY_DROP`, including those that fall back from asymmetric IRB to L3 routing |
+| `headend_l2` (known unicast to a BD peer whose mode is the slot) | Dropped (`SLOT_EMPTY_DROP`); BUM copies to that peer still use built-in H.Encaps.L2 |
 
 ### Listing registered plugins (`plugin list`)
 
