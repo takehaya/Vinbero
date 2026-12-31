@@ -772,7 +772,9 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
 - In an xdp-mode BD, XDP reports a local frame whose source is held by a received RT2. The applier decides whether to release the entry as it would for a bridge learn. A sticky RT2 or an operator entry stays in place.
 - If the source has a dynamic remote entry learned from the core, XDP reports the frame on a plain circuit in xdp mode and on a segment with `--auto-esi-routes` in either mode.
   On that segment the watcher checks the circuit again and records its port and VLAN. In tc mode the bridge checks above also apply.
-  The watcher replaces only an unowned dynamic entry for the reported peer. It leaves a newer core learn or an intervening RT2 in place.
+  The watcher can replace an unowned dynamic remote entry for the reported peer even if another frame from that peer refreshed it after the report.
+  A different peer, a local learn or an intervening RT2 blocks that return.
+  A queued report can outlive a change of segment on the same circuit. A queued tc report for a static entry can also take over a replacement RT2 from the same peer.
 - Target convergence and rate limits: under normal load the first eligible frame triggers takeover within one second. Both modes share a limit of one held report per BD and MAC per second and 64 per CPU per second. If rate limiting or a full ring suppresses a report, a subsequent eligible frame or live bridge learn retries it; reconciliation alone cannot recover a missed observation.
 - Access network requirements: the access network must be loop-free. On an all-active segment, the CE must bundle links to the PEs into one LAG, and both PEs must configure the same ESI on those circuits; otherwise each PE counts the host's frames as moves until the MAC is marked duplicate. A frame looping back through a forwarding AC can look like a returning host and cause a false move.
 - A remote RT2 wins over a local FDB learn if it is sticky or has a higher sequence, subject to the shared segment rule below.
@@ -944,6 +946,12 @@ A sender outside the segment can replace it immediately.
 A host that sends through this PE less often than once every 30 seconds can still lose its local entry and have its RT2 withdrawn at the next FDB pass.
 The same can happen if the RT4 next hop differs from the encapsulation source or a port-only entry on a shared port lacks the circuit's VLAN.
 A local frame on an automatic segment can reclaim that core learn in either mode, even if the bridge already knows the MAC.
+
+Checking for this option costs a lookup of the circuit extension and, on a segment, a lookup of the segment. XDP mode already looked up the extension.
+With the option off, a local frame whose source was learned from the core took 146 ns before this change and 161 ns afterwards on a plain tc circuit.
+On a segment the time rose from 143 to 190 ns in tc mode and from 288 to 316 ns in XDP mode.
+These are the lowest mean times in five runs of 20,000 frames with `BPF_PROG_TEST_RUN` on one machine. On a segment in tc mode, repeated crossing traffic can keep a shared host on this path.
+
 With VLAN zero, End.DT2U checks the untagged circuit in the same BD, if any.
 A circuit on the same port in a different BD cannot keep the entry local.
 Vinberod rebuilds the unpinned `headend_l2_ext_map` from circuits in `state.json` at every start.
@@ -966,7 +974,9 @@ Set `bgp.global.next_hop` (RT1 and RT2) to a reachable IPv6 address on the PE's 
 Set `--local-pe` (RT4) to the encapsulation source. BGP-installed headends use the base of `bgp.global.source_locator`.
 The binding's `default_locator` must have the same base so receivers can identify the sender from its SID.
 Preserve next hops through route reflectors.
-The warning from `es create --auto-esi-routes` and `es list` when the two addresses differ is expected. Peers can treat an ESI-zero RT2 as a move.
+When `--local-pe` differs from the base of `bgp.global.source_locator`, `es create --auto-esi-routes` and `es list` show a warning.
+Vinberod logs it once per segment until the mismatch clears. A separate loopback for RT1 and RT2 does not trigger this warning.
+While the mismatch lasts, crossing traffic can keep turning local entries remote. Local frames can then trigger repeated reports within the limits above.
 
 End.DT2U checks the RT4 next hop alone for segment membership.
 If it differs from the outer source, End.DT2U can learn the host as remote even when another member sent the frame.

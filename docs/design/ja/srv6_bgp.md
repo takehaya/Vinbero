@@ -759,7 +759,9 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 - xdp モードの BD では、ローカル port から届いたフレームの送信元 MAC を受信 RT2 が保持していると、XDP が通知します。applier は bridge の学習通知と同じ条件で引き継ぎを判断します。sticky RT2 や運用者が設定した entry はそのまま残します。
 - 送信元 MAC を core から動的に学習していた場合、segment に属さない回線では xdp モードで、`--auto-esi-routes` が有効な segment ではどちらのモードでも XDP が通知します。
   この設定が有効な segment では、watcher が回線を再確認して port と VLAN を記録します。tc モードでは前述の bridge の条件も確認します。
-  置き換えるのは、通知された peer 宛てで所有者のいない動的な entry だけです。通知後に core から学習した entry や受信 RT2 が設定した entry は残します。
+  通知された peer 宛てで所有者のいない動的な remote entry なら、通知後に同じ peer からのフレームで学習時刻が更新されても置き換えます。
+  別の peer 宛ての entry、local entry、受信 RT2 が設定した entry は残します。
+  通知を処理するまでに同じ回線の segment が変わっても、元の通知が有効な場合があります。静的な entry に対する tc の通知では、同じ peer の別の RT2 に差し替わった後でも引き継ぐことがあります。
 - 目標収束時間とレート制限: 通常負荷では条件を満たす最初のフレーム受信から 1 秒以内の引き継ぎを目標とします。どちらのモードも通知上限は同一 BD・同一 MAC ごとに 1 回/秒、CPU ごとに 64 回/秒です。制限や ring buffer 不足で届かなかった場合は、次の該当フレームか bridge 学習通知で再試行します。照合だけでは取りこぼしを検出できません。
 - アクセス網の前提: ループがないことが前提です。All-Active segment では CE から各 PE へのリンクを 1 つの LAG にまとめ、両 PE の該当 circuit に同じ ESI を設定してください。未設定だと両 PE がフレームを移動と数えて重複扱いになります。また、転送状態の AC にフレームが回り込むと戻ったホストと区別できず移動と誤認することがあります。
 - 下記の共有 segment の場合を除き、受信 RT2 が sticky の場合や sequence number が自 PE の値より大きい場合は local FDB entry を上書きします。
@@ -937,6 +939,12 @@ segment 外の PE から届いたときは最初のフレームで置き換え�
 この PE を通るホストの送信間隔が 30 秒以上になると、local entry が remote に変わり、次の FDB 照合で RT2 を取り下げることがあります。
 RT4 の next hop とカプセル化の送信元が異なる場合や、回線が複数ある port で entry に回線の VLAN が残っていない場合も同様です。
 この設定が有効な segment では、どちらのモードでもホストから再びフレームが届けば、bridge がすでに MAC を学習していても local entry に戻せます。
+
+このオプションの確認には、回線の拡張情報を 1 回、segment に属する回線ではさらに segment の情報を 1 回検索します。XDP モードでは以前から回線の拡張情報を検索していました。
+オプションが無効で、core から学習した送信元 MAC のフレームが回線側から届く場合の処理時間を測りました。segment に属さない tc モードの回線では、1 フレームあたり変更前の 146 ns から 161 ns になりました。
+segment に属する回線では、tc モードで 143 ns から 190 ns、XDP モードで 288 ns から 316 ns になりました。
+同じマシンで `BPF_PROG_TEST_RUN` を使い、2 万フレームずつ 5 回測った平均値のうち最小の値です。tc モードの segment では、同じホストのフレームがほかの PE からも届き続けると、この処理が繰り返されることがあります。
+
 VLAN が 0 のとき、End.DT2U は同じ BD のタグなし回線があればその回線で判定します。
 同じ port に別の BD の回線があっても、その回線を理由に local entry を残すことはありません。
 vinberod は起動のたびに `state.json` に記録した回線から `headend_l2_ext_map` を作り直します。この map は pin しません。
@@ -959,7 +967,9 @@ RT1 と RT2 の `bgp.global.next_hop` には、PE の loopback interface に設�
 RT4 の `--local-pe` にはカプセル化の送信元を指定します。BGP が設定する headend では `bgp.global.source_locator` の基底アドレスです。
 受信側が SID から送信元を特定できるように、binding の `default_locator` と基底アドレスを揃えます。
 route reflector で next hop を書き換えないでください。
-この構成では 2 つのアドレスが異なるため、`es create --auto-esi-routes` と `es list` に警告が出ます。ほかの PE が ESI 0 の RT2 をホストの移動とみなすことがあります。
+`--local-pe` が `bgp.global.source_locator` の基底アドレスと異なると、`es create --auto-esi-routes` と `es list` に警告が出ます。
+vinberod は不一致が解消するまで、segment ごとに 1 回だけ警告を記録します。RT1 と RT2 に別の loopback アドレスを使っても、この警告は出ません。
+不一致が続くと、ほかの PE からフレームが届くたびに local entry が remote に変わり、回線側からも前述の上限まで通知が繰り返されることがあります。
 
 End.DT2U が segment のメンバーを判定する際に使うのは RT4 の next hop だけです。
 これが外側の送信元と異なると、同じ segment の別の PE が送ったフレームでも送信元 MAC を remote として学習することがあります。
