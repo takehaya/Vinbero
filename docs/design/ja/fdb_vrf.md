@@ -36,7 +36,7 @@ H.Encaps.L2 送信側（customer port）
   XDP:
     ① headend_l2_map[(ifindex, vlan_id)] → headend_entry（bd_id含む）
     ② src MAC学習: fdb_map[(bd_id, src_MAC)] = {oif=ingress_ifindex}
-       read-before-writeにより既存エントリと同じなら書き込みをスキップする
+       同じ回線の動的な local entry では last_seen だけを更新する
        リモートエントリと静的エントリは上書きしない
     ③ dst MACチェック
        ├─ broadcast/multicast → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
@@ -56,6 +56,7 @@ End.DT2 受信側
     ③ inner src MACをリモートエントリとして学習する
        bd_peer_reverse_map で outer src → peer_index を O(1) 解決
        plugin peer からは学習せず、静的エントリと ES peer（32〜63）を指すエントリは保持する
+       End.DT2U では自動広告が有効な segment の RT4 のメンバーから届いた場合、その segment で学習してから 30 秒未満の local entry を残す
     ④ fdb_map[(bd_id, dst_MAC)] lookup
        ├─ hit, local → oif へ redirect（fast-path）
        ├─ hit, remote → flood: devmap（xdp mode）または bridge_ifindex（どちらも無ければ drop）

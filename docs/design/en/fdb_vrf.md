@@ -38,7 +38,7 @@ H.Encaps.L2 sender (customer port)
   XDP:
     ① headend_l2_map[(ifindex, vlan_id)] → headend_entry (includes bd_id)
     ② src MAC learning: fdb_map[(bd_id, src_MAC)] = {oif=ingress_ifindex}
-       read-before-write skips the write if the existing entry is the same
+       a dynamic local entry on the same circuit refreshes only last_seen
        remote and static entries are not overwritten
     ③ dst MAC check
        ├─ broadcast/multicast → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
@@ -58,6 +58,7 @@ End.DT2 receiver
     ③ learn the inner src MAC as a remote entry
        bd_peer_reverse_map resolves outer src → peer_index in O(1)
        skip plugin peers and preserve static entries and entries pointing at an ES peer (32 to 63)
+       End.DT2U keeps a local learn under 30 s old from the same automatic segment when the sender matches an RT4 member
     ④ fdb_map[(bd_id, dst_MAC)] lookup
        ├─ hit, local → redirect to oif (fast path)
        ├─ hit, remote → flood: devmap (xdp mode) or bridge_ifindex; drop if neither
