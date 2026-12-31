@@ -768,7 +768,7 @@ WebAssembly または組み込み native 実装の制御プレーン plugin を�
 | `list` | なし（グローバル `--json` 対応） | 登録済み制御プレーン plugin 名を一覧表示する（停止中を含む。復元失敗分は `stats` に表示） |
 | `stats` | `--name`（任意、1 件に絞り込み、グローバル `--json` 対応） | 稼働状態、ドロップ・再起動・隔離件数、クォータ使用量、WASM メモリページ、Scopes、入出力状態、復元失敗 plugin、およびドレイン中ローカル SID を表示する |
 | `publications` | `--name`（必須） | plugin が公開している状態と key/value ペアのスナップショットをストリーム出力する |
-| `forget` | `--name`（必須） | 復元に失敗した plugin をストアから削除し、保留していた endpoint behavior と MUP / EVPN 経路の保持を解放する（BPF map の残存エントリは触らない） |
+| `forget` | `--name`（必須） | 復元に失敗した plugin をストアから削除し、保留していた endpoint behavior と MUP / EVPN 経路の保持を解放する。headend などの転送状態が残っている場合は `unregister` を使う |
 
 `plugin cplane register` の全 flag は次のとおりです。
 

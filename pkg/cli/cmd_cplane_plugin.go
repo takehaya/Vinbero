@@ -229,7 +229,8 @@ func cplaneSubcommand() *cli.Command {
 					"Plugins the store held that would not start are listed separately:\n" +
 					"they are not running, but the daemon still holds their state and the\n" +
 					"behaviors claimed on their behalf, so routes carrying those reach\n" +
-					"nothing. Use 'forget' once you have decided one is not coming back.",
+					"nothing. Use 'unregister' to clean up their forwarding state. Use\n" +
+					"'forget' only if no tracked forwarding state remains.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Usage: "Report one plugin instead of all of them"},
 				},
@@ -242,9 +243,8 @@ func cplaneSubcommand() *cli.Command {
 				Description: "Removes it from the store and releases the endpoint behaviors and\n" +
 					"the MUP and EVPN routes still held on its behalf, so a plugin that\n" +
 					"will not start stops withholding routes from everything else.\n\n" +
-					"The state it left in the maps is not touched: nothing here knows\n" +
-					"what that state was for. Register a working version of the plugin if\n" +
-					"you want it reconciled, or remove the entries by hand.",
+					"If the plugin still owns headends or other tracked forwarding state,\n" +
+					"use 'unregister' to remove it. Untracked map entries are left alone.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Required: true, Usage: "Plugin to forget"},
 				},

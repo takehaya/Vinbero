@@ -137,7 +137,8 @@ A read-only plugin can omit capabilities. A WASM module importing `apply_*` or a
 
 Use `vinbero plugin cplane forget --name <plugin>` to discard an unrestored registration.
 `forget` refuses a plugin with bound private XDP maps, installed SR Policies, MUP or EVPN forwarding inventory, plugin ECMP groups, or live or draining local SIDs.
-Single-path headends can remain in the maps after `forget`. Use `unregister` to clean up forwarding state.
+It also refuses a plugin that still owns IPv4 or IPv6 headends in any VRF, including single-path entries.
+Use `unregister` to clean up forwarding state.
 
 `MEM_PAGES` in `stats` reports a WASM plugin's linear memory as `current/peak/limit` in 64 KiB pages, matching RPC fields `memory_pages`, `memory_peak_pages`, and `memory_max_pages`.
 After each guest call returns, including traps and timeouts, the host records the memory size. Because linear memory never shrinks, the current value is the running instance's high-water mark. The peak spans restarted instances within the same registration, preserving the footprint of an instance that crashed out of memory; re-registering under the same name resets it to 0. The limit is the smaller of the host's `max_memory_pages` and the module's declared maximum. Allocations past the limit fail, causing a standard Go guest to trap with out of memory. Native plugins have no limit and display `-`.
@@ -205,7 +206,7 @@ Scope is necessary because owner tags and leases only stop overwriting an existi
 
 Registration also declares the PROG_ARRAY slots owned by the plugin. Headend v4 and v6 use separate PROG_ARRAYs, so their slot grants are separate: granting v4 slot 16 does not grant v6 slot 16. Endpoints use one PROG_ARRAY. Separating slots prevents one plugin from pointing entries at another plugin's slot and misinterpreting its aux layout.
 
-Slots and locators are exclusive across plugins. Granting the same slot to two plugins would mix aux layouts, so registration rejects collisions. Locators are exclusive too so a plugin cannot advertise under another plugin's or built-in service SID space. A plugin whose prune or restore fails leaves the running registry, yet retains state and claims in maps, so its slots and locators remain reserved until `forget`. Any headend slots referenced by leftover entries are read from the maps and reserved alongside them. Prefix scopes are not exclusive: operators intentionally overlap them, and actual conflicts are arbitrated by per-entry owners and leases.
+Slots and locators are exclusive across plugins. Granting the same slot to two plugins would mix aux layouts, so registration rejects collisions. Locators are exclusive too so a plugin cannot advertise under another plugin's or built-in service SID space. A plugin whose prune or restore fails leaves the running registry, yet retains state and claims in maps, so its slots and locators remain reserved until the registration is removed. Any headend slots referenced by leftover entries are read from the maps and reserved alongside them. Prefix scopes are not exclusive: operators intentionally overlap them, and actual conflicts are arbitrated by per-entry owners and leases.
 
 Locator exclusivity is enforced by name. Assigning differently named locators with nested prefixes to different plugins breaks isolation because the wider locator covers SIDs under the narrower one. Prefix overlap arbitration belongs to `pkg/locator`, and actual prefixes may not be registered yet when a plugin registers, so registration checks names only. Do not assign nested locators to separate plugins.
 
@@ -314,7 +315,7 @@ A manifest's format version is the maximum version required by its features:
 
 The daemon refuses unknown versions and scope-less version 1 manifests, leaving state pinned and marking the plugin unrestored. Behavior claims are still reserved regardless of version so routes carrying those codepoints stay withheld from the built-in applier.
 
-If removal fails even after full-flush fallback, registration itself fails. To prevent store, claim, and registry divergence, the new registration is persisted so the next startup retries pruning, behavior claims remain at the new set, and the plugin is dropped from the running registry into unrestored so the operator can discard it with `forget`.
+If removal fails even after full-flush fallback, registration itself fails. To prevent store, claim, and registry divergence, the new registration is persisted so the next startup retries pruning, behavior claims remain at the new set, and the plugin is dropped from the running registry into unrestored so the operator can retry cleanup with `unregister`.
 
 ## The registration as seen by a plugin
 
@@ -392,7 +393,9 @@ Recovery depends on the cause. If a removed opaque family caused the failure, re
 
 Native registrations store the accepting daemon's identity: the hash tracked by `identity.go` over Go version, `go.mod`, `go.sum`, and non-test production sources of `sdk/go/cplane` and `pkg/cplane/native`. Rebuilding after changing any of those causes restore to fail with `native implementation identity changed`, or `native implementation ... unavailable` if the implementation version disappeared. WASM plugins are unaffected. Re-register under the same name with the original flags to record the running daemon's identity.
 
-To discard a plugin permanently, run `unregister` or `forget`. Both delete the store entry, release claims and delegations, and hand delegated routes back to the built-in applier. If a claimed-behavior path still shares an NLRI with a delegated route, that NLRI will not reach the built-in applier until the next update, RIB replay, or another Refresh. Only `unregister` removes single-path headends.
+To discard a plugin permanently, run `unregister`.
+If the plugin failed to restore and holds no tracked forwarding state, you can also use `forget`.
+Both commands delete the store entry, release claims and delegations, and hand delegated routes back to the built-in applier. If a claimed-behavior path still shares an NLRI with a delegated route, that NLRI will not reach the built-in applier until the next update, RIB replay, or another Refresh.
 
 ## Claims and built-in state
 

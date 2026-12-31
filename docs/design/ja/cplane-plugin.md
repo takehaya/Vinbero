@@ -140,7 +140,8 @@ locator、VRF、slot は登録内容から決まります。設定の詳細は [
 
 復元できなかった登録を破棄するには `vinbero plugin cplane forget --name <plugin>` を使います。
 ただし、紐付けた private XDP map、install 済みの SR Policy、MUP や EVPN の転送状態、plugin の ECMP group、使用中または drain 中の local SID が残ると `forget` は失敗します。
-単一 path の headend は `forget` 後も map に残ることがあります。転送状態も撤去するには `unregister` を使います。
+いずれかの VRF に plugin が所有する IPv4 または IPv6 の headend が残っている場合も、単一 path のものを含めて `forget` は失敗します。
+転送状態を撤去するには `unregister` を使います。
 
 `stats` の `MEM_PAGES` は WASM plugin の linear memory を `現在/最大/上限` の 64 KiB page 数で表示します。RPC では `memory_pages`、`memory_peak_pages`、`memory_max_pages` に対応します。
 host が guest を呼ぶたびに、trap や timeout を含めて呼び出しが戻った時点の大きさを記録します。linear memory は縮まないため、現在値は稼働中 instance の最高水位です。最大値には同じ登録で再起動により入れ替わった instance も含まれ、memory を使い切って落ちた instance の値が残ります。同名で登録し直すと 0 から数え直します。上限は host の `max_memory_pages` と module が宣言した上限の小さい方です。上限を超える割り当ては失敗し、標準 Go の guest は out of memory で trap します。native plugin に上限はなく `-` を表示します。
@@ -208,7 +209,7 @@ scope が必要なのは、owner tag と lease が守れるのが他人の持つ
 
 加えて、plugin が所有する PROG_ARRAY slot を宣言します。headend は v4 と v6 で別の PROG_ARRAY を使うため、grant も別に指定します。v4 の slot 16 を渡しても v6 の slot 16 は許可されません。endpoint は 1 種類です。別 plugin の slot に entry を向けられると、相手 program が異なる aux layout を誤読するためです。
 
-slot と locator は plugin をまたいで排他にします。同じ slot を 2 つの plugin に渡すと aux を取り違えるため、登録時に拒否します。locator も、別の plugin や built-in service SID の配下を指す広告を防ぐため排他にします。prune や restore に失敗した plugin は running registry から外れます。ただし state と claim が map に残るため、slot と locator も forget まで予約し続けます。残存する headend entry が指す slot も map から読んで併せて予約します。一方、prefix scope は排他にしません。operator が意図的に重ねる運用があり、実際の衝突は entry ごとの owner と lease が調停します。
+slot と locator は plugin をまたいで排他にします。同じ slot を 2 つの plugin に渡すと aux を取り違えるため、登録時に拒否します。locator も、別の plugin や built-in service SID の配下を指す広告を防ぐため排他にします。prune や restore に失敗した plugin は running registry から外れます。ただし state と claim が map に残るため、登録を削除するまで slot と locator も予約し続けます。残存する headend entry が指す slot も map から読んで併せて予約します。一方、prefix scope は排他にしません。operator が意図的に重ねる運用があり、実際の衝突は entry ごとの owner と lease が調停します。
 
 locator の排他は名前単位です。別名で prefix を入れ子にした locator を別々の plugin に渡す構成は境界を保てません。広い locator を持つ plugin が、狭い locator 配下の SID も広告できてしまうためです。prefix の重なりの調停は `pkg/locator` 側の責務であり、登録時に実 prefix が未登録の場合もあるため、ここでは名前の排他に留めます。入れ子の locator を別々の plugin に割り当てない前提で運用してください。
 
@@ -317,7 +318,7 @@ manifest の format version は該当項目の最大値になります。
 
 daemon は未知の version や scope を持たない version 1 の manifest を拒否します。このとき状態は pinned のまま残し、plugin を unrestored に落とします。behavior claim は version に関係なく予約し、該当 codepoint の経路を built-in に渡さず withhold します。
 
-全件撤去へ切り替えた場合を含め、撤去に失敗したら登録自体も失敗させます。このとき store や claim、registry の食い違いを防ぐため、新しい登録を保存して次回の起動時に prune を再試行できるようにします。behavior claim は新しい集合のまま保持します。plugin は running registry から外して unrestored に記録するため、operator は `forget` で諦めることもできます。
+全件撤去へ切り替えた場合を含め、撤去に失敗したら登録自体も失敗させます。このとき store や claim、registry の食い違いを防ぐため、新しい登録を保存して次回の起動時に prune を再試行できるようにします。behavior claim は新しい集合のまま保持します。plugin は running registry から外して unrestored に記録するため、operator は `unregister` で撤去を再試行できます。
 
 ## plugin から見た登録内容
 
@@ -395,7 +396,9 @@ input policy 全体を解釈できない場合も、host は委譲範囲に関�
 
 native の登録は受け付けた daemon の identity (`identity.go` が管理する Go version、`go.mod`、`go.sum`、`sdk/go/cplane`、`pkg/cplane/native` の本番ソースの hash) を保存します。これらを変えてビルドした daemon は保存済み native plugin の restore を拒否し、`stats` と log に `native implementation identity changed` と表示します。実装 version 自体が消えた場合は `native implementation ... unavailable` になります。WASM plugin には影響しません。登録時と同じ flag で同名再登録すれば、稼働中 daemon の identity で更新されます。
 
-戻さないと決めた plugin は `unregister` または `forget` で取り除きます。どちらも store からの削除後に claim と委譲を解放し、委譲していた経路を built-in に返します。ただし、委譲経路と同じ NLRI に claim していた behavior の path も残っている場合があります。その場合、その NLRI は次の更新か RIB replay、別の Refresh まで built-in に届きません。単一 path の headend も撤去するには `unregister` を使います。
+使わなくなった plugin は `unregister` で取り除きます。
+復元に失敗した plugin で、vinberod が管理する転送状態が残っていなければ、`forget` も使えます。
+どちらも store からの削除後に claim と委譲を解放し、委譲していた経路を built-in に返します。ただし、委譲経路と同じ NLRI に claim していた behavior の path も残っている場合があります。その場合、その NLRI は次の更新か RIB replay、別の Refresh まで built-in に届きません。
 
 ## claim と built-in state の関係
 

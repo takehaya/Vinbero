@@ -768,7 +768,7 @@ Registering a `--name` that is already running upgrades that instance in place.
 | `list` | none (supports global `--json`) | List registered control-plane plugin names, including stopped ones (unrestored plugins appear in `stats`) |
 | `stats` | `--name` (optional single plugin; supports global `--json`) | Report running/stopped status, dropped/restart/quarantine counts, quotas, WASM memory pages, Scopes, input/output status, unrestored plugins, and draining local SIDs |
 | `publications` | `--name` (required) | Stream a snapshot of a plugin's publication state and quoted key/value pairs |
-| `forget` | `--name` (required) | Remove an unrestored plugin from the store and release its claimed behaviors and withheld MUP/EVPN routes without touching BPF map entries |
+| `forget` | `--name` (required) | Remove an unrestored plugin from the store and release its claimed behaviors and withheld MUP/EVPN routes. Use `unregister` if it still owns headends or other tracked forwarding state |
 
 All flags accepted by `plugin cplane register`:
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -2256,12 +2257,16 @@ func TestARegistrationWhosePruneFailsIsStoppedButPersisted(t *testing.T) {
 		t.Error("the store kept the wider scope; a restart would not retry the prune")
 	}
 
-	// The operator can give up on it, which releases the claim.
-	if err := m.Forget("declare"); err != nil {
-		t.Fatalf("forget: %v", err)
+	// The registration must survive until the failed deletion can be retried.
+	if err := m.Forget("declare"); !errors.Is(err, ErrPluginInUse) || !claims.claimed("declare") {
+		t.Fatalf("forget after failed prune: %v, want claim held", err)
 	}
-	if claims.claimed("declare") {
-		t.Error("forgetting it left the behavior claimed")
+	ops.failDelete("")
+	if err := m.Unregister(context.Background(), "declare"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ops.getV4("10.99.0.0/24"); ok || claims.claimed("declare") {
+		t.Error("unregister left the headend or behavior claim behind")
 	}
 }
 
@@ -2317,7 +2322,7 @@ func makeUnrestoredViaFailedPrune(t *testing.T, m *Manager, src *fakeSource, ops
 }
 
 // A plugin that failed its prune keeps its state and claim in the maps until
-// an operator forgets it, so its slots and locators stay reserved: another
+// an operator unregisters it, so its slots and locators stay reserved: another
 // plugin must not be able to take the same grant and collide with that
 // residual state.
 func TestAnUnrestoredPluginStillReservesItsGrant(t *testing.T) {
@@ -2615,5 +2620,72 @@ func TestAPluginWithCapabilitiesAndNoScopeStillRegisters(t *testing.T) {
 	}
 	if names := m.List(); len(names) != 1 || names[0] != "observer" {
 		t.Fatalf("List() = %v, want the deny-all plugin running", names)
+	}
+}
+
+func TestForgetKeepsHeadendOwnerUntilUnregister(t *testing.T) {
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		t.Run(af.String(), func(t *testing.T) {
+			m, maps := newTestManagerWithStore(t, newFakeSource(), newTestStore(t))
+			const name = "chain"
+			owner := bpf.OwnerPluginBundle(name)
+			m.recordUnrestored(Registration{Name: name}, errors.New("cannot load module"))
+			create, prefix := maps.CreateHeadendV4, "192.0.2.0/24"
+			if af == AFv6 {
+				create, prefix = maps.CreateHeadendV6, "2001:db8::/64"
+			}
+			if err := create(prefix, &bpf.HeadendEntry{}, owner); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Forget(name); !errors.Is(err, ErrPluginInUse) || !m.isUnrestored(name) {
+				t.Fatalf("forget with a headend: %v, want registration held", err)
+			}
+			if err := m.Unregister(context.Background(), name); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := m.headend.OwnedCount(owner, af); err != nil || n != 0 {
+				t.Fatalf("headends after unregister: %d, %v", n, err)
+			}
+		})
+	}
+}
+
+func TestForgetKeepsRegistrationOnHeadendReadError(t *testing.T) {
+	m, maps := newTestManagerWithStore(t, newFakeSource(), newTestStore(t))
+	m.recordUnrestored(Registration{Name: "chain"}, errors.New("cannot load module"))
+	maps.listErr = errors.New("cannot list owners")
+	if err := m.Forget("chain"); !errors.Is(err, maps.listErr) || !m.isUnrestored("chain") {
+		t.Fatalf("forget with unreadable owners: %v, want registration held", err)
+	}
+}
+
+// An unlisted key can still have an owner in a pinned map. Only Unregister
+// prunes these records, even if the main entry has already gone.
+func TestForgetKeepsUnlistedHeadendOwner(t *testing.T) {
+	objs := holdObjects(t)
+	const name = "chain"
+	owner := make([]byte, objs.HeadendV6OwnerMap.ValueSize())
+	copy(owner, bpf.OwnerPluginBundle(name))
+	key := bpf.HeadendV6Key{} // prefix shorter than the VRF field
+	if err := objs.HeadendV6OwnerMap.Put(&key, owner); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(ManagerConfig{
+		Source: newFakeSource(), Claims: newFakeClaims(), Headend: bpf.NewMapOperations(objs),
+		Store: newTestStore(t), EncapSource: testEncapSource,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	m.recordUnrestored(Registration{Name: name}, errors.New("cannot load module"))
+	if err := m.Forget(name); !errors.Is(err, ErrPluginInUse) || !m.isUnrestored(name) {
+		t.Fatalf("forget with an unlisted owner: %v, want registration held", err)
+	}
+	if err := m.Unregister(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.HeadendV6OwnerMap.Lookup(&key, &owner); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("owner lookup after unregister: %v", err)
 	}
 }
