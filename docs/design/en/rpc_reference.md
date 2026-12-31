@@ -148,6 +148,9 @@ When writing raw JSON requests, always use exact proto field names and full `SCR
 
 ### Batch operations and partial success with OperationError
 
+If you omit `sid_functions` in `SidFunctionCreate` or `headend_l2s` in `HeadendL2Create`, or send an empty list, the RPC returns HTTP `200 OK` and creates nothing.
+vinberod logs `create request without entries; nothing done` once per empty request. Check the spelling of the list field if you expected entries.
+
 Bulk RPCs that accept a `repeated` list (`SidFunctionCreate`, `Headendv4Create`, `VrfCreate`, `LocatorCreate`, `VrfBgpBind`, `BgpAdvertise*`, `SrPolicyCreate`, `MupCreate`, and related delete/withdraw methods) return HTTP `200 OK` even when some or all items fail. Each failed item is reported in the `errors` array as an `OperationError`.
 
 In `proto/vinbero/v1/enums.proto`, `OperationError` has two fields: `trigger_prefix` (string, tag 1) and `reason` (string, tag 2). For non-prefix resources, `trigger_prefix` holds the item's identifier, such as a VRF name, locator name, ESI, BD ID, `(table_id, vlan_id)`, `(interface_name, vlan_id)`, or BGP NLRI key.
@@ -305,6 +308,9 @@ Schema: `proto/vinbero/v1/vinbero.proto` (5 RPCs). Manages RFC 7432 Ethernet Seg
 | `EsClearDf` | `EsClearDfRequest` / `EsClearDfResponse` | Clears static DF selection for `esi` and returns `updated` |
 
 `EthernetSegment` carries `esi`, `local_attached`, `local_pe_src_addr` (required when `local_attached: true`), `df_pe_src_addr`, `redundancy_mode` (`SINGLE_ACTIVE` is recorded only; forwarding behaves as `ALL_ACTIVE`), `rd` (enables RT4 auto-advertise when `local_attached: true` and EVPN auto-advertise is on), and `df_election` (`DF_ELECTION_LEGACY` or `DF_ELECTION_RFC7432`).
+The optional `df_link_tracking` string accepts `auto`, `on` or `off` and preserves the old setting when omitted on update.
+Check `EsListResponse.supports_df_link_tracking` before setting it.
+`EsList` returns `df_link_tracked`, `df_link_reason`, `running_bridge_circuits`, `bridge_circuits`, `rt4_advertised` and `rt4_pending` for [DF failover](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon).
 
 ### VRF, Devices, and Locators
 
@@ -319,7 +325,7 @@ Schema: `proto/vinbero/v1/vinbero.proto` (13 RPCs). Single management surface fo
 | `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | Attaches L2 `Bridge{name, bd_id, members}` (`ifindex` unset) to `vrf_name`, registers with FDBWatcher, and returns updated `vrf` with [`dropped_members`](persistence.md#a-repeated-create-or-attach) |
 | `VrfBridgeDetach` | `VrfBridgeDetachRequest` / `VrfBridgeDetachResponse` | Deletes the attached kernel bridge. Returns `failed_precondition` if an IRB facet, non-exporter SID reference, or runtime-added member port remains |
 | `VrfBridgeMemberAdd` | `VrfBridgeMemberAddRequest` / `VrfBridgeMemberAddResponse` | Enslaves `interface_name` to the VRF's bridge, persists it in `state.json`, and returns updated `vrf` |
-| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | Releases a runtime-added port from the bridge and forgets it; rejects config-owned members with `failed_precondition` |
+| `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | Removes a port from the bridge and clears its entry in the bridge's `dropped_members`. Rejects config-owned members with `failed_precondition` |
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | Adds ingress AC (`VrfAc{interface_name, vlan, remove_with_interface}`) to `name`, creating the VRF if absent, and returns `vrf` |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | Removes the specified ingress AC from `name` |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | Replaces the global ingress policy (`VrfPolicy{default_deny, deny_action}`; `default_deny` required, `deny_action` `"drop"` default or `"pass"`) |
@@ -512,7 +518,7 @@ Schema: `proto/vinbero/v1/plugin.proto` and `proto/vinbero/v1/cplane_plugin.prot
 | `CplanePluginList` | `CplanePluginListRequest` / `CplanePluginListResponse` | Lists running control-plane plugin names in `plugins` |
 | `CplanePluginStats` | `CplanePluginStatsRequest` / `CplanePluginStatsResponse` | Reports runtime counters (`plugins`) for `name` (empty = all) and failed-to-start `unrestored` entries (including `waiting_drains`) |
 | `CplanePluginPublications` | `CplanePluginPublicationsRequest` / `stream CplanePluginPublicationsResponse` | Only server-streaming RPC. Streams one immutable snapshot of `name`'s publications (`state`: `absent`/`pending`/`current`/`stale`, paged at 128 items/message). Max 8 concurrent streams, 60-second write deadline |
-| `CplanePluginForget` | `CplanePluginForgetRequest` / `CplanePluginForgetResponse` | Drops a stored unrestored plugin `name` and releases its claimed behaviors and delegated routes without touching BPF map state |
+| `CplanePluginForget` | `CplanePluginForgetRequest` / `CplanePluginForgetResponse` | Drops a stored unrestored plugin `name` and releases its claimed behaviors and delegated routes. Tracked forwarding state causes `failed_precondition`. Optional `force` (default `false`) allows headends and their owner records to remain even if the headend owner maps cannot be read. All other checks still apply. A manager without override support returns `unimplemented` for `force: true` |
 
 `CplanePluginRegisterRequest` carries `name` (no colons), `wasm`, `config` (opaque bytes), `families` (`"ipv4_unicast"` rejected), `endpoint_behaviors`, `capabilities` (`"headend"`, `"advertise"`, `"local_sid"`, `"mup"`, `"evpn"`, `"sr_policy"`, `"publish"`), `tick_interval_ms`, `scope` (`CplanePluginScope`), `input` (`CplaneInputPolicy`), `backend` (`"wasm"` or `"native"`), `native_id`, and `native_version`. `proto/vinbero/v1/cplane_plugin.proto` defines no RPC service of its own; it defines the host-guest ABI messages (`PluginEventBatch`, `PluginEventStatus`, `PluginApplyChunk`, `PluginGrants`, `PluginQuery`, `PluginQueryResult`, plus `PluginPublication` reused by `CplanePluginPublications`).
 

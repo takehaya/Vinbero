@@ -35,7 +35,7 @@ func TestResumeSegments(t *testing.T) {
 	enabled := map[string]string{}
 	resumeSegments(recs,
 		func(esi [bpf.ESILen]byte) { elected = append(elected, bpf.FormatESI(esi)) },
-		func(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc, _ bool) error {
+		func(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte, rfc, _ bool, _ string) error {
 			if rfc {
 				t.Fatal("legacy RT4 with a DF community")
 			}
@@ -71,7 +71,7 @@ func TestResumeRFCDF(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rfc bool
-	resumeSegments(recs, nil, func(_ [bpf.ESILen]byte, _ string, _ [bpf.IPv6AddrLen]byte, enabled, _ bool) error {
+	resumeSegments(recs, nil, func(_ [bpf.ESILen]byte, _ string, _ [bpf.IPv6AddrLen]byte, enabled, _ bool, _ string) error {
 		rfc = enabled
 		return nil
 	}, zap.NewNop())
@@ -125,6 +125,7 @@ func TestResumeDFAdvertisement(t *testing.T) {
 			evpnExporter: export.NewEVPNExporter(adv, nil, loc, "fc00:1::1", lg),
 		}
 		defer bc.applier.Close()
+		bc.evpnExporter.SetMACMobility(bc.applier)
 		bc.resumeEthernetSegments(records, lg)
 		if len(adv.routes) != 2 || adv.routes[0].DFEC || !adv.routes[1].DFEC {
 			t.Fatalf("restored RT4s: %+v", adv.routes)
@@ -147,11 +148,17 @@ func (*resumedRT4s) WithdrawEVPNEthernetAD(context.Context, bgp.EVPNADKey) error
 func (*resumedRT4s) WithdrawEVPNEthernetSegment(context.Context, bgp.EVPNESKey) error { return nil }
 
 func TestAutoESIResumeDF(t *testing.T) {
+	for _, automatic := range []bool{true, false} {
+		t.Run(map[bool]string{true: "automatic", false: "ordinary"}[automatic], func(t *testing.T) { testResumeLinkDF(t, automatic) })
+	}
+}
+
+func testResumeLinkDF(t *testing.T, automatic bool) {
 	records := []netresource.ManagedEthernetSegment{{
-		ESI: "01:00:00:00:00:00:00:00:02:00", LocalAttached: true, AutoESIRoutes: true,
+		ESI: "01:00:00:00:00:00:00:00:02:00", LocalAttached: true, AutoESIRoutes: automatic,
 		RedundancyMode: "ESI_REDUNDANCY_MODE_ALL_ACTIVE", LocalPeSrcAddr: "fc00:1::1", RD: "10.0.0.1:7",
 	}}
-	if checkRestoredDF(records, false) == nil {
+	if automatic && checkRestoredDF(records, false) == nil {
 		t.Fatal("restored automatic segment routes with export disabled")
 	}
 	records[0].DFElection = "rfc7432"
@@ -178,12 +185,19 @@ func TestAutoESIResumeDF(t *testing.T) {
 		e := bc.evpnExporter
 		e.SetMACMobility(bc.applier)
 		start := e.DeferAutoDF()
-		e.CircuitChanged(7, 10, 100, id, false)
-		bc.resumeEthernetSegments(records, lg)
+		auto, ordinary, err := startEVPNExporterInputs(e, records, func() error {
+			e.CircuitChanged(7, 10, 100, id, false)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bc.resumeEthernetSegments(auto, lg)
+		bc.resumeEthernetSegments(ordinary, lg)
 		check := func(n int, ready bool) {
 			t.Helper()
 			cur, err := ops.GetEsi(id)
-			if err != nil || !cur.AutoESIRoutes() || cur.IsDF(100) != ready || len(adv.routes) != n {
+			if err != nil || cur.AutoESIRoutes() != automatic || cur.IsDF(100) != ready || len(adv.routes) != n {
 				t.Fatalf("RT4 count=%d, want %d, DF ready=%t: %+v %v", len(adv.routes), n, ready, cur, err)
 			}
 		}
@@ -211,14 +225,24 @@ func TestStartEVPNExporterInputs(t *testing.T) {
 	ordinaryRec := netresource.ManagedEthernetSegment{ESI: "01:00:00:00:00:00:00:00:01:00"}
 	autoRec := netresource.ManagedEthernetSegment{ESI: "01:00:00:00:00:00:00:00:02:00", AutoESIRoutes: true}
 
-	// Without a saved automatic segment, a failing input warns and lets export start.
+	// Both kinds of saved segments start with configuration-driven RT4 when the snapshot fails.
 	e := export.NewEVPNExporter(new(resumedRT4s), nil, locator.NewManager(), "fc00:1::1", zap.NewNop())
 	fail := func() error { return errors.New("circuits failed") }
 	auto, ord, err := startEVPNExporterInputs(e, []netresource.ManagedEthernetSegment{ordinaryRec}, fail)
 	if err != nil || len(auto) != 0 || len(ord) != 1 {
 		t.Fatalf("ordinary startup: %v %v %v", auto, ord, err)
 	}
-	if _, _, err = startEVPNExporterInputs(e, []netresource.ManagedEthernetSegment{ordinaryRec, autoRec}, fail); err == nil {
-		t.Fatal("saved automatic attachment requires circuit replay")
+	auto, ord, err = startEVPNExporterInputs(e, []netresource.ManagedEthernetSegment{ordinaryRec, autoRec}, fail)
+	if err != nil || len(auto) != 1 || len(ord) != 1 {
+		t.Fatalf("automatic startup: %v %v %v", auto, ord, err)
+	}
+	for _, rec := range []netresource.ManagedEthernetSegment{ordinaryRec, autoRec} {
+		id, _ := bpf.ParseESI(rec.ESI)
+		if err := e.ConfigureESLinks(id, "10.0.0.1:7", netip.MustParseAddr("fc00:1::1").As16(), false, rec.AutoESIRoutes, "on"); err != nil {
+			t.Fatal(err)
+		}
+		if status := e.DFLinkStatus(id); !status.Advertised || status.Tracked || status.Reason != "circuits unreadable" {
+			t.Fatalf("boot fallback: %+v", status)
+		}
 	}
 }

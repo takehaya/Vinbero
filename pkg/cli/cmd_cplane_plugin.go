@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // cplaneSubcommand builds `vbctl plugin cplane`, which manages the
@@ -185,6 +186,14 @@ func cplaneSubcommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					if tickMs > 0 && time.Duration(tickMs)*time.Millisecond < v1.MinTickInterval {
+						fmt.Fprintf(os.Stderr, "Warning: --tick-ms %d rounded up to %d ms\n", tickMs, v1.MinTickInterval.Milliseconds())
+					}
+					for _, cp := range behaviors {
+						if cp < vrfbgp.MinClaimedEndpointBehavior || cp > vrfbgp.MaxClaimedEndpointBehavior {
+							fmt.Fprintf(os.Stderr, "Warning: --behavior %#x cannot be used as a VRF binding's endpoint_behavior\n", cp)
+						}
+					}
 					verb := "Registered"
 					if resp.Msg.GetReplaced() {
 						verb = "Upgraded"
@@ -229,7 +238,8 @@ func cplaneSubcommand() *cli.Command {
 					"Plugins the store held that would not start are listed separately:\n" +
 					"they are not running, but the daemon still holds their state and the\n" +
 					"behaviors claimed on their behalf, so routes carrying those reach\n" +
-					"nothing. Use 'forget' once you have decided one is not coming back.",
+					"nothing. Use 'unregister' to clean up their forwarding state. See\n" +
+					"'forget --help' if headend cleanup fails.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Usage: "Report one plugin instead of all of them"},
 				},
@@ -238,20 +248,24 @@ func cplaneSubcommand() *cli.Command {
 			{
 				Name:      "forget",
 				Usage:     "Drop a plugin that could not be restored",
-				ArgsUsage: "--name <plugin>",
+				ArgsUsage: "--name <plugin> [--force]",
 				Description: "Removes it from the store and releases the endpoint behaviors and\n" +
 					"the MUP and EVPN routes still held on its behalf, so a plugin that\n" +
 					"will not start stops withholding routes from everything else.\n\n" +
-					"The state it left in the maps is not touched: nothing here knows\n" +
-					"what that state was for. Register a working version of the plugin if\n" +
-					"you want it reconciled, or remove the entries by hand.",
+					"Use 'unregister' to clean up forwarding state. If headend cleanup\n" +
+					"fails, --force leaves headends and owner records in the maps even\n" +
+					"when ownership cannot be read. All other checks still apply.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Required: true, Usage: "Plugin to forget"},
+					&cli.BoolFlag{Name: "force", Usage: "Release claims even if headends remain and may still forward traffic"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
-					if _, err := clients.Plugin.CplanePluginForget(c.Context,
-						connect.NewRequest(&v1.CplanePluginForgetRequest{Name: c.String("name")})); err != nil {
+					req := &v1.CplanePluginForgetRequest{Name: c.String("name")}
+					if force := c.Bool("force"); force {
+						req.Force = &force
+					}
+					if _, err := clients.Plugin.CplanePluginForget(c.Context, connect.NewRequest(req)); err != nil {
 						return err
 					}
 					fmt.Printf("Forgot control-plane plugin %q\n", c.String("name"))

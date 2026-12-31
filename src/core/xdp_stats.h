@@ -46,7 +46,7 @@ enum stats_counter {
     STATS_ADJ_TC_NEIGH       = 28,  // tc: a handed-over adjacency packet sent with bpf_redirect_neigh
     STATS_VRF_DENY_DROP      = 29,  // dropped: unmapped ingress AC rejected by VRF default_deny
     STATS_VLAN_UNMAPPED_DROP = 30,  // dropped: unknown VLAN tag on a tenant port or End.DX2V VLAN lookup miss
-    STATS_PKT_PARSE_DROP     = 31,  // dropped: truncated/malformed header, missing aux, or adjust_head failure
+    STATS_PKT_PARSE_DROP     = 31,  // dropped: truncated/malformed header, missing aux or dispatch context, or adjust_head failure
     STATS_SRH_INVALID_DROP   = 32,  // dropped: invalid SRH length, SL/Last Entry bounds, or SRH strip failure
     STATS_HOP_LIMIT_DROP     = 33,  // dropped: outer IPv6 hop limit <= 1 (or inner TTL/hop limit <= 1)
     STATS_ENCAP_FIB_DROP     = 34,  // dropped: headend outer IPv6 FIB unreachable/blackhole/prohibit (or L2/proxy unresolved)
@@ -67,7 +67,7 @@ enum stats_counter {
     STATS_ES_FLOOD_META_FAIL = 47,  // not handed: no room for XDP metadata; the BD's segment decides for all its ports
     STATS_ES_FLOOD_TC_TX     = 48,  // tc: copies sent to the ports left in
     // Packets the entry they matched cannot serve
-    STATS_SLOT_EMPTY_DROP    = 49,  // dropped: the SID's or headend entry's slot has no program, and the kernel would forward the packet as it is
+    STATS_SLOT_EMPTY_DROP    = 49,  // dropped: empty initial SID or headend slot (including L2 and IRB) with no kernel fallback
     STATS_SEGMENTS_LEFT_DROP = 50,  // dropped: Segments Left != 0 at a SID that ends the segment list (decap, cross-connect), or that End.M.GTP6.D/GTP6.D.Di does not convert and the kernel would send back where it came from
     STATS_L2_NO_FLOOD_DROP   = 51,  // dropped: End.DT2/DT2M flood in a BD with neither a bridge nor an xdp-mode port map
     // A next segment that is a SID of this node (endpoint_local_redispatch).

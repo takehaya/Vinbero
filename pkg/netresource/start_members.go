@@ -440,11 +440,17 @@ func (m *ResourceManager) leaveLocked(l memberList, p memberPort, why, reason st
 		if !slices.Contains(names, n) {
 			return false
 		}
-		m.leftMembers = append(m.leftMembers, leftMember{DroppedMember{Device: l.device, Name: n, Reason: reason}, l.runtime, names})
+		m.leftMembers = append(m.leftMembers, leftMember{
+			DroppedMember: DroppedMember{Device: l.device, Name: n, Reason: reason},
+			bridge:        l.bridge, runtime: l.runtime, names: names,
+		})
 		return true
 	})
 	if len(m.leftMembers) == before {
 		return
+	}
+	if !m.startComplete {
+		m.startDropped = true
 	}
 	m.logger.Warn(why, append([]zap.Field{zap.String("member", p.name), zap.String("recorded_in", l.device)}, fields...)...)
 }
@@ -458,13 +464,14 @@ type DroppedMember struct{ Device, Name, Reason string }
 // port.
 type leftMember struct {
 	DroppedMember
+	bridge  bool
 	runtime bool
 	names   []string
 }
 
 // DroppedMembers returns the dropped members, without the ports that another
-// record kept at the start (StartComplete) or that joined a device since
-// (portJoinedLocked).
+// record kept at the start, that joined a device since, or that were
+// explicitly removed from the bridge.
 func (m *ResourceManager) DroppedMembers() []DroppedMember {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -505,7 +512,8 @@ func recordedNames(lists []memberList) map[string]bool {
 // once nothing can fail the start any more.
 func (m *ResourceManager) StartComplete() {
 	m.mu.Lock()
-	left := len(m.leftMembers)
+	save := m.startDropped
+	m.startDropped = false
 	recorded := recordedNames(m.memberListsLocked())
 	m.leftMembers = slices.DeleteFunc(m.leftMembers, func(left leftMember) bool {
 		return slices.ContainsFunc(left.names, func(n string) bool { return recorded[n] })
@@ -513,7 +521,7 @@ func (m *ResourceManager) StartComplete() {
 	m.startComplete = true
 	m.configPorts = ConfigPorts{Members: m.configPorts.Members}
 	m.mu.Unlock()
-	if left == 0 {
+	if !save {
 		return
 	}
 	if err := m.persist(); err != nil {
@@ -535,7 +543,9 @@ func (m *ResourceManager) withLeftMembersLocked() *ManagedState {
 	lists := memberLists(&s)
 	recorded := recordedNames(lists)
 	for _, left := range m.leftMembers {
-		i := slices.IndexFunc(lists, func(l memberList) bool { return l.device == left.Device && l.runtime == left.runtime })
+		i := slices.IndexFunc(lists, func(l memberList) bool {
+			return l.device == left.Device && l.bridge == left.bridge && l.runtime == left.runtime
+		})
 		if i >= 0 && !recorded[left.Name] {
 			*lists[i].names = append(slices.Clip(*lists[i].names), left.Name)
 		}
@@ -586,7 +596,11 @@ func (m *ResourceManager) joinCommandLocked(l memberList, p memberPort) string {
 	for _, v := range m.state.VRFs {
 		if v.Name == l.device {
 			cmd := fmt.Sprintf("vinbero vrf create --name %s --table-id %d --members %s", v.Name, v.TableID, port)
-			if m.startOptOutLocked(v) {
+			no := v.OptedOut()
+			if !m.startComplete {
+				no = m.startOptOutLocked(v)
+			}
+			if no {
 				cmd += " --no-unreachable-default"
 			}
 			return cmd

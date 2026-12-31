@@ -657,6 +657,34 @@ func listHeadendLocked[K comparable, PK headendKey[K]](main *ebpf.Map, family st
 	return result, nil
 }
 
+// HasHeadendOwner checks both owner maps without decoding the keys. Even a
+// malformed key that only PruneUnlistedHeadendV4/V6 can remove counts.
+func (m *MapOperations) HasHeadendOwner(owner OwnerTag) (bool, error) {
+	if found, err := hasHeadendOwner[HeadendV4Key](m.headendV4Owners, owner); found || err != nil {
+		return found, err
+	}
+	return hasHeadendOwner[HeadendV6Key](m.headendV6Owners, owner)
+}
+
+func hasHeadendOwner[K comparable](owners *entryOwnerMap, owner OwnerTag) (bool, error) {
+	if owners == nil {
+		return false, nil
+	}
+	var key K
+	var value [auxOwnerTagBytes]byte
+	it := owners.m.Iterate()
+	for it.Next(&key, &value) {
+		tag, ok := decodeOwnerTag(value[:])
+		if !ok {
+			return false, errors.New("invalid persisted entry owner")
+		}
+		if OwnerTag(tag) == owner {
+			return true, nil
+		}
+	}
+	return false, it.Err()
+}
+
 // listHeadendOwners reads one headend owner map, every VRF, including
 // reservations left after a partial deletion. A malformed key is skipped.
 func listHeadendOwners[K comparable, PK headendKey[K]](owners *entryOwnerMap) (map[HeadendID]OwnerTag, error) {

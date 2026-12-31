@@ -32,15 +32,16 @@ type MemberLink struct {
 
 // memberState is what a build read of a member device. A device the lookup
 // could not read counts as up with an unknown MTU (0). A gone AC is left out
-// as one that is down is, without a note: its link event when it is back,
+// as one that is down is. Its link event when it is back,
 // or the removal of its circuit, rebuilds the BD (the kernel sends a link
 // event that clears IFF_UP before it deletes a device that is up). A gone
 // uplink is left out by the build (populateBDDevmapsLocked). Any other
 // failure keeps the device in, as before the check.
 type memberState struct {
-	up   bool
-	mtu  int
-	gone bool // the kernel has no such device
+	up     bool
+	mtu    int
+	gone   bool // the kernel has no such device
+	unread bool // a lookup error did not establish whether the device exists
 }
 
 // memberLocked returns the state of a device the BD's build sends to, and
@@ -59,8 +60,10 @@ func (s *BumDevmapSync) memberLocked(bd uint16, ifindex uint32) memberState {
 		bds = map[uint16]memberState{}
 		s.memberBDs[ifindex] = bds
 	}
-	bds[bd] = st
-	if !slices.Contains(s.bdMembers[bd], ifindex) {
+	// A later MTU or uplink check must not overwrite the AC's
+	// last confirmed state when this round's lookup failed.
+	if _, indexed := bds[bd]; !indexed {
+		bds[bd] = st
 		s.bdMembers[bd] = append(s.bdMembers[bd], ifindex)
 	}
 	return st
@@ -74,7 +77,7 @@ func (s *BumDevmapSync) readMember(ifindex uint32) memberState {
 	if err != nil {
 		s.logger.Debug("xdp BUM: cannot read a member device; it stays in the devmap",
 			zap.Uint32("ifindex", ifindex), zap.Error(err))
-		return memberState{up: true}
+		return memberState{up: true, unread: true}
 	}
 	a := l.Attrs()
 	return memberState{up: a.RawFlags&unix.IFF_UP != 0, mtu: a.MTU}
@@ -111,6 +114,11 @@ func (s *BumDevmapSync) upACsLocked(bd uint16, ifindexes []uint32, prev map[uint
 	for _, ifindex := range ifindexes {
 		st := s.memberLocked(bd, ifindex)
 		was, had := prev[ifindex]
+		if st.unread && was.gone {
+			// Try the insertion as usual, but keep the warning until
+			// the device is known to be back.
+			s.memberBDs[ifindex][bd] = was
+		}
 		switch {
 		case !s.refusedLocked(st) && !st.gone:
 			up = append(up, ifindex)
@@ -118,7 +126,11 @@ func (s *BumDevmapSync) upACsLocked(bd uint16, ifindexes []uint32, prev map[uint
 			gone = true
 		}
 		switch {
-		case s.native || s.released: // nothing is left out, or no devmap is built
+		case s.released:
+		case st.gone && !was.gone:
+			s.logger.Warn("xdp BUM: an AC device is gone; leaving it out of the bridge domain's devmaps",
+				zap.Uint16("bd_id", bd), zap.Uint32("ifindex", ifindex))
+		case s.native: // native XDP keeps devices that are down
 		case !st.up && (!had || was.up):
 			s.logger.Info("xdp BUM: an AC is down; it is left out of the bridge domain's devmaps until it comes up",
 				zap.Uint16("bd_id", bd), zap.Uint32("ifindex", ifindex))

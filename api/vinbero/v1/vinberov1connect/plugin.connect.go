@@ -154,8 +154,8 @@ type PluginServiceClient interface {
 	CplanePluginPublications(context.Context, *connect.Request[v1.CplanePluginPublicationsRequest]) (*connect.ServerStreamForClient[v1.CplanePluginPublicationsResponse], error)
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
-	// delegated routes still held on its behalf. The state it left in the maps
-	// is not touched, because nothing here knows what that state was for.
+	// delegated routes still held on its behalf. Use CplanePluginUnregister
+	// to clean up forwarding state. Only force can leave headends behind.
 	CplanePluginForget(context.Context, *connect.Request[v1.CplanePluginForgetRequest]) (*connect.Response[v1.CplanePluginForgetResponse], error)
 }
 
@@ -410,8 +410,8 @@ type PluginServiceHandler interface {
 	CplanePluginPublications(context.Context, *connect.Request[v1.CplanePluginPublicationsRequest], *connect.ServerStream[v1.CplanePluginPublicationsResponse]) error
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
-	// delegated routes still held on its behalf. The state it left in the maps
-	// is not touched, because nothing here knows what that state was for.
+	// delegated routes still held on its behalf. Use CplanePluginUnregister
+	// to clean up forwarding state. Only force can leave headends behind.
 	CplanePluginForget(context.Context, *connect.Request[v1.CplanePluginForgetRequest]) (*connect.Response[v1.CplanePluginForgetResponse], error)
 }
 

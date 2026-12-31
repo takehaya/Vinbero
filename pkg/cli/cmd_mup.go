@@ -81,7 +81,7 @@ func mupCommand() *cli.Command {
 					if useJSON(c) {
 						return printJSON(resp.Msg.Routes)
 					}
-					headers := []string{"TYPE", "RD", "PREFIX/ADDR/ENDPOINT", "TEID", "NEXT_HOP", "SID"}
+					headers := []string{"TYPE", "RD", "PREFIX/ADDR/ENDPOINT", "TEID", "NEXT_HOP", "SID", "TEID_LEN", "RQI", "ROUTE_TARGETS", "ROUTE_TARGETS_DERIVED"}
 					var rows [][]string
 					for _, r := range resp.Msg.Routes {
 						rows = append(rows, []string{
@@ -90,7 +90,11 @@ func mupCommand() *cli.Command {
 							mupListLocator(r),
 							fmt.Sprintf("%d", r.GetTeid()),
 							r.GetNextHop(),
-							r.GetSrv6Sid(),
+							orDash(r.GetSrv6Sid()),
+							fmt.Sprint(r.GetTeidLen()),
+							fmt.Sprint(r.GetRqi()),
+							joinOrDash(r.GetRouteTargets()),
+							fmt.Sprint(r.GetRouteTargetsDerived()),
 						})
 					}
 					printTable(headers, rows)

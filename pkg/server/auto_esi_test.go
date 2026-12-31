@@ -15,6 +15,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vinbero"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -66,10 +67,10 @@ func TestAutoESIOption(t *testing.T) {
 			t.Fatalf("saved %q: %v", saved, err)
 		}
 		id, entry, err := vinbero.SegmentEntry(res.EthernetSegments()[0])
-		if err != nil || entry.AutoESIRoutes() != tc.want || s.entryToProto(id, entry).GetAutoEsiRoutes() != tc.want {
+		if err != nil || entry.AutoESIRoutes() != tc.want || s.entryToProto(id, entry, &offlineLinks{}).GetAutoEsiRoutes() != tc.want {
 			t.Fatalf("restore %+v: %v", entry, err)
 		}
-		if tc.want && s.entryToProto(id, entry).GetAutoEsiRoutesError() != "retry" {
+		if tc.want && s.entryToProto(id, entry, &offlineLinks{}).GetAutoEsiRoutesError() != "retry" {
 			t.Fatal("missing publication error")
 		}
 		if id == ([bpf.ESILen]byte{}) {
@@ -106,6 +107,20 @@ func TestAutoESIServiceSIDAtRestore(t *testing.T) {
 	}
 }
 
+func TestLegacyRT4FailureWarning(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	failure := errors.New("RT4 refresh refused")
+	s := NewEthernetSegmentServer(nil, nil, &recordingES{fail: failure}, zap.New(core))
+	s.SetSegments(vinbero.NewEthernetSegments(memEsiMap{}, nil, zap.NewNop()))
+	req := &v1.EthernetSegment{Esi: "00:11:22:33:44:55:66:77:88:99", LocalAttached: true, LocalPeSrcAddr: "fd00:1::", Rd: "10.0.0.1:100"}
+	if _, err := s.createOne(req); err != nil {
+		t.Fatal(err)
+	}
+	if logs.FilterField(zap.String("esi", req.Esi)).FilterField(zap.Error(failure)).Len() != 1 {
+		t.Fatalf("expected one warning with ESI and cause: %v", logs.All())
+	}
+}
+
 func TestAutoESIRT4FailureMessage(t *testing.T) {
 	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
 	if err != nil {
@@ -129,22 +144,67 @@ func TestAutoESIRT4FailureMessage(t *testing.T) {
 	auto := proto.CloneOf(base)
 	auto.AutoEsiRoutes = proto.Bool(true)
 	_, err = s.createOne(auto)
-	if err == nil || !strings.Contains(err.Error(), "retry at the next reconciliation") || strings.Contains(err.Error(), "repeat es create") {
+	if err == nil || !strings.Contains(err.Error(), "retry automatically") || strings.Contains(err.Error(), "repeat es create") {
 		t.Fatalf("automatic segment error = %v", err)
 	}
 
 	manual := proto.CloneOf(base)
 	manual.AutoEsiRoutes = proto.Bool(false)
+	s.evpn = &recordingES{fail: errors.New("clear rank failed")}
 	_, err = s.createOne(manual)
-	if err == nil || !strings.Contains(err.Error(), "repeat es create") {
+	if err == nil || !strings.Contains(err.Error(), "retry automatically") || !strings.Contains(err.Error(), "clear rank failed") ||
+		strings.Contains(err.Error(), "non-DF") || strings.Contains(err.Error(), "advertisement failed") {
 		t.Fatalf("ordinary segment error = %v", err)
 	}
 }
 
 type noopDF struct{}
 
+func (noopDF) ReplacedDF([bpf.ESILen]byte) [16]byte { return [16]byte{} }
+
 func (noopDF) RT4Sent([bpf.ESILen]byte)         {}
 func (noopDF) RT4Failed([bpf.ESILen]byte) error { return nil }
 func (noopDF) DFOrigins([bpf.ESILen]byte, *bpf.EsiEntry) ([]netip.Addr, bool, string) {
 	return nil, false, ""
+}
+
+func TestDFLinkTrackingUpdates(t *testing.T) {
+	store := &hookedESStore{}
+	s := NewEthernetSegmentServer(nil, func([10]byte) {}, nil, zap.NewNop())
+	s.SetSegments(vinbero.NewEthernetSegments(memEsiMap{}, store, zap.NewNop()))
+	r := &recordingES{}
+	s.evpn = r
+	req := &v1.EthernetSegment{Esi: "00:11:22:33:44:55:66:77:88:99", LocalAttached: true, LocalPeSrcAddr: "fd00:1::", RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE}
+	create := func(policy string, automatic *bool, want string) {
+		t.Helper()
+		req.DfLinkTracking = nil
+		if policy != "" {
+			req.DfLinkTracking = &policy
+		}
+		req.AutoEsiRoutes = automatic
+		got, err := s.createOne(req)
+		if want == "reject" {
+			if err == nil || !strings.Contains(err.Error(), "df-link-tracking") {
+				t.Fatalf("expected policy rejection: %v %v", got, err)
+			}
+			return
+		}
+		if err != nil || got.GetDfLinkTracking() != want {
+			t.Fatalf("want %s: %v %v", want, got, err)
+		}
+		if req.Rd == "" && (r.enabled != 0 || got.DfLinkTracked || !strings.Contains(got.DfLinkReason, "RD missing")) {
+			t.Fatalf("operator RT4: %v", got)
+		}
+	}
+	create("", nil, "auto")
+	req.Rd = "10.0.0.1:7"
+	create("off", proto.Bool(true), "reject")
+	create("invalid", nil, "reject")
+	create("off", nil, "off")
+	create("", proto.Bool(true), "reject")
+	create("", nil, "off")
+	create("on", proto.Bool(true), "on")
+	create("off", nil, "reject")
+	create("", nil, "on")
+	create("auto", proto.Bool(false), "auto")
 }

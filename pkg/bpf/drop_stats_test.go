@@ -382,7 +382,8 @@ func TestCircuitActionCountedOnce(t *testing.T) {
 		check(vlan, MapTypeHeadendL2, l2, "")
 	}
 	must(t, "empty L2 slot", h.objs.HeadendL2Progs.Delete(l2))
-	check(0, MapTypeHeadendL2, l2, "PKT_PARSE_DROP")
+	check(0, MapTypeHeadendL2, l2, "SLOT_EMPTY_DROP")
+	check(100, MapTypeHeadendL2, l2, "SLOT_EMPTY_DROP")
 
 	// A service circuit takes precedence over an L2 circuit on the same port.
 	for _, vlan := range []uint16{0, 100} {
@@ -395,6 +396,36 @@ func TestCircuitActionCountedOnce(t *testing.T) {
 	}
 	must(t, "empty service slot", h.objs.ServiceReturnProgs.Delete(uint32(SvcRetAS)))
 	check(100, MapTypeServiceReturn, SvcRetAS, "SERVICE_PROXY_DROP")
+}
+
+// A circuit selects a built-in L2 mode, but a known unicast destination
+// can select a remote peer whose mode names an unregistered plugin.
+func TestCircuitEmptyPeerSlot(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	src, _ := ParseIPv6("fc00:2::100")
+	segs, n, _ := ParseSegments([]string{"fc00:3::3"})
+	h.createHeadendL2Entry(1, 100, src, segs, n, 100)
+	peer := &HeadendEntry{Mode: emptyHeadendSlot, NumSegments: n, SrcAddr: src, Segments: segs}
+	must(t, "create peer", h.mapOps.CreateBdPeer(100, 1, peer, [ESILen]byte{}, segs[0], false))
+	dst := net.HardwareAddr{0x02, 1, 2, 3, 4, 5}
+	must(t, "remote FDB entry", h.mapOps.CreateFdb(100, dst, &FdbEntry{IsRemote: 1, PeerIndex: 1}))
+	pkt := withVlanTag(buildPlainIPv4(t), 100)
+	overrideDstMAC(pkt, dst)
+	checkEmptyHeadendDrop(t, h, pkt, 1, MapTypeHeadendL2)
+}
+
+func checkEmptyHeadendDrop(t *testing.T, h *xdpTestHelper, pkt []byte, in uint32, kind string) {
+	t.Helper()
+	before := slotStatPackets(t, h.mapOps, kind, emptyHeadendSlot)
+	delta := statDelta(t, h)
+	ret, _ := h.runOnIfindex(pkt, in)
+	if ret != XDP_DROP || delta("DROP") != 1 || delta("SLOT_EMPTY_DROP") != 1 || delta("PKT_PARSE_DROP") != 0 {
+		t.Errorf("%s: action %d, DROP +%d, SLOT_EMPTY_DROP +%d, PKT_PARSE_DROP +%d, want DROP and 1/1/0",
+			kind, ret, delta("DROP"), delta("SLOT_EMPTY_DROP"), delta("PKT_PARSE_DROP"))
+	}
+	if got := slotStatPackets(t, h.mapOps, kind, emptyHeadendSlot) - before; got != 0 {
+		t.Errorf("%s: empty slot ran %d times", kind, got)
+	}
 }
 
 // The tail-call epilogue counts DROP once. The decapsulator also records

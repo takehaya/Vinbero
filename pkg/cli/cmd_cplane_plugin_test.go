@@ -270,3 +270,16 @@ func capabilityName(entry string) string {
 	}
 	return strings.TrimSpace(entry)
 }
+
+func TestRegisterWarnsAboutBehaviorOutsideBindingRange(t *testing.T) {
+	register := &rpc[v1.CplanePluginRegisterRequest, v1.CplanePluginRegisterResponse]{procedure: vinberov1connect.PluginServiceCplanePluginRegisterProcedure}
+	run := vinberoCLI(t, register)
+	_, stderr, err := run("plugin", "cplane", "register", "--name", "p", "--native", "impl",
+		"--behavior", "0x7ffe", "--behavior", "0x8000", "--behavior", "0xfffe", "--behavior", "0xffff")
+	if err != nil || !slices.Equal(register.got.GetEndpointBehaviors(), []uint32{0x7ffe, 0x8000, 0xfffe, 0xffff}) {
+		t.Fatalf("register: %v, %v", register.got, err)
+	}
+	if strings.Count(stderr, "--behavior") != 2 || !strings.Contains(stderr, "0x7ffe") || !strings.Contains(stderr, "0xffff") {
+		t.Errorf("want warnings for both unbindable claims, got %q", stderr)
+	}
+}

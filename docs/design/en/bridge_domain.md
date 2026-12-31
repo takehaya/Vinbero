@@ -178,6 +178,15 @@ This is one case of an AC that is not enslaved to a VRF device; see [vrf.md](vrf
 
 Sysctls alone still let through broadcasts with source `0.0.0.0` and frames to the reserved group addresses `01:80:c2:00:00:0X`. Dropping everything in the bridge's tc ingress and setting the ports' `group_fwd_mask` to `0xfffd` stops both. CNI L2 mode sets this up automatically when it attaches a pod and verifies it on CHECK. For the list of settings and the reasons for them, see [cni.md](cni.md#keeping-l3-off-the-bridge-host-stack-isolation).
 
+### DF failover across bridge domains
+
+For [RT4 link tracking](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon), give each AC the same ESI as its segment.
+If the DF's VLAN 100 circuit stops while its VLAN 101 circuit still runs, the PE retains RT4.
+Remote BUM on VLAN 100 is then lost even if a second PE has a working circuit for that VLAN.
+Vinbero cannot transfer only that service without negotiated AC-influenced election.
+Use `vinbero es list` to check the running and total bridge circuit counts.
+Point-to-point circuits (BD 0) do not count.
+
 ### Setups the data plane cannot serve
 
 vinberod accepts the two setups below, but the data plane cannot serve them. Each works in part, so nothing is refused, and vinberod logs a warning instead.
@@ -252,6 +261,11 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
   If the port is gone, or has left this bridge and still has that MAC as its own address, vinberod removes the port's dynamic local entry from `fdb_map`.
   If the port has moved to a replacement bridge registered for the same BD, vinberod keeps the entry and ignores the old bridge's delete.
   A MAC that XDP learned on a live port outside the bridge stays if it differs from that port's own address.
+- While two bridges are registered for the same BD, vinberod checks which bridge the port belongs to before acting on a delete for a learned MAC.
+  If the port has moved to the other bridge, vinberod keeps the local FDB entry and its RT2.
+  If a remote route has already replaced the local entry, vinberod leaves that route in place and withdraws the old local advertisement.
+  If the port is gone, normal deletion applies.
+  If the lookup fails for another reason, vinberod logs a warning and keeps the entry, which can still age out.
 - Both ageing passes keep a local MAC while the bridge holds it on the port recorded in `fdb_map`. If the host moves to another bridge port, the old entry ages normally even if XDP does not watch the new port. Ageing withdraws the RT2. The bridge can report the MAC again when it relearns it or when vinberod replays the FDB.
 - When the bridge expires a MAC, vinberod keeps its local entry and RT2 if `fdb_map` was refreshed within the last 30 seconds. This covers hosts that send only to remote hosts through XDP. A bridge FDB replay also refreshes the timestamp. Without further updates, the entry ages out.
 - For an older entry on the same port, bridge expiry withdraws the RT2. If XDP learns the MAC again, the next ageing cycle restores the RT2.

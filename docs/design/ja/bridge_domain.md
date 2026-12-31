@@ -174,6 +174,15 @@ bridge domain の bridge は L2 専用です。IP アドレスも gateway も持
 
 sysctl だけでは、送信元 `0.0.0.0` の broadcast と予約 group アドレス（`01:80:c2:00:00:0X`）宛てのフレームが残ります。bridge の tc ingress ですべて drop し、ポートの `group_fwd_mask` を `0xfffd` にすると、どちらも止められます。CNI L2 モードでは pod の attach 時にこれらを自動設定し、CHECK で検証します。設定一覧と理由は [cni.md](cni.md#bridge-に-l3-の役割を持たせない-host-stack-の分離) を参照してください。
 
+### 複数の bridge domain にまたがる DF の交代
+
+[回線の状態に応じて RT4 を広告する](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon)には、各 AC に segment と同じ ESI を指定します。
+DF の VLAN 100 の回線が停止しても、VLAN 101 の回線が稼働していれば RT4 は残ります。
+この場合、別の PE の VLAN 100 の回線が稼働していても、VLAN 100 のリモート BUM は届きません。
+その service だけを別の PE に移すには、AC の状態を考慮する DF 選出をほかの PE と合意する必要がありますが、Vinbero は未対応です。
+`vinbero es list` で bridge 回線の稼働数と総数を確認できます。
+point-to-point 回線 (BD 0) は数えません。
+
 ### data plane が扱えない構成
 
 vinberod は次の 2 つの構成を受け付けますが、data plane はこれらを扱えません。どちらも一部は動作するため拒否はしませんが、警告をログに出します。
@@ -249,6 +258,12 @@ tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写�
   port がこの bridge から外れ、今もその MAC を自身のアドレスに使っている場合も同様です。
   ただし、同じ BD に登録した新しい bridge に port が移っていれば、古い bridge からの削除通知を無視し、エントリを残します。
   bridge に属さない port で XDP が学習した MAC は、port が存在し、port 自身の MAC と異なれば残します。
+- 同じ BD に 2 つの bridge が登録されている間、学習した MAC の削除通知を受けると、vinberod は port がどちらの bridge に属するかを確認します。
+  port がもう一方の bridge に移っていれば、ローカルの FDB エントリと RT2 を残します。
+  すでにリモート経路がローカルエントリを置き換えていれば、その経路を残し、自 PE の古い広告を取り下げます。
+  port がすでに存在しなければ、通常どおり削除を処理します。
+  それ以外の理由で確認できなければ、警告を記録してエントリを残します。
+  このエントリも通常どおり ageing の対象です。
 - どちらの ageing 処理でも、bridge が `fdb_map` と同じポートに持つローカル MAC は残します。ホストが別の bridge ポートへ移ると、XDP が移動先ポートを監視していなくても古いエントリは通常どおり ageing で消え、RT2 も取り下げます。その後 bridge が再学習するか、vinberod が FDB を replay すると再び RT2 を広告できます。
 - bridge が MAC の期限切れを通知しても、直近 30 秒以内に `fdb_map` のエントリが更新されていれば、エントリと RT2 を残します。XDP 経由でリモートとだけ通信するホストは bridge から見えないためです。bridge の FDB を replay したときも更新時刻を更新します。以降に更新がなければ ageing で消えます。
 - 同じポートにあり最後の更新から 30 秒を超えたエントリは、bridge が期限切れを通知すると RT2 を取り下げます。XDP が再び学習すれば、次の ageing 周期で RT2 を戻します。

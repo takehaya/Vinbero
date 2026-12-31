@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -159,5 +160,21 @@ func TestBgpResult(t *testing.T) {
 	out, errOut, err := run("bgp", "advertise-evpn-es", "--rd", "65000:1", "--esi", "00", "--es-import-rt", "aa:bb:cc:00:00:01", "--next-hop", "fc00::1")
 	if err == nil || out != "" || errOut != "Error [65000:1]: invalid ESI\n" {
 		t.Errorf("refused advertise: out=%q stderr=%q err=%v", out, errOut, err)
+	}
+}
+
+func TestPerESWarnsAboutSID(t *testing.T) {
+	r := newBgpRPCs()
+	run := vinberoCLI(t, r.evpnAd)
+	for _, perES := range []bool{true, false} {
+		args := []string{"bgp", "advertise-evpn-ad", "--rd", "65000:1", "--route-targets", "65000:100",
+			"--esi", "01:aa:bb:cc:00:00:01:00:05:00", "--next-hop", "fc00::1", "--sid", "fc00:3::d2"}
+		if perES {
+			args = append(args, "--per-es")
+		}
+		_, stderr, err := run(args...)
+		if err != nil || strings.Contains(stderr, "--sid") != perES {
+			t.Errorf("per-ES=%t: stderr=%q err=%v", perES, stderr, err)
+		}
 	}
 }

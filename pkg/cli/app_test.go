@@ -37,3 +37,15 @@ func TestClientsFromContextWithoutBeforeHookPanics(t *testing.T) {
 	}()
 	clientsFromContext(ctx)
 }
+
+func TestWarnEmptyCreate(t *testing.T) {
+	for n, want := range []string{"Warning: create request without entries; nothing done\n", ""} {
+		got, err := captureStderr(t, func() error {
+			warnEmptyCreate(n)
+			return nil
+		})
+		if err != nil || got != want {
+			t.Errorf("entries=%d: stderr=%q, err=%v", n, got, err)
+		}
+	}
+}

@@ -86,7 +86,9 @@ static __always_inline int l3_for_kernel_v4(struct iphdr *iph)
 // after the SID's (xdp_main.c), where a covering headend entry of the
 // global VRF can still encapsulate it.
 //
-// A packet of a tenant VRF (vrf_id != 0, headend entries only) still goes to
+// IRB has already spent a hop. It drops on either failure before this
+// fallback, counting a failed context write separately from an empty slot.
+// An ordinary tenant packet (vrf_id != 0, headend entries only) still goes to
 // the kernel: the lookup would run on the ingress port, which for a tagged
 // AC is not the VLAN device enslaved to the VRF, and so would read the main
 // table, not the VRF's. The kernel routes it in the tenant's VRF.
@@ -210,11 +212,13 @@ static __always_inline int process_headend_v4(
     if (irb && !irb_decrement_ttl_v4(iph))
         return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
-    if (tailcall_ctx_write_headend(entry, l3_offset, DISPATCH_HEADEND_V4, entry->mode, flow_hash) == 0)
+    if (tailcall_ctx_write_headend(entry, l3_offset, DISPATCH_HEADEND_V4, entry->mode, flow_hash) == 0) {
         bpf_tail_call(ctx, &headend_v4_progs, entry->mode);
-
-    if (irb)
+        if (irb)
+            return xdp_drop_ctx(ctx, STATS_SLOT_EMPTY_DROP);
+    } else if (irb) {
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    }
     return slot_empty_verdict(ctx, l3_offset, 1, vrf_id);
 }
 
@@ -248,11 +252,13 @@ static __always_inline int process_headend_v6(
     if (irb && !irb_decrement_hoplimit_v6(ip6h))
         return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
-    if (tailcall_ctx_write_headend(entry, l3_offset, DISPATCH_HEADEND_V6, entry->mode, flow_hash) == 0)
+    if (tailcall_ctx_write_headend(entry, l3_offset, DISPATCH_HEADEND_V6, entry->mode, flow_hash) == 0) {
         bpf_tail_call(ctx, &headend_v6_progs, entry->mode);
-
-    if (irb)
+        if (irb)
+            return xdp_drop_ctx(ctx, STATS_SLOT_EMPTY_DROP);
+    } else if (irb) {
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    }
     return slot_empty_verdict(ctx, l3_offset, 0, vrf_id);
 }
 

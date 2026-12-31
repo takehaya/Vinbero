@@ -66,7 +66,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [plugin の選び方](docs/design/ja/plugin_walk.md) | 経路広告とパケットごとの判定をどこに実装するか
 - [登録と差し替えを試す](docs/design/ja/plugin_start.md) | ブラウザで SID と slot を結び、2 種類のカウンタを比べる
 - [C で XDP plugin を作る](docs/design/ja/plugin_xdp_lab.md) | パケットごとの加算量を変更し、専用 VM で測定する
-- [Go で WASM plugin を作る](docs/design/ja/plugin_wasm_lab.md) | 経路を再生して試し、EVPN の経路をログに出す
+- [Go と WASM で経路を記録する](docs/design/ja/plugin_wasm_lab.md) | ルーターを止めずに plugin を差し替え、EVPN のログと転送表を比べる
 - [XDP と制御プレーンを組み合わせる](docs/design/ja/plugin_pair.md) | 経路を広告したまま外側 IPv6 の受信条件を変える
 - [plugin の登録を診断する](docs/design/ja/plugin_debug.md) | ELF、SID、WASM と再起動後の状態を確認する
 - [plugin の稼働状態を読む](docs/design/ja/plugin_status.md) | 停止と復元失敗を見分け、手元の stats の JSON を確認する

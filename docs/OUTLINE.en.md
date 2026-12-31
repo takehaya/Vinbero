@@ -67,7 +67,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [Choose a plugin](docs/design/en/plugin_walk.md) | Choose where to advertise routes and where to inspect packets
 - [Try registration and replacement](docs/design/en/plugin_start.md) | Connect a SID to a slot and compare two counters in the browser
 - [Write an XDP plugin in C](docs/design/en/plugin_xdp_lab.md) | Change the increment and measure it in a dedicated VM
-- [Write a WASM plugin in Go](docs/design/en/plugin_wasm_lab.md) | Replay a route and log EVPN events
+- [Log routes with Go and WASM](docs/design/en/plugin_wasm_lab.md) | Replace a plugin on a running router and compare the EVPN log with the forwarding database
 - [Combine XDP and control-plane plugins](docs/design/en/plugin_pair.md) | Keep advertising a route while changing the IPv6 source filter
 - [Troubleshoot registration](docs/design/en/plugin_debug.md) | Check the ELF, SID, WASM module and restart state
 - [Check plugin status](docs/design/en/plugin_status.md) | Distinguish a stopped plugin from a restore failure and inspect stats JSON
