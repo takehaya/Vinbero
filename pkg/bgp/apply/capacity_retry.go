@@ -4,6 +4,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
@@ -17,59 +19,166 @@ const (
 	refusedMUPv6
 )
 
+func capacityFamily(fam bgp.Family) refusedFamilies {
+	switch fam {
+	case bgp.FamilyEVPN:
+		return refusedEVPN
+	case bgp.FamilyMUPIPv4:
+		return refusedMUPv4
+	case bgp.FamilyMUPIPv6:
+		return refusedMUPv6
+	}
+	return 0
+}
+
+type capacityTable uint8
+
+const (
+	tablePerES capacityTable = iota
+	tablePerEVI
+	tableISD
+	tableDSD
+	tableT1ST
+	tableT2ST
+	capacityTables
+)
+
+func adTable(k evpnRouteKey) capacityTable {
+	if k.perES() {
+		return tablePerES
+	}
+	return tablePerEVI
+}
+
+const capacityRetryMin = 10 * time.Second
+
+type capacityBatch [capacityTables]refusedFamilies
+
 type capacityRetry struct {
-	// Only a release in the table that refused a key can start a retry.
-	perES, perEVI        refusedFamilies // evpnMu
-	isd, dsd, t1st, t2st refusedFamilies // mupMu
+	// Each element is protected by its table's lock (evpnMu or mupMu).
+	refused capacityBatch
 
 	// Batch releases across tables without taking evpnMu and mupMu
 	// together. Never acquire either table lock while holding mu.
-	mu      sync.Mutex
-	pending refusedFamilies
-	timer   *time.Timer
-	closed  bool
+	mu        sync.Mutex
+	pending   capacityBatch // waiting for the timer or callback
+	requested capacityBatch // handed to the replayer
+	rejected  capacityBatch // refused during this scoped delivery
+	refusals  int
+	delay     [capacityTables]time.Duration
+	timer     *time.Timer
+	closed    bool
 }
 
-func (c *capacityRetry) refusedAD(k evpnRouteKey) *refusedFamilies {
-	if k.perES() {
-		return &c.perES
+// refuseCapacityLocked records a refused key and reports whether to log
+// it individually. A scoped replay logs one count across all six tables.
+func (a *Applier) refuseCapacityLocked(table capacityTable, family bgp.Family) bool {
+	c := &a.capacity
+	bit := capacityFamily(family)
+	c.refused[table] |= bit
+	if !a.replaying.Load() {
+		return true
 	}
-	return &c.perEVI
+	c.mu.Lock()
+	c.rejected[table] |= bit
+	c.refusals++
+	c.mu.Unlock()
+	return false
 }
 
-func (c *capacityRetry) refuseMUP(table *refusedFamilies, fam bgp.Family) {
-	switch fam {
-	case bgp.FamilyMUPIPv4:
-		*table |= refusedMUPv4
-	case bgp.FamilyMUPIPv6:
-		*table |= refusedMUPv6
+// finishCapacityReplay runs under the demux view lock. Only a completed
+// read can settle a request, even if the family's snapshot was empty.
+// Only a refusal in the table that asked for the replay extends its delay.
+func (a *Applier) finishCapacityReplay(families []bgp.Family, err error) {
+	var delivered refusedFamilies
+	if err == nil {
+		for _, fam := range families {
+			delivered |= capacityFamily(fam)
+		}
 	}
+	c := &a.capacity
+	if delivered&refusedEVPN != 0 {
+		a.evpnMu.Lock()
+		c.settleLocked(delivered, tablePerES, tablePerEVI)
+		a.evpnMu.Unlock()
+	}
+	if delivered&(refusedMUPv4|refusedMUPv6) != 0 {
+		a.mupMu.Lock()
+		c.settleLocked(delivered, tableISD, tableT2ST)
+		a.mupMu.Unlock()
+	}
+	c.mu.Lock()
+	if err != nil {
+		// An interrupted read can still prove a table is full. Count
+		// that once per batch. The server still owes the snapshot.
+		for i := range capacityTables {
+			if c.requested[i] != 0 && c.rejected[i] != 0 {
+				c.delay[i] = c.doubledDelayLocked(i)
+				c.requested[i] = 0
+			}
+		}
+	}
+	n := c.refusals
+	c.refusals, c.rejected = 0, capacityBatch{}
+	c.mu.Unlock()
+	if n != 0 {
+		a.logger.Warn("loc-rib replay dropped routes at EVPN A-D or MUP tracking limits", zap.Int("routes", n))
+	}
+}
+
+// settleLocked runs with the lock for the indicated tables held.
+func (c *capacityRetry) settleLocked(delivered refusedFamilies, first, last capacityTable) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := first; i <= last; i++ {
+		// A clean snapshot also settles old refusals for which no
+		// slot has opened yet. Keep refusals from this delivery.
+		c.refused[i] &^= delivered &^ c.rejected[i]
+		retried := c.requested[i]&delivered != 0
+		c.requested[i] &^= delivered
+		// Both MUP families share one limit and one delay.
+		if retried && c.rejected[i]&delivered != 0 {
+			c.delay[i] = c.doubledDelayLocked(i)
+		} else if c.refused[i]|c.pending[i]|c.requested[i] == 0 {
+			c.delay[i] = capacityRetryMin
+		}
+	}
+}
+
+func (c *capacityRetry) doubledDelayLocked(table capacityTable) time.Duration {
+	return min(2*max(capacityRetryMin, c.delay[table]), 5*time.Minute)
 }
 
 // retryAfterReleaseLocked moves the table's refused families into one
 // batch. The first release sets the deadline. Even if the table fills up
 // again, a path of a key admitted meanwhile can still fit. A refusal after
 // this release waits for another release. Caller holds the table lock.
-func (a *Applier) retryAfterReleaseLocked(table *refusedFamilies) {
-	if *table == 0 {
+func (a *Applier) retryAfterReleaseLocked(table capacityTable) {
+	c := &a.capacity
+	if c.refused[table] == 0 {
 		return
 	}
-	c := &a.capacity
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return
 	}
-	if c.pending == 0 {
-		c.timer = time.AfterFunc(10*time.Second, func() {
+	if c.pending == (capacityBatch{}) {
+		delay := max(capacityRetryMin, c.delay[table])
+		if c.requested[table] != 0 && c.rejected[table] != 0 {
+			// This replay has already refused a key, but settleLocked
+			// will only update the stored delay when delivery ends.
+			delay = c.doubledDelayLocked(table)
+		}
+		c.timer = time.AfterFunc(delay, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.timer = nil
 			a.flushCapacityRetryLocked()
 		})
 	}
-	c.pending |= *table
-	*table = 0
+	c.pending[table] |= c.refused[table]
+	c.refused[table] = 0
 }
 
 func (a *Applier) flushCapacityRetry() {
@@ -83,24 +192,29 @@ func (a *Applier) flushCapacityRetry() {
 // the snapshot itself. Caller holds capacity.mu.
 func (a *Applier) flushCapacityRetryLocked() {
 	c := &a.capacity
-	if c.pending == 0 || c.timer != nil || a.replaying.Load() {
+	if c.pending == (capacityBatch{}) || c.timer != nil || a.replaying.Load() {
 		return
 	}
 	f := a.onCapacityFreed.Load()
 	if f == nil {
 		return
 	}
+	var pending refusedFamilies
+	for i, mask := range c.pending {
+		pending |= mask
+		c.requested[i] |= mask
+	}
 	families := make([]bgp.Family, 0, 3)
-	if c.pending&refusedEVPN != 0 {
+	if pending&refusedEVPN != 0 {
 		families = append(families, bgp.FamilyEVPN)
 	}
-	if c.pending&refusedMUPv4 != 0 {
+	if pending&refusedMUPv4 != 0 {
 		families = append(families, bgp.FamilyMUPIPv4)
 	}
-	if c.pending&refusedMUPv6 != 0 {
+	if pending&refusedMUPv6 != 0 {
 		families = append(families, bgp.FamilyMUPIPv6)
 	}
-	c.pending = 0
+	c.pending = capacityBatch{}
 	(*f)(families)
 }
 
@@ -108,7 +222,7 @@ func (c *capacityRetry) stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	c.pending = 0
+	c.pending = capacityBatch{}
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil

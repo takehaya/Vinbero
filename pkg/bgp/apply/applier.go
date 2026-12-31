@@ -503,10 +503,18 @@ type ReplayScope func(deliver func() error) error
 // ReconcileTracked) needs only another tracked pass. Any other error is the
 // replay's own (reading the loc-rib failed) and needs the whole replay.
 func (a *Applier) ReplayAndReconcile(replay func(scope ReplayScope) error) error {
+	return a.ReplayFamiliesAndReconcile(nil, replay)
+}
+
+// ReplayFamiliesAndReconcile is ReplayAndReconcile with the families the
+// snapshot covers, so even an empty snapshot can settle a capacity retry.
+func (a *Applier) ReplayFamiliesAndReconcile(families []bgp.Family, replay func(scope ReplayScope) error) error {
 	scope := func(deliver func() error) error {
 		a.replaying.Store(true)
 		defer a.replaying.Store(false)
-		return deliver()
+		err := deliver()
+		a.finishCapacityReplay(families, err)
+		return err
 	}
 	var errs []error
 	if err := a.QuietVPNDenials(func() error { return replay(scope) }); err != nil {
@@ -539,7 +547,8 @@ func (a *Applier) SetTrackedRetry(f func()) {
 // which runs the tracked pass after it. An RT4 refused at a membership limit
 // asks for an EVPN replay the same way, once there is room for it (see
 // evpnTable.esRefusedForeign). RT1 and MUP table releases are batched
-// for ten seconds (capacityRetry). Requests bypass the retry cool-down.
+// starting at ten seconds (capacityRetry). Replays run during the
+// cool-down without resetting it for failed tracked writes.
 // f must not block or call back into the applier. Any requests already
 // due when f is set are handed to it then.
 func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {

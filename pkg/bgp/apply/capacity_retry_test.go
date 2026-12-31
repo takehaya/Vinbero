@@ -9,6 +9,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 )
@@ -344,7 +347,7 @@ func TestCapacityRetryScopedReplay(t *testing.T) {
 				}
 				time.Sleep(10 * time.Second)
 				families := requests.check(t, bgp.FamilyMUPIPv4)
-				err := a.ReplayAndReconcile(func(scope ReplayScope) error {
+				err := a.ReplayFamiliesAndReconcile(families, func(scope ReplayScope) error {
 					return d.ReplayBuiltinScoped("applier", families, scope)
 				})
 				if err != nil {
@@ -367,7 +370,7 @@ func TestCapacityRetryScopedReplay(t *testing.T) {
 				// The refusal during replay needs a new release, even if
 				// a path of an accepted key was withdrawn meanwhile.
 				src.handler(withdrawn(route(1)))
-				time.Sleep(10 * time.Second)
+				time.Sleep(20 * time.Second)
 				requests.check(t, bgp.FamilyMUPIPv4)
 			})
 		})
@@ -406,4 +409,223 @@ func TestMUPReplayDefersDiscoverySweeps(t *testing.T) {
 			}
 		})
 	}
+}
+
+// One key leaves and returns every ten seconds. Each time it takes the
+// slot before the replay can admit the extra key, until the last flap.
+func TestCapacityRetryFlappingKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := evpnApplier(t)
+		defer a.Close()
+		var requests capacityRequests
+		a.SetCapacityRetry(requests.record)
+		fillCapacity(a, maxTrackedEviADs, capacityEVI)
+		extra := capacityEVI(maxTrackedEviADs)
+		a.Apply(extra)
+		for tick := 1; tick <= 61; tick++ {
+			a.Apply(withdrawn(capacityEVI(0)))
+			if tick < 61 {
+				a.Apply(capacityEVI(0))
+			}
+			time.Sleep(10 * time.Second)
+			if !slices.Contains([]int{1, 3, 7, 15, 31, 61}, tick) {
+				requests.check(t)
+				continue
+			}
+			families := requests.check(t, bgp.FamilyEVPN)
+			if err := a.ReplayFamiliesAndReconcile(families, func(scope ReplayScope) error {
+				return scope(func() error { a.Apply(extra); return nil })
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(a.evpn.paths[evpnRouteKeyOf(extra.EVPN)]) == 0 {
+			t.Fatal("last replay did not admit the extra key")
+		}
+		a.Apply(capacityEVI(0))
+		a.Apply(withdrawn(extra))
+		time.Sleep(10 * time.Second)
+		requests.check(t, bgp.FamilyEVPN)
+	})
+}
+
+func TestCapacityRetrySummarizesReplayRefusals(t *testing.T) {
+	a, _ := evpnApplier(t)
+	defer a.Close()
+	fillCapacity(a, maxTrackedEviADs, capacityEVI)
+	fillCapacity(a, maxMUPDiscoveryRoutes, capacityISD)
+	core, logs := observer.New(zap.WarnLevel)
+	a.logger = zap.New(core)
+	extra := capacityEVI(maxTrackedEviADs)
+	if err := a.ReplayAndReconcile(func(scope ReplayScope) error {
+		return scope(func() error {
+			a.Apply(extra)
+			a.Apply(capacityISD(maxMUPDiscoveryRoutes))
+			a.Apply(capacityISD(maxMUPDiscoveryRoutes + 1))
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.TakeAll(); len(got) != 1 || got[0].ContextMap()["routes"] != int64(3) {
+		t.Fatalf("want one warning for three routes, got %v", got)
+	}
+	a.Apply(extra)
+	if logs.Len() != 1 {
+		t.Error("live refusal missing its own warning")
+	}
+}
+
+// After a refused key disappears, even an empty family snapshot can
+// clear the old refusal and its backoff before another slot opens.
+func TestCapacityRetryCleanSnapshotBeforeRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := evpnApplier(t)
+		defer a.Close()
+		var requests capacityRequests
+		a.SetCapacityRetry(requests.record)
+		fillCapacity(a, maxMUPDiscoveryRoutes+1, capacityISD)
+		a.Apply(withdrawn(capacityISD(0)))
+		a.Apply(capacityISD(0))
+		time.Sleep(10 * time.Second)
+		fams := requests.check(t, bgp.FamilyMUPIPv4)
+		extra := capacityISD(maxMUPDiscoveryRoutes)
+		replay := func(events ...bgp.RouteEvent) {
+			t.Helper()
+			err := a.ReplayFamiliesAndReconcile(fams, func(scope ReplayScope) error {
+				return scope(func() error {
+					for _, ev := range events {
+						a.Apply(ev)
+					}
+					return nil
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		replay(extra)
+		a.Apply(withdrawn(extra))
+		replay()
+		a.Apply(withdrawn(capacityISD(0)))
+		time.Sleep(time.Minute)
+		requests.check(t)
+		a.Apply(capacityISD(0))
+		a.Apply(extra)
+		a.Apply(withdrawn(capacityISD(0)))
+		time.Sleep(10 * time.Second)
+		requests.check(t, bgp.FamilyMUPIPv4)
+	})
+}
+
+// IPv4 and IPv6 share the table. A clean IPv6 result cannot shorten
+// its wait while IPv4 keeps hitting the same limit.
+func TestCapacityRetryMixedFamilyBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := evpnApplier(t)
+		defer a.Close()
+		var requests capacityRequests
+		a.SetCapacityRetry(requests.record)
+		fillCapacity(a, maxMUPDiscoveryRoutes, capacityISD)
+		v4 := capacityISD(maxMUPDiscoveryRoutes)
+		v6 := mupISD("65000:1", "2001:db8::/64", capacitySID, bgp.SIDStructure{})
+		v6.Family = bgp.FamilyMUPIPv6
+		a.Apply(v4)
+		for _, delay := range []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second} {
+			a.Apply(v6)
+			a.Apply(withdrawn(capacityISD(0)))
+			a.Apply(capacityISD(0))
+			a.Apply(v6)
+			a.Apply(withdrawn(v6))
+			time.Sleep(delay - time.Second)
+			requests.check(t)
+			time.Sleep(time.Second)
+			fams := requests.check(t, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6)
+			err := a.ReplayFamiliesAndReconcile(fams, func(scope ReplayScope) error {
+				return scope(func() error { a.Apply(v4); return nil })
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Only IPv4 asked for the ISD replay. A different family
+		// sharing its table can hit the limit before the read fails.
+		a.Apply(withdrawn(capacityISD(0)))
+		time.Sleep(80 * time.Second)
+		fams := append(requests.check(t, bgp.FamilyMUPIPv4), bgp.FamilyMUPIPv6)
+		listErr := errors.New("snapshot interrupted")
+		err := a.ReplayFamiliesAndReconcile(fams, func(scope ReplayScope) error {
+			return scope(func() error { a.Apply(v4); a.Apply(v6); return listErr })
+		})
+		if !errors.Is(err, listErr) {
+			t.Fatal(err)
+		}
+		a.Apply(withdrawn(capacityISD(1)))
+		time.Sleep(159 * time.Second)
+		requests.check(t)
+		time.Sleep(time.Second)
+		requests.check(t, bgp.FamilyMUPIPv6)
+	})
+}
+
+// A requested snapshot can refuse a key, then remove another key.
+// The release starts the next batch with the increased delay.
+func TestCapacityRetryReleaseAfterReplayRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := evpnApplier(t)
+		defer a.Close()
+		var requests capacityRequests
+		a.SetCapacityRetry(requests.record)
+		fillCapacity(a, maxMUPDiscoveryRoutes+1, capacityISD)
+		a.Apply(withdrawn(capacityISD(0)))
+		a.Apply(capacityISD(0))
+		time.Sleep(10 * time.Second)
+		fams := requests.check(t, bgp.FamilyMUPIPv4)
+		err := a.ReplayFamiliesAndReconcile(fams, func(scope ReplayScope) error {
+			return scope(func() error {
+				a.Apply(capacityISD(maxMUPDiscoveryRoutes))
+				replacement := capacityISD(0)
+				replacement.MUP.SRv6SID = "::"
+				a.Apply(replacement)
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(19 * time.Second)
+		requests.check(t)
+		time.Sleep(time.Second)
+		requests.check(t, bgp.FamilyMUPIPv4)
+	})
+}
+
+// Reading the next family can fail after EVPN has already refused a
+// route again. Count the refusal once across retries of the same read.
+func TestCapacityRetryPartialSnapshotBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := evpnApplier(t)
+		defer a.Close()
+		var requests capacityRequests
+		a.SetCapacityRetry(requests.record)
+		fillCapacity(a, maxTrackedEviADs+1, capacityEVI)
+		a.Apply(withdrawn(capacityEVI(0)))
+		a.Apply(capacityEVI(0))
+		time.Sleep(10 * time.Second)
+		fams := append(requests.check(t, bgp.FamilyEVPN), bgp.FamilyMUPIPv4)
+		listErr := errors.New("MUP snapshot interrupted")
+		for range 2 {
+			err := a.ReplayFamiliesAndReconcile(fams, func(scope ReplayScope) error {
+				return scope(func() error { a.Apply(capacityEVI(maxTrackedEviADs)); return listErr })
+			})
+			if !errors.Is(err, listErr) {
+				t.Fatal(err)
+			}
+		}
+		a.Apply(withdrawn(capacityEVI(0)))
+		time.Sleep(19 * time.Second)
+		requests.check(t)
+		time.Sleep(time.Second)
+		requests.check(t, bgp.FamilyEVPN)
+	})
 }

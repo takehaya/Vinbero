@@ -103,7 +103,7 @@ func (a *Applier) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRou
 			trimDrainedIndex(&t.places, &t.large.places)
 			t.countAD(k, -1)
 			if k.typ == bgp.EVPNRouteTypeEthernetAD {
-				a.retryAfterReleaseLocked(a.capacity.refusedAD(k))
+				a.retryAfterReleaseLocked(adTable(k))
 			}
 		}
 	case r != nil:
@@ -200,8 +200,9 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 		r = nil
 	} else if k.typ == bgp.EVPNRouteTypeEthernetAD && a.evpn.adTableFull(k) {
 		// Only an otherwise usable new NLRI needs another chance.
-		*a.capacity.refusedAD(k) = refusedEVPN
-		a.logEVPNUnusable(ev, errors.New("the Ethernet A-D table is full"))
+		if a.refuseCapacityLocked(adTable(k), bgp.FamilyEVPN) {
+			a.logEVPNUnusable(ev, errors.New("the Ethernet A-D table is full"))
+		}
 		return
 	}
 	change := placeKept

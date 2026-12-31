@@ -436,10 +436,11 @@ func (a *Applier) putMUPISDPath(fam bgp.Family, key mupISDKey, p mupISDPath) (ch
 	e, exists := a.mupISD[key]
 	if !exists {
 		if len(a.mupISD) >= maxMUPDiscoveryRoutes {
-			a.capacity.refuseMUP(&a.capacity.isd, fam)
-			a.logger.Warn("MUP ISD table full; dropping route",
-				zap.Int("max", maxMUPDiscoveryRoutes),
-				zap.String("rd", key.rd), zap.String("prefix", key.prefix))
+			if a.refuseCapacityLocked(tableISD, fam) {
+				a.logger.Warn("MUP ISD table full; dropping route",
+					zap.Int("max", maxMUPDiscoveryRoutes),
+					zap.String("rd", key.rd), zap.String("prefix", key.prefix))
+			}
 			return false, false
 		}
 		a.mupISD[key] = &mupISDEntry{mupISDPath: p}
@@ -463,7 +464,7 @@ func (a *Applier) dropMUPISDPath(key mupISDKey, src bgp.PathSource) (found, chan
 	found, empty := dropMUPPath(&e.mupISDPath, &e.others, src)
 	if empty {
 		delete(a.mupISD, key)
-		a.retryAfterReleaseLocked(&a.capacity.isd)
+		a.retryAfterReleaseLocked(tableISD)
 	}
 	return found, found && first
 }
@@ -539,10 +540,11 @@ func (a *Applier) putMUPDSDPath(fam bgp.Family, key mupDSDKey, p mupDSDPath) (ch
 	e, exists := a.mupDSD[key]
 	if !exists {
 		if len(a.mupDSD) >= maxMUPDiscoveryRoutes {
-			a.capacity.refuseMUP(&a.capacity.dsd, fam)
-			a.logger.Warn("MUP DSD table full; dropping route",
-				zap.Int("max", maxMUPDiscoveryRoutes),
-				zap.String("rd", key.rd), zap.String("address", key.address))
+			if a.refuseCapacityLocked(tableDSD, fam) {
+				a.logger.Warn("MUP DSD table full; dropping route",
+					zap.Int("max", maxMUPDiscoveryRoutes),
+					zap.String("rd", key.rd), zap.String("address", key.address))
+			}
 			return false, false
 		}
 		a.mupDSD[key] = &mupDSDEntry{mupDSDPath: p}
@@ -564,7 +566,7 @@ func (a *Applier) dropMUPDSDPath(key mupDSDKey, src bgp.PathSource) (found, chan
 	found, empty := dropMUPPath(&e.mupDSDPath, &e.others, src)
 	if empty {
 		delete(a.mupDSD, key)
-		a.retryAfterReleaseLocked(&a.capacity.dsd)
+		a.retryAfterReleaseLocked(tableDSD)
 	}
 	return found, found && first
 }
@@ -702,9 +704,10 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 	st, ok := a.mupT1ST[key]
 	switch {
 	case !ok && len(a.mupT1ST) >= maxMUPSessions:
-		a.capacity.refuseMUP(&a.capacity.t1st, fam)
-		a.logger.Warn("MUP T1ST table full; dropping route",
-			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+		if a.refuseCapacityLocked(tableT1ST, fam) {
+			a.logger.Warn("MUP T1ST table full; dropping route",
+				zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+		}
 		return
 	case !ok:
 		st = &mupSessionState{mupSessionPath: p}
@@ -1251,9 +1254,10 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 	st, ok := a.mupT2ST[key]
 	switch {
 	case !ok && len(a.mupT2ST) >= maxMUPSessions:
-		a.capacity.refuseMUP(&a.capacity.t2st, fam)
-		a.logger.Warn("MUP T2ST table full; dropping route",
-			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("endpoint", r.Endpoint))
+		if a.refuseCapacityLocked(tableT2ST, fam) {
+			a.logger.Warn("MUP T2ST table full; dropping route",
+				zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("endpoint", r.Endpoint))
+		}
 		return
 	case !ok:
 		st = &mupSessionState{mupSessionPath: p}

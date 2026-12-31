@@ -1292,3 +1292,216 @@ func TestUnicastRetriesHaveTheirOwnBudget(t *testing.T) {
 		t.Errorf("unicast passes after another family's failure = %d, want still %d", n, vpnReplayMaxRetries+1)
 	}
 }
+
+// A family replay must still run during the pause. Its tracked pass must
+// neither spend a new series on a persistent failure nor move the deadline.
+func TestVPNReplayerCapacityReplayKeepsCooldown(t *testing.T) {
+	for _, snapshotFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("snapshotFails=%t", snapshotFails), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				failure := &apply.TrackedWriteError{MUP: 1}
+				var tracked, replays atomic.Int32
+				r := newVPNReplayer(func([]bgp.Family) error {
+					replays.Add(1)
+					if snapshotFails {
+						return errors.Join(errors.New("list failed"), failure)
+					}
+					return failure
+				}, func() error {
+					tracked.Add(1)
+					return failure
+				}, nil)
+				defer r.stop()
+				r.maxRetries = 1
+				r.requestTrackedAfterFailure()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				end := time.Now().Add(r.cooldown)
+				time.Sleep(10 * time.Second)
+				r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN})
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				r.requestTrackedAfterFailure()
+				time.Sleep(time.Until(end) - time.Second)
+				synctest.Wait()
+				want := int32(1)
+				if snapshotFails {
+					want++ // retry the snapshot
+				}
+				if replays.Load() != want || tracked.Load() != 2 {
+					t.Errorf("before cooldown ended: %d replays, %d tracked passes, want %d and 2", replays.Load(), tracked.Load(), want)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if replays.Load()+tracked.Load() != want+3 {
+					t.Errorf("no retry at the original deadline: %d replays, %d tracked passes", replays.Load(), tracked.Load())
+				}
+			})
+		})
+	}
+}
+
+// The original pause ends before the next snapshot retry would run.
+// Start a fresh series at that deadline, with its full retry budget.
+func TestVPNReplayerCapacityReadSpansCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var replays atomic.Int32
+		r := newVPNReplayer(func([]bgp.Family) error {
+			if replays.Add(1) <= 2 {
+				return errors.Join(errors.New("list failed"), &apply.TrackedWriteError{MUP: 1})
+			}
+			return nil
+		}, func() error { return nil }, nil)
+		defer r.stop()
+		r.maxRetries = 1
+		r.gaveUpAt = time.Now().Add(-r.cooldown + time.Second/2)
+		r.requestTrackedAfterFailure()
+		r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN})
+		time.Sleep(time.Second / 2)
+		synctest.Wait()
+		if n := replays.Load(); n != 2 {
+			t.Errorf("at the deadline got %d replays, want 2", n)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n := replays.Load(); n != 3 {
+			t.Fatalf("got %d replays, want a fresh retry after the pause", n)
+		}
+	})
+}
+
+// When a tracked pass is already due at give-up, an unread family must
+// run with it. Otherwise a new request can cancel its only wake-up.
+func TestVPNReplayerCapacityFailureWithPendingWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r *vpnReplayer
+		var evpn atomic.Int32
+		r = newVPNReplayer(func(families []bgp.Family) error {
+			if slices.Contains(families, bgp.FamilyEVPN) && evpn.Add(1) == 1 {
+				r.requestAfterFree(nil)
+				return errors.New("list failed")
+			}
+			return nil
+		}, func() error {
+			r.request([]bgp.Family{bgp.FamilyMUPIPv4})
+			return nil
+		}, nil)
+		defer r.stop()
+		r.maxRetries = 0
+		r.gaveUpAt = time.Now()
+		r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN})
+		time.Sleep(2 * r.cooldown)
+		synctest.Wait()
+		if n := evpn.Load(); n != 2 {
+			t.Fatalf("EVPN ran %d times, want the unread family retried", n)
+		}
+	})
+}
+
+// Room for a failed write can open while the family replay runs.
+// The standalone attempt follows the same rule as one requested at idle.
+func TestVPNReplayerTrackedPassQueuedDuringCapacityReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r *vpnReplayer
+		var tracked atomic.Int32
+		r = newVPNReplayer(func([]bgp.Family) error {
+			r.requestAfterFree(nil)
+			return nil
+		}, func() error {
+			if tracked.Add(1) == 1 {
+				return &apply.TrackedWriteError{MUP: 1}
+			}
+			return nil
+		}, nil)
+		defer r.stop()
+		r.gaveUpAt = time.Now().Add(-r.cooldown + time.Second)
+		r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN})
+		time.Sleep(r.cooldown - time.Second)
+		synctest.Wait()
+		if n := tracked.Load(); n != 1 {
+			t.Errorf("got %d tracked passes before the new deadline, want 1", n)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n := tracked.Load(); n != 2 {
+			t.Errorf("got %d tracked passes at the new deadline, want 2", n)
+		}
+	})
+}
+
+// A fresh batch can arrive every ten seconds. Its tracked pass still
+// sees the same unrelated failed write, even if reading also fails.
+func TestVPNReplayerCapacityReplayKeepsActiveWriteBudget(t *testing.T) {
+	for _, readFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readFails=%t", readFails), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var replays, tracked atomic.Int32
+				failure := &apply.TrackedWriteError{MUP: 1}
+				r := newVPNReplayer(func([]bgp.Family) error {
+					replays.Add(1)
+					if readFails {
+						return errors.Join(failure, errors.New("list failed"))
+					}
+					return failure
+				}, func() error {
+					tracked.Add(1)
+					return failure
+				}, nil)
+				defer r.stop()
+				r.requestTrackedAfterFailure()
+				for range 6 {
+					time.Sleep(10 * time.Second)
+					r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN})
+					synctest.Wait()
+				}
+				r.mu.Lock()
+				paused := r.coolingLocked()
+				r.mu.Unlock()
+				if n := replays.Load(); n < 6 || (!readFails && n != 6) || !paused || tracked.Load() > vpnReplayMaxRetries+1 {
+					t.Fatalf("after six capacity batches: replays %d, tracked-only attempts %d, paused %v", n, tracked.Load(), paused)
+				}
+			})
+		})
+	}
+}
+
+// A capacity request arriving during a tracked pass must not erase
+// that pass's failure. Even overlapping reads leave the pause in place.
+func TestVPNReplayerCapacityRequestDuringWrite(t *testing.T) {
+	for _, overlap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("duringReplay=%t", overlap), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				core, logs := observer.New(zapcore.ErrorLevel)
+				var r *vpnReplayer
+				var tracked, replays atomic.Int32
+				failure := &apply.TrackedWriteError{MUP: 1}
+				request := func() { r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN}) }
+				r = newVPNReplayer(func([]bgp.Family) error {
+					if replays.Add(1) == 1 && overlap {
+						request()
+					}
+					return failure
+				}, func() error {
+					if tracked.Add(1) == 1 {
+						request()
+					}
+					return failure
+				}, zap.New(core))
+				defer r.stop()
+				r.maxRetries = 1
+				r.requestTrackedAfterFailure()
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				r.mu.Lock()
+				paused := r.coolingLocked()
+				r.mu.Unlock()
+				if logs.Len() != 1 {
+					t.Errorf("got %d error logs, want one cooldown summary", logs.Len())
+				}
+				if !paused || tracked.Load() != 1 {
+					t.Fatalf("after overlapping requests got %d tracked passes, paused %v", tracked.Load(), paused)
+				}
+			})
+		})
+	}
+}

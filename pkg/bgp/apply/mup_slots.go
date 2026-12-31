@@ -230,7 +230,7 @@ func (a *Applier) forgetMUPT1ST(key mupT1STKey) {
 	if st, ok := a.mupT1ST[key]; ok {
 		a.unindexMUPT1ST(key, st)
 		delete(a.mupT1ST, key)
-		a.retryAfterReleaseLocked(&a.capacity.t1st)
+		a.retryAfterReleaseLocked(tableT1ST)
 	}
 	removeFromSet(a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
 }
@@ -241,7 +241,7 @@ func (a *Applier) forgetMUPT2ST(key mupT2STKey) {
 		// its anchor is gone already.
 		a.dropMUPT2STAnchor(key, st)
 		delete(a.mupT2ST, key)
-		a.retryAfterReleaseLocked(&a.capacity.t2st)
+		a.retryAfterReleaseLocked(tableT2ST)
 	}
 	removeFromSet(a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
 }
