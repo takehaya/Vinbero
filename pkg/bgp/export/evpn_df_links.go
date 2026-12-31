@@ -253,11 +253,19 @@ func (e *EVPNExporter) runEarlyRT4() <-chan time.Time {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for e.earlyRT4.Len() != 0 {
-		r := e.earlyRT4.Front().Value.(earlyRT4Retry)
+		front := e.earlyRT4.Front()
+		r := front.Value.(earlyRT4Retry)
+		d := e.links[r.id]
+		if d == nil || d.early != front {
+			// A stale entry must not block this queue or cancel a successor.
+			e.earlyRT4.Remove(front)
+			continue
+		}
 		if delay := time.Until(r.due); delay > 0 {
 			return time.After(delay)
 		}
-		e.cancelEarlyLocked(r.id)
+		e.earlyRT4.Remove(front)
+		d.early = nil
 		if r.withdraw == "" {
 			if e.rt4Adds[r.id] != nil {
 				e.syncADLocked(r.id)
@@ -265,7 +273,7 @@ func (e *EVPNExporter) runEarlyRT4() <-chan time.Time {
 			continue
 		}
 		s := e.linkStatusLocked(r.id)
-		if e.rt4Retry[r.id][r.withdraw] != nil && (r.withdraw != e.links[r.id].want.rd || s.Tracked && s.Running == 0) {
+		if e.rt4Retry[r.id][r.withdraw] != nil && (r.withdraw != d.want.rd || s.Tracked && s.Running == 0) {
 			e.withdrawRT4Locked(r.id, r.withdraw)
 		}
 	}

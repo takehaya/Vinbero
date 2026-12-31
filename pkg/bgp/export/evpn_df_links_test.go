@@ -576,3 +576,36 @@ func TestDFEarlyRetryShutdown(t *testing.T) {
 		}
 	})
 }
+
+func TestDFEarlyRetryCleanup(t *testing.T) {
+	for _, action := range []string{"close", "detach", "orphan"} {
+		t.Run(action, func(t *testing.T) {
+			e, a, _ := newADExporter(t)
+			e.CircuitChanged(7, 10, 100, adID, true)
+			if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+				t.Fatal(err)
+			}
+			a.esWithdrawErr = errors.New("withdraw")
+			e.CircuitPortChanged(7, false)
+			if e.earlyRT4.Len() != 1 {
+				t.Fatal("missing retry before shutdown")
+			}
+			switch action {
+			case "close":
+				e.Close()
+			case "detach":
+				e.Detach()
+			case "orphan":
+				// Even if a deleter missed cancellation, the queue must
+				// make progress without touching the retired segment.
+				delete(e.links, adID)
+				if e.runEarlyRT4() != nil || len(a.esOps) != 2 {
+					t.Fatal("orphan scheduled or sent another retry")
+				}
+			}
+			if e.earlyRT4.Len() != 0 {
+				t.Fatal("retry queue retained the segment")
+			}
+		})
+	}
+}
