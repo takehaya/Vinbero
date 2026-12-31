@@ -147,21 +147,31 @@ func TestEVPNTieAfterLastSegmentWithdrawal(t *testing.T) {
 	recent := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 4)
 	applyRT2(a, low)
 	applyRT2(a, recent)
-	for _, seq := range []uint32{5, 4} {
-		segment := mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", seq)
+	if got := macSID(t, fh, mobilityMAC).String(); got != recent.SRv6SID {
+		t.Fatalf("before adding the segment: SID %s, want %s", got, recent.SRv6SID)
+	}
+	// Even a route that loses on sequence or freshness changes the
+	// tie breaker between the two zero ESIs while it is present.
+	const segmentSID = "fd00:3:3:d2::"
+	for _, tt := range []struct {
+		seq   uint32
+		stale bool
+		want  string
+	}{
+		{5, false, segmentSID},
+		{4, false, low.SRv6SID},
+		{1, false, low.SRv6SID},
+		{5, true, low.SRv6SID},
+	} {
+		segment := mobilityRT2("65000:3", segmentSID, "2001:db8::3", tt.seq)
 		segment.ESI = testESI
-		applyRT2(a, segment)
-		want := segment.SRv6SID
-		if seq == 4 {
-			// The third route changes the tie between the two zero ESIs.
-			want = low.SRv6SID
-		}
-		if got := macSID(t, fh, mobilityMAC).String(); got != want {
-			t.Fatalf("adding sequence %d: SID %s, want %s", seq, got, want)
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: segment, LLGRStale: tt.stale})
+		if got := macSID(t, fh, mobilityMAC).String(); got != tt.want {
+			t.Fatalf("adding sequence %d stale=%v: SID %s, want %s", tt.seq, tt.stale, got, tt.want)
 		}
 		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: segment})
-		if macSID(t, fh, mobilityMAC).String() != recent.SRv6SID {
-			t.Fatalf("withdrawing sequence %d changed the legacy winner", seq)
+		if got := macSID(t, fh, mobilityMAC).String(); got != recent.SRv6SID {
+			t.Fatalf("withdrawing sequence %d stale=%v: SID %s, want %s", tt.seq, tt.stale, got, recent.SRv6SID)
 		}
 	}
 }
@@ -215,23 +225,27 @@ func TestEVPNEqualSequenceAcrossNLRIs(t *testing.T) {
 }
 
 func TestEVPNEqualSequenceFreshness(t *testing.T) {
-	a, fh := evpnApplier(t)
-	low := mobilityRT2("65000:1", "fd00:1:1:d2::", "2001:db8::1", 4)
-	low.ESI = testESI
-	high := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 4)
-	applyRT2(a, high)
-	stale := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: low, LLGRStale: true}
-	a.Apply(stale)
-	if got := macSID(t, fh, mobilityMAC).String(); got != high.SRv6SID {
-		t.Fatalf("stale lower PE won over fresh path: %s", got)
-	}
-	applyRT2(a, low)
-	if got := macSID(t, fh, mobilityMAC).String(); got != low.SRv6SID {
-		t.Fatalf("fresh lower PE did not win: %s", got)
-	}
-	a.Apply(stale)
-	if got := macSID(t, fh, mobilityMAC).String(); got != high.SRv6SID {
-		t.Fatalf("stale incumbent kept the MAC: %s", got)
+	// Freshness takes precedence over both the lower PE address at
+	// equal sequence and a higher sequence on the stale path.
+	for _, seq := range []uint32{4, 5} {
+		a, fh := evpnApplier(t)
+		low := mobilityRT2("65000:1", "fd00:1:1:d2::", "2001:db8::1", seq)
+		low.ESI = testESI
+		high := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 4)
+		applyRT2(a, high)
+		stale := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: low, LLGRStale: true}
+		a.Apply(stale)
+		if got := macSID(t, fh, mobilityMAC).String(); got != high.SRv6SID {
+			t.Fatalf("stale sequence %d won over fresh sequence 4: %s", seq, got)
+		}
+		applyRT2(a, low)
+		if got := macSID(t, fh, mobilityMAC).String(); got != low.SRv6SID {
+			t.Fatalf("fresh lower PE at sequence %d did not win: %s", seq, got)
+		}
+		a.Apply(stale)
+		if got := macSID(t, fh, mobilityMAC).String(); got != high.SRv6SID {
+			t.Fatalf("stale incumbent at sequence %d kept the MAC: %s", seq, got)
+		}
 	}
 }
 

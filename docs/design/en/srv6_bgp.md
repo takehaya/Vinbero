@@ -736,9 +736,11 @@ Selection, failover and resource cleanup follow these rules:
 - Unusable routes: routes with unusable content (an RT matching no binding, an unusable SID, and similar) are not remembered, and any earlier route from that neighbor is discarded. When the import side expands, every route is reapplied from a loc-rib snapshot.
 - When different RT2 NLRIs contribute to the same MAC in a BD, Vinbero first prefers a path without `LLGR_STALE`, even over a stale path with a higher sequence number.
   It then prefers the higher MAC Mobility sequence number, counting a missing community as zero.
-  If all ESIs are the same (including all zero), the most recent advertisement wins a tie.
-  If any ESI differs, Vinbero compares PE next hops numerically across the entire set of tied routes, even between two routes with the same ESI.
-  The lowest next hop wins, regardless of the route reflector's address.
+  To break a tie, Vinbero checks the ESI of every RT2 contributing to that MAC in the BD, including routes that lost on freshness or sequence number.
+  If all ESIs are the same (including all zero), the most recent advertisement wins.
+  If any ESI differs, the tied route with the numerically lowest PE next hop wins, regardless of the route reflector's address.
+  For example, suppose two fresh routes with ESI zero tie and a third route with a nonzero ESI arrives.
+  Even if the third route loses because it has a lower sequence number or carries `LLGR_STALE`, its ESI makes Vinbero choose the lower next hop of the first two routes.
   Reselecting a path can therefore change `fdb_map[bd, MAC]` if the next hop changes.
   When the last different ESI disappears, arrival order decides ties again.
   Arrival order also breaks a tie between equal next hops and survives an import change that moves the bridge domain.
@@ -776,18 +778,29 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
 - Core-learned entries and restarts: a remote entry learned by the data plane from the core is replaced by a live bridge port learn, but not by a bridge FDB replay. When the applier sweeps learned MACs behind a removed bd_peer, any entry replaced by a local MAC after the listing stays intact. Sequence numbers are not saved across a `vinberod` restart, so after restart a local MAC is advertised with no sequence number and can be taken over by a received RT2 with a sequence number above 0 or marked sticky.
   If a restarted PE has no circuit on the segment in the bridge domain yet, hosts of the segment can be advertised with ESI zero until that circuit is added. Restore traffic only after that.
 
-**Equal sequences with FRR**
+**Local advertisements at equal sequence**
 
 [Section 15 of RFC 7432](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) specifies the lowest PE IP address for a tie across different segments and calls for the losing PE to withdraw its route.
-In Vinbero, selecting a remote path for the FDB and withdrawing a local advertisement are separate decisions.
-If two Vinbero PEs learn the MAC before peering and both advertise ESI zero at the same sequence, both can keep advertising it.
+Vinbero does not withdraw its local RT2 on a sequence tie, regardless of the ESIs or PE addresses.
+This holds when both routes omit the MAC Mobility community or both carry the same sequence number.
+When the ESIs differ, GoBGP compares the peer's source address with the local path's unset source address, which sorts before every peer address.
 
-For example, suppose two fresh, non-sticky RT2s with different RDs and ESI zero tie, and the route from `2001:db8::10` arrives after the one from `2001:db8::9`.
-A Vinbero receiver with no local learn selects `2001:db8::10`.
-[FRR 10.4.1](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_route.c#L832-L934) prefers the lower next hop, `2001:db8::9`, in this case.
-On a shared nonzero ESI, FRR gives a local path priority and can prefer a non-proxy path on a local segment.
-If Vinbero itself learned the MAC, a lower FRR next hop alone will not displace that local learn.
-Check the ESI and next hop of each RT2 and the FDB on each PE to see where each PE forwards traffic.
+Suppose two Vinbero PEs each learn the same MAC locally and advertise fresh, non-sticky RT2s with different RDs and equal sequences.
+Both keep advertising and forwarding locally.
+A third Vinbero PE has no local learn and receives only those two RT2s for the MAC.
+The route with next hop `2001:db8::9` arrives before the one with next hop `2001:db8::10`.
+If the ESIs differ, it selects `2001:db8::9`, the lower PE next hop.
+If both ESIs are zero, it selects `2001:db8::10`, the later advertisement.
+
+**RT2 selection in the FRR 10.4.1 source**
+
+This comparison comes from reading [`bgp_path_info_cmp` in FRR 10.4.1](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_route.c#L848-L996).
+We did not run FRR 10.4.1 for this comparison.
+FRR 10.4.1 cannot [advertise an End.DT2U SID in the Prefix-SID attribute of an RT2](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_attr.c#L5243-L5294), so it cannot act as an SRv6 EVPN type-2 PE.
+
+For the two ESI-zero routes above, the FRR 10.4.1 comparison would select [the lower IPv6 next hop](https://github.com/FRRouting/frr/blob/frr-10.4.1/bgpd/bgp_mpath.c#L110-L131), `2001:db8::9`.
+For two paths with the same nonzero ESI, the FRR 10.4.1 code prefers a local path before comparing sequence numbers.
+If the paths still tie on a locally attached segment, FRR 10.4.1 compares proxy flags before next hops and prefers the non-proxy path.
 
 ### multi-homing (RT4 / DF election / split-horizon)
 
