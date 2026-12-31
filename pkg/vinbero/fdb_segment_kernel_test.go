@@ -44,6 +44,7 @@ type segmentPE struct {
 	ex         *export.EVPNExporter
 	host, port uint32
 	secondHost uint32
+	probeID    byte
 	updates    chan bgp.RouteEvent
 	events     atomic.Int32
 	*bpf.FdbEventReader
@@ -235,7 +236,8 @@ func (p *segmentPE) cross(t *testing.T, from *segmentPE) {
 	copy(frame[38:54], p.unicastSID.AsSlice())
 	copy(frame[54:], sharedFrame())
 	copy(frame[54:60], []byte{2, 0, 0, 0, 7, 1})
-	probe := net.HardwareAddr{2, 0, 0, 0, 7, 2}
+	p.probeID++
+	probe := net.HardwareAddr{2, 0, 0, 0, 8, p.probeID}
 	copy(frame[60:66], probe)
 	if _, _, err := p.main.Test(frame); err != nil {
 		t.Fatal(err)
