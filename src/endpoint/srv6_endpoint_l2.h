@@ -372,7 +372,7 @@ static __always_inline int end_dt2_nosrh(
 
     // 1. nexthdr must be IPPROTO_ETHERNET (see l2_nosrh_not_a_frame).
     if (nexthdr != IPPROTO_ETHERNET)
-        return l2_nosrh_not_a_frame(ctx, l3_offset);
+        return l2_nosrh_not_a_frame(ctx);
 
     __u16 bd_id = aux->l2.bd_id;
     __u32 bridge_ifindex = aux->l2.bridge_ifindex;

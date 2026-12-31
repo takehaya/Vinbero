@@ -52,29 +52,26 @@ static __always_inline int ipv6_srh_follows(const struct ipv6hdr *ip6h, const vo
 // An IPv4 or IPv6 payload behind the IPv6 header, without an SRH, at an L2
 // SID (End.DX2, End.DX2V, End.DT2, End.DT2M), which takes an Ethernet frame only
 // (nosrh_dispatchable admits the tunnel payloads to its slot). The kernel
-// gets it when it is for this node, as RFC 8986 Sec.4.1.1 lets local
-// configuration process an upper-layer header: a tunnel device of the
-// kernel's own with the SID as its address, say. When the kernel would
-// forward it instead, unchanged towards the route covering the SID, it is
+// gets it, as RFC 8986 Sec.4.1.1 lets local configuration process an
+// upper-layer header: a tunnel device of the kernel's own with the SID as its
+// address, say. One that looks like a bounce (srv6_fib_bounce_verdict) is
 // dropped as DECAP_PROTO_DROP, as an SRH with such a payload is.
-static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_offset)
+static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx)
 {
-    return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
+    return srv6_fib_bounce_verdict(ctx, STATS_DECAP_PROTO_DROP);
 }
 
 // The SID has no segment left to advance and leaves the packet intact.
 // nh is the Next Header of the spent SRH, or of IPv6 without an SRH.
 // A tunnel payload (IPv4, IPv6, Ethernet) without the USD flavor, or an
 // Ethernet frame, which USD does not take, is treated as at an L2 SID
-// (l2_nosrh_not_a_frame): the kernel gets it when it is for this node, and
-// it is dropped as DECAP_PROTO_DROP when the kernel would forward it
-// unchanged towards the route covering the SID. Any other upper-layer header
-// goes to the kernel (RFC 8986 Sec.4.1.1).
-static __always_inline int endpoint_not_decapsulated(struct xdp_md *ctx, __u8 nh,
-                                                      __u16 l3_offset)
+// (l2_nosrh_not_a_frame): the kernel gets it, unless it looks like a bounce
+// and is dropped as DECAP_PROTO_DROP. Any other upper-layer header goes to
+// the kernel (RFC 8986 Sec.4.1.1).
+static __always_inline int endpoint_not_decapsulated(struct xdp_md *ctx, __u8 nh)
 {
     if (nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET)
-        return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
+        return srv6_fib_bounce_verdict(ctx, STATS_DECAP_PROTO_DROP);
     return XDP_PASS;
 }
 
@@ -812,7 +809,7 @@ static __always_inline int endpoint_common_processing(
         }
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USP)
             return endpoint_handle_usp(ctx, ip6h, srh, entry, l3_offset);
-        return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
+        return endpoint_not_decapsulated(ctx, srh->nexthdr);
     }
     if (ret == -2)
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);

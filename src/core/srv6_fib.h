@@ -514,4 +514,52 @@ static __noinline __attribute__((unused)) int srv6_fib_kernel_verdict(struct xdp
     return XDP_PASS;
 }
 
+// A packet that a SID of this node does not process and leaves as it
+// arrived: a drop counted as drop_stat when it looks like a bounce, and
+// XDP_PASS otherwise. It looks like a bounce when it is untagged, and the
+// port's route sends it out of the port it came in on with its two MAC
+// addresses swapped, back to the node whose route led here.
+//
+// The kernel gets every other one, since a lookup on the port cannot tell
+// where it ends. The SID can be an address in the VRF of a VLAN device or of
+// the bridge above the port, and the kernel then processes the packet; or
+// the route leads to the node that owns the SID. A loop of tagged packets, or
+// one through another interface, is therefore not stopped here: it ends with
+// the Hop Limit.
+//
+// Two devices above the port do not show in the frame: a VLAN device whose
+// tag the NIC removed before XDP, and a device with the port's own MAC
+// address (ipvlan, macvlan in passthru mode). A SID that one of them owns in
+// another VRF needs a port's route that does not lead back, for example a
+// blackhole route for the locator.
+//
+// __noinline and unused: see srv6_fib_kernel_verdict.
+static __noinline __attribute__((unused)) int srv6_fib_bounce_verdict(struct xdp_md *ctx,
+                                              enum stats_counter drop_stat)
+{
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = (void *)(long)ctx->data;
+    struct ipv6hdr *ip6h = (void *)(eth + 1);
+    struct bpf_fib_lookup p = {};
+
+    if ((void *)(ip6h + 1) > data_end || eth->h_proto != bpf_htons(ETH_P_IPV6))
+        return XDP_PASS;
+
+    // Protocol and flow label pick the kernel's leg of a multipath route.
+    p.family = AF_INET6;
+    p.l4_protocol = ip6h->nexthdr;
+    p.flowinfo = ipv6_flow_label(ip6h);
+    __builtin_memcpy(p.ipv6_src, &ip6h->saddr, sizeof(p.ipv6_src));
+    __builtin_memcpy(p.ipv6_dst, &ip6h->daddr, sizeof(p.ipv6_dst));
+    p.ifindex = ctx->ingress_ifindex;
+
+    __u32 flags = srv6_fib_global_flags(AF_INET6, p.ipv6_dst);
+    if (bpf_fib_lookup(ctx, &p, sizeof(p), flags) == BPF_FIB_LKUP_RET_SUCCESS &&
+        p.ifindex == ctx->ingress_ifindex &&
+        !__builtin_memcmp(p.dmac, eth->h_source, ETH_ALEN) &&
+        !__builtin_memcmp(p.smac, eth->h_dest, ETH_ALEN))
+        return xdp_drop_ctx(ctx, drop_stat);
+    return XDP_PASS;
+}
+
 #endif // SRV6_FIB_H

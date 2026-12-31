@@ -66,7 +66,7 @@ static __noinline int end_b6_insert_core(
     int ret = endpoint_init(&ectx, ctx, ip6h, srh, NULL, l3_offset);
 
     if (ret == -1)
-        return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
+        return endpoint_not_decapsulated(ctx, srh->nexthdr);
     if (ret == -2) {
         DEBUG_PRINT("End.B6.Insert: Invalid SL\n");
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
