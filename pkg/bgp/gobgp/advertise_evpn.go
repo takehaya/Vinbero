@@ -2,13 +2,16 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sync"
 
+	"github.com/google/uuid"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -100,9 +103,9 @@ func (s *Session) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
 
 func (s *Session) pushEVPNMacAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
 	if producer == ProducerExport && r.AutoESIRoutes {
-		return s.pushMAC(r, producer, &r.MobilitySeq)
+		return s.pushMAC(r, producer, addSegmentMAC(&r.MobilitySeq))
 	}
-	return s.pushMAC(r, producer, nil)
+	return s.pushMAC(r, producer, addLocalPath)
 }
 
 // PushSegmentMAC reports the sequence actually installed on a new learn
@@ -112,11 +115,42 @@ func (e *evpnProducerSession) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
 		return 0, fmt.Errorf("segment MAC requires the EVPN exporter")
 	}
 	var seq uint32
-	err := e.session.pushMAC(r, e.producer, &seq)
+	err := e.session.pushMAC(r, e.producer, addSegmentMAC(&seq))
 	return seq, err
 }
 
-func (s *Session) pushMAC(r bgp.EVPNRoute, producer string, segmentSeq *uint32) error {
+// addSegmentMAC sets seq to the sequence number the path was installed with.
+func addSegmentMAC(seq *uint32) pathAdder {
+	return func(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
+		added, err := srv.AddEVPNMacPathOnSegment(path)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if added == nil {
+			return uuid.Nil, errors.New("segment MAC not installed (policy or exhausted sequence)")
+		}
+		*seq = added.Sequence
+		return added.UUID, nil
+	}
+}
+
+// PushUnclaimedMAC advertises an RT2 with ESI zero unless another PE
+// advertises the MAC. PushEVPNMac would take the MAC over from that PE. GoBGP
+// checks and adds in one step. The error is bgp.ErrMACElsewhere then.
+func (e *evpnProducerSession) PushUnclaimedMAC(r bgp.EVPNRoute) error {
+	return e.session.pushMAC(r, e.producer, func(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
+		added, err := srv.RestoreEVPNMacPath(path)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if added == nil {
+			return uuid.Nil, bgp.ErrMACElsewhere
+		}
+		return added.UUID, nil
+	})
+}
+
+func (s *Session) pushMAC(r bgp.EVPNRoute, producer string, add pathAdder) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
@@ -125,7 +159,7 @@ func (s *Session) pushMAC(r bgp.EVPNRoute, producer string, segmentSeq *uint32) 
 	if err != nil {
 		return err
 	}
-	if err := s.addTrackedPath(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr), producer, segmentSeq); err != nil {
+	if err := s.addTrackedPath(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr), producer, add); err != nil {
 		return err
 	}
 	s.warnUnroutable("EVPN RT2", advAddr{"next_hop", r.NextHop})

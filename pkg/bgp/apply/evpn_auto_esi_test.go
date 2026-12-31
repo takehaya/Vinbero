@@ -22,6 +22,7 @@ type esiSpeaker struct {
 	*fakeHeadend
 	a       *Applier
 	exp     *export.EVPNExporter
+	n       int
 	updates []bgp.RouteEvent
 	sent    int
 }
@@ -60,7 +61,7 @@ func newESISpeaker(t *testing.T, n int, on bool) *esiSpeaker {
 func newESISpeakerWith(t *testing.T, n int, on bool, wire export.EVPNAdvertiser) *esiSpeaker {
 	t.Helper()
 	a, f := evpnApplier(t)
-	p := &esiSpeaker{fakeHeadend: f, a: a}
+	p := &esiSpeaker{fakeHeadend: f, a: a, n: n}
 	locs := locator.NewManager()
 	if err := locs.Add(&locator.Locator{Name: "LOC1", Prefix: netip.MustParsePrefix(fmt.Sprintf("fd00:%d:1::/48", n)), BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, Behavior: locator.BehaviorClassic, FunctionAutoStart: 16, FunctionAutoEnd: 65534}); err != nil {
 		t.Fatal(err)
@@ -77,12 +78,18 @@ func newESISpeakerWith(t *testing.T, n int, on bool, wire export.EVPNAdvertiser)
 	if err := p.exp.ConfigureES(testESI, fmt.Sprintf("10.0.0.%d:1", n), netip.MustParseAddr(nh).As16(), false, on); err != nil {
 		t.Fatal(err)
 	}
-	b := vrfbgp.Binding{VRFName: "evi-100", VRFID: 3, VRFSaved: true, RD: fmt.Sprintf("10.0.0.%d:100", n), DefaultLocator: "LOC1", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+	p.enable(t)
+	return p
+}
+
+// enable has the exporter advertise bridge domain 100, as a bind does.
+func (p *esiSpeaker) enable(t *testing.T) {
+	t.Helper()
+	b := vrfbgp.Binding{VRFName: "evi-100", VRFID: 3, VRFSaved: true, RD: fmt.Sprintf("10.0.0.%d:100", p.n), DefaultLocator: "LOC1", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
 		bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionExport}}}}}
 	if err := p.exp.EnableBD(b, 100, 5); err != nil {
 		t.Fatal(err)
 	}
-	return p
 }
 
 func (p *esiSpeaker) deliver(a *Applier) {

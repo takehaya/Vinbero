@@ -29,11 +29,12 @@ func (r fdbRow) local() bool { return r == rowLearned || r == rowStatic }
 type attachment uint8
 
 const (
-	atPlain attachment = iota // on no segment, as far as the exporter knows
-	atUp                      // on a segment, the circuit runs
-	atMaybe                   // the circuit runs, and may be on a segment
-	atDown                    // on a segment or atMaybe, but it does not run
-	atLost                    // as atDown, but the circuit left the domain
+	atPlain   attachment = iota // on no segment
+	atUnknown                   // no row, and not known to be on a segment
+	atUp                        // on a segment, the circuit runs
+	atMaybe                     // the circuit runs, and may be on a segment
+	atDown                      // on a segment or atMaybe, but it does not run
+	atLost                      // as atDown, but the circuit left the domain
 )
 
 // rt2Facts are the present facts decideRT2 depends on.
@@ -53,6 +54,8 @@ type rt2Decision struct {
 	// zero for want of A-D coverage. Its MAC+IP routes then carry the MAC's
 	// mobility sequence too, and GoBGP adds its routes as a segment's.
 	segment bool
+	// yield: do not take the host over from another PE that advertises it.
+	yield bool
 }
 
 // decideRT2 is the one place that decides whether this PE advertises a host,
@@ -67,7 +70,8 @@ type rt2Decision struct {
 //
 //	FDB row    circuit                           advertise  ESI
 //	remote     any                               no
-//	any other  on no segment, or never seen      yes        zero
+//	any other  on no segment                     yes        zero
+//	absent     unknown                           yes (*)    zero
 //	any other  on a segment, up                  yes        segment
 //	any other  perhaps on a segment, up          yes        zero
 //	any other  on or perhaps on a segment, down  no
@@ -80,9 +84,14 @@ type rt2Decision struct {
 // that was on a segment when the host's row appeared, and is no longer. What
 // the domain remembers ends with the next row of the host, and does not count
 // for a pin, which states where the host is: on a circuit that left, both are
-// on no segment. "Never seen" is a neighbour whose MAC had no local row on a
-// segment since the domain was enabled. It may be on one all the same, but
-// withholding it would cut off a silent host that is not.
+// on no segment.
+//
+// (*) "Unknown" is a neighbour without a row that the domain does not remember
+// on a segment, while the PE has a segment. It may be on one all the same, as
+// after a restart, but withholding it would cut off a silent host that is not.
+// So it is advertised, unless another PE advertises the MAC already. A plain
+// push would take the MAC over, and a member of the same segment would neither
+// take it back nor repair its routes.
 //
 // The MAC-only route ends with its row (forgetGoneMACLocked), so for that
 // route the rows for an absent one do not apply.
@@ -90,6 +99,8 @@ func decideRT2(f rt2Facts) rt2Decision {
 	switch {
 	case f.row == rowRemote, f.at == atDown, f.at == atLost:
 		return rt2Decision{}
+	case f.at == atUnknown:
+		return rt2Decision{advertise: true, yield: true}
 	case f.at == atUp && f.covered:
 		return rt2Decision{advertise: true, esi: f.segment, segment: true}
 	default:
@@ -132,12 +143,12 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 	}
 	_, unsettled := st.unsettled[mac]
 	d.changed = unsettled == d.advertise || d.esi != st.onSegment[mac].esi
-	if d.advertise {
+	if d.advertise && !d.yield {
 		delete(st.unsettled, mac)
 	} else {
 		st.unsettled[mac] = struct{}{}
 	}
-	if f.at == atPlain {
+	if f.at == atPlain || f.at == atUnknown {
 		delete(st.onSegment, mac)
 	} else {
 		st.onSegment[mac] = lastCircuit{at: at, rowGone: !f.row.local(), esi: d.esi}
@@ -161,6 +172,8 @@ func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2
 	s := e.ad.segments[c.esi]
 	perhaps := s != nil || !clear && e.portOnSegmentLocked(bd, at.Ifindex) || known && last.still(f.row, at, found)
 	switch {
+	case !perhaps && f.row == rowAbsent && len(e.ad.segments) > 0:
+		f.at = atUnknown
 	case !perhaps:
 		f.at = atPlain
 	case !found:
@@ -327,8 +340,8 @@ func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey)
 }
 
 // recheckUnsettledLocked decides the hosts again whose routes the option
-// holds back, as a pin can appear for one without an event, and those whose
-// last change failed.
+// holds back, as a pin can appear for one without an event, those whose last
+// change failed, and those that may have been left to another PE.
 func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
 	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
 		if !st.present(mac) {

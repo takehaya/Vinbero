@@ -74,8 +74,8 @@ type bdState struct {
 	// onSegment passes to the state that replaces this one at a re-enable.
 	onSegment map[string]lastCircuit
 	// unsettled holds the MACs the periodic pass decides again without an
-	// event: those whose routes the last decision held back, and those that
-	// did not get all their routes changed.
+	// event: those whose routes the last decision held back, those on an
+	// unknown circuit, and those that did not get all their routes changed.
 	unsettled map[string]struct{}
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.

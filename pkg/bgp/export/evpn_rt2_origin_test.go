@@ -33,7 +33,9 @@ func TestDecideRT2(t *testing.T) {
 		seen    int
 	}{
 		{name: "remote", row: []fdbRow{rowRemote}, want: withhold},
-		{name: "on no segment, or never seen", row: here, at: []attachment{atPlain}, want: zero},
+		{name: "on no segment", row: here, at: []attachment{atPlain}, want: zero},
+		// Only an absent row leaves the circuit unknown.
+		{name: "unknown", row: here, at: []attachment{atUnknown}, want: rt2Decision{advertise: true, yield: true}},
 		{name: "on a segment", row: here, at: []attachment{atUp}, covered: yes, want: rt2Decision{advertise: true, esi: id, segment: true}},
 		{name: "on a segment, no A-D", row: here, at: []attachment{atUp}, covered: no, want: rt2Decision{advertise: true, segment: true}},
 		{name: "perhaps on a segment", row: here, at: []attachment{atMaybe}, want: zero},
@@ -64,7 +66,7 @@ func TestDecideRT2(t *testing.T) {
 		}
 	}
 	for _, row := range []fdbRow{rowAbsent, rowRemote, rowLearned, rowStatic} {
-		for _, at := range []attachment{atPlain, atUp, atMaybe, atDown, atLost} {
+		for _, at := range []attachment{atPlain, atUnknown, atUp, atMaybe, atDown, atLost} {
 			for _, covered := range []bool{false, true} {
 				check(rt2Facts{row: row, at: at, segment: id, covered: covered})
 			}
@@ -75,7 +77,7 @@ func TestDecideRT2(t *testing.T) {
 			t.Errorf("row %q matches nothing", r.name)
 		}
 	}
-	if combinations != 4*5*2 {
+	if combinations != 4*6*2 {
 		t.Errorf("checked %d combinations", combinations)
 	}
 }
@@ -130,9 +132,11 @@ func TestRT2Facts(t *testing.T) {
 		want  rt2Facts
 		clear bool
 	}{
-		{"never seen", nil, nil, nil, at(atPlain), false},
-		{"never seen, circuit down", nil, nil, steps{down}, at(atPlain), false},
-		{"remote, never seen", &bpf.FdbEntry{IsRemote: 1}, nil, nil, with(rowRemote, at(atPlain)), false},
+		{"unknown", nil, nil, nil, at(atUnknown), false},
+		{"unknown, circuit down", nil, nil, steps{down}, at(atUnknown), false},
+		{"unknown, circuit removed", nil, nil, steps{detach(7, 10)}, at(atUnknown), false},
+		{"unknown, opted out", nil, nil, steps{optOut}, at(atPlain), false},
+		{"remote, unknown", &bpf.FdbEntry{IsRemote: 1}, nil, nil, with(rowRemote, at(atPlain)), false},
 		{"remote", &bpf.FdbEntry{IsRemote: 1, PeerIndex: 3}, on(7, 10), nil, with(rowRemote, up), true},
 
 		{"learned", learned(7, 10), nil, nil, with(rowLearned, up), true},
@@ -664,6 +668,105 @@ func TestAutoESIUnseenHost(t *testing.T) {
 	h.entries[adMAC.String()] = h.row
 	h.OnLocalMAC(100, adMAC, true)
 	h.want(t, "learned on the segment", adID)
+}
+
+// claimRecorder refuses an RT2 whose MAC another PE advertises.
+type claimRecorder struct {
+	*adRecorder
+	elsewhere string // the MAC
+	refusals  int
+}
+
+func (c *claimRecorder) PushUnclaimedMAC(r bgp.EVPNRoute) error {
+	if r.MAC == c.elsewhere {
+		c.refusals++
+		return bgp.ErrMACElsewhere
+	}
+	return c.PushEVPNMac(context.Background(), r)
+}
+
+// A host on an unknown circuit is left to another PE that advertises it, and
+// the pass asks again. One that is advertised already is pushed as usual.
+func TestAutoESIUnknownHostElsewhere(t *testing.T) {
+	h := newADHost(t, true)
+	c := &claimRecorder{h.a, adMAC.String(), 0}
+	h.evpn = c
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.WithdrawGoneMACs()
+	h.none(t, "another PE has the host")
+	if c.refusals != 2 {
+		t.Fatalf("%d refusals", c.refusals)
+	}
+	c.elsewhere = ""
+	h.WithdrawGoneMACs()
+	if o, ok := h.bds[100].advertisedHosts[h.kv]; !ok || o != (rt2Origin{}) {
+		t.Fatalf("the other PE left: %+v (%t)", o, ok)
+	}
+	c.elsewhere = adMAC.String()
+	pushed := len(h.a.pushed)
+	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:77"})
+	if len(h.a.pushed) != pushed+1 || c.refusals != 2 {
+		t.Fatalf("new IRB: %d pushes, %d refusals", len(h.a.pushed)-pushed, c.refusals)
+	}
+}
+
+// A host left to another PE does not hold up the hosts the cap holds back.
+func TestAutoESIUnknownHostElsewhereAtTheCap(t *testing.T) {
+	h := newADHost(t, true)
+	b := evpnTestBinding()
+	b.MaxPrefixes = 1
+	if err := h.EnableBD(b, 100, 10); err != nil {
+		t.Fatal(err)
+	}
+	h.evpn = &claimRecorder{h.a, adMAC.String(), 0}
+	delete(h.entries, adMAC.String())
+	first, last := net.HardwareAddr{2, 0, 0, 0, 0, 1}, net.HardwareAddr{2, 0, 0, 0, 0, 99}
+	ip := func(i byte) netip.Addr { return netip.AddrFrom4([4]byte{192, 0, 2, i}) }
+	h.OnLocalNeigh(100, first, ip(1), true)
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.OnLocalNeigh(100, last, ip(99), true)
+	h.OnLocalNeigh(100, first, ip(1), false)
+	k := bgp.EVPNMACKey{RD: h.kv.RD, MAC: last.String(), IPAddr: ip(99).String()}
+	if st := h.bds[100]; len(st.advertisedHosts) != 1 || st.advertisedHosts[k] != (rt2Origin{}) || st.waitingHosts.Len() != 0 {
+		t.Fatalf("advertised %v, %d wait", st.advertisedHosts, st.waitingHosts.Len())
+	}
+}
+
+// After a restart a neighbour is read before the other PEs' routes arrive. The
+// repair worker withdraws it once it has a remote entry, and gives its place
+// to a host the cap held back.
+func TestAutoESIUnknownHostTurnsRemote(t *testing.T) {
+	e, r, ops := repairSetup(t)
+	attachAD(t, e)
+	r.live = true
+	b := evpnTestBinding()
+	b.MaxPrefixes = 1
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatal(err)
+	}
+	e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
+	other := net.HardwareAddr{2, 0, 0, 0, 0, 99}
+	delete(ops.entries, adMAC.String())
+	e.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.9"), true)
+	e.OnLocalNeigh(100, other, netip.MustParseAddr("192.0.2.99"), true)
+	st := e.bds[100]
+	want := func(when string, mac net.HardwareAddr) {
+		t.Helper()
+		for k := range st.advertisedHosts {
+			if k.MAC != mac.String() || len(st.advertisedHosts) != 1 {
+				t.Fatalf("%s: advertised %v", when, st.advertisedHosts)
+			}
+		}
+	}
+	e.repairMACs(t.Context())
+	want("no entry", adMAC)
+	ops.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	e.repairMACs(t.Context())
+	want("remote", other)
+	if _, marked := st.unsettled[adMAC.String()]; marked {
+		t.Fatal("still marked")
+	}
 }
 
 // Every address of a host has the ESI of its MAC, also one that the SVI

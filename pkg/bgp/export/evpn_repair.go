@@ -86,6 +86,7 @@ func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
 		if ctx.Err() != nil {
 			return
 		}
+		e.yieldRemoteHosts(bd)
 		st, keys := e.snapshotRepairKeys(bd, buf.keys)
 		maxKeys = max(maxKeys, len(keys))
 		for _, k := range keys {
@@ -102,6 +103,33 @@ func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
 	}
 	if cap(buf.keys) > maxKeys*4 {
 		buf.keys = nil
+	}
+}
+
+// yieldRemoteHosts withdraws a host of an unknown circuit once fdb_map has it
+// behind another PE. After a restart the neighbours are read before the
+// sessions are up, so the other PE's routes come too late to hold it back. The
+// FDB pass finds such a host as well, but runs only every few minutes.
+func (e *EVPNExporter) yieldRemoteHosts(bd uint16) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.bds[bd]
+	if st == nil || st.draining {
+		return
+	}
+	before := st.rt2Count()
+	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
+		if row, _ := e.fdbRowLocked(bd, mac); row != rowRemote {
+			continue
+		}
+		for _, key := range slices.SortedFunc(maps.Keys(st.hostsByMAC[mac]), compareMACKeys) {
+			if _, sent := st.advertisedHosts[key]; sent {
+				e.recheckLocked(bd, st, key)
+			}
+		}
+	}
+	if st.rt2Count() < before {
+		e.refillAllRT2Locked(bd, st)
 	}
 }
 

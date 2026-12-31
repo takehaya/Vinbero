@@ -346,12 +346,12 @@ func (s *Session) addAndTrack(srv *gobgpsrv.BgpServer, path *apiutil.Path, key b
 
 // addAndTrackAs is addAndTrack on behalf of a named producer.
 func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey, producer string) error {
-	return s.addTrackedPath(srv, path, key, producer, nil)
+	return s.addTrackedPath(srv, path, key, producer, addLocalPath)
 }
 
 // A non-nil segmentSeq selects the opt-in MAC operation. Keep every other
 // producer on AddPath, including manual routes with a nonzero ESI.
-func (s *Session) addTrackedPath(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey, producer string, segmentSeq *uint32) error {
+func (s *Session) addTrackedPath(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey, producer string, add pathAdder) error {
 	var err error
 	key, err = s.canonicalRouteKey(key)
 	if err != nil {
@@ -392,7 +392,7 @@ func (s *Session) addTrackedPath(srv *gobgpsrv.BgpServer, path *apiutil.Path, ke
 		release()
 		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
 	}
-	id, err := addLocalPath(srv, path, segmentSeq)
+	id, err := add(srv, path)
 	if err != nil {
 		release()
 		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
@@ -404,18 +404,10 @@ func (s *Session) addTrackedPath(srv *gobgpsrv.BgpServer, path *apiutil.Path, ke
 	return nil
 }
 
-func addLocalPath(srv *gobgpsrv.BgpServer, path *apiutil.Path, segmentSeq *uint32) (uuid.UUID, error) {
-	if segmentSeq != nil {
-		added, err := srv.AddEVPNMacPathOnSegment(path)
-		if err != nil {
-			return uuid.Nil, err
-		}
-		if added == nil {
-			return uuid.Nil, errors.New("segment MAC not installed (policy or exhausted sequence)")
-		}
-		*segmentSeq = added.Sequence
-		return added.UUID, nil
-	}
+// pathAdder puts a local path in the RIB and returns its UUID.
+type pathAdder func(*gobgpsrv.BgpServer, *apiutil.Path) (uuid.UUID, error)
+
+func addLocalPath(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
 	resps, err := srv.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
 	if err != nil {
 		return uuid.Nil, err

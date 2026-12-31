@@ -403,8 +403,8 @@ func TestAutoESIHostMesh(t *testing.T) {
 	// PE1 starts with its link down. The kernel still has the neighbour, and
 	// reports it before or after the sessions are up. PE1 does not know that
 	// the host is on the segment. Before the sessions, that makes it advertise
-	// the host with ESI zero, and the third speaker prefers that next hop
-	// until PE1's first pass finds the host behind PE2.
+	// the host with ESI zero, and the third speaker can prefer that next hop
+	// until PE1's repair worker finds the host behind PE2. No pass is needed.
 	for _, early := range []bool{true, false} {
 		t.Run(fmt.Sprintf("restart, neighbour before the sessions %t", early), func(t *testing.T) {
 			t.Parallel()
@@ -416,14 +416,70 @@ func TestAutoESIHostMesh(t *testing.T) {
 				m.do(func() { m.neigh(pe1, true) })
 			}
 			m.peer()
-			if early {
-				m.want("until the pass", one, m.host(meshNH2, testESI), m.host(meshNH1, zero)[1:])
-			} else {
-				m.want("PE2 only", two, m.host(meshNH2, testESI))
-			}
+			time.Sleep(time.Second)
+			m.want("PE2 only", two, m.host(meshNH2, testESI))
 			m.do(func() { m.neigh(pe1, true) })
 			m.settle()
 			m.want("end", two, m.host(meshNH2, testESI))
+		})
+	}
+}
+
+// TestAutoESIHostMeshRebind removes PE1's binding and adds it again while the
+// sessions are up. PE1's own row of the host has aged. A bind reads the
+// neighbours before the applier imports PE2's routes again, so PE1 finds the
+// host without any entry. It must not take the host over from PE2, which
+// would keep its local entry and could not repair its routes.
+func TestAutoESIHostMeshRebind(t *testing.T) {
+	const sid2 = "fd00:2:1:10::"
+	for _, up := range []bool{true, false} {
+		t.Run(fmt.Sprintf("link up %t", up), func(t *testing.T) {
+			t.Parallel()
+			m := newSegmentMesh(t)
+			m.peer()
+			pe1, pe2 := m.pe[0], m.pe[1]
+			m.learn(pe1)
+			m.learn(pe2)
+			m.quiet()
+			m.do(func() { pe1.exp.CircuitPortChanged(7, up) })
+			m.age(pe1)
+			m.pass()
+			m.quiet()
+			bindings := pe1.a.vrfBindings
+			b, _ := bindings.Get("evi-100")
+			replay := func() {
+				m.do(func() {
+					if err := pe1.a.ReplayEVPN(func(h bgp.RouteHandler) error { return m.s[0].ListRoutes(bgp.FamilyEVPN, h) }); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			m.do(func() {
+				if err := bindings.Unbind(b.VRFName); err != nil {
+					t.Error(err)
+				}
+				pe1.exp.DisableBD(100)
+			})
+			replay()
+			m.want("unbound", []string{sid2}, m.host(meshNH2, testESI))
+			if _, err := pe1.GetFdb(100, hw(t)); err == nil {
+				t.Fatal("PE1 still has an entry")
+			}
+			m.do(func() {
+				pe1.enable(t)
+				m.neigh(pe1, true)
+				if err := bindings.Bind(b); err != nil {
+					t.Error(err)
+				}
+			})
+			m.quiet()
+			replay()
+			m.settle()
+			via := []string{sid2}
+			if up {
+				via = []string{netip.MustParsePrefix(pe1.exp.SIDsForBD(100)[0]).Addr().String(), sid2}
+			}
+			m.want("bound again", via, m.host(meshNH2, testESI))
 		})
 	}
 }

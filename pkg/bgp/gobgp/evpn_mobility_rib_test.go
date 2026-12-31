@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -237,5 +238,39 @@ func TestMobilityTieOptionOff(t *testing.T) {
 				t.Fatal("lost ESI-zero route")
 			}
 		})
+	}
+}
+
+// PushUnclaimedMAC advertises a host only while no other PE advertises its
+// MAC. A refusal leaves nothing behind.
+func TestPushUnclaimedMAC(t *testing.T) {
+	a, port := startAutoESISpeaker(t, 1, true)
+	b, _ := startAutoESISpeaker(t, 2, false)
+	mobilityTestHub(t, a, nil, 2)
+	mobilityTestConnect(t, b, 2, port, nil)
+	exp := a.AsEVPNProducer(ProducerExport).(*evpnProducerSession)
+	peer := b.AsEVPNProducer(ProducerExport)
+	own := autoESITestRoute(1, mobilityTestMAC, "10.0.0.9", [10]byte{})
+	key := bgp.EVPNMACKey{RD: own.RD, MAC: own.MAC, IPAddr: own.IPAddr}
+	for _, esi := range [][10]byte{{}, autoESITestID} {
+		other := autoESITestRoute(2, mobilityTestMAC, "", esi)
+		otherKey := bgp.EVPNMACKey{RD: other.RD, MAC: other.MAC}
+		mobilityTestCheck(t, peer.PushEVPNMac(t.Context(), other))
+		waitUntil(t, "the peer's route", func() bool { return mobilityTestCount(a) == 1 })
+		if err := exp.PushUnclaimedMAC(own); !errors.Is(err, bgp.ErrMACElsewhere) {
+			t.Fatalf("ESI %x: %v", esi, err)
+		}
+		if id, _ := exp.MACPublication(key, own.ESI); id != uuid.Nil || localEVPNMacCount(t, a) != 0 {
+			t.Fatalf("ESI %x: the refused route is claimed as %s", esi, id)
+		}
+		mobilityTestCheck(t, peer.WithdrawEVPNMac(t.Context(), otherKey))
+		waitUntil(t, "the peer's withdrawal", func() bool { return mobilityTestCount(a) == 0 })
+		mobilityTestCheck(t, exp.PushUnclaimedMAC(own))
+		if _, live := exp.MACPublication(key, own.ESI); !live {
+			t.Fatalf("ESI %x: not advertised", esi)
+		}
+		waitUntil(t, "the route at the peer", func() bool { return mobilityTestCount(b) == 1 })
+		mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
+		waitUntil(t, "its withdrawal at the peer", func() bool { return mobilityTestCount(b) == 0 })
 	}
 }

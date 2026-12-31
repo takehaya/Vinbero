@@ -2,6 +2,7 @@ package export
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"net/netip"
@@ -313,6 +314,12 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 	return r, true
 }
 
+// unclaimedPusher advertises an RT2 unless another PE advertises its MAC. The
+// error is bgp.ErrMACElsewhere then.
+type unclaimedPusher interface {
+	PushUnclaimedMAC(bgp.EVPNRoute) error
+}
+
 // putHostLocked makes the MAC+IP RT2 key of a neighbour follow decision d.
 // While fdb_map holds a remote entry for the MAC, the host is at another PE:
 // the data plane learned the MAC from a frame through the core, or a received
@@ -360,7 +367,14 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	if d.segment && e.reservedMACLocked(key) {
 		return nil
 	}
-	origin, err = e.pushMACLocked(bdID, key, r, d.segment, was, origin)
+	if push, ok := e.evpn.(unclaimedPusher); ok && d.yield && !alreadyAdv {
+		err = push.PushUnclaimedMAC(r)
+	} else {
+		origin, err = e.pushMACLocked(bdID, key, r, d.segment, was, origin)
+	}
+	if errors.Is(err, bgp.ErrMACElsewhere) {
+		return nil // the MAC stays unsettled
+	}
 	if err != nil {
 		e.logPushErrorLocked(st, key, "advertise RT2 MAC+IP for local IRB host", err,
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr))
