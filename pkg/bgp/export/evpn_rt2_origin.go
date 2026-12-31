@@ -359,11 +359,11 @@ func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
 	}
 }
 
-// usesSegmentsLocked reports whether a decision in the domain can depend on
-// a segment with the option. Any other domain keeps the timing it has
-// without the option.
+// usesSegmentsLocked reports whether the ESI of a host in the domain can
+// depend on a segment with the option. Any other domain keeps the timing it
+// has without the option.
 func (e *EVPNExporter) usesSegmentsLocked(bd uint16, st *bdState) bool {
-	return e.ad.enabled[bd] > 0 || len(st.onSegment) > 0 || len(st.unsettled) > 0
+	return e.ad.enabled[bd] > 0 || len(st.onSegment) > 0
 }
 
 func (st *bdState) macKey(mac string) bgp.EVPNMACKey {

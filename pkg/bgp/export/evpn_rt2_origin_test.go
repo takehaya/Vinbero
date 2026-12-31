@@ -882,20 +882,25 @@ func TestAutoESINextRowEndsMemory(t *testing.T) {
 		h.learn()
 		h.want(t, "learned again", esiID{})
 	})
-	t.Run("untagged circuit removed, fdb delete", func(t *testing.T) {
-		h := newADHost(t, true)
-		h.CircuitChanged(7, 10, 0, esiID{}, false)
-		h.CircuitChanged(7, 0, 100, adID, true)
-		h.row.PeerIndex = 0
-		h.OnLocalNeigh(100, adMAC, h.ip, true)
-		h.CircuitChanged(7, 0, 0, esiID{}, false)
-		delete(h.entries, adMAC.String())
-		h.WithdrawGoneMACs()
-		h.none(t, "deleted")
-		h.entries[adMAC.String()] = h.row
-		h.learn()
-		h.want(t, "learned again", esiID{})
-	})
+	for name, notice := range map[string]func(*adHost){
+		"pass":      func(h *adHost) { h.WithdrawGoneMACs() },
+		"neighbour": func(h *adHost) { h.OnLocalNeigh(100, adMAC, h.ip, true) },
+	} {
+		t.Run("untagged circuit removed, fdb delete, "+name, func(t *testing.T) {
+			h := newADHost(t, true)
+			h.CircuitChanged(7, 10, 0, esiID{}, false)
+			h.CircuitChanged(7, 0, 100, adID, true)
+			h.row.PeerIndex = 0
+			h.OnLocalNeigh(100, adMAC, h.ip, true)
+			h.CircuitChanged(7, 0, 0, esiID{}, false)
+			delete(h.entries, adMAC.String())
+			notice(h)
+			h.none(t, "deleted")
+			h.entries[adMAC.String()] = h.row
+			h.learn()
+			h.want(t, "learned again", esiID{})
+		})
+	}
 	t.Run("untagged circuit removed, remote in between", func(t *testing.T) {
 		h := newADHost(t, true)
 		h.CircuitChanged(7, 10, 0, esiID{}, false)
