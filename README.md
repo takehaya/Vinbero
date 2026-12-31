@@ -13,7 +13,7 @@ https://github.com/takehaya/Vinbero-legacy/tree/master) has become outdated, so 
 ## Highlights
 
 - **eBPF/XDP + TC fast path** — kernel-resident packet forwarding, the only open-source SRv6 stack that does EVPN L2VPN on eBPF.
-- **In-process BGP** — GoBGP v4 inside `vinberod`, no sidecar. VPNv4/VPNv6, EVPN (SRv6), MUP, SR Policy. On all-active Ethernet Segments, [`vinbero es create --auto-esi-routes`](./docs/design/en/srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) advertises Ethernet A-D routes and the learned segment on MAC and MAC+IP routes.
+- **In-process BGP** — GoBGP v4 inside `vinberod`, no sidecar. VPNv4/VPNv6, EVPN (SRv6), MUP, SR Policy. On all-active Ethernet Segments, [`vinbero es create --auto-esi-routes`](./docs/design/en/srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) advertises Ethernet A-D routes and the learned segment on MAC and MAC+IP routes. Both PEs can keep a shared host local when each receives frames from it at intervals under 30 seconds.
 - **Unified VRF binding** — one `vinbero vrf-bgp bind --rt FAMILY:RT:DIRECTION` drives import/export policy and auto-advertise across every AF.
 - **Interop tested** — SRv6 L3VPN (including uSID), ECMP and SR Policy against FRR in CI; EVPN and MUP scenarios run Vinbero to Vinbero. See `examples/interop-clab/scenarios/`.
 - **Custom XDP plugins** — reserved tail-call slots, runtime register via `vinbero plugin`. SDK in `sdk/`.

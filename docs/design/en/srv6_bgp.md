@@ -754,11 +754,14 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
   With automatic segment export enabled, members of the same nonzero ESI reuse the highest sequence, leaving the community absent if all paths lack it.
   A peer advertising zero can represent another attachment even when this PE also advertises zero.
   - A replay of the bridge FDB after a resubscribe or bind never triggers a takeover because the bridge may still hold stale entries for hosts that moved away.
-- Returning host on the same port in tc mode: Linux silently refreshes an existing bridge entry, and known unicast to another PE may bypass the bridge altogether. In tc mode (including fallback to tc), XDP reports a source MAC with a static remote entry only on an AC outside any local Ethernet Segment.
+- Linux can refresh a returning host's bridge entry without a notification, and known unicast to another PE can bypass the bridge altogether.
+  In tc mode, including fallback, XDP reports a source MAC with a static remote entry on an AC outside any local Ethernet Segment or on a matching segment as described below.
   - For the watcher to act on the report, the AC port itself must be a member of the BD's bridge. For AC `{eth0, 100}`, put `eth0` in the bridge; using `eth0.100` as the bridge port is unsupported.
   - The watcher checks that the AC still belongs to the BD and that its port is up, learning, forwarding, unlocked and admits the VLAN. Bridge and port addresses and permanent, static, sticky or externally learned bridge entries are excluded.
   - The applier accepts the report only while a received RT2 still holds the static remote entry for the reported peer under this AS's EVPN owner. A dynamic entry learned from the core still requires a live bridge notification or ageing in tc mode.
-- Returning host on a local Ethernet Segment in tc mode: only a live bridge learning notification triggers takeover of a received RT2. A silent refresh leaves the remote entry in place because an automatically advertised RT2 carries ESI 0 by default, so a PE cannot distinguish traffic arriving via the peer PE on the same segment from a host move; counting each such frame as a move could make the PEs alternate advertisements until duplicate detection triggers.
+- On a local Ethernet Segment, XDP sends this tc report only if `--auto-esi-routes` is enabled and the remote entry has the circuit's nonzero ESI.
+  The watcher learns the MAC on the reported port and VLAN, even if the port has several circuits in this BD.
+  With the option off, ESI zero or a different ESI, takeover on that segment still requires a live bridge learn.
 - Takeover in an xdp-mode BD: when a frame from a local port has a source MAC with a remote entry that the XDP learner may not overwrite (a received RT2's or one learned from the core), the data plane reports it at most once per second per MAC and 64 times per second per CPU, and takeover runs through the same steps as a bridge learn: a local entry overwrites a core-learned entry, and an RT2 entry yields through the applier. When takeover is refused (for example for a sticky RT2 or an operator entry), the entry stays and a later frame can trigger another report. A core-learned remote entry is not reported for a port on a segment because frames from the segment's other PE would turn the entry remote again each time.
 - Target convergence and rate limits: under normal load the first eligible frame triggers takeover within one second. Both modes share a limit of one held report per BD and MAC per second and 64 per CPU per second. If rate limiting or a full ring suppresses a report, a subsequent eligible frame or live bridge learn retries it; reconciliation alone cannot recover a missed observation.
 - Access network requirements: the access network must be loop-free. On an all-active segment, the CE must bundle links to the PEs into one LAG, and both PEs must configure the same ESI on those circuits; otherwise each PE counts the host's frames as moves until the MAC is marked duplicate. A frame looping back through a forwarding AC can look like a returning host and cause a false move.
@@ -818,7 +821,7 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 | No such segment | ESI zero | ESI zero |
 | Unknown: no local entry, and not last seen on such a segment | ESI zero, unless another PE advertises the MAC | Same |
 
-- Some FDB entries name only the port: when the port has several circuits in the domain, `fdb create`, learning through the bridge and the takeover of a MAC from another member do not record which one. Such an entry puts the host on a segment if and only if every circuit of that port in the domain is on that same segment. Otherwise every such host on the port uses ESI zero. The decision to take a MAC over and the repair described below follow the same rule. The next frame that XDP sees adds the circuit to a learned entry, and the ESI follows at the next FDB pass. A static entry keeps naming the port only.
+- Some FDB entries name only the port: when the port has several circuits in the domain, `fdb create`, learning through the bridge and takeover through an xdp-mode report do not record which one. Such an entry puts the host on a segment if and only if every circuit of that port in the domain is on that same segment. Otherwise every such host on the port uses ESI zero. The decision to take a MAC over and the repair described below follow the same rule. The next frame that XDP sees adds the circuit to a learned entry, and the ESI follows at the next FDB pass. A static entry keeps naming the port only.
 - Give the port the same circuits on every member. If one member mixes circuits, its ESI-zero routes can take the hosts over, and they are then reachable only through that member.
 - A static entry (`fdb create`) follows the table too, so a host pinned on the segment keeps the segment ESI. Once its circuit is deleted or moved to another domain, the pinned host counts as being on no segment. `fdb create` and `fdb delete` take effect at the next FDB pass.
 - An SVI neighbour is unknown when its FDB entry aged out before a restart, before the binding was removed and added again or before the option was enabled, and when `fdb_map` had no room for its MAC. It is advertised as without the option, because it may be a silent single-homed host. It may also be on the segment, so a PE with such a segment does not take it over from another PE that advertises it. Every FDB pass checks again whether that PE still does. The first frame settles where the host is.
@@ -834,7 +837,18 @@ It remembers the circuit only of hosts last seen on such a segment, and at most 
 
 On equal sequences across different ESIs, GoBGP keeps the local route.
 A Vinbero receiver choosing between remote segments prefers the lower next hop.
-In tc mode a silent bridge refresh still cannot trigger takeover on a segment port.
+
+In either mode a unicast frame from the host can cross the core from one member to another.
+End.DT2U keeps the receiving PE's dynamic local entry if the recorded port and VLAN identify a circuit on a segment with `--auto-esi-routes`, the outer source matches a member's RT4 next hop on that segment and the local entry is less than 30 seconds old.
+The frame leaves the timestamp unchanged, so both PEs can keep their RT2s without counting a move.
+
+If the host moves to another circuit of that member, the first crossing frame at least 30 seconds after the last local learn can replace the entry.
+A sender outside the segment can replace it immediately.
+A host that sends through this PE less often than once every 30 seconds can still lose its local entry and have its RT2 withdrawn at the next FDB pass.
+The same can happen if the RT4 next hop differs from the encapsulation source or a port-only entry on a shared port lacks the circuit's VLAN.
+End.DT2U looks up the circuit by port and VLAN alone.
+A port-only entry with VLAN zero can therefore match an untagged circuit in another BD.
+If the sender belongs to that circuit's segment and the option is enabled there, this can delay a move for up to 30 seconds.
 
 Losing or detaching the last running circuit in one domain removes its per-EVI route.
 When the final exporting domain goes away the per-ES route goes first, so peers can remove this PE from all alias groups at once.

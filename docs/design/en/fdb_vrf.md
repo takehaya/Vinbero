@@ -125,7 +125,10 @@ Local learning in XDP never overwrites remote entries, preventing local learning
 
 A source MAC with the group bit set (broadcast or multicast) is not learned, and a frame addressed to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge reports learning on a port replaces a remote entry and supersedes a received RT2 via MAC Mobility; see [srv6_bgp.md](./srv6_bgp.md#mac-mobility).
 
-In `tc` mode, XDP can report a returning source MAC held by a received RT2 even when the bridge silently refreshes its entry without emitting a notification. This requires the AC port itself to belong to the BD's bridge and the AC to be outside any local Ethernet Segment. On an Ethernet Segment, only a live bridge learning notification triggers takeover.
+In tc mode XDP can report a returning MAC held by an RT2 even if the bridge silently refreshes its entry.
+The AC port must belong to the BD's bridge.
+On an Ethernet Segment the report also requires `--auto-esi-routes` and an RT2 with the same nonzero ESI.
+In both modes End.DT2U preserves a dynamic local entry for 30 seconds after the last local learn if the circuit has this option and the outer source matches a member's RT4 next hop.
 
 ### BPF maps
 

@@ -19,12 +19,18 @@
 // Returns BD_PEER_INDEX_INVALID if not found.
 static __always_inline __u16 find_peer_index_by_src(
     __u16 bd_id,
-    struct in6_addr *outer_src)
+    struct in6_addr *outer_src,
+    struct bd_peer_reverse_key *rk)
 {
-    struct bd_peer_reverse_key rk = { .bd_id = bd_id };
-    __builtin_memcpy(rk.src_addr, outer_src, sizeof(struct in6_addr));
+    // DT2U keeps this key through decapsulation to identify the sender.
+    struct bd_peer_reverse_key scratch = { .bd_id = bd_id };
+    if (rk)
+        *rk = scratch;
+    else
+        rk = &scratch;
+    __builtin_memcpy(rk->src_addr, outer_src, sizeof(struct in6_addr));
 
-    struct bd_peer_reverse_val *rv = bpf_map_lookup_elem(&bd_peer_reverse_map, &rk);
+    struct bd_peer_reverse_val *rv = bpf_map_lookup_elem(&bd_peer_reverse_map, rk);
     if (!rv)
         return BD_PEER_INDEX_INVALID;
     return rv->index;
@@ -34,6 +40,27 @@ static __always_inline __u16 find_peer_index_by_src(
 // Shared L2 FDB Helpers
 // ========================================================================
 
+// Match the FDB watcher's recentlySeen. A crossing frame must not extend
+// the window or a real move to another circuit of the sender could stick.
+#define FDB_LOCAL_RECENT_NS (30ULL * 1000000000)
+
+static __always_inline bool fdb_shared_source(union fdb_forward old, __u64 last_seen,
+                                              const __u8 sender[IPV6_ADDR_LEN])
+{
+    if (bpf_ktime_get_ns() - last_seen >= FDB_LOCAL_RECENT_NS)
+        return false;
+    struct headend_l2_key ac = { .ifindex = old.oif, .vlan_id = old.vlan_id };
+    struct headend_l2_ext_val *x = bpf_map_lookup_elem(&headend_l2_ext_map, &ac);
+    if (!x || esi_is_zero(x->esi) || !esi_auto_routes(x))
+        return false;
+
+    struct esi_peer_key pk = {};
+    __builtin_memcpy(pk.esi, x->esi, ESI_LEN);
+    __builtin_memcpy(pk.src_addr, sender, IPV6_ADDR_LEN);
+    __u8 *present = bpf_map_lookup_elem(&esi_peer_map, &pk);
+    return present && *present;
+}
+
 // Learn inner source MAC as a remote FDB entry.
 // Called after decap when the inner Ethernet header is accessible.
 // Skips update if existing FDB entry already matches (avoids redundant map writes).
@@ -42,10 +69,12 @@ static __always_inline __u16 find_peer_index_by_src(
 //   inner_eth: pointer to inner Ethernet header (must be bounds-checked by caller)
 //   bd_id:     Bridge Domain ID (must be non-zero)
 //   peer_idx:  peer index from find_peer_index_by_src / bd_peer_reverse_map
+//   sender:    outer source at DT2U, NULL at DT2M (already filtered)
 static __always_inline void fdb_learn_remote_mac(
     struct ethhdr *inner_eth,
     __u16 bd_id,
-    __u16 peer_idx)
+    __u16 peer_idx,
+    const __u8 sender[IPV6_ADDR_LEN])
 {
     // Plugin peers use controlled FDB entries only. Dynamic references would
     // survive owner cleanup and could point at a subsequently reused slot.
@@ -61,7 +90,17 @@ static __always_inline void fdb_learn_remote_mac(
         return;
 
     struct fdb_key learn_key = { .bd_id = bd_id };
-    __builtin_memcpy(learn_key.mac, inner_eth->h_source, ETH_ALEN);
+    if (sender) {
+        // DT2U keeps the outer source live. Copy the aligned inner MAC
+        // in halfwords to avoid byte assembly and extra register spills.
+        const __u16 *src = (const __u16 *)inner_eth->h_source;
+        __u16 *dst = (__u16 *)learn_key.mac;
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    } else {
+        __builtin_memcpy(learn_key.mac, inner_eth->h_source, ETH_ALEN);
+    }
 
     struct fdb_entry *existing = bpf_map_lookup_elem(&fdb_map, &learn_key);
     // An entry pointing into the ES peer range is the control plane's EVPN
@@ -75,6 +114,8 @@ static __always_inline void fdb_learn_remote_mac(
     if (existing) {
         union fdb_forward old = fdb_read_forward(existing);
         if (old.is_static || (old.is_remote && bd_peer_index_is_es(old.peer_index)))
+            return;
+        if (sender && !old.is_remote && fdb_shared_source(old, existing->last_seen, sender))
             return;
         if (!old.is_remote || old.peer_index != peer_idx) {
             union fdb_forward next = { .is_remote = 1, .peer_index = peer_idx };
@@ -338,9 +379,9 @@ static __always_inline int end_dt2_srh(
 
     // 6. Remote MAC learning
     if (bd_id != 0 && dt2m_es_learns(es)) {
-        __u16 peer_idx = find_peer_index_by_src(bd_id, &outer_src);
+        __u16 peer_idx = find_peer_index_by_src(bd_id, &outer_src, NULL);
         if (peer_idx != BD_PEER_INDEX_INVALID)
-            fdb_learn_remote_mac(inner_eth, bd_id, peer_idx);
+            fdb_learn_remote_mac(inner_eth, bd_id, peer_idx, es ? NULL : outer_src.s6_addr);
     }
 
     // 7. FDB forwarding decision
@@ -378,9 +419,10 @@ static __always_inline int end_dt2_nosrh(
     __u32 bridge_ifindex = aux->l2.bridge_ifindex;
 
     // 2. Resolve peer index BEFORE decap (ip6h->saddr is lost after adjust_head)
+    struct bd_peer_reverse_key rk;
     __u16 peer_idx = BD_PEER_INDEX_INVALID;
     if (bd_id != 0)
-        peer_idx = find_peer_index_by_src(bd_id, &ip6h->saddr);
+        peer_idx = find_peer_index_by_src(bd_id, &ip6h->saddr, es ? NULL : &rk);
 
     // 3. Strip outer Ethernet + IPv6 (no SRH to strip)
     if (srv6_decap_l2_nosrh(ctx, nexthdr, l3_offset) != 0)
@@ -395,7 +437,7 @@ static __always_inline int end_dt2_nosrh(
 
     // 5. Remote MAC learning (if BD configured and peer was resolved)
     if (bd_id != 0 && peer_idx != BD_PEER_INDEX_INVALID && dt2m_es_learns(es))
-        fdb_learn_remote_mac(inner_eth, bd_id, peer_idx);
+        fdb_learn_remote_mac(inner_eth, bd_id, peer_idx, es ? NULL : rk.src_addr);
 
     // 6. FDB forwarding decision
     return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex, es);

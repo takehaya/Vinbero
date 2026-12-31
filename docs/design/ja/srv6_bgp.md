@@ -737,11 +737,15 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   segment の自動広告を有効にした PE 同士が同じ 0 以外の ESI を使う場合は最大値を引き継ぎ、どの経路にも community がなければ付けません。
   双方の ESI が 0 でも、別の回線からの広告である可能性があります。
   - resubscribe や bind 後の bridge FDB 再読み込みだけでは、すでに移動済みのエントリが残っている可能性があるため MAC を引き継ぎません。
-- tc モードでホストが元の port に戻った場合: bridge にエントリが残っていると Linux は通知なしで更新し、他 PE 宛ての既知 unicast は bridge を通らないこともあります。tc モード (tc への fallback 時を含みます) では、自 PE のどの Ethernet Segment にも属さない AC に限り、送信元 MAC に静的な remote エントリがあれば XDP が通知します。
+- ホストが元の port に戻ると、Linux は bridge の entry を通知なしで更新することがあります。
+  他の PE 宛ての既知の unicast は bridge を通らないこともあります。
+  tc モード（tc への fallback を含みます）では、送信元 MAC に静的な remote entry があると、どの Ethernet Segment にも属さない AC と、以下の条件を満たす segment の AC で XDP が通知します。
   - watcher がこの通知を使うには、AC の port 自体を BD の bridge に所属させてください。たとえば AC が `{eth0, 100}` なら `eth0` を bridge に入れます。`eth0.100` を bridge に入れる構成は非対応です。
   - watcher は AC が今もその BD に属し、bridge port が稼働中で学習有効・転送状態・非ロックであり該当 VLAN を通すことを確認します。bridge 自身や各 port の MAC、および permanent・static・sticky・外部学習のエントリは対象外です。
   - applier が引き継ぐのは、自 AS の EVPN が受信した RT2 が通知先 peer 宛ての静的 remote エントリを現在も保持している場合だけです。core から学習した動的エントリは従来どおり bridge の学習通知か ageing を待ちます。
-- tc モードの Ethernet Segment 上の port に戻った場合: 受信 RT2 から MAC を引き継ぐのは bridge が学習通知を出したときだけです。既定では自動広告する RT2 の ESI が 0 であり、同一 segment の対向 PE 経由の通信とホスト移動を区別できないため、通知なしの更新では remote エントリを維持します。毎回移動とみなすと重複検出まで両 PE が交互に広告し合う恐れがあるためです。
+- 自 PE の Ethernet Segment では、`--auto-esi-routes` を有効にしていて、remote entry の ESI が回線の 0 以外の ESI と一致するときだけ、XDP がこの tc モードの通知を送ります。
+  同じ BD の回線が 1 つの port に複数あっても、watcher は通知にある port と VLAN で MAC を学習します。
+  設定が無効な場合や ESI が 0 または別の値の場合は、これまでどおり bridge が学習を通知したときだけその segment で MAC を引き継ぎます。
 - xdp モードの BD での引き継ぎ: ローカル port から届いたフレームの送信元 MAC に、XDP 学習で上書きできない remote エントリ (受信 RT2 または core 学習) があると、data plane が MAC ごとに 1 秒あたり 1 回、CPU ごとに 1 秒あたり 64 回まで通知し、kernel bridge 学習時と同じ手順で引き継ぎます。core 学習エントリは local エントリで上書きし、RT2 エントリは applier が譲ります。引き継がない場合 (sticky RT2 や operator エントリなど) はエントリが残り、次の通知可能タイミング以降にフレームを受けると再通知します。なお、対向 PE 経由の到達で再び remote に戻るため、segment の port からのフレームでは core 学習の remote エントリを通知しません。
 - 目標収束時間とレート制限: 通常負荷では条件を満たす最初のフレーム受信から 1 秒以内の引き継ぎを目標とします。どちらのモードも通知上限は同一 BD・同一 MAC ごとに 1 回/秒、CPU ごとに 64 回/秒です。制限や ring buffer 不足で届かなかった場合は、次の該当フレームか bridge 学習通知で再試行します。照合だけでは取りこぼしを検出できません。
 - アクセス網の前提: ループがないことが前提です。All-Active segment では CE から各 PE へのリンクを 1 つの LAG にまとめ、両 PE の該当 circuit に同じ ESI を設定してください。未設定だと両 PE がフレームを移動と数えて重複扱いになります。また、転送状態の AC にフレームが回り込むと戻ったホストと区別できず移動と誤認することがあります。
@@ -802,7 +806,7 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 | そのような segment ではない場所 | ESI 0 | ESI 0 |
 | 不明 (local entry がなく、最後にそのような segment で学習したホストでもない) | ESI 0。ほかの PE がその MAC を広告していれば広告しない | 同じ |
 
-- FDB entry が port しか示さないことがあります。domain 内で同じ port に複数の回線があると、`fdb create`、bridge 経由の学習、ほかの PE からの MAC の引き継ぎでは、どの回線かを記録できません。この場合、その port が domain 内に持つすべての回線が同じ 1 つの segment にあるときに限り、ホストはその segment にいるとみなします。それ以外では、その port の該当ホストすべての ESI を 0 にします。MAC を引き継ぐかどうかの判断と、後述の再広告も同じ規則に従います。学習した entry には XDP が次に受け取ったフレームで回線が記録され、ESI は次の FDB 照合で反映されます。static entry は port だけを示したままです。
+- FDB entry が port しか示さないことがあります。domain 内で同じ port に複数の回線があると、`fdb create`、bridge 経由の学習、xdp モードの通知による MAC の引き継ぎでは、どの回線かを記録できません。この場合、その port が domain 内に持つすべての回線が同じ 1 つの segment にあるときに限り、ホストはその segment にいるとみなします。それ以外では、その port の該当ホストすべての ESI を 0 にします。MAC を引き継ぐかどうかの判断と、後述の再広告も同じ規則に従います。学習した entry には XDP が次に受け取ったフレームで回線が記録され、ESI は次の FDB 照合で反映されます。static entry は port だけを示したままです。
 - port の回線の構成は、同じ segment のすべての PE で揃えてください。1 台だけ異なる回線を混在させると、その PE の ESI 0 の経路がホストを引き取り、その PE を経由しなければ到達できなくなることがあります。
 - static entry (`fdb create`) も表に従うので、segment の回線に固定したホストは segment の ESI を保ちます。回線を削除したり別の domain に移したりすると、固定したホストは segment にいないものとして扱います。`fdb create` と `fdb delete` は次の FDB 照合で反映されます。
 - SVI の neighbour の位置が不明になるのは、再起動、binding の付け直し、この設定の有効化より前に FDB entry が期限切れになっていた場合と、`fdb_map` に空きがなく MAC を登録できなかった場合です。通信していない single-homed のホストかもしれないので、この設定がない場合と同じように広告します。segment にいる可能性もあるため、そのような segment を持つ PE は、ほかの PE が広告しているホストを引き取りません。その PE がまだ広告しているかどうかは、FDB 照合のたびに確認します。最初のフレームが届くと、ホストの位置が決まります。
@@ -818,7 +822,19 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 
 異なる ESI で sequence number が同じ場合、GoBGP は自 PE の経路を残します。
 受信側の Vinbero は異なる segment の受信経路から選ぶときに、next hop のアドレスが小さい PE を優先します。
-tc モードで segment の port にホストが戻ったときは、引き続き bridge の学習通知がなければ引き継げません。
+
+どちらのモードでも、ホストが送った unicast フレームが core を通って同じ segment の別の PE に届くことがあります。
+End.DT2U は、受信側で最後に学習してから 30 秒未満の動的な local entry を次の条件で残します。
+entry に記録した port と VLAN が `--auto-esi-routes` を有効にした segment の回線を指し、外側の送信元がその segment のメンバーの RT4 の next hop と一致する場合です。
+core から届いたフレームでは学習時刻を更新しません。両方の PE がホストの移動とみなさずに RT2 を維持できます。
+
+ホストが送信側 PE の別の回線へ移動すると、受信側 PE がローカルで最後に学習してから 30 秒以上経った後、最初に core から届くフレームで entry を置き換えられます。
+segment 外の PE から届いたときは最初のフレームで置き換えられます。
+この PE を通るホストの送信間隔が 30 秒以上になると、local entry が remote に変わり、次の FDB 照合で RT2 を取り下げることがあります。
+RT4 の next hop とカプセル化の送信元が異なる場合や、回線が複数ある port で entry に回線の VLAN が残っていない場合も同様です。
+End.DT2U は port と VLAN だけで回線を検索します。
+そのため、port しか分からず VLAN が 0 の entry は別の BD のタグなし回線に一致することがあります。
+その回線の segment でこの設定が有効で、送信元がそのメンバーなら、移動の検出が最大 30 秒遅れます。
 
 ある domain で稼働中の最後の回線が停止するか削除されると、その per-EVI RT1 を取り下げます。
 広告対象がなくなるときは、ほかの PE がすべての alias group から自 PE を一度に外せるように、先に per-ES RT1 を取り下げます。

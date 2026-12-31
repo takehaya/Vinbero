@@ -49,7 +49,7 @@ func (w *FDBWatcher) learnTCHeld(ev bpf.FdbEvent, lookup func(bpf.FdbEvent) int)
 		return
 	}
 	if c.ClaimHeldMAC(ev.BdID, ev.MAC, peer, func() bool {
-		local, err := w.mapOps.LearnFdb(ev.BdID, ev.MAC, ev.Oif, true)
+		local, err := w.mapOps.LearnTCHeldFdb(ev)
 		if err != nil {
 			w.logger.Debug("learn held MAC", zap.Error(err))
 		}

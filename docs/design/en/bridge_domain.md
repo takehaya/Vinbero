@@ -218,13 +218,18 @@ End.DT2 can learn a remote MAC only if the frame's outer source matches a revers
 
 End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with this PE, because the frame may come from a host on that segment, which is local here. If such an operator peer sends no RT2 for a single-homed host, End.DT2 can still learn the host's unicast source MAC from a frame it receives. Frames to that host are flooded until then. End.DT2M can learn from BUM frames sent by peers that share no segment with this PE.
 
+End.DT2U can also receive a shared host's frame from another member.
+It keeps a dynamic local entry less than 30 seconds old when the recorded circuit has `--auto-esi-routes` and the outer source matches an RT4 member of that segment.
+Only a local learn renews this interval.
+
 For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base. If they differ, vinberod can warn and still advertise the route. The receiver can install the RT2 MAC in the FDB even when the frame's source misses the reverse key.
 
 ### A frame from the core gets the tag of its circuit
 
 A local entry also records the VLAN of the circuit its MAC is behind, stored in the two bytes where a remote entry keeps its `peer_index`. The value is 0 for an untagged circuit or when there is no circuit. XDP learning writes the VLAN of the circuit the frame came in on, and writes it again when the host moves to another circuit of the same port. Only a move to another port is reported to the control plane, because the advertised MAC stays the same.
 
-The bridge watcher in tc mode, a MAC takeover and a static entry created with `FdbCreate` identify only the port and BD. If the port has exactly one circuit in that BD, they record its VLAN; otherwise they record 0. This also applies when the watcher replays a bridge entry. For example, if a host sends untagged frames on a port whose only circuit in the BD uses VLAN 200, a bridge entry for that host selects VLAN 200 too. Write a static entry again to pick up a change in the port's circuits.
+A bridge learn, a takeover through an xdp-mode report and a static entry created with `FdbCreate` identify only the port and BD. If the port has exactly one circuit in that BD, they record its VLAN; otherwise they record 0. This also applies when the watcher replays a bridge entry. For example, if a host sends untagged frames on a port whose only circuit in the BD uses VLAN 200, a bridge entry for that host selects VLAN 200 too. Write a static entry again to pick up a change in the port's circuits.
+A tc report for a matching automatic segment carries the ingress VLAN, which the watcher records even on a port with several circuits.
 
 When End.DT2U, or End.DT2M on an FDB hit, sends a frame without a tag to a local entry whose VLAN is not 0, and `{port, VLAN}` is still a circuit of the BD, it adds an 802.1Q tag with that VLAN and priority 0 before the redirect. This is how a host behind a `{port, VLAN}` circuit receives what another PE sends untagged: a frame routed by asymmetric IRB, which leaves the ingress PE without a tag, or a frame from an untagged circuit of the BD on the other PE.
 
@@ -234,13 +239,15 @@ The tag belongs to the circuit, and only the PE holding the circuit knows it. RF
 
 Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned about a MAC behind PE3. Local frames do not refresh a remote entry's age either, so frames from a host that moved here do not keep its remote entry alive.
 
-How the control plane takes a MAC over depends on the mode. An xdp-mode BD uses the held-MAC notification from XDP, and a tc-mode BD uses the bridge's notification. If takeover does not occur and `fdb_aging_seconds` is above 0, a dynamically learned remote entry ages out and the host's next frame learns it as local.
+How the control plane takes a MAC over depends on the mode. An xdp-mode BD uses the held-MAC notification from XDP, and a tc-mode BD uses a bridge notification or an XDP report for a received RT2. If takeover does not occur and `fdb_aging_seconds` is above 0, a dynamically learned remote entry ages out and the host's next frame learns it as local.
 
 With `fdb_aging_seconds: 0`, a learned remote entry never ages out. It keeps its place until the control plane takes the MAC over, removes it with the peer behind it, or overwrites it with another PE's RT2, and it counts against the BD's `max_learned_macs` while it stays. Remote entries installed by BGP or control plane plugins are static. They never age out or count toward this limit, regardless of `fdb_aging_seconds`. A BD that fills with learned remote entries takes no new local MAC into `fdb_map`: an xdp-mode BD floods frames to that MAC, and neither mode advertises its RT2.
 
 A source MAC with the group bit set (broadcast or multicast) names no single host and is not learned, locally or from the core. A frame addressed to a group MAC is flooded without an FDB lookup.
 
-In a tc-mode BD, a MAC that the kernel bridge reports learning on a port replaces a remote entry that End.DT2 learned, and takes over a received RT2 entry via MAC Mobility; see [srv6_bgp.md](./srv6_bgp.md#mac-mobility). Even when a returning host causes the bridge to refresh its row silently, XDP can still report the source held by a received RT2 if the AC port itself belongs to the BD's bridge and the AC is outside any local Ethernet Segment. On a segment, only a live bridge learning notification can trigger takeover.
+In tc mode a live bridge learn can replace a remote entry learned by End.DT2 or take over a received RT2 through [MAC Mobility](./srv6_bgp.md#mac-mobility).
+If the bridge refreshes its entry silently, XDP can still report the return when the AC port itself belongs to the BD's bridge.
+On an Ethernet Segment this requires `--auto-esi-routes` and a remote entry with the same nonzero ESI.
 
 ### Local entries of the bridge and ageing
 

@@ -471,3 +471,43 @@ func TestLearnedOnSegment(t *testing.T) {
 		t.Fatal("a row that names its circuit follows the others of the port")
 	}
 }
+
+// A tc report names a tagged AC even on a mixed port. A local row that
+// lost that tag would both advertise zero and take the next core learn.
+func TestTCHeldSegmentCircuit(t *testing.T) {
+	f := newFdbAtomicFixture(t)
+	m := f.h.mapOps
+	es := &EsiEntry{LocalAttached: 1}
+	es.SetAutoESIRoutes(true)
+	id := [ESILen]byte{0, 1}
+	must(t, "segment", m.CreateEsi(id, es))
+	must(t, "other circuit", m.CreateHeadendL2(1, 200, headendL2TestEntry(100), [ESILen]byte{}))
+	must(t, "segment circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
+	peer, _ := ParseIPv6("fd00:1:1::1")
+	must(t, "member", m.CreateEsiPeer(id, peer))
+	ev := FdbEvent{Kind: FdbEventTCHeld, BdID: 100, Oif: 1, VLAN: 100, MAC: f.mac}
+	if ok, err := m.LearnTCHeldFdb(ev); err != nil || !ok || !m.LearnedOnSegment(100, f.mac, id) {
+		t.Fatalf("circuit learn: %t %v", ok, err)
+	}
+	before, err := m.GetFdb(100, f.mac)
+	must(t, "local", err)
+	f.h.run(f.remote[0]) // End.DT2U with an SRH
+	if got, err := m.GetFdb(100, f.mac); err != nil || *got != *before || got.PeerIndex != 100 {
+		t.Fatalf("changed local row: %+v %v", got, err)
+	}
+	f.h.run(f.remote[1])
+	if got, err := m.GetFdb(100, f.mac); err != nil || got.IsRemote == 0 || got.PeerIndex != 1 {
+		t.Fatalf("missed move: %+v %v", got, err)
+	}
+	ev.VLAN = 200
+	if ok, err := m.LearnTCHeldFdb(ev); err != nil || !ok {
+		t.Fatalf("plain: %t %v", ok, err)
+	}
+	if _, vlan := fdbVlan(t, f.h, 100, f.mac); vlan != 0 {
+		t.Fatalf("plain multi-AC VLAN %d", vlan)
+	}
+	ev.BdID = 101
+	if ok, err := m.LearnTCHeldFdb(ev); err != nil || ok {
+		t.Fatalf("changed domain: %t %v", ok, err)
+	}
+}

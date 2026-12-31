@@ -122,7 +122,10 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 
 broadcast や multicast など group bit が立った送信元 MAC は学習しません。group MAC 宛てのフレームは FDB を引かずに flood します。kernel の bridge が port で学習したと通知した MAC はリモートエントリを置き換え、受信した RT2 も MAC Mobility で更新されます。詳細は [MAC Mobility](srv6_bgp.md#mac-mobility) を参照してください。
 
-tc モードでは、ホストが元の port に戻って bridge が通知を出さずにエントリを更新した場合でも、XDP の通知により受信済み RT2 から MAC を引き継げます。ただし AC の port 自体がその BD の bridge に属し、AC が自 PE のどの Ethernet Segment にも属していないことが条件です。Ethernet Segment 上では、bridge が MAC を学習したときの通知でのみ引き継ぎます。
+tc モードでは bridge が通知なしで entry を更新しても、XDP が受信 RT2 の持つ MAC の復帰を通知できます。
+AC の port を BD の bridge に所属させてください。
+Ethernet Segment 上では、`--auto-esi-routes` が有効で、受信 RT2 の ESI が回線の 0 以外の ESI と一致することも必要です。
+どちらのモードでも、この設定が有効な回線で外側の送信元が同じ segment のメンバーの RT4 の next hop と一致すると、End.DT2U は最後にローカルで学習してから 30 秒間、動的な local entry を残します。
 
 ### BPF map
 

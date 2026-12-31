@@ -710,6 +710,7 @@ _Static_assert(sizeof(struct esi_peer_key) == 32, "ESI peer key must be 32 bytes
 // RFC 7432 Ethernet Segment master table value.
 // local_pe_src_addr is captured on EsCreate (not hard-coded via const volatile)
 // so one BPF image can serve any number of SIDs without a reload.
+#define ESI_AUTO_ROUTES 0
 struct esi_entry {
     __u8 local_attached;           // 1 if this PE attaches to the ES
     __u8 redundancy_mode;          // enum esi_redundancy_mode
@@ -717,7 +718,7 @@ struct esi_entry {
     __u8 df_ready;
     __u8 df_count;
     __u8 df_rank;
-    __u8 _pad[2];
+    __u8 _pad[2];                 // _pad[ESI_AUTO_ROUTES] mirrors EsiEntry.AutoESIRoutes
     __u8 df_pe_src_addr[IPV6_ADDR_LEN];    // current DF (all-zero = not configured)
     __u8 local_pe_src_addr[IPV6_ADDR_LEN]; // this PE's H.Encaps.L2 source for this ES
 } __attribute__((packed));

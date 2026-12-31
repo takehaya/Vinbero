@@ -61,6 +61,7 @@ type macSinkEntry struct {
 // fdbMapOps is the subset of *bpf.MapOperations the FDBWatcher needs, narrowed
 // to an interface so the watcher is unit-testable without a live BPF map.
 type fdbMapOps interface {
+	LearnTCHeldFdb(bpf.FdbEvent) (bool, error)
 	GetHeadendL2(ifindex uint32, vlanID uint16) (*bpf.HeadendEntry, error)
 	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
 	GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error)

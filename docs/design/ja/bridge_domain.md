@@ -214,13 +214,18 @@ End.DT2 がリモート MAC を学習するには、フレームの外側送信�
 
 End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは MAC を学習しません。そのフレームは segment 上のホストから届いた可能性があり、この PE にとってローカルなホストだからです。このような運用者 peer が配下の single-homed ホストの RT2 を送らなくても、End.DT2 が受信フレームの送信元 unicast MAC を学習できます。それまではそのホスト宛てのフレームを flood します。segment を共有しない peer からの BUM フレームなら End.DT2M も学習できます。
 
+End.DT2U でも同じ segment の別の PE からホストのフレームが届くことがあります。
+動的な local entry に記録した回線で `--auto-esi-routes` が有効で、外側の送信元がその segment の RT4 で分かるメンバーと一致すれば、ローカルで学習してから 30 秒未満の entry を残します。
+この期間を延ばすのはローカルでの学習だけです。
+
 End.DT2 で MAC を学習させるには、送信側 PE で `source_locator` と `default_locator` の base を揃えてください。値が異なっていても、vinberod は警告を出したうえで経路を広告できます。受信側では、フレームの送信元が逆引きキーと一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 
 ### コアから届くフレームに回線の tag を付ける
 
 ローカルエントリには、MAC が属する回線の VLAN も記録します。格納場所は、リモートエントリが `peer_index` に使う 2 byte の領域です。untagged 回線や回線がない場合は 0 になります。XDP の学習はフレームが入ってきた回線の VLAN を記録し、ホストが同じポートの別回線へ移ると書き換えます。広告する MAC は変わらないため、control plane へ通知するのは別ポートへの移動だけです。
 
-tc モードの bridge からの学習、MAC の引き継ぎ、`FdbCreate` による静的エントリの作成では、ポートと BD だけが分かります。そのポートに該当 BD の回線が 1 つだけある場合はその VLAN を記録し、回線がない場合や複数ある場合は 0 を記録します。bridge の FDB を読み直すときも同じです。たとえば、その BD の回線が VLAN 200 の 1 つだけなら、tag なしフレームを送るホストを bridge が学習したときもエントリには VLAN 200 が入ります。静的エントリに回線の変更を反映するには、エントリを書き直してください。
+tc モードの bridge からの学習、xdp モードの通知による MAC の引き継ぎ、`FdbCreate` による静的エントリの作成では、ポートと BD だけが分かります。そのポートに該当 BD の回線が 1 つだけある場合はその VLAN を記録し、回線がない場合や複数ある場合は 0 を記録します。bridge の FDB を読み直すときも同じです。たとえば、その BD の回線が VLAN 200 の 1 つだけなら、tag なしフレームを送るホストを bridge が学習したときもエントリには VLAN 200 が入ります。静的エントリに回線の変更を反映するには、エントリを書き直してください。
+一方、tc モードで自動広告を有効にした segment の ESI と一致する RT2 から MAC を引き継ぐときは、回線が複数あっても XDP の通知にある VLAN を記録します。
 
 End.DT2U と、FDB に一致したときの End.DT2M は、tag のないフレームを VLAN 非ゼロのローカルエントリへ送る際に tag を補います。`{port, VLAN}` がまだその BD の回線であれば、redirect 前にその VLAN（優先度 0）の 802.1Q tag を付けます。これにより、`{port, VLAN}` 回線配下のホストが、他 PE から tag なしで届いたフレームを受け取れます。非対称 IRB でルーティングしたフレーム（入口 PE を tag なしで送出）や、他 PE の untagged 回線から来たフレームがこれに当たります。
 
@@ -230,13 +235,15 @@ tag は回線に固有であり、それを知っているのは回線を持つ 
 
 XDP のローカル学習はリモートエントリを上書きしません。End.DT2 で PE3 の先にいると学習した MAC の記録が、H.Encaps.L2 側のローカル学習で壊されるのを防ぐためです。ローカルフレームはリモートエントリの経過時間も更新しないため、自 PE へ移ってきたホストのフレームがリモートエントリを生かし続けることはありません。
 
-control plane が MAC を引き継ぐ契機はモードで異なります。xdp モードの BD では学習で置き換えられない MAC の通知を使い、tc モードの BD では bridge の通知を使います。引き継ぎが起きない場合、`fdb_aging_seconds` が 0 より大きければ動的に学習したリモートエントリは ageing で消え、ホストの次のフレームでローカルとして学習されます。
+control plane が MAC を引き継ぐ契機はモードで異なります。xdp モードの BD では学習で置き換えられない MAC の通知を使い、tc モードの BD では bridge の通知か、受信 RT2 に対する XDP の通知を使います。引き継ぎが起きない場合、`fdb_aging_seconds` が 0 より大きければ動的に学習したリモートエントリは ageing で消え、ホストの次のフレームでローカルとして学習されます。
 
 `fdb_aging_seconds: 0` の場合、動的に学習したリモートエントリは ageing で消えません。control plane による引き継ぎ、背後 peer の削除、または別 PE の RT2 による上書きまで残り続け、BD の `max_learned_macs` の枠を 1 つ消費します。BGP や control plane plugin が登録したリモートエントリは静的です。`fdb_aging_seconds` にかかわらず ageing の対象外で、この枠も使いません。動的に学習したリモートエントリで枠が埋まった BD は新しいローカル MAC を `fdb_map` に取り込みません。その結果、xdp モードでは該当 MAC 宛てのフレームが flood され、どちらのモードでもその MAC の RT2 は広告されません。
 
 group bit の立った送信元 MAC（broadcast と multicast）は単一ホストを指さないため、ローカルでもコアからでも学習しません。group MAC 宛てのフレームは FDB を引かず flood します。
 
-tc モードの BD では、カーネルの bridge がポートでの学習を通知した MAC が End.DT2 のリモートエントリを置き換えます。受信した RT2 エントリに対しても MAC Mobility で切り替わります。詳細は [srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照してください。ホストが元のポートへ戻って bridge が通知を出さずにエントリを更新した場合でも、条件を満たせば XDP の通知で受信 RT2 から MAC を引き継げます。条件は、AC のポート自体がその BD の bridge に属し、AC が自 PE のどの Ethernet Segment にも属していないことです。segment 上では、bridge が MAC を学習したときの通知でのみ引き継ぎます。
+tc モードで bridge が MAC の学習を通知すると、End.DT2 で学習した remote entry を置き換えるか、[MAC Mobility](./srv6_bgp.md#mac-mobility) で受信 RT2 から MAC を引き継ぎます。
+bridge が通知なしで entry を更新しても、AC の port 自体が BD の bridge に属していれば XDP がホストの復帰を通知できます。
+Ethernet Segment 上では、`--auto-esi-routes` が有効で、remote entry の ESI が回線の 0 以外の ESI と一致することも必要です。
 
 ### bridge の local エントリーと ageing
 

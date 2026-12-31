@@ -32,6 +32,10 @@ type l2PortKey struct {
 func (m *MapOperations) circuitVlan(bd uint16, ifindex uint32) uint16 {
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
+	return m.circuitVlanLocked(bd, ifindex)
+}
+
+func (m *MapOperations) circuitVlanLocked(bd uint16, ifindex uint32) uint16 {
 	if m.circuitVlans == nil && !m.loadCircuitVlansLocked() {
 		return 0
 	}

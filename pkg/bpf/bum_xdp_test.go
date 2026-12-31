@@ -590,8 +590,21 @@ func TestTCHeldReport(t *testing.T) {
 		// Even a static RT2 with no ESI can be from another PE on
 		// this AC's segment. Suppress it before spending the budget.
 		ac := buildHeadendL2Key(1, 100)
-		must(t, "AC on a segment", h.objs.HeadendL2ExtMap.Put(ac, &BpfHeadendL2ExtVal{Esi: [ESILen]byte{0, 1}}))
+		esi := [ESILen]byte{0, 1}
+		must(t, "AC on a segment", h.objs.HeadendL2ExtMap.Put(ac, &BpfHeadendL2ExtVal{Esi: esi}))
+		es := &EsiEntry{LocalAttached: 1}
+		es.SetAutoESIRoutes(true)
+		must(t, "enable automatic routes", h.mapOps.CreateEsi(esi, es))
 		report(false)
+		remote.Esi = esi
+		remote.Esi[9] = 1
+		must(t, "different ESI", h.objs.FdbMap.Put(key, &remote))
+		report(false)
+		remote.Esi = esi
+		must(t, "matching ESI", h.objs.FdbMap.Put(key, &remote))
+		report(true)
+		report(false)
+		must(t, "expire segment report", h.objs.FdbHeldEventMap.Delete(key))
 		must(t, "remove the segment", h.objs.HeadendL2ExtMap.Delete(ac))
 		report(true)
 		report(false)
