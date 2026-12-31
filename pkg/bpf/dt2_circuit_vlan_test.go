@@ -444,6 +444,11 @@ func TestLearnedOnSegment(t *testing.T) {
 	if m.LearnedOnSegment(100, other, esi) {
 		t.Fatal("matched a circuit the domain does not have")
 	}
+	must(t, "circuit of another domain", m.CreateHeadendL2(7, 100, headendL2TestEntry(101), esi))
+	if m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("matched a circuit of another domain")
+	}
+	must(t, "delete it", m.DeleteHeadendL2(7, 100))
 	must(t, "mixed port", m.CreateHeadendL2(7, 100, headendL2TestEntry(100), [ESILen]byte{}))
 	if m.LearnedOnSegment(100, mac, esi) || m.LearnedOnSegment(100, other, esi) {
 		t.Fatal("ambiguous port treated as shared")
@@ -452,6 +457,11 @@ func TestLearnedOnSegment(t *testing.T) {
 	must(t, "both circuits on the segment", m.CreateHeadendL2(7, 100, headendL2TestEntry(100), esi))
 	if !m.LearnedOnSegment(100, mac, esi) || !m.LearnedOnSegment(100, other, esi) {
 		t.Fatal("a port with all circuits on the segment does not match")
+	}
+	must(t, "delete untagged", m.DeleteHeadendL2(7, 0))
+	must(t, "untagged circuit on no segment", m.CreateHeadendL2(7, 0, headendL2TestEntry(100), [ESILen]byte{}))
+	if m.LearnedOnSegment(100, mac, esi) || !m.LearnedOnSegment(100, other, esi) {
+		t.Fatal("a row that names its circuit follows the others of the port")
 	}
 	must(t, "delete tagged", m.DeleteHeadendL2(7, 100))
 	must(t, "remote", h.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{IsRemote: 1, Oif: 7}))

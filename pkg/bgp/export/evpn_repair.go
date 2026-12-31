@@ -165,7 +165,7 @@ func (e *EVPNExporter) repairOriginLocked(bd uint16, st *bdState, key bgp.EVPNMA
 	f, at, _ := e.rt2FactsLocked(bd, st, key.MAC)
 	d := decideRT2(f)
 	c, _, _ := e.circuitLocked(bd, at)
-	if !f.row.local() || !d.advertise || !c.up || c.esi == (esiID{}) {
+	if !f.row.local() || !c.up || c.esi == (esiID{}) {
 		return o, physical, false
 	}
 	// A pin stands on a segment with the option. An entry of another owner

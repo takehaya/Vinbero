@@ -62,7 +62,7 @@ func repairSetup(t *testing.T) (*EVPNExporter, *repairRecorder, *repairOps) {
 // Change one fact between the snapshot and revalidation. These are legacy
 // exports with a zero wire ESI, where the local evidence matters most.
 func TestAutoESIDelayedRepair(t *testing.T) {
-	for _, test := range []string{"valid", "generation", "drain", "duplicate", "reservation", "cap", "missing", "static", "remote", "owner", "error", "no ESI", "detached", "single active", "wrong port", "wrong VLAN", "wrong BD", "ambiguous", "same segment", "down", "zero", "opt in", "withdrawn", "queued", "new origin", "IP gone", "IRB unready", "IP queued"} {
+	for _, test := range []string{"valid", "generation", "drain", "duplicate", "reservation", "cap", "missing", "static", "remote", "owner", "error", "no ESI", "detached", "single active", "wrong port", "wrong VLAN", "wrong BD", "ambiguous", "same segment", "down", "zero", "opt in", "opt in, rewrite failed", "withdrawn", "queued", "new origin", "IP gone", "IRB unready", "IP queued"} {
 		t.Run(test, func(t *testing.T) {
 			e, r, ops := repairSetup(t)
 			e.OnLocalMAC(100, adMAC, true)
@@ -121,6 +121,12 @@ func TestAutoESIDelayedRepair(t *testing.T) {
 				e.CircuitChanged(7, 10, 100, esiID{}, true)
 			case "opt in":
 				attachAD(t, e)
+			case "opt in, rewrite failed":
+				r.macErr = fmt.Errorf("busy")
+				attachAD(t, e)
+				if st.advertised[k.key] != k.origin {
+					t.Fatal("expected a failed rewrite")
+				}
 			case "withdrawn":
 				delete(st.local, k.key)
 			case "queued":
