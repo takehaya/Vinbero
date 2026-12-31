@@ -188,6 +188,9 @@ func (s *HeadendL2Server) HeadendL2Create(
 	ctx context.Context,
 	req *connect.Request[v1.HeadendL2CreateRequest],
 ) (*connect.Response[v1.HeadendL2CreateResponse], error) {
+	if len(req.Msg.HeadendL2S) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("headend_l2s must contain at least one entry"))
+	}
 	resp := &v1.HeadendL2CreateResponse{
 		Created: make([]*v1.HeadendL2, 0),
 		Errors:  make([]*v1.OperationError, 0),

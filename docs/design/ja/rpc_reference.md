@@ -148,6 +148,9 @@ Connect Go の JSON コーデックは既定で `protojson.UnmarshalOptions{Disc
 
 ### 一括操作と OperationError による部分成功
 
+`SidFunctionCreate` の `sid_functions` と `HeadendL2Create` の `headend_l2s` には、それぞれ 1 件以上の項目が必要です。
+一覧を省略するか空にすると、`invalid_argument`（HTTP 400）が返ります。
+
 `repeated` な入力を受け取る一括操作 RPC（`SidFunctionCreate`、`Headendv4Create`、`VrfCreate`、`LocatorCreate`、`VrfBgpBind`、`BgpAdvertise*`、`SrPolicyCreate`、`MupCreate` など）は、一部またはすべての項目が失敗しても RPC 自体は HTTP `200 OK` で応答し、失敗した項目を `OperationError` の配列（`errors`）に格納します。
 
 `proto/vinbero/v1/enums.proto` における `OperationError` の定義は `trigger_prefix`（string、tag 1）と `reason`（string、tag 2）の 2 フィールドです。`trigger_prefix` には、prefix 以外をキーとするリソースでは VRF 名、locator 名、ESI、BD ID、`(table_id, vlan_id)`、`(interface_name, vlan_id)`、BGP NLRI キーなどの識別子が入ります。

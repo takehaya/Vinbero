@@ -148,6 +148,9 @@ When writing raw JSON requests, always use exact proto field names and full `SCR
 
 ### Batch operations and partial success with OperationError
 
+`SidFunctionCreate` requires at least one entry in `sid_functions`, and `HeadendL2Create` requires at least one in `headend_l2s`.
+An omitted or empty list returns `invalid_argument` (HTTP 400).
+
 Bulk RPCs that accept a `repeated` list (`SidFunctionCreate`, `Headendv4Create`, `VrfCreate`, `LocatorCreate`, `VrfBgpBind`, `BgpAdvertise*`, `SrPolicyCreate`, `MupCreate`, and related delete/withdraw methods) return HTTP `200 OK` even when some or all items fail. Each failed item is reported in the `errors` array as an `OperationError`.
 
 In `proto/vinbero/v1/enums.proto`, `OperationError` has two fields: `trigger_prefix` (string, tag 1) and `reason` (string, tag 2). For non-prefix resources, `trigger_prefix` holds the item's identifier, such as a VRF name, locator name, ESI, BD ID, `(table_id, vlan_id)`, `(interface_name, vlan_id)`, or BGP NLRI key.
