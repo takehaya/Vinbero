@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
@@ -287,6 +288,39 @@ func TestDFLinkSnapshotMACs(t *testing.T) {
 				t.Fatalf("down circuit left routes after replay: RT2 withdrawals %v RT4 withdrawals %v", a.withdrawn, a.withdrawnES)
 			}
 		})
+	}
+}
+
+func TestDFLinkSnapshotUnknownHost(t *testing.T) {
+	e, r, ops := repairSetup(t)
+	e.CircuitChanged(7, 10, 0, esiID{}, false)
+	if err := e.StartSegmentInputs(false, func() error { return errors.New("read circuits") }); err != nil {
+		t.Fatal(err)
+	}
+	attachAD(t, e)
+	e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
+	delete(ops.entries, adMAC.String())
+	ip := netip.MustParseAddr("192.0.2.10")
+	release := e.ReserveSegmentRoutes(&netresource.ManagedBgpRoutes{
+		EvpnMac: []netresource.ManagedBgpEvpnMac{{RD: evpnTestBinding().RD, MAC: adMAC.String(), IPAddr: ip.String()}},
+	})
+	e.OnLocalNeigh(100, adMAC, ip, true)
+	if len(r.pushed) != 0 {
+		t.Fatal("took the operator's saved host route during replay")
+	}
+	release()
+	if len(r.pushed) != 1 || r.pushed[0].ESI != (esiID{}) {
+		t.Fatalf("want one host with ESI zero, got %+v", r.pushed)
+	}
+	// The peer's route can arrive before the circuit list is readable.
+	e.repairMACs(t.Context())
+	if len(r.withdrawn) != 0 || r.probes != 0 {
+		t.Fatal("a domain without known circuits needs no publication probes")
+	}
+	ops.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+	e.repairMACs(t.Context())
+	if len(r.withdrawn) != 1 || r.withdrawn[0].IPAddr != ip.String() {
+		t.Fatalf("did not yield the host to the other member: %+v", r.withdrawn)
 	}
 }
 
