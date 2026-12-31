@@ -117,6 +117,27 @@ settings:
 
 Without it, `vinbero stats show` and `stats slot show` return all zeros. For what each counter means, how to narrow down a problem, and per-packet tracing with `bpf-ninja`, see [troubleshooting.md](troubleshooting.md).
 
+### `settings.empty_plugin_slots`
+
+```yaml
+settings:
+  empty_plugin_slots:
+    - {map_type: endpoint, slot: 32, action: drop}
+    - {map_type: headend_v4, slot: 16, action: linux}
+    - {map_type: headend_v6, slot: 16, action: auto}
+```
+
+At startup, `vinberod` reads one action per program array and slot. It applies to every VRF sharing the slot and survives plugin removal. Use slots 32–63 for `endpoint` and 16–31 for each of `headend_v4` and `headend_v6`. The first valid record for each pair wins. The daemon warns with the zero-based index of each invalid or duplicate record and skips it.
+
+- `auto` (the default) checks the ingress port’s FIB for an initial SID or global L3 headend. It drops traffic the port would forward as received. Other packets continue to the headend stage after a SID or pass to Linux after a headend. Tenant L3 headends pass directly to Linux.
+- `drop` skips the FIB lookup and drops the packet. With statistics enabled it increments `SLOT_EMPTY_DROP`.
+- `linux` passes directly to Linux, skipping both the FIB lookup and any covering headend. Linux may forward without the tunnel, so the daemon warns once per slot at startup.
+
+`auto` cannot see a VRF behind a VLAN device, bridge or macvlan. Choose `drop` or `linux` to make the decision independent of the port’s FIB. L2, IRB and handoffs to another local SID still drop on an empty slot. See [VRF routing](vrf.md).
+
+Replace a live plugin by registering it again in the same slot without unregistering first.
+Choose `drop` if the plugin must run, and choose `linux` only if every entry sharing the slot can safely use the host’s routes.
+
 ### `settings.pin_maps.*`
 
 This option pins the control-state BPF maps under `/sys/fs/bpf/` so that their data survives a daemon restart. It is disabled by default, which keeps the maps in memory as before. See [persistence.md](persistence.md) for details and operational caveats.

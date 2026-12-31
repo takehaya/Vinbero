@@ -170,7 +170,7 @@ IPv4 トラフィックを SRv6 バックボーンに挿入します。`trigger_
 
 `mode` は、対象 map の `PROG_ARRAY` に組み込み program がある値と plugin slot（`16-31`）だけを受け付けます。`UNSPECIFIED`、IPv4 の `H.Insert`、L2 の mode などは作成時に拒否します。作成時点では slot に plugin が登録済みかどうかを検査しません。
 
-登録前の間、global VRF の entry では kernel が転送するパケットを encap なしで送出しないよう `SLOT_EMPTY_DROP` で drop します。自ノード宛てや経路不明のパケットなど転送対象外は kernel へ渡します。tenant VRF の entry のパケットも kernel がその VRF で経路を引きます。ただし IRB のパケットは tail call に失敗した時点で `PKT_PARSE_DROP` で drop します。カウンタの内訳は [troubleshooting.md](troubleshooting.md#ingress-vrf--パース--srh--hop-limit) を参照してください。
+以下は [`settings.empty_plugin_slots`](configuration.md#settingsempty_plugin_slots) が既定の `auto` の場合です。登録前の間、global VRF の entry では kernel が転送するパケットを encap なしで送出しないよう `SLOT_EMPTY_DROP` で drop します。自ノード宛てや経路不明のパケットなど転送対象外は kernel へ渡します。tenant VRF の entry のパケットも kernel がその VRF で経路を引きます。ただし IRB のパケットは tail call に失敗した時点で `PKT_PARSE_DROP` で drop します。カウンタの内訳は [troubleshooting.md](troubleshooting.md#ingress-vrf--パース--srh--hop-limit) を参照してください。
 
 | service と `mode` | `segments` の個数 | `src_addr` の検査 |
 |---|---|---|
@@ -320,7 +320,7 @@ plugin の実装には出口の制約があります。すべての出口で `ta
 
 `PluginUnregister` は SID・L3 headend entry・BD peer がその slot を参照していても拒否せず、その slot 向けに確保した独立 aux も解放しません。独立 aux が残っていれば警告をログに出すため、`PluginAuxFree` または `PluginAuxPurge` で解放します。
 
-slot が空の間、最初の dispatch に失敗したパケットのうち kernel が転送するものは `SLOT_EMPTY_DROP` で drop します。headend entry では転送しないパケットをそのまま kernel へ渡し、SID では後段の global VRF の `headend_v6_map` を引いて一致しなければ kernel へ渡します。SRH が無いとき、endpoint の plugin slot に入るのは内側が IPv4・IPv6・Ethernet のパケットだけです。behavior から次の local SID への引き渡しに失敗したパケットは drop し、`LOCAL_HANDOFF_DROP` を数えます。tenant VRF の L3 headend entry のパケットは通常 kernel がその VRF で経路を引きます。ただし IRB のパケットは tail call に失敗した時点で `PKT_PARSE_DROP` で drop します。空の `headend_l2` slot を使う BD peer 宛ての既知ユニキャストも `PKT_PARSE_DROP` で drop されます。
+以下は [`settings.empty_plugin_slots`](configuration.md#settingsempty_plugin_slots) が既定の `auto` の場合です。slot が空の間、最初の dispatch に失敗したパケットのうち kernel が転送するものは `SLOT_EMPTY_DROP` で drop します。headend entry では転送しないパケットをそのまま kernel へ渡し、SID では後段の global VRF の `headend_v6_map` を引いて一致しなければ kernel へ渡します。SRH が無いとき、endpoint の plugin slot に入るのは内側が IPv4・IPv6・Ethernet のパケットだけです。behavior から次の local SID への引き渡しに失敗したパケットは drop し、`LOCAL_HANDOFF_DROP` を数えます。tenant VRF の L3 headend entry のパケットは通常 kernel がその VRF で経路を引きます。ただし IRB のパケットは tail call に失敗した時点で `PKT_PARSE_DROP` で drop します。空の `headend_l2` slot を使う BD peer 宛ての既知ユニキャストも `PKT_PARSE_DROP` で drop されます。
 
 ### plugin aux (SID 単位の設定値)
 

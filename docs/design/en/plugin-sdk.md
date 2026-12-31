@@ -577,7 +577,12 @@ A plugin slot is empty before a plugin is registered in it, after `plugin unregi
 
 Without an SRH, a packet reaches a plugin's `endpoint` slot only when its payload is IPv4, IPv6 or Ethernet; another payload continues to the headend stage from ingress, or returns to the kernel from a re-dispatch, without visiting the slot.
 
-Packets that match an entry pointing at an empty slot are handled as follows:
+Replace a live plugin by registering it again in the same slot without unregistering first.
+Choose `drop` if the plugin must run, and choose `linux` only if every entry sharing the slot can safely use the host’s routes.
+
+Use [`settings.empty_plugin_slots`](configuration.md#settingsempty_plugin_slots) for initial SID and non-IRB L3 headend dispatch. `drop` always discards the packet. `linux` hands it to Linux immediately, skipping any covering headend. Both bypass the FIB test, which cannot see a VRF behind a VLAN device, bridge or macvlan. A failed context write always drops the packet with `PKT_PARSE_DROP`.
+
+The table shows the default, `auto`. The L2, IRB and local SID handoff results apply to all three actions.
 
 | Entry / dispatch | Fate when the slot is empty |
 |---|---|

@@ -581,7 +581,12 @@ plugin を登録する前、`plugin unregister` の後、または起動時に�
 
 SRH の無いパケットが plugin の `endpoint` slot に届くのは、中身が IPv4、IPv6、Ethernet のときだけです。それ以外は入口では headend の判定に進み、再 dispatch では kernel へ戻り、slot は呼ばれません。
 
-空の slot を指す entry に一致したパケットの扱いは次のとおりです。
+稼働中の plugin を差し替えるときは、先に登録を解除せず、同じ slot に登録し直してください。
+plugin の処理が必須なら `drop` を選びます。`linux` を選べるのは、その slot を共有するすべての entry でホストの経路を使っても安全な場合だけです。
+
+[設定](configuration.md#settingsempty_plugin_slots) の `settings.empty_plugin_slots` で、入口の SID と IRB 以外の L3 headend の動作を選べます。`drop` は常に破棄し、`linux` は後続の headend 判定もせず Linux に渡します。どちらも FIB を引かないので、受信ポートから VLAN device、bridge、macvlan の先の VRF が見えなくても指定どおりに動作します。context の書き込みに失敗した場合は常に `PKT_PARSE_DROP` で破棄します。
+
+次の表は既定の `auto` の動作です。L2、IRB、別のローカル SID への引き渡しはどの設定でも同じです。
 
 | entry / dispatch | slot が空のときの扱い |
 |---|---|

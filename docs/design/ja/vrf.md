@@ -373,6 +373,12 @@ removed the entries an earlier run's BGP applier wrote: BGP is disabled, so noth
 
 `--bgp-enabled` の起動で `settings.graceful_restart.enabled` が有効なときは、同じ ASN の entry を消さずに残します。残るのは VPN の trigger と ECMP group、MUP の downlink と uplink です。EVPN の FDB entry、bridge domain の peer、segment の ECMP group も残します。いずれも経路を受け直すまでそのまま転送を続け、受け直さなかった分は全 neighbor の End-of-RIB の後、または `restart_time_sec` の後に削除します。停止中に binding が変わった場合も、そこまでは前の binding のまま転送します。詳細は [srv6_bgp.md](srv6_bgp.md#graceful-restart) を参照してください。一方、前回の ASN の entry は後で消す主体が無いため、graceful restart でも起動時に削除します。以前の版が flood 用 peer の範囲に書いた Ethernet Segment の peer も、そこを指す FDB entry とともに起動時に削除します。詳細は [persistence.md](persistence.md#graceful-restart-での-evpn-の-entry) を参照してください。
 
+### plugin slot が空のときの経路
+
+[設定](configuration.md#settingsempty_plugin_slots) が `auto`（既定）の場合、入口の SID と global VRF の L3 headend は受信ポートの FIB を調べます。VLAN device、bridge、macvlan に設定した VRF はそこから見えません。たとえば bridge の VRF で Linux が持つ SID 宛てでも、下のポートから main table の転送経路が見えると drop します。tenant VRF の L3 headend は IRB を除いてそのまま Linux に渡します。
+
+`drop` なら必ず破棄し、`linux` なら後続の headend 判定をせず必ず Linux に渡すため、どちらも受信ポートの経路には左右されません。Linux は受信 device と ip rule で table を選びます。開いた VRF table に経路がなければ main table に進むことがあります。unreachable のデフォルト経路で閉じればそこで止まりますが、より具体的な経路があればトンネルを通さずに転送できます。
+
 ## kernel device facet
 
 End.DT4/DT6/DT46 は decap 後に `bpf_fib_lookup(ifindex=VRF device)` で per-VRF FIB を引くため、Linux VRF device が必要です。この device の lifecycle を VRF オブジェクトが管理します。

@@ -117,6 +117,27 @@ settings:
 
 有効化しないと `vinbero stats show` / `stats slot show` は全ゼロを返します。各カウンタの意味と切り分け手順、`bpf-ninja` を使ったパケット単位の追跡については [troubleshooting.md](troubleshooting.md) を参照してください。
 
+### `settings.empty_plugin_slots`
+
+```yaml
+settings:
+  empty_plugin_slots:
+    - {map_type: endpoint, slot: 32, action: drop}
+    - {map_type: headend_v4, slot: 16, action: linux}
+    - {map_type: headend_v6, slot: 16, action: auto}
+```
+
+`vinberod` は起動時に、空の plugin slot ごとにパケットの扱いを決めます。同じ `map_type` と `slot` を使う全 VRF の entry に適用し、plugin の登録を解除しても設定は残ります。`endpoint` は 32〜63、`headend_v4` と `headend_v6` はそれぞれ 16〜31 を指定できます。組ごとに最初の有効な設定を使い、重複や不正な項目は 0 から数えた位置を警告に出して読み飛ばします。
+
+- `auto`（省略時）は、入口の SID と global VRF の L3 headend で受信ポートの FIB を引きます。そのまま転送されそうなパケットは drop し、それ以外は SID なら後続の headend 判定へ、headend なら Linux へ渡します。tenant VRF の L3 headend では FIB を引かず Linux へ渡します。
+- `drop` は FIB を引かずに破棄します。統計が有効なら `SLOT_EMPTY_DROP` に数えます。
+- `linux` は FIB も後続の headend も引かず、Linux に渡します。トンネルを通らずに転送されることがあるため、起動時に slot ごとに一度警告します。
+
+`auto` では VLAN device、bridge、macvlan の上にある VRF が見えません。判断を受信ポートの FIB に委ねられない場合は `drop` か `linux` を明示します。L2、IRB、別のローカル SID への引き渡しでは、設定にかかわらず空の slot で破棄します。[VRF と経路の選択](vrf.md) も参照してください。
+
+稼働中の plugin を差し替えるときは、先に登録を解除せず、同じ slot に登録し直してください。
+plugin の処理が必須なら `drop` を選びます。`linux` を選べるのは、その slot を共有するすべての entry でホストの経路を使っても安全な場合だけです。
+
 ### `settings.pin_maps.*`
 
 制御状態の BPF マップを `/sys/fs/bpf/` に pin して、デーモン再起動後もデータを保持するための設定です。既定は無効で、再起動時にマップは空から始まります。運用上の注意は [persistence.md](persistence.md) を参照してください。

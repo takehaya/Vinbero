@@ -473,7 +473,10 @@ func TestXDPProgIRB_NoPerCPUFlagLeak(t *testing.T) {
 }
 
 func TestXDPProgIRB_EmptyTailcallSlotDrops(t *testing.T) {
-	h := newXDPTestHelperWithStats(t)
+	// An explicit linux action must never release a partially processed packet.
+	h := newXDPTestHelperWithConstants(t, map[string]any{
+		"enable_stats": uint8(1), "empty_headend_v4_slots": uint64(2) << (2 * (20 - HeadendPluginBase)),
+	})
 	gwMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x00}
 	hostMAC := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x07}
 	srcAddr, segs := setupIRBEnv(t, h, 100, 0, 7, gwMAC)
