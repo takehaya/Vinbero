@@ -41,6 +41,24 @@ func esRouteKey(ev bgp.RouteEvent) esPathKey {
 	return key
 }
 
+// LegacyRT4Changed runs the same election as a peer's RT4 update when
+// link tracking withdraws or restores our own RT4. The operator's DF is
+// local and cannot be restored consistently by peers from a returning RT4.
+func (a *Applier) LegacyRT4Changed(esi [bpf.ESILen]byte, origin netip.Addr) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	if w := a.evpn.esWriting; w != nil && w.esi == esi {
+		// Elect against the final entry, including on rollback.
+		a.noteESElectionLocked(esi)
+		return
+	}
+	entry, err := a.fdbBd.GetEsi(esi)
+	if err != nil || entry == nil || entry.DfMode == bpf.DFRFC7432 || netip.AddrFrom16(entry.LocalPeSrcAddr) != origin {
+		return
+	}
+	a.electDF(esi, entry)
+}
+
 // applyEVPNEthernetSegment retains each RT4 path separately: replay is
 // idempotent, and withdrawing one RD or reflected path cannot remove another
 // path's membership. esMu also serializes RPC-triggered ReelectDF.

@@ -1175,3 +1175,12 @@ func TestSidAuxPluginRawEqual(t *testing.T) {
 		t.Fatal("different payloads compared equal")
 	}
 }
+
+func TestIntegrityMapsAreSharedReadOnly(t *testing.T) {
+	ro := SharedReadOnlyMapNamesSet()
+	for name := range integrityMapNames {
+		if _, ok := ro[name]; !ok {
+			t.Errorf("%s is outside the shared read-only maps checked for writes", name)
+		}
+	}
+}

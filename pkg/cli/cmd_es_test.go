@@ -114,7 +114,7 @@ func TestDFOptions(t *testing.T) {
 	hl2 := &rpc[v1.HeadendL2CreateRequest, v1.HeadendL2CreateResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2CreateProcedure}
 	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
 	run := vinberoCLI(t, create, hl2, list)
-	for _, flag := range []string{"--auto-esi-routes", "--auto-esi-routes=false"} {
+	for _, flag := range []string{"--auto-esi-routes", "--auto-esi-routes=false", "--df-link-tracking=on", "--df-link-tracking=auto", "--df-link-tracking=off"} {
 		if _, _, err := run("es", "create", "--esi", esi, flag); err == nil || !strings.Contains(err.Error(), "upgrade vinberod") || create.calls != 0 {
 			t.Fatalf("old daemon accepted %s: %v", flag, err)
 		}
@@ -163,6 +163,38 @@ func TestDFStatus(t *testing.T) {
 	}
 }
 
+func TestDFListReplacedManualDF(t *testing.T) {
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
+	run := vinberoCLI(t, list)
+	entry := &v1.EthernetSegment{Esi: "01:aa:bb:cc:00:00:01:00:05:00", LocalAttached: true, DfPeSrcAddr: "fc00::1", ReplacedDfPeSrcAddr: "fc00::2"}
+	list.resp = &v1.EsListResponse{Entries: []*v1.EthernetSegment{entry}}
+	out, _, err := run("es", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows(t, out, []map[string]string{{"DF_PE": "fc00::1", "DF_STATUS": "replaced fc00::2"}})
+	checkJSON(t, run, list.resp.Entries, "es", "list")
+}
+
+func TestDFStatusDuringRestart(t *testing.T) {
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
+	run := vinberoCLI(t, list)
+	entry := &v1.EthernetSegment{DfElection: v1.DfElection_DF_ELECTION_RFC7432, DfHeld: true}
+	list.resp = &v1.EsListResponse{Entries: []*v1.EthernetSegment{entry}}
+	for _, status := range []string{"RT4 not advertised", "waiting", "waiting for graceful restart", "RT4 withdrawal pending", "map reset failed", "held"} {
+		entry.DfNotReadyReason = status
+		entry.DfReady = status == "held" || status == "map reset failed"
+		if status == "held" {
+			entry.DfNotReadyReason = ""
+		}
+		out, _, err := run("es", "list")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRows(t, out, []map[string]string{{"DF_STATUS": status}})
+	}
+}
+
 func TestAutoESICreateWarning(t *testing.T) {
 	const esi = "01:aa:bb:cc:00:00:01:00:05:00"
 	create := &rpc[v1.EsCreateRequest, v1.EsCreateResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsCreateProcedure, resp: &v1.EsCreateResponse{Created: []*v1.EthernetSegment{{Esi: esi, AutoEsiRoutesError: "RT1 failed"}}}}
@@ -170,5 +202,29 @@ func TestAutoESICreateWarning(t *testing.T) {
 	out, warn, err := vinberoCLI(t, create, list)("es", "create", "--esi", esi, "--auto-esi-routes")
 	if err != nil || !strings.Contains(warn, "RT1 failed") || !strings.Contains(out, "created: 1") {
 		t.Fatalf("%q %q %v", out, warn, err)
+	}
+}
+
+func TestDFLinkTrackingCLI(t *testing.T) {
+	const esi = "01:aa:bb:cc:00:00:01:00:05:00"
+	create := &rpc[v1.EsCreateRequest, v1.EsCreateResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsCreateProcedure}
+	entry := &v1.EthernetSegment{Esi: esi, LocalAttached: true, DfLinkTracking: proto.String("on"), DfLinkTracked: true, BridgeCircuits: 2, RunningBridgeCircuits: 1, Rt4Pending: "add 65000:1: unavailable"}
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure, resp: &v1.EsListResponse{SupportsDfLinkTracking: true, Entries: []*v1.EthernetSegment{entry}}}
+	run := vinberoCLI(t, create, list)
+	for _, p := range []string{"auto", "on", "off"} {
+		if _, _, err := run("es", "create", "--esi", esi, "--df-link-tracking", p); err != nil || create.got.Entries[0].GetDfLinkTracking() != p {
+			t.Fatalf("%s: %v %v", p, create.got, err)
+		}
+	}
+	if _, _, err := run("es", "create", "--esi", esi, "--df-link-tracking=bad"); err == nil {
+		t.Fatal("invalid policy accepted")
+	}
+	out, _, err := run("es", "list")
+	if err != nil || !strings.Contains(out, "1/2") || !strings.Contains(out, entry.Rt4Pending) || !strings.Contains(out, "DF_LINK_TRACKING") {
+		t.Fatalf("table: %v %s", err, out)
+	}
+	out, _, err = run("--json", "es", "list")
+	if err != nil || !strings.Contains(out, `"df_link_tracking": "on"`) || !strings.Contains(out, `"rt4_advertised": false`) || !strings.Contains(out, entry.Rt4Pending) {
+		t.Fatalf("json: %v %s", err, out)
 	}
 }

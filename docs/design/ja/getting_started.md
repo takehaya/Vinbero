@@ -110,7 +110,8 @@ export VINBERO_SERVER=http://localhost:8080
 | `completion` | bash / zsh 向けシェル補完スクリプトの出力 |
 
 各サブコマンドの詳細なオプションは `vinbero <コマンド> --help` で確認できます。
-一覧系コマンドではグローバルフラグ `--json` を付けると JSON 形式で出力します。ただし `plugin aux list` は現在 `--json` を付けても表を出力します。
+一覧系コマンドではグローバルフラグ `--json` を付けると JSON 形式で出力します。
+`vinbero --json plugin aux list` は `index` と `owner` を持つ項目の配列を出力します。
 制御プレーンプラグインの稼働状態の読み方は [plugin の稼働状態を読む](plugin_status.md) を参照してください。
 
 ## L2VPN (P2MP) のセットアップ例
@@ -439,6 +440,7 @@ vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
 JSON の項目名は `.proto` のフィールド名と一致し、一覧が空の場合は通常 `[]` が返ります。`vinbero --json device list` の場合は `{"devices": []}` です。
+配列だけを出力するには `vinbero device list --json-array` を使います。
 たとえば障害中のパスを抽出する場合は、`vinbero --json prober status | jq '.paths[] | select(.up == false)'` のように絞り込めます。
 
 ## 一括削除 (flush)

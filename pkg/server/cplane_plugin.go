@@ -301,7 +301,17 @@ func (s *PluginServer) CplanePluginForget(
 	if err := s.cplaneReady(); err != nil {
 		return nil, err
 	}
-	if err := s.cplane.Forget(req.Msg.GetName()); err != nil {
+	forget := s.cplane.Forget
+	if req.Msg.GetForce() {
+		// Managers predating the override still serve ordinary requests.
+		m, ok := s.cplane.(interface{ ForceForget(string) error })
+		if !ok {
+			return nil, connect.NewError(connect.CodeUnimplemented,
+				errors.New("the control-plane plugin manager does not support forced forget"))
+		}
+		forget = m.ForceForget
+	}
+	if err := forget(req.Msg.GetName()); err != nil {
 		return nil, cplaneRPCError(err)
 	}
 	return connect.NewResponse(&v1.CplanePluginForgetResponse{}), nil

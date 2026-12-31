@@ -337,6 +337,12 @@ ip6tables -t nat -I POSTROUTING 1 -m owner --socket-exists -s 2001:db8::1/128 -d
 ```
 
 [prober](ecmp.md#prober) が同じ loopback から SR Policy 経由で probe を送る場合は、必要に応じて先頭 SID の locator 宛てのローカル probe も除外します。
+たとえば、先頭 SID が `fd00:2::/48` に含まれる場合、node 1 には次の規則を追加します。
+送信元の loopback と locator は経路に合わせて置き換えてください。
+
+```bash
+ip6tables -t nat -I POSTROUTING 1 -m owner --socket-exists -s 2001:db8::1/128 -d fd00:2::/48 -j RETURN
+```
 
 ## 導入
 

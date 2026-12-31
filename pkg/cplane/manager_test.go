@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -2256,12 +2259,16 @@ func TestARegistrationWhosePruneFailsIsStoppedButPersisted(t *testing.T) {
 		t.Error("the store kept the wider scope; a restart would not retry the prune")
 	}
 
-	// The operator can give up on it, which releases the claim.
-	if err := m.Forget("declare"); err != nil {
-		t.Fatalf("forget: %v", err)
+	// The registration must survive until the failed deletion can be retried.
+	if err := m.Forget("declare"); !errors.Is(err, ErrPluginInUse) || !claims.claimed("declare") {
+		t.Fatalf("forget after failed prune: %v, want claim held", err)
 	}
-	if claims.claimed("declare") {
-		t.Error("forgetting it left the behavior claimed")
+	ops.failDelete("")
+	if err := m.Unregister(context.Background(), "declare"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ops.getV4("10.99.0.0/24"); ok || claims.claimed("declare") {
+		t.Error("unregister left the headend or behavior claim behind")
 	}
 }
 
@@ -2317,7 +2324,7 @@ func makeUnrestoredViaFailedPrune(t *testing.T, m *Manager, src *fakeSource, ops
 }
 
 // A plugin that failed its prune keeps its state and claim in the maps until
-// an operator forgets it, so its slots and locators stay reserved: another
+// an operator unregisters it, so its slots and locators stay reserved: another
 // plugin must not be able to take the same grant and collide with that
 // residual state.
 func TestAnUnrestoredPluginStillReservesItsGrant(t *testing.T) {
@@ -2586,6 +2593,9 @@ func TestForgetRefusesAPluginThatIsRunning(t *testing.T) {
 	if err := m.Forget("declare"); !errors.Is(err, ErrPluginInUse) || !strings.Contains(err.Error(), "running") {
 		t.Fatalf("Forget acted on a running plugin: %v", err)
 	}
+	if err := m.ForceForget("declare"); !errors.Is(err, ErrPluginInUse) {
+		t.Fatalf("forced forget acted on a running plugin: %v", err)
+	}
 	// It is still running and still claimed.
 	if names := m.List(); len(names) != 1 || names[0] != "declare" {
 		t.Fatalf("List() = %v, want the plugin still running", names)
@@ -2615,5 +2625,121 @@ func TestAPluginWithCapabilitiesAndNoScopeStillRegisters(t *testing.T) {
 	}
 	if names := m.List(); len(names) != 1 || names[0] != "observer" {
 		t.Fatalf("List() = %v, want the deny-all plugin running", names)
+	}
+}
+
+func TestForgetKeepsHeadendOwnerUntilUnregister(t *testing.T) {
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		t.Run(af.String(), func(t *testing.T) {
+			m, maps := newTestManagerWithStore(t, newFakeSource(), newTestStore(t))
+			const name = "chain"
+			owner := bpf.OwnerPluginBundle(name)
+			m.recordUnrestored(Registration{Name: name}, errors.New("cannot load module"))
+			create, prefix := maps.CreateHeadendV4, "192.0.2.0/24"
+			if af == AFv6 {
+				create, prefix = maps.CreateHeadendV6, "2001:db8::/64"
+			}
+			if err := create(prefix, &bpf.HeadendEntry{}, owner); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Forget(name); !errors.Is(err, ErrPluginInUse) || !m.isUnrestored(name) {
+				t.Fatalf("forget with a headend: %v, want registration held", err)
+			}
+			if err := m.Unregister(context.Background(), name); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := m.headend.OwnedCount(owner, af); err != nil || n != 0 {
+				t.Fatalf("headends after unregister: %d, %v", n, err)
+			}
+		})
+	}
+}
+
+func TestForgetKeepsRegistrationOnHeadendReadError(t *testing.T) {
+	m, maps := newTestManagerWithStore(t, newFakeSource(), newTestStore(t))
+	m.recordUnrestored(Registration{Name: "chain"}, errors.New("cannot load module"))
+	maps.listErr = errors.New("cannot list owners")
+	if err := m.Forget("chain"); !errors.Is(err, maps.listErr) || !m.isUnrestored("chain") {
+		t.Fatalf("forget with unreadable owners: %v, want registration held", err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.logger = zap.New(core)
+	if err := m.ForceForget("chain"); err != nil || m.isUnrestored("chain") {
+		t.Fatalf("forced forget with unreadable owners: %v", err)
+	}
+	if logs.FilterField(zap.String("plugin", "chain")).FilterMessageSnippet("headends").Len() != 1 {
+		t.Errorf("missing warning about unchecked headends: %v", logs.All())
+	}
+}
+
+// An unlisted key can still have an owner in a pinned map. Only Unregister
+// prunes these records, even if the main entry has already gone.
+func TestForgetKeepsUnlistedHeadendOwner(t *testing.T) {
+	objs := holdObjects(t)
+	const name = "chain"
+	owner := make([]byte, objs.HeadendV6OwnerMap.ValueSize())
+	copy(owner, bpf.OwnerPluginBundle(name))
+	key := bpf.HeadendV6Key{} // prefix shorter than the VRF field
+	if err := objs.HeadendV6OwnerMap.Put(&key, owner); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(ManagerConfig{
+		Source: newFakeSource(), Claims: newFakeClaims(), Headend: bpf.NewMapOperations(objs),
+		Store: newTestStore(t), EncapSource: testEncapSource,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	m.recordUnrestored(Registration{Name: name}, errors.New("cannot load module"))
+	if err := m.Forget(name); !errors.Is(err, ErrPluginInUse) || !m.isUnrestored(name) {
+		t.Fatalf("forget with an unlisted owner: %v, want registration held", err)
+	}
+	if err := m.Unregister(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.HeadendV6OwnerMap.Lookup(&key, &owner); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("owner lookup after unregister: %v", err)
+	}
+}
+
+func TestForceForgetLeavesHeadendsAfterFailedUnregister(t *testing.T) {
+	const name, prefix = "broken", "192.0.2.0/24"
+	store, claims := newTestStore(t), newFakeClaims()
+	reg := Registration{Name: name, Module: []byte("broken"), Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope()}
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	m, maps := newTestManagerWithStoreAndClaims(t, newFakeSource(), store, claims)
+	if err := m.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	owner := bpf.OwnerPluginBundle(name)
+	if err := maps.CreateHeadendV4(prefix, &bpf.HeadendEntry{}, owner); err != nil {
+		t.Fatal(err)
+	}
+	maps.failDelete(prefix)
+	if err := m.Unregister(context.Background(), name); err == nil {
+		t.Fatal("unregister succeeded while the headend could not be deleted")
+	}
+	if err := m.Forget(name); !errors.Is(err, ErrPluginInUse) || !claims.claimed(name) {
+		t.Fatalf("forget: %v, want claim held", err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.logger = zap.New(core)
+	if err := m.ForceForget(name); err != nil {
+		t.Fatal(err)
+	}
+	if regs, err := store.List(); err != nil || len(regs) != 0 || claims.claimed(name) || m.isUnrestored(name) {
+		t.Fatalf("registration or claim remains: %v, %v", regs, err)
+	}
+	if _, ok := maps.getV4(prefix); !ok {
+		t.Fatal("forced forget removed a headend")
+	}
+	if got, ok, err := maps.GetHeadendV4Owner(prefix); err != nil || !ok || got != owner {
+		t.Fatalf("owner after force: %q, %v, %v", got, ok, err)
+	}
+	if logs.FilterField(zap.String("plugin", name)).FilterMessageSnippet("headends").Len() != 1 {
+		t.Errorf("missing warning about remaining headends: %v", logs.All())
 	}
 }

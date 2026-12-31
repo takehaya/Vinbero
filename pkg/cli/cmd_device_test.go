@@ -54,4 +54,7 @@ func TestDeviceCommands(t *testing.T) {
 		{"NAME": "eth2", "IFINDEX": "6", "MODE": "generic", "SOURCE": "api", "RX_VLAN_OFFLOAD": "unknown"},
 	})
 	checkJSON(t, run, list.resp, "device", "list")
+	checkJSON(t, run, list.resp.Devices, "device", "list", "--json-array")
+	list.resp.Devices = nil
+	checkOutputs(t, run, []outputCase{{[]string{"device", "list", "--json-array"}, "[]\n"}})
 }

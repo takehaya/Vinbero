@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -118,6 +119,7 @@ func TestRFCDFWait(t *testing.T) {
 			t.Fatal("premature election")
 		}
 		a.Apply(esPath("1:1", "192.0.2.1", 1))
+		a.RT4Sent(testESI) // a duplicate acknowledgement must not restart the wait
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if !e.IsDF(101) {
@@ -130,6 +132,60 @@ func TestRFCDFWait(t *testing.T) {
 		synctest.Wait()
 		if e.DfReady != 0 {
 			t.Fatal("stale timer")
+		}
+	})
+}
+
+type dfReadCounter struct {
+	fdbBdOps
+	reads atomic.Int32
+}
+
+func (c *dfReadCounter) GetEsi(id [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	c.reads.Add(1)
+	return c.fdbBdOps.GetEsi(id)
+}
+
+func TestRFCDFLinkDuringHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, f := restartedESApplier(t, true, nil)
+		e := f.esis[testESI]
+		e.DfMode, e.DfCount, e.DfRank, e.DfReady = bpf.DFRFC7432, 3, 2, 1
+		e.DfPeSrcAddr = [16]byte{}
+		if err := a.RT4Failed(testESI); err != nil {
+			t.Fatal(err)
+		}
+		check := func(reason string) {
+			t.Helper()
+			synctest.Wait()
+			a.evpn.esMu.Lock()
+			snapshot := *e
+			a.evpn.esMu.Unlock()
+			if _, held, got := a.DFOrigins(testESI, &snapshot); held || got != reason || snapshot.DfReady != 0 {
+				t.Errorf("want unready %q, got ready=%d held=%t reason=%q", reason, snapshot.DfReady, held, got)
+			}
+		}
+		check("RT4 not advertised")
+		counter := &dfReadCounter{fdbBdOps: a.fdbBd}
+		a.fdbBd = counter
+		a.RT4Sent(testESI)
+		check("waiting")
+		time.Sleep(3 * time.Second)
+		check("waiting for graceful restart")
+		reads := counter.reads.Load()
+		time.Sleep(10 * time.Second)
+		check("waiting for graceful restart")
+		if n := counter.reads.Load() - reads; n != 0 {
+			t.Errorf("polled esi_map %d times during hold", n)
+		}
+		// A write failure on release still needs a retry on a quiet ES.
+		a.SetESBook(&retryRankBook{fakeDFBook: &fakeDFBook{fh: f}})
+		a.EVPNEndOfRIB()
+		check("map write failed")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if e.DfReady == 0 || e.DfCount != 1 {
+			t.Fatal("failed to retry rank publication after release")
 		}
 	})
 }

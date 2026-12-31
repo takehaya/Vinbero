@@ -178,6 +178,15 @@ This is one case of an AC that is not enslaved to a VRF device; see [vrf.md](vrf
 
 Sysctls alone still let through broadcasts with source `0.0.0.0` and frames to the reserved group addresses `01:80:c2:00:00:0X`. Dropping everything in the bridge's tc ingress and setting the ports' `group_fwd_mask` to `0xfffd` stops both. CNI L2 mode sets this up automatically when it attaches a pod and verifies it on CHECK. For the list of settings and the reasons for them, see [cni.md](cni.md#keeping-l3-off-the-bridge-host-stack-isolation).
 
+### DF failover across bridge domains
+
+For [RT4 link tracking](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon), give each AC the same ESI as its segment.
+If the DF's VLAN 100 circuit stops while its VLAN 101 circuit still runs, the PE retains RT4.
+Remote BUM on VLAN 100 is then lost even if a second PE has a working circuit for that VLAN.
+Vinbero cannot transfer only that service without negotiated AC-influenced election.
+Use `vinbero es list` to check the running and total bridge circuit counts.
+Point-to-point circuits (BD 0) do not count.
+
 ### Setups the data plane cannot serve
 
 vinberod accepts the two setups below, but the data plane cannot serve them. Each works in part, so nothing is refused, and vinberod logs a warning instead.

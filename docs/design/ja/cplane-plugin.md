@@ -85,7 +85,7 @@ headend の適用は、daemon が 1 つだけ持つ `pkg/headend.Reconciler` を
 | behavior claim | `--behavior` | その codepoint を載せた経路を受け取り、その codepoint で広告する | `cplane-custom-behavior` | [behavior の claim](#behavior-の-claim) |
 | input policy | `--input-policy` | context ごとに届く経路を選ぶ。group と composition には必須 | `cplane-custom-behavior` | [input policy の制限](#input-policy-の制限) |
 | `ls` の入力 | `--family ls` と peer を挙げた grant | BGP-LS の topology を読む | `cplane-srpce` | [BGP-LS の topology を受け取る](#bgp-ls-の-topology-を受け取る) |
-| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV や large community を付け、opaque family を originate し、tick を受ける（0 より大きく 100 ms 未満の間隔は 100 ms に切り上げる） | `custom-bgp-opaque`、`cplane-anycast` | なし |
+| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV や large community を付け、opaque family を originate し、tick を受ける（0 より大きく 100 ms 未満の間隔を vinberod が 100 ms に切り上げると、CLI が警告する） | `custom-bgp-opaque`、`cplane-anycast` | なし |
 
 ## 運用
 
@@ -140,7 +140,12 @@ locator、VRF、slot は登録内容から決まります。設定の詳細は [
 
 復元できなかった登録を破棄するには `vinbero plugin cplane forget --name <plugin>` を使います。
 ただし、紐付けた private XDP map、install 済みの SR Policy、MUP や EVPN の転送状態、plugin の ECMP group、使用中または drain 中の local SID が残ると `forget` は失敗します。
-単一 path の headend は `forget` 後も map に残ることがあります。転送状態も撤去するには `unregister` を使います。
+既定では、いずれかの VRF に plugin が所有する IPv4 または IPv6 の headend が残っている場合も、単一 path のものを含めて `forget` は失敗します。
+転送状態を撤去するには `unregister` を使います。
+
+`unregister` で headend を撤去できない場合は、`vinbero plugin cplane forget --name <plugin> --force` で claim と委譲を解放できます。headend と owner の記録は map に残ります。
+残ったエントリで転送が続くことがあります。vinberod は該当する owner の記録が見つかった場合や、headend の owner map を読めなかった場合に警告を記録します。
+`--force` が対象とするのは headend だけです。稼働中の plugin や、他にも管理対象の転送状態が残っている plugin の登録は破棄できません。
 
 `stats` の `MEM_PAGES` は WASM plugin の linear memory を `現在/最大/上限` の 64 KiB page 数で表示します。RPC では `memory_pages`、`memory_peak_pages`、`memory_max_pages` に対応します。
 host が guest を呼ぶたびに、trap や timeout を含めて呼び出しが戻った時点の大きさを記録します。linear memory は縮まないため、現在値は稼働中 instance の最高水位です。最大値には同じ登録で再起動により入れ替わった instance も含まれ、memory を使い切って落ちた instance の値が残ります。同名で登録し直すと 0 から数え直します。上限は host の `max_memory_pages` と module が宣言した上限の小さい方です。上限を超える割り当ては失敗し、標準 Go の guest は out of memory で trap します。native plugin に上限はなく `-` を表示します。
@@ -160,7 +165,8 @@ plugin は登録時に claim する codepoint を宣言します。claim 済み�
 - codepoint 0 は behavior なしを意味するため claim できません。
 - 標準化済みの codepoint は claim できません。受信側は codepoint を見ずに service SID から entry を作るため、Vinbero が originate しない End.DT46 や End.DX4 も正しく扱えています。これらを claim 可能にすると通常の L3VPN 経路が built-in から外れてしまいます。標準 codepoint は Vinbero が扱い、plugin には未割り当ての codepoint を使うのが運用上の規則です。
 - plugin 用の codepoint は IANA の Private Use 範囲 (0x8000〜0x87FF) から選びます。本書と example でも 0x8001 を使います。0x8800〜0xFFFE は IANA の Reserved、0xFFFF は Opaque であり、private 用途の範囲外です。ただし claim 検査は 0、標準 codepoint、他 plugin が保持中の codepoint を弾く拒否リスト方式のため、これらの値も登録自体は通ります。
-  `--behavior` で claim できても、VRF binding の `endpoint_behavior` に plugin 用として指定できる値は `0x8000`～`0xFFFE` です。0 は組み込みの動作を選びます。
+  VRF binding の `endpoint_behavior` に plugin 用として指定できる値は `0x8000`～`0xFFFE` です。0 は組み込みの動作を選びます。
+  この範囲外の値を `--behavior` で claim できた場合、CLI はその値を VRF binding に使えないことを警告します。
 
 claim は plugin が広告する側も制限します。plugin の広告が SID TLV に載せられる endpoint behavior は、登録で claim した codepoint か、family の既定値だけです。既定値は 0 か明示コードポイント (vpnv4 は End.DT4、vpnv6 は End.DT6) で、Vinbero 自身の VPN 広告と同じ wire 表現になります。composition の宣言では 0 を書けないため、明示した既定値も 0 と同じく扱います。受信側はこの codepoint で配送先を決めます。claim していない codepoint を許すと、別 plugin へ経路を流したり data plane にない behavior を付けたりできてしまいます。
 
@@ -208,7 +214,7 @@ scope が必要なのは、owner tag と lease が守れるのが他人の持つ
 
 加えて、plugin が所有する PROG_ARRAY slot を宣言します。headend は v4 と v6 で別の PROG_ARRAY を使うため、grant も別に指定します。v4 の slot 16 を渡しても v6 の slot 16 は許可されません。endpoint は 1 種類です。別 plugin の slot に entry を向けられると、相手 program が異なる aux layout を誤読するためです。
 
-slot と locator は plugin をまたいで排他にします。同じ slot を 2 つの plugin に渡すと aux を取り違えるため、登録時に拒否します。locator も、別の plugin や built-in service SID の配下を指す広告を防ぐため排他にします。prune や restore に失敗した plugin は running registry から外れます。ただし state と claim が map に残るため、slot と locator も forget まで予約し続けます。残存する headend entry が指す slot も map から読んで併せて予約します。一方、prefix scope は排他にしません。operator が意図的に重ねる運用があり、実際の衝突は entry ごとの owner と lease が調停します。
+slot と locator は plugin をまたいで排他にします。同じ slot を 2 つの plugin に渡すと aux を取り違えるため、登録時に拒否します。locator も、別の plugin や built-in service SID の配下を指す広告を防ぐため排他にします。prune や restore に失敗した plugin は running registry から外れます。ただし state と claim が map に残るため、登録を削除するまで slot と locator も予約し続けます。残存する headend entry が指す slot も map から読んで併せて予約します。一方、prefix scope は排他にしません。operator が意図的に重ねる運用があり、実際の衝突は entry ごとの owner と lease が調停します。
 
 locator の排他は名前単位です。別名で prefix を入れ子にした locator を別々の plugin に渡す構成は境界を保てません。広い locator を持つ plugin が、狭い locator 配下の SID も広告できてしまうためです。prefix の重なりの調停は `pkg/locator` 側の責務であり、登録時に実 prefix が未登録の場合もあるため、ここでは名前の排他に留めます。入れ子の locator を別々の plugin に割り当てない前提で運用してください。
 
@@ -317,7 +323,7 @@ manifest の format version は該当項目の最大値になります。
 
 daemon は未知の version や scope を持たない version 1 の manifest を拒否します。このとき状態は pinned のまま残し、plugin を unrestored に落とします。behavior claim は version に関係なく予約し、該当 codepoint の経路を built-in に渡さず withhold します。
 
-全件撤去へ切り替えた場合を含め、撤去に失敗したら登録自体も失敗させます。このとき store や claim、registry の食い違いを防ぐため、新しい登録を保存して次回の起動時に prune を再試行できるようにします。behavior claim は新しい集合のまま保持します。plugin は running registry から外して unrestored に記録するため、operator は `forget` で諦めることもできます。
+全件撤去へ切り替えた場合を含め、撤去に失敗したら登録自体も失敗させます。このとき store や claim、registry の食い違いを防ぐため、新しい登録を保存して次回の起動時に prune を再試行できるようにします。behavior claim は新しい集合のまま保持します。plugin は running registry から外して unrestored に記録するため、operator は `unregister` で撤去を再試行できます。
 
 ## plugin から見た登録内容
 
@@ -395,7 +401,9 @@ input policy 全体を解釈できない場合も、host は委譲範囲に関�
 
 native の登録は受け付けた daemon の identity (`identity.go` が管理する Go version、`go.mod`、`go.sum`、`sdk/go/cplane`、`pkg/cplane/native` の本番ソースの hash) を保存します。これらを変えてビルドした daemon は保存済み native plugin の restore を拒否し、`stats` と log に `native implementation identity changed` と表示します。実装 version 自体が消えた場合は `native implementation ... unavailable` になります。WASM plugin には影響しません。登録時と同じ flag で同名再登録すれば、稼働中 daemon の identity で更新されます。
 
-戻さないと決めた plugin は `unregister` または `forget` で取り除きます。どちらも store からの削除後に claim と委譲を解放し、委譲していた経路を built-in に返します。ただし、委譲経路と同じ NLRI に claim していた behavior の path も残っている場合があります。その場合、その NLRI は次の更新か RIB replay、別の Refresh まで built-in に届きません。単一 path の headend も撤去するには `unregister` を使います。
+使わなくなった plugin は `unregister` で取り除きます。
+復元に失敗した plugin で、vinberod が管理する転送状態が残っていなければ、`forget` も使えます。
+どちらも store からの削除後に claim と委譲を解放し、委譲していた経路を built-in に返します。ただし、委譲経路と同じ NLRI に claim していた behavior の path も残っている場合があります。その場合、その NLRI は次の更新か RIB replay、別の Refresh まで built-in に届きません。
 
 ## claim と built-in state の関係
 
@@ -405,7 +413,7 @@ claim は demux の配送先を決める述語です。claim が立つ前に届�
 - claim 取得後の retract は、plugin の build と subscribe が完了してから実行します。admission で弾かれた module のために既存経路を built-in から消してしまわないようにするためです。
 - unregister では [lifecycle](#lifecycle) の手順に従い、owner 状態の flush 成功後に claim を解放します。取得時と異なり、解放時に独自 codepoint の path を built-in へ流し直しはしませんが、解放後の更新や同一 prefix の別 path の変化で再評価された経路は built-in に渡ります。一方、claim により VRF から締め出されていた同一 prefix の通常 path は、解放時点で built-in へ渡します。unregister では flush が先に行われるため、plugin と built-in の owner 衝突で誤った entry が残る事態を防げます。ただし built-in は自身の規則で適用するため、旧 plugin の mode や segment list は再現されません。
 - claim の寿命は plugin の状態の寿命に揃えます。状態が map に残る間 (restore 失敗時など) は built-in へ渡さず、状態が消えた後 (unregister の flush 後) に通常の経路へ戻します。この対応が崩れる例外と対処は [lifecycle](#lifecycle) の表にまとめます。
-- restore 失敗で残った plugin は `vinbero plugin cplane stats` の別枠と起動時の info log に表示します。drain 中の local SID があれば、自動で終わる最も早い時刻とともに同じ枠に並べます。`held` の drain や起動後に一度動いた plugin の drain には時刻が出ず、稼働か unregister まで残ります。戻さない場合は `vinbero plugin cplane forget` で claim、委譲、store の登録を削除できます。inventory が残る場合は `FAILED_PRECONDITION` で拒否されるため `unregister` を使ってください。`forget` は map の状態には触れません。未存在の unrestored 名には `NOT_FOUND`、不正な名前には `INVALID_ARGUMENT`、store からの削除など daemon 側の失敗には `INTERNAL` を返します。
+- restore 失敗で残った plugin は `vinbero plugin cplane stats` の別枠と起動時の info log に表示します。drain 中の local SID があれば、自動で終わる最も早い時刻とともに同じ枠に並べます。`held` の drain や起動後に一度動いた plugin の drain には時刻が出ず、稼働か unregister まで残ります。戻さない場合は `vinbero plugin cplane forget` で claim、委譲、store の登録を削除できます。`--force` で headend だけを残す場合を除き、inventory が残ると `FAILED_PRECONDITION` で拒否されるため `unregister` を使ってください。`forget` は map の状態には触れません。未存在の unrestored 名には `NOT_FOUND`、不正な名前には `INVALID_ARGUMENT`、store からの削除など daemon 側の失敗には `INTERNAL` を返します。
 - claim 取得時点で RIB 内に該当 behavior の経路があれば、built-in applier へ withdraw として配り直します。この配り直しは withdrawal ledger に記録しないため、後から届く本物の withdraw を処理済みと誤判定しません。
 
 ## 広告の所有権
@@ -917,7 +925,7 @@ wazero の cancel 検査は通常ループ先頭のみで行われます。ル�
 | restore 失敗 | 保持 (withhold 継続) | 保持 | publish 前の失敗は載せず unrestored に記録。publish 後の persist 失敗は動いたまま unrestored にも載る (下記) | prune 前の失敗は触らない。prune まで進んだ失敗は削除できた分だけ減る。slot と locator の予約は manifest の scope と SID inventory から残る |
 | upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input policy を持つ場合、旧 instance が入力を障害なく処理していれば、新しい登録が許す状態を保持し、新 instance の宣言が差分を吸収。変更があれば、宣言に無い分は 5 秒か T_stale の長いほうまでに撤去 |
 | unregister | flush 成功後に解放 | flush 成功後に削除する。削除の失敗は error として再試行できる | 削除。flush か store 削除の失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
-| forget (未走行かつ local SID と転送状態の inventory 無し) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
+| forget (復元失敗後、管理対象の転送状態なし。`--force` を指定した場合は headend のみ残っていても可) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
 
 input API を使う同名置換では、host は設定を bytes として比較し、`observe_only` などの plugin 固有設定は解釈しません。設定の bytes が変わった場合、前の出力が残るのは最長 5 秒または T_stale の長いほうまでです。書き込みから観測専用への設定変更でも、observer に空宣言や書き込み権限を求めず前出力を撤去できます。設定 bytes、入力権限、制限が同じなら native と WASM 間の置換でも期限なしで出力を引き継ぎます。
 

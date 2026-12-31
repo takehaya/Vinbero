@@ -148,7 +148,10 @@ weight は 1 始まりの自然な値で扱い、netlink の境界で変換し�
 
 `HeadendGroupService` で group の状態を参照できます。`vinbero headend-group list` が一覧を、`vinbero headend-group get <group-id>` が member の segment list、weight、policy、生死状態を返します。BGP と control plane plugin が作った group が対象です。この service に書き込み API はありません。
 
-prefix は group 側に記録されていないため、`headend_v4_map` と `headend_v6_map` を全 VRF にわたって走査し、`group_id` が一致する trigger エントリから逆引きします。applier のメモリ状態に依存しないため、書き手や再起動の有無にかかわらず同じ結果が得られます。`bd_peer_map` だけが参照する EVPN aliasing group の prefix は空です。表示形式は global VRF が prefix のみ、他 VRF が `10.2.0.0/24 vrf tenant-a` のように VRF 名付きです。該当 VRF が存在しない場合は `vrf_id=N` と表示します。
+prefix は group 側に記録されていないため、`headend_v4_map` と `headend_v6_map` を全 VRF にわたって走査し、`group_id` が一致する trigger エントリから逆引きします。applier のメモリ状態に依存しないため、書き手や再起動の有無にかかわらず同じ結果が得られます。
+trigger をまだ書き込んでいない group では、prefix が空のことがあります。
+`bd_peer_map` だけが参照する EVPN aliasing group の prefix は空です。
+表示形式は global VRF が prefix のみ、他 VRF が `10.2.0.0/24 vrf tenant-a` のように VRF 名付きです。該当 VRF が存在しない場合は `vrf_id=N` と表示します。
 
 liveness は、prober の報告がまだ無い状態と、実際に全 path が生存している状態を区別して出力します。データプレーン上はどちらも全 path を使うため挙動は同じですが、トラフィック転送の根拠を切り分ける際に意味が異なるためです。
 
@@ -184,7 +187,9 @@ transposition の取り出し元も 2 形式で異なります。per-EVI は RT2
 ### advertise
 
 手動で広告するには `vinbero bgp advertise-evpn-ad` を使います。Ethernet Tag が形式を選び、`MAX-ET` なら per-ES として ESI Label extended community（Single-Active bit は `--single-active`）を付けます。それ以外の tag なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。
-CLI では `--per-es` で MAX-ET を指定します。per-EVI には `--sid` が必要で、`--ethernet-tag` に数値を指定できます（既定は 0）。1 回の実行でどちらか一方を広告します。
+CLI では `--per-es` で MAX-ET を指定します。
+`--sid` も指定すると、per-ES の広告にその SID を載せないことを CLI が警告します。
+per-EVI には `--sid` が必要で、`--ethernet-tag` に数値を指定できます（既定は 0）。1 回の実行でどちらか一方を広告します。
 
 受信側が aliasing を組むには同一 PE から両形式が必要なため、All-Active の PE は 2 本を対で広告します。per-EVI では transposition を使わず、label 0 とフル 128 bit SID で送出します。SID Structure には、SID を払い出した locator（記録がなければ最長一致の登録済み locator）の値を付けます。該当 locator が未登録なら付けません。全 argument を覆う End.DT2 の service prefix がその SID に完全一致で登録済みの場合だけ、Argument 長を残します。それ以外は 0 にします。
 

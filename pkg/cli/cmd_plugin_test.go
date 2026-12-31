@@ -151,6 +151,7 @@ func TestPluginAuxCommands(t *testing.T) {
 		{aux("purge"), "Purged 3 plugin_aux entries from endpoint/32\n" +
 			"Kept 2 plugin_aux entries that SIDs still use: [7 9]; delete those SIDs and purge again\n"},
 	})
+	checkJSON(t, run, list.resp.Entries, "plugin", "aux", "list")
 	out, _, err := run("plugin", "aux", "list")
 	if err != nil {
 		t.Fatal(err)

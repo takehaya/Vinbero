@@ -140,8 +140,8 @@ func TestBumDevmapLeavesDownMembersOut(t *testing.T) {
 
 	// An AC that is up is deleted: the kernel's link event that clears
 	// IFF_UP comes before the deletion, so the BD rebuilds while the
-	// circuit is still there. The AC is left out without a warning, and
-	// retried until its circuit goes.
+	// circuit is still there. Warn once for each gone AC, even as the
+	// BD is rebuilt until the circuits go.
 	if l, err = netlink.LinkByIndex(int(ifB)); err != nil {
 		t.Fatal(err)
 	}
@@ -150,8 +150,26 @@ func TestBumDevmapLeavesDownMembersOut(t *testing.T) {
 	}
 	s.LinksChanged(MemberLink{Ifindex: ifB, Up: false, MTU: 1500})
 	keys("AC b deleted", []uint32{ifA}, true)
-	if n := logs.FilterMessageSnippet("cannot add a local AC").Len(); n != 0 {
-		t.Errorf("%d warnings about a deleted AC", n)
+
+	// An inconclusive lookup still tries the insertion. Its failure
+	// confirms the same disappearance, as does the next lookup.
+	s.linkByIndex = func(i int) (netlink.Link, error) {
+		if i == int(ifB) {
+			return nil, unix.EINTR
+		}
+		return netlink.LinkByIndex(i)
+	}
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	s.linkByIndex = netlink.LinkByIndex
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	for _, ac := range []uint32{ifB, ifC} {
+		if n := logs.FilterLevelExact(zap.WarnLevel).FilterField(zap.Uint32("ifindex", ac)).Len(); n != 1 {
+			t.Errorf("AC %d: %d warnings, want one", ac, n)
+		}
 	}
 	if !s.retryPending() {
 		t.Error("an AC whose device is gone is not retried")
@@ -225,5 +243,33 @@ func TestBumDevmapWarnsAboutASmallerMemberMTU(t *testing.T) {
 	s.LinksChanged(setLink(t, ifB, true, 1500))
 	if n := logs.FilterMessageSnippet("no longer differ").Len(); n != 1 {
 		t.Errorf("%d notes that the MTUs agree again, want 1", n)
+	}
+}
+
+func TestBumWarnsOncePerMissingAC(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		core, logs := observer.New(zap.WarnLevel)
+		s := NewBumDevmapSync(&BpfObjects{}, nil, nil, zap.New(core))
+		s.native = native
+		gone := true
+		s.linkByIndex = func(int) (netlink.Link, error) {
+			if gone {
+				return nil, netlink.LinkNotFoundError{}
+			}
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{RawFlags: unix.IFF_UP}}, nil
+		}
+		for i, want := range []int{1, 1, 1, 2} {
+			gone = i != 2
+			up, missing := s.upACsLocked(7, []uint32{11, 12}, s.unindexBDLocked(7))
+			if missing != gone || (len(up) == 0) != gone {
+				t.Fatalf("gone=%t: members=%v missing=%t", gone, up, missing)
+			}
+			for _, index := range []uint32{11, 12} {
+				n := logs.FilterField(zap.Uint16("bd_id", 7)).FilterField(zap.Uint32("ifindex", index)).Len()
+				if n != want {
+					t.Errorf("native=%t rebuild %d AC %d: %d warnings, want %d", native, i, index, n, want)
+				}
+			}
+		}
 	}
 }

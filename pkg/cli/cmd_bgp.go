@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"fmt"
+	"os"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -334,6 +336,9 @@ func bgpCommand() *cli.Command {
 					}
 					if c.Bool("per-es") {
 						etag = evpnMaxEthernetTag
+					}
+					if etag == evpnMaxEthernetTag && c.String("sid") != "" {
+						fmt.Fprintln(os.Stderr, "Warning: --sid is ignored for a per-ES route")
 					}
 					m := &v1.BgpEvpnAd{
 						Rd:           c.String("rd"),

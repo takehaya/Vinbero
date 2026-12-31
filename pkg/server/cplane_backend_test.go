@@ -19,7 +19,8 @@ import (
 
 type backendCapture struct {
 	fakeCplane
-	reg cplane.Registration
+	reg        cplane.Registration
+	forcedName string
 }
 
 func (f *backendCapture) Register(_ context.Context, r cplane.Registration) error {
@@ -193,5 +194,38 @@ func TestCplaneForgetErrorCodes(t *testing.T) {
 				t.Fatalf("forget = %v (%v), want %v", err, connect.CodeOf(err), tc.want)
 			}
 		})
+	}
+}
+
+func (f *backendCapture) ForceForget(name string) error {
+	f.forcedName = name
+	return f.forgetErr
+}
+
+func TestCplaneForgetForceIsOptIn(t *testing.T) {
+	no, yes := false, true
+	for _, force := range []*bool{nil, &no, &yes} {
+		f := &backendCapture{}
+		s := &PluginServer{cplane: f, logger: zap.NewNop()}
+		req := &v1.CplanePluginForgetRequest{Name: "p", Force: force}
+		_, err := s.CplanePluginForget(context.Background(), connect.NewRequest(req))
+		if err != nil || (f.forcedName == "p") != req.GetForce() {
+			t.Errorf("force=%t: forced plugin %q, err %v", req.GetForce(), f.forcedName, err)
+		}
+	}
+}
+
+// A manager implementing only the original interface must still serve
+// normal requests. It cannot safely interpret a request to force removal.
+func TestCplaneForgetWithLegacyManager(t *testing.T) {
+	s := &PluginServer{cplane: &fakeCplane{}, logger: zap.NewNop()}
+	req := &v1.CplanePluginForgetRequest{Name: "p"}
+	if _, err := s.CplanePluginForget(context.Background(), connect.NewRequest(req)); err != nil {
+		t.Fatal(err)
+	}
+	force := true
+	req.Force = &force
+	if _, err := s.CplanePluginForget(context.Background(), connect.NewRequest(req)); connect.CodeOf(err) != connect.CodeUnimplemented {
+		t.Fatalf("forced forget without backend support: %v", err)
 	}
 }

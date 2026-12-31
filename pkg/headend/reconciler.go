@@ -129,6 +129,28 @@ func (r *Reconciler) ApplySets(owner bpf.OwnerTag, v4, v6 []Desired, quota int) 
 	return res, err
 }
 
+// HasOwner reports whether pruning this owner can still remove headends.
+// Native owner maps include keys that cannot be listed as trigger prefixes.
+func (r *Reconciler) HasOwner(owner bpf.OwnerTag) (bool, error) {
+	if owner == "" {
+		return false, bpf.ErrEmptyOwner
+	}
+	unlock := r.lockOwner(owner)
+	defer unlock()
+	if raw, ok := r.maps.(interface {
+		HasHeadendOwner(bpf.OwnerTag) (bool, error)
+	}); ok {
+		return raw.HasHeadendOwner(owner)
+	}
+	for _, af := range []Family{AFv4, AFv6} {
+		keys, err := ownedIDs(r.maps, owner, af)
+		if err != nil || len(keys) > 0 {
+			return len(keys) > 0, err
+		}
+	}
+	return false, nil
+}
+
 // OwnedCount counts the owner's entries of every VRF, including persistent
 // reservations whose main entry was removed before a failed owner deletion.
 func (r *Reconciler) OwnedCount(owner bpf.OwnerTag, af Family) (int, error) {

@@ -93,8 +93,8 @@ type PluginServiceClient interface {
 	CplanePluginPublications(ctx context.Context, in *CplanePluginPublicationsRequest, opts ...grpc.CallOption) (PluginService_CplanePluginPublicationsClient, error)
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
-	// delegated routes still held on its behalf. The state it left in the maps
-	// is not touched, because nothing here knows what that state was for.
+	// delegated routes still held on its behalf. Use CplanePluginUnregister
+	// to clean up forwarding state. Only force can leave headends behind.
 	CplanePluginForget(ctx context.Context, in *CplanePluginForgetRequest, opts ...grpc.CallOption) (*CplanePluginForgetResponse, error)
 }
 
@@ -320,8 +320,8 @@ type PluginServiceServer interface {
 	CplanePluginPublications(*CplanePluginPublicationsRequest, PluginService_CplanePluginPublicationsServer) error
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
-	// delegated routes still held on its behalf. The state it left in the maps
-	// is not touched, because nothing here knows what that state was for.
+	// delegated routes still held on its behalf. Use CplanePluginUnregister
+	// to clean up forwarding state. Only force can leave headends behind.
 	CplanePluginForget(context.Context, *CplanePluginForgetRequest) (*CplanePluginForgetResponse, error)
 }
 

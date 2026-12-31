@@ -1,6 +1,7 @@
 package vinbero
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -61,10 +62,8 @@ type EthernetSegments struct {
 	// BGP DF election keeps it while it has no RT4 of another PE to elect
 	// from (see OperatorDF).
 	operatorDF map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
-	// withRD holds the segments created with an RD. With rt4Auto (EVPN
-	// auto-advertise on) this PE advertises their RT4, and they take part
-	// in BGP DF election (see OperatorDF).
-	withRD  map[[bpf.ESILen]byte]struct{}
+	// The RD and link policy are control-plane settings absent from esi_map.
+	export  map[[bpf.ESILen]byte]segmentExport
 	rt4Auto bool
 	logger  *zap.Logger
 }
@@ -84,7 +83,7 @@ func NewEthernetSegments(maps esiMaps, store esStore, logger *zap.Logger) *Ether
 	return &EthernetSegments{
 		maps: maps, store: store, logger: logger,
 		operatorDF: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{},
-		withRD:     map[[bpf.ESILen]byte]struct{}{},
+		export:     map[[bpf.ESILen]byte]segmentExport{},
 	}
 }
 
@@ -125,15 +124,19 @@ func (s *EthernetSegments) warnAddrElectionCannotUse(esi, field, addr string) {
 	}
 }
 
-// recordLocked keeps what the operator gave esi: its DF (all-zero is none)
-// and whether it has an RD. Caller holds mu.
-func (s *EthernetSegments) recordLocked(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte, rd string) {
+type segmentExport struct{ rd, policy string }
+
+// ExportSettings returns the configured RD even while the route is down.
+func (s *EthernetSegments) ExportSettings(esi [bpf.ESILen]byte) (rd, policy string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := s.export[esi]
+	return cfg.rd, cmp.Or(cfg.policy, "auto")
+}
+
+func (s *EthernetSegments) recordLocked(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte, rd, policy string) {
 	s.recordDFLocked(esi, df)
-	if rd == "" {
-		delete(s.withRD, esi)
-		return
-	}
-	s.withRD[esi] = struct{}{}
+	s.export[esi] = segmentExport{rd, policy}
 }
 
 // recordDFLocked keeps df as the designated forwarder the operator gave esi;
@@ -146,6 +149,14 @@ func (s *EthernetSegments) recordDFLocked(esi [bpf.ESILen]byte, df [bpf.IPv6Addr
 	s.operatorDF[esi] = df
 }
 
+// RecordedDF returns the operator's saved choice, or zero if unset.
+// Unlike OperatorDF it includes segments participating in RT4 election.
+func (s *EthernetSegments) RecordedDF(esi [bpf.ESILen]byte) [bpf.IPv6AddrLen]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.operatorDF[esi]
+}
+
 // OperatorDF returns the designated forwarder the operator gave esi in its
 // es create or a later es df-set, for BGP DF election to keep, and false
 // when none was given (or es df-clear took it back). It is false too for a
@@ -155,7 +166,7 @@ func (s *EthernetSegments) recordDFLocked(esi [bpf.ESILen]byte, df [bpf.IPv6Addr
 func (s *EthernetSegments) OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, rd := s.withRD[esi]; rd && s.rt4Auto {
+	if s.export[esi].rd != "" && s.rt4Auto {
 		return [bpf.IPv6AddrLen]byte{}, false
 	}
 	df, ok := s.operatorDF[esi]
@@ -224,6 +235,9 @@ func ValidateAutoESI(esi [bpf.ESILen]byte, attached bool, mode v1.EsiRedundancyM
 func SegmentEntry(r netresource.ManagedEthernetSegment) ([bpf.ESILen]byte, *bpf.EsiEntry, error) {
 	esi, err := bpf.ParseESI(r.ESI)
 	if err != nil {
+		return esi, nil, err
+	}
+	if err := evpn.ValidateDFLinkTracking(cmp.Or(r.DFLinkTracking, "auto"), r.AutoESIRoutes); err != nil {
 		return esi, nil, err
 	}
 	if esi == ([bpf.ESILen]byte{}) {
@@ -332,6 +346,14 @@ func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *bpf.EsiEntry, cau
 // advertised with. When the save fails the map gets the entry it had back,
 // so a failed create changes neither the map nor the state file.
 func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd string) error {
+	return s.CreateWithTracking(esi, entry, rd, "auto")
+}
+
+// CreateWithTracking commits the link policy with the rest of the segment.
+func (s *EthernetSegments) CreateWithTracking(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd, policy string) error {
+	if err := evpn.ValidateDFLinkTracking(policy, entry.AutoESIRoutes()); err != nil {
+		return err
+	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 	prev, err := s.replace(esi, entry)
@@ -341,6 +363,9 @@ func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd 
 	if s.store != nil {
 		recs := s.store.EthernetSegments()
 		rec := segmentRecord(esi, entry, rd)
+		if policy != "auto" {
+			rec.DFLinkTracking = policy
+		}
 		if i := indexOfSegment(recs, esi); i >= 0 {
 			recs[i] = rec
 		} else {
@@ -352,7 +377,7 @@ func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recordLocked(esi, entry.DfPeSrcAddr, rd)
+	s.recordLocked(esi, entry.DfPeSrcAddr, rd, policy)
 	return nil
 }
 
@@ -386,7 +411,7 @@ func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.operatorDF, esi)
-	delete(s.withRD, esi)
+	delete(s.export, esi)
 	return true, nil
 }
 
@@ -493,7 +518,7 @@ func (s *EthernetSegments) restore() error {
 		if err := s.maps.CreateEsi(esi, entry); err != nil {
 			return fmt.Errorf("restore the Ethernet Segment %s: %w", r.ESI, err)
 		}
-		s.recordLocked(esi, operatorDF, r.RD)
+		s.recordLocked(esi, operatorDF, r.RD, r.DFLinkTracking)
 		if entry.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE) {
 			s.logger.Warn(SingleActiveWarning, zap.String("esi", r.ESI))
 		}

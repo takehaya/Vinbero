@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 
 	"go.uber.org/zap"
@@ -68,15 +69,9 @@ func restoreVRFPolicy(cfg config.VRFsConfig, mgr *vrf.Manager, res *netresource.
 }
 
 func (bc *bgpComponents) resumeEthernetSegments(recs []netresource.ManagedEthernetSegment, lg *zap.Logger) {
-	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte, bool, bool) error
+	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte, bool, bool, string) error
 	if bc.evpnExporter != nil {
-		enableES = func(esi [bpf.ESILen]byte, rd string, pe [bpf.IPv6AddrLen]byte, rfc, auto bool) error {
-			err := bc.evpnExporter.ConfigureES(esi, rd, pe, rfc, auto)
-			if err == nil && rfc && !auto {
-				bc.applier.RT4Sent(esi)
-			}
-			return err
-		}
+		enableES = bc.evpnExporter.ConfigureESLinks
 	}
 	resumeSegments(recs, bc.applier.ElectRestoredDF, enableES, lg)
 }
@@ -84,11 +79,10 @@ func (bc *bgpComponents) resumeEthernetSegments(recs []netresource.ManagedEthern
 // resumeSegments does for the Ethernet Segments restored from the state file
 // what EsCreate does after it writes one: with BGP, a locally attached
 // segment's DF is elected again, and with EVPN auto-advertise one with an RD
-// advertises RT4 from its local PE address. Automatic A-D waits for a
-// running circuit. The session must have started before the first push.
+// reconciles RT4 from its local PE address with its running circuits. The session must have started before the first push.
 // reElect and enable may be nil. reElect keeps a DF a
 // graceful restart holds (apply.Applier.ElectRestoredDF).
-func resumeSegments(recs []netresource.ManagedEthernetSegment, reElect func([bpf.ESILen]byte), enable func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte, bool, bool) error, lg *zap.Logger) {
+func resumeSegments(recs []netresource.ManagedEthernetSegment, reElect func([bpf.ESILen]byte), enable func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte, bool, bool, string) error, lg *zap.Logger) {
 	for _, r := range recs {
 		if !r.LocalAttached {
 			continue
@@ -106,7 +100,7 @@ func resumeSegments(recs []netresource.ManagedEthernetSegment, reElect func([bpf
 			reElect(esi)
 		}
 		if enable != nil && r.RD != "" {
-			if err := enable(esi, r.RD, entry.LocalPeSrcAddr, entry.DfMode == bpf.DFRFC7432, r.AutoESIRoutes); err != nil {
+			if err := enable(esi, r.RD, entry.LocalPeSrcAddr, entry.DfMode == bpf.DFRFC7432, r.AutoESIRoutes, cmp.Or(r.DFLinkTracking, "auto")); err != nil {
 				lg.Warn("enable EVPN RT4 auto-advertise for an Ethernet Segment restored from the state file",
 					zap.String("esi", r.ESI), zap.Error(err))
 			}

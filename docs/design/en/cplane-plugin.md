@@ -83,7 +83,7 @@ Registration specifies capabilities, scope, behavior claims, and other grants to
 | behavior claim | `--behavior` | receive the routes that carry that codepoint, and advertise with it | `cplane-custom-behavior` | [Behavior claims](#behavior-claims) |
 | input policy | `--input-policy` | choose, per context, which routes arrive; required for groups and composition | `cplane-custom-behavior` | [Limits of the input policy](#limits-of-the-input-policy) |
 | `ls` input | `--family ls` and a grant naming peers | read the BGP-LS topology | `cplane-srpce` | [BGP-LS topology input](#bgp-ls-topology-input) |
-| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach a sub-sub-TLV or a large community, originate an opaque family, receive ticks (nonzero intervals below 100 ms round up to 100 ms) | `custom-bgp-opaque`, `cplane-anycast` | none |
+| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach a sub-sub-TLV or a large community, originate an opaque family, receive ticks (the CLI warns when vinberod rounds a nonzero interval below 100 ms up to 100 ms) | `custom-bgp-opaque`, `cplane-anycast` | none |
 
 ## Operation
 
@@ -137,7 +137,12 @@ A read-only plugin can omit capabilities. A WASM module importing `apply_*` or a
 
 Use `vinbero plugin cplane forget --name <plugin>` to discard an unrestored registration.
 `forget` refuses a plugin with bound private XDP maps, installed SR Policies, MUP or EVPN forwarding inventory, plugin ECMP groups, or live or draining local SIDs.
-Single-path headends can remain in the maps after `forget`. Use `unregister` to clean up forwarding state.
+By default it also refuses a plugin that still owns IPv4 or IPv6 headends in any VRF, including single-path entries.
+Use `unregister` to clean up forwarding state.
+
+If `unregister` cannot remove the headends, `vinbero plugin cplane forget --name <plugin> --force` releases the claims and delegations but leaves the headends and their owner records in the maps.
+The entries can still forward traffic. vinberod logs a warning if it finds an owner record or cannot read the headend owner maps.
+Only the headend check can be overridden. A running plugin or any other tracked forwarding state still prevents removal.
 
 `MEM_PAGES` in `stats` reports a WASM plugin's linear memory as `current/peak/limit` in 64 KiB pages, matching RPC fields `memory_pages`, `memory_peak_pages`, and `memory_max_pages`.
 After each guest call returns, including traps and timeouts, the host records the memory size. Because linear memory never shrinks, the current value is the running instance's high-water mark. The peak spans restarted instances within the same registration, preserving the footprint of an instance that crashed out of memory; re-registering under the same name resets it to 0. The limit is the smaller of the host's `max_memory_pages` and the module's declared maximum. Allocations past the limit fail, causing a standard Go guest to trap with out of memory. Native plugins have no limit and display `-`.
@@ -157,7 +162,8 @@ A plugin declares its claimed codepoints at registration. Routes carrying a clai
 - Codepoint 0 means no behavior and cannot be claimed.
 - Standardized codepoints cannot be claimed. The receiver builds entries from the service SID without inspecting the codepoint, so behaviors Vinbero does not originate such as End.DT46 and End.DX4 work today; allowing claims on standard codepoints would divert ordinary L3VPN routes away from the built-in applier. Standard codepoints belong to Vinbero, and plugins use unassigned codepoints.
 - Choose plugin codepoints from the IANA Private Use range `0x8000` to `0x87FF`; this document and the examples use `0x8001`. Ranges `0x8800` to `0xFFFE` (IANA Reserved) and `0xFFFF` (Opaque) are outside Private Use, though registration accepts them because the claim check uses a deny list rejecting 0, standard codepoints, and codepoints held by other plugins.
-  A VRF binding accepts only `0x8000` through `0xFFFE` for a plugin's `endpoint_behavior`, even if `--behavior` accepted the claim. Zero selects the built-in behavior.
+  A VRF binding accepts only `0x8000` through `0xFFFE` for a plugin's `endpoint_behavior`, and zero selects the built-in behavior.
+  If a claim succeeds outside the plugin range, the CLI warns that the VRF binding cannot use that codepoint.
 
 Claims also constrain advertisements. A plugin's SID TLV endpoint behavior must be either a claimed codepoint or the family default. The default is 0 or its explicit codepoint (End.DT4 for vpnv4, End.DT6 for vpnv6), matching Vinbero's wire encoding. Composition declarations cannot write 0, so an explicit default is treated identically to 0. Because the receiver routes deliveries by codepoint, permitting unclaimed codepoints would let a plugin steer routes to another plugin or attach a behavior absent from the data plane.
 
@@ -205,7 +211,7 @@ Scope is necessary because owner tags and leases only stop overwriting an existi
 
 Registration also declares the PROG_ARRAY slots owned by the plugin. Headend v4 and v6 use separate PROG_ARRAYs, so their slot grants are separate: granting v4 slot 16 does not grant v6 slot 16. Endpoints use one PROG_ARRAY. Separating slots prevents one plugin from pointing entries at another plugin's slot and misinterpreting its aux layout.
 
-Slots and locators are exclusive across plugins. Granting the same slot to two plugins would mix aux layouts, so registration rejects collisions. Locators are exclusive too so a plugin cannot advertise under another plugin's or built-in service SID space. A plugin whose prune or restore fails leaves the running registry, yet retains state and claims in maps, so its slots and locators remain reserved until `forget`. Any headend slots referenced by leftover entries are read from the maps and reserved alongside them. Prefix scopes are not exclusive: operators intentionally overlap them, and actual conflicts are arbitrated by per-entry owners and leases.
+Slots and locators are exclusive across plugins. Granting the same slot to two plugins would mix aux layouts, so registration rejects collisions. Locators are exclusive too so a plugin cannot advertise under another plugin's or built-in service SID space. A plugin whose prune or restore fails leaves the running registry, yet retains state and claims in maps, so its slots and locators remain reserved until the registration is removed. Any headend slots referenced by leftover entries are read from the maps and reserved alongside them. Prefix scopes are not exclusive: operators intentionally overlap them, and actual conflicts are arbitrated by per-entry owners and leases.
 
 Locator exclusivity is enforced by name. Assigning differently named locators with nested prefixes to different plugins breaks isolation because the wider locator covers SIDs under the narrower one. Prefix overlap arbitration belongs to `pkg/locator`, and actual prefixes may not be registered yet when a plugin registers, so registration checks names only. Do not assign nested locators to separate plugins.
 
@@ -314,7 +320,7 @@ A manifest's format version is the maximum version required by its features:
 
 The daemon refuses unknown versions and scope-less version 1 manifests, leaving state pinned and marking the plugin unrestored. Behavior claims are still reserved regardless of version so routes carrying those codepoints stay withheld from the built-in applier.
 
-If removal fails even after full-flush fallback, registration itself fails. To prevent store, claim, and registry divergence, the new registration is persisted so the next startup retries pruning, behavior claims remain at the new set, and the plugin is dropped from the running registry into unrestored so the operator can discard it with `forget`.
+If removal fails even after full-flush fallback, registration itself fails. To prevent store, claim, and registry divergence, the new registration is persisted so the next startup retries pruning, behavior claims remain at the new set, and the plugin is dropped from the running registry into unrestored so the operator can retry cleanup with `unregister`.
 
 ## The registration as seen by a plugin
 
@@ -392,7 +398,9 @@ Recovery depends on the cause. If a removed opaque family caused the failure, re
 
 Native registrations store the accepting daemon's identity: the hash tracked by `identity.go` over Go version, `go.mod`, `go.sum`, and non-test production sources of `sdk/go/cplane` and `pkg/cplane/native`. Rebuilding after changing any of those causes restore to fail with `native implementation identity changed`, or `native implementation ... unavailable` if the implementation version disappeared. WASM plugins are unaffected. Re-register under the same name with the original flags to record the running daemon's identity.
 
-To discard a plugin permanently, run `unregister` or `forget`. Both delete the store entry, release claims and delegations, and hand delegated routes back to the built-in applier. If a claimed-behavior path still shares an NLRI with a delegated route, that NLRI will not reach the built-in applier until the next update, RIB replay, or another Refresh. Only `unregister` removes single-path headends.
+To discard a plugin permanently, run `unregister`.
+If the plugin failed to restore and holds no tracked forwarding state, you can also use `forget`.
+Both commands delete the store entry, release claims and delegations, and hand delegated routes back to the built-in applier. If a claimed-behavior path still shares an NLRI with a delegated route, that NLRI will not reach the built-in applier until the next update, RIB replay, or another Refresh.
 
 ## Claims and built-in state
 
@@ -402,7 +410,7 @@ A claim is the predicate deciding demux routing. Routes arriving before a claim 
 - Post-claim retraction runs only after the plugin builds and subscribes, avoiding removal of built-in routes for a module rejected during admission.
 - On `unregister`, claims are released only after flushing the owner's state succeeds, as described in [Lifecycle](#lifecycle). Release is asymmetric with acquisition: custom-codepoint paths are not replayed into the built-in applier, though subsequent updates or sibling-path changes can re-evaluate them into built-in handling, while ordinary paths suppressed in the VRF are handed to the built-in applier upon release. Flushing first avoids owner collisions, though built-in rules do not reproduce the old plugin's mode or segment list.
 - Claim lifetime matches plugin state lifetime: while state stays in maps (such as after a failed restore), routes remain withheld from built-in handling; once state is cleared (after an `unregister` flush), normal routing resumes. Exceptions are summarized in [Lifecycle](#lifecycle).
-- Plugins that failed to restore appear in a dedicated section of `vinbero plugin cplane stats` and in a startup info log. Any draining local SIDs appear there with their earliest automatic expiry time, while `held` drains and drains from plugins that ran since startup omit a time and persist until the plugin runs or is unregistered. Use `vinbero plugin cplane forget` to discard claims, delegations, and store entries for an abandoned plugin; it leaves map state untouched, returns `FAILED_PRECONDITION` if an inventory remains (use `unregister`), `NOT_FOUND` for unknown names, `INVALID_ARGUMENT` for invalid names, and `INTERNAL` for daemon/store failures.
+- Plugins that failed to restore appear in a dedicated section of `vinbero plugin cplane stats` and in a startup info log. Any draining local SIDs appear there with their earliest automatic expiry time, while `held` drains and drains from plugins that ran since startup omit a time and persist until the plugin runs or is unregistered. `vinbero plugin cplane forget` discards claims, delegations, and store entries for an abandoned plugin and leaves map state untouched. It returns `FAILED_PRECONDITION` if an inventory remains (except headends with `--force`), `NOT_FOUND` for unknown names, `INVALID_ARGUMENT` for invalid names, and `INTERNAL` for daemon/store failures.
 - When taking a claim, existing RIB routes matching that behavior are redelivered to the built-in applier as withdraws without recording them in the withdrawal ledger, so real withdraws arriving later are not ignored.
 
 ## Advertisement ownership
@@ -913,7 +921,7 @@ The table below summarizes each successful transition, with leases included in m
 | restore fails | Kept (withholding continues) | Kept | A failure before publish is not added and is recorded as unrestored. A persist failure after publish stays running and is also listed as unrestored (below) | A failure before the prune touches nothing. A failure after the prune started shrinks by what could be deleted. Slot and locator reservations remain from the manifest's scope and the SID inventory |
 | upgrade (re-registration under the same name) | Replaced by the new set. Removed codepoints are returned before the old state is reconciled | Updated | Instance swapped (same owner tag) | With an input policy, state the new registration allows is kept if the old instance followed its input without a fault, and the new instance's declarations absorb the difference. After a change, what they leave out goes within 5 seconds, or T_stale when longer |
 | unregister | Released after a successful flush | Deleted after a successful flush. A deletion failure is an error and can be retried | Removed. On a flush or store deletion failure, left as dead or unrestored | The owner's state is deleted and advertisements withdrawn even if the guest does not start |
-| forget (not running, with no local SID or forwarding state inventory) | Released after the store deletion | Deleted | Removed from unrestored | Untouched. Slot and locator reservations are returned |
+| forget (unrestored, with no tracked forwarding state except headends when using `--force`) | Released after the store deletion | Deleted | Removed from unrestored | Untouched. Slot and locator reservations are returned |
 
 In same-name replacements using the input API, the host compares config as raw bytes without interpreting plugin-specific fields such as `observe_only`. Changed config bytes cap prior output retention at `max(5s, T_stale)`, so switching from writer to observer removes prior outputs without requiring an empty declaration or write permissions. When config bytes, input permissions, and limits match, outputs transfer without a deadline even across native and WASM.
 

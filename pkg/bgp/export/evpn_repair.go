@@ -77,9 +77,19 @@ func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
 	}
 	e.mu.Lock()
 	buf.ids = slices.AppendSeq(buf.ids[:0], maps.Keys(e.ad.byBD))
+	attached := len(buf.ids)
+	// A failed boot snapshot leaves the circuit index empty. Neighbours
+	// advertised before the peers connected still need to yield to them.
+	if e.unreadable && len(e.ad.segments) > 0 {
+		for bd, st := range e.bds {
+			if len(st.unsettled) > 0 && e.ad.byBD[bd] == nil {
+				buf.ids = append(buf.ids, bd)
+			}
+		}
+	}
 	e.mu.Unlock()
 	maxKeys := 0
-	for _, bd := range buf.ids {
+	for i, bd := range buf.ids {
 		if bd == 0 {
 			continue
 		}
@@ -87,6 +97,9 @@ func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
 			return
 		}
 		e.yieldSegmentHosts(bd)
+		if i >= attached {
+			continue // no known circuit on which to repair a missing MAC
+		}
 		st, keys := e.snapshotRepairKeys(bd, buf.keys)
 		maxKeys = max(maxKeys, len(keys))
 		for _, k := range keys {
