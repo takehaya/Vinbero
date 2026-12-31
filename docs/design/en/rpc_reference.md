@@ -148,8 +148,8 @@ When writing raw JSON requests, always use exact proto field names and full `SCR
 
 ### Batch operations and partial success with OperationError
 
-`SidFunctionCreate` requires at least one entry in `sid_functions`, and `HeadendL2Create` requires at least one in `headend_l2s`.
-An omitted or empty list returns `invalid_argument` (HTTP 400).
+If you omit `sid_functions` in `SidFunctionCreate` or `headend_l2s` in `HeadendL2Create`, or send an empty list, the RPC returns HTTP `200 OK` and creates nothing.
+vinberod logs `create request without entries; nothing done` once per empty request. Check the spelling of the list field if you expected entries.
 
 Bulk RPCs that accept a `repeated` list (`SidFunctionCreate`, `Headendv4Create`, `VrfCreate`, `LocatorCreate`, `VrfBgpBind`, `BgpAdvertise*`, `SrPolicyCreate`, `MupCreate`, and related delete/withdraw methods) return HTTP `200 OK` even when some or all items fail. Each failed item is reported in the `errors` array as an `OperationError`.
 

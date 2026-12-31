@@ -79,6 +79,12 @@ func clientsFromContext(c *cli.Context) *Clients {
 	return v.(*Clients)
 }
 
+func warnEmptyCreate(entries int) {
+	if entries == 0 {
+		fmt.Fprintln(os.Stderr, "Warning:", v1.EmptyCreateWarning)
+	}
+}
+
 // printOperationResult reports a batch RPC result. verb names the action
 // for the success line and defaults to "created"; advertise / withdraw
 // style commands pass their own ("advertised", "withdrawn", ...).

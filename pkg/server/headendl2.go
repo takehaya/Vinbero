@@ -14,6 +14,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/vinbero"
+	"go.uber.org/zap"
 )
 
 // l2CircuitBook writes the circuits to headend_l2 and the state file
@@ -30,6 +31,7 @@ type l2CircuitBook interface {
 
 // HeadendL2Server implements the HeadendL2ServiceHandler interface
 type HeadendL2Server struct {
+	logger *zap.Logger
 	dfMu   *sync.Mutex
 	mapOps *bpf.MapOperations
 	// circuits defaults to one over mapOps that saves nothing; SetCircuits
@@ -56,7 +58,7 @@ func (s *HeadendL2Server) SetClosedVRFCheck(fn func(ifindex uint32) (string, boo
 
 // NewHeadendL2Server creates a new HeadendL2Server
 func NewHeadendL2Server(mapOps *bpf.MapOperations) *HeadendL2Server {
-	s := &HeadendL2Server{mapOps: mapOps, lookupLink: linkByName}
+	s := &HeadendL2Server{logger: zap.NewNop(), mapOps: mapOps, lookupLink: linkByName}
 	if mapOps != nil {
 		s.circuits = vinbero.NewL2Circuits(mapOps, nil, nil)
 	}
@@ -188,8 +190,8 @@ func (s *HeadendL2Server) HeadendL2Create(
 	ctx context.Context,
 	req *connect.Request[v1.HeadendL2CreateRequest],
 ) (*connect.Response[v1.HeadendL2CreateResponse], error) {
-	if len(req.Msg.HeadendL2S) == 0 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("headend_l2s must contain at least one entry"))
+	if len(req.Msg.HeadendL2S) == 0 && s.logger != nil {
+		s.logger.Warn(v1.EmptyCreateWarning, zap.String("rpc", "HeadendL2Create"))
 	}
 	resp := &v1.HeadendL2CreateResponse{
 		Created: make([]*v1.HeadendL2, 0),

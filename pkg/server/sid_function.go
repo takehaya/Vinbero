@@ -164,8 +164,8 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionCreateRequest],
 ) (*connect.Response[v1.SidFunctionCreateResponse], error) {
-	if len(req.Msg.SidFunctions) == 0 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("sid_functions must contain at least one entry"))
+	if len(req.Msg.SidFunctions) == 0 && s.logger != nil {
+		s.logger.Warn(v1.EmptyCreateWarning, zap.String("rpc", "SidFunctionCreate"))
 	}
 	resp, err := s.createSidFunctions(req.Msg.SidFunctions)
 	// A request item names the prefix it wrote, also when a locator_ref

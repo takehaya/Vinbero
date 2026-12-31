@@ -279,8 +279,9 @@ func headendL2Command() *cli.Command {
 						Mode:          mode,
 						Esi:           c.String("esi"),
 					}
-					resp, err := clients.Hl2.HeadendL2Create(context.Background(),
-						connect.NewRequest(&v1.HeadendL2CreateRequest{HeadendL2S: []*v1.HeadendL2{entry}}))
+					req := &v1.HeadendL2CreateRequest{HeadendL2S: []*v1.HeadendL2{entry}}
+					warnEmptyCreate(len(req.HeadendL2S))
+					resp, err := clients.Hl2.HeadendL2Create(context.Background(), connect.NewRequest(req))
 					if err != nil {
 						return err
 					}

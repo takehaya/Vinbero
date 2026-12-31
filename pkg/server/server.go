@@ -507,6 +507,7 @@ func (s *Server) Setup() {
 
 	// HeadendL2 service
 	headendL2Server := NewHeadendL2Server(s.mapOps)
+	headendL2Server.logger = s.logger.Named("headend_l2")
 	if s.l2Circuits != nil {
 		headendL2Server.SetCircuits(s.l2Circuits)
 	}
