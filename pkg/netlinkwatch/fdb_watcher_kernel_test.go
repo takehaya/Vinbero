@@ -126,6 +126,19 @@ func testBridgeReplacement(t *testing.T, adopted bool, host net.HardwareAddr) {
 	check(netlink.LinkSetUp(port))
 	addHost := func() {
 		t.Helper()
+		// Carrier and bridge port state can lag LinkSetUp and a change
+		// of master. Linux rejects a dynamic FDB add before learning.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			attrs := bridgeQuery(nil).link(uint32(port.Index), host)
+			if attrs.linkData(unix.IFLA_INFO_SLAVE_DATA).hasByte(unix.IFLA_BRPORT_STATE, bridgeForwarding) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("bridge port did not reach forwarding state")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		check(netlink.NeighSet(&netlink.Neigh{
 			LinkIndex: port.Index, Family: unix.AF_BRIDGE, HardwareAddr: host,
 			State: netlink.NUD_REACHABLE, Flags: netlink.NTF_MASTER,
