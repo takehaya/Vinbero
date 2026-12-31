@@ -5,13 +5,21 @@
 
 # Vinbero <span>ドキュメント</span>
 
-Vinbero は、Linux 上で動く高速な SRv6 ルーター兼 VPN スタックです。
-eBPF（XDP / TC）のデータプレーンに、プロセス内 GoBGP v4 と Connect RPC API を統合しています。
-L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プラグイン、Kubernetes 向け CNI プラグインに対応します。
+Vinbero は Linux で動く SRv6 ルーターです。
+離れた拠点のネットワークを IPv6 網でつなぎ、BGP で経路を交換します。
+稼働中のルーターに、Go で書いた経路制御や C で書いたパケット処理を追加できます。
 
 [クイックスタート](../design/ja/getting_started.md)
 [実験例](../../examples/README.ja.md)
 [用語集](../design/ja/glossary.md)
+
+</div>
+<div class="guide-index entry-guides">
+
+- [東京と大阪を VPN でつなぐ](../design/ja/route_walk.md) <span>Vinbero と FRR で経路を交換する（L3VPN）</span>
+- [拠点をまたいで LAN を延ばす](../../examples/interop-clab/scenarios/evpn-2site/README.ja.md) <span>EVPN で両拠点の端末の MAC アドレスを交換する</span>
+- [別ノードの Pod をつなぐ](../design/ja/cni_walk.md) <span>Kubernetes にテナント専用の経路を追加する</span>
+- [Go で経路を記録する](../design/ja/plugin_wasm_lab.md) <span>ルーターを止めずに WASM plugin を差し替える</span>
 
 </div>
 <figure class="route-plate">
@@ -32,10 +40,9 @@ L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プ
 
 <div class="guide-index">
 
-- [Vinbero の仕組み](../design/ja/overview.md) <span>制御プレーンとデータプレーンの役割</span>
+- [Vinbero の仕組み](../design/ja/overview.md) <span>GoBGP v4 で経路を決め、eBPF（XDP / TC）で転送する</span>
 - [パケットの流れ](../design/ja/packet_walk.md) <span>3 台のルーターで宛先とヘッダーの変化を追う</span>
-- [BGP と L3VPN](../design/ja/route_walk.md) <span>東京と大阪の拠点を Vinbero と FRR でつなぐ</span>
-- [plugin の開発](../design/ja/plugin_walk.md) <span>C でパケットを数え、Go で経路を記録する</span>
+- [plugin の開発](../design/ja/plugin_walk.md) <span>パケットを扱う XDP と経路を扱う WASM の使い分け</span>
 - [疎通の確認](../design/ja/diagnose_walk.md) <span>ping の応答が戻らないとき、どこを調べるか</span>
 
 </div>
@@ -51,6 +58,7 @@ L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プ
 - [uSID の書き換え](../design/ja/lab_usid.md)
 - [GTP-U と Args.Mob.Session](../design/ja/lab_gtp.md)
 - [XDP plugin の登録と差し替え](../design/ja/plugin_start.md)
+- [WASM plugin で EVPN 経路を記録する](../design/ja/plugin_wasm_lab.md)
 - [XDP と制御プレーンを組み合わせる](../design/ja/plugin_pair.md)
 - [制御プレーン plugin の状態を読む](../design/ja/plugin_status.md)
 
@@ -62,7 +70,7 @@ L3VPN や EVPN L2VPN に加え、uSID、SR Policy、GTP-U / MUP、XDP / WASM プ
 
 - [設定ファイル（vinbero.yml）](../design/ja/configuration.md)
 - [CLI リファレンス（vinbero）](../design/ja/cli.md)
-- [RPC API リファレンス](../design/ja/rpc_reference.md)
+- [Connect RPC API リファレンス](../design/ja/rpc_reference.md)
 - [観測とメトリクス](../design/ja/observability.md)
 - [トラブルシューティングと統計カウンタ](../design/ja/troubleshooting.md)
 - [永続化と再起動時の挙動](../design/ja/persistence.md)
