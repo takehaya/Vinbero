@@ -131,6 +131,8 @@ func addSegmentMAC(seq *uint32) pathAdder {
 // over from another PE. The error is bgp.ErrMACElsewhere then. GoBGP checks and
 // adds in one step, but refuses for a route under any target of this one. With
 // symmetric IRB that can be the same MAC in another bridge domain of the L3 VRF.
+// Only in that case the check and the add are separate steps, and a route that
+// another PE's session delivers between them is taken over.
 func (e *evpnProducerSession) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 	return e.session.pushMAC(r, e.producer, func(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
 		added, err := srv.RestoreEVPNMacPath(path)
