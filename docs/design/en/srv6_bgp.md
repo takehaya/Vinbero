@@ -166,7 +166,8 @@ Immediate resume when space frees up and loc-rib re-fetches after tracking limit
 - Loc-rib re-fetch at tracking limits: when routes were dropped at the tracking limit ([ecmp.md](ecmp.md#l3vpn-path-aggregation)) or at the EVPN RT5 GW-IP resolution table limit and a withdraw frees a slot, the applier re-fetches that family's loc-rib immediately (`vpnv4` / `vpnv6` for L3VPN, `evpn` for EVPN RT5) because dropped routes are not recorded. At the destination limit, the re-fetch runs once room opens for all dropped routes or for 64 of them, or 10 seconds after the withdraw.
 - EVPN RT5 GW-IP resolution table: this table holds up to 4096 RT5s with a gateway IP and up to 8192 paths of RT2s with a usable L3 SID imported by any VRF. RT2s whose IP no RT5 names are kept while space remains so a later RT5 finds its gateway immediately. When the table is full, an RT2 whose IP an RT5 names evicts an unreferenced RT2. An evicted RT2 or an unreferenced RT2 arriving at a full table is dropped without triggering a re-fetch so host withdrawals in a large fabric do not re-fetch the loc-rib on every withdraw. An RT5 that begins waiting for the IP of a dropped RT2 triggers an EVPN loc-rib re-fetch; after more than 8192 such IPs have been dropped, any waiting gateway IP triggers the re-fetch.
 - Full-table notice and slot release: an RT2 whose IP an RT5 names is refused only when every path in the table is referenced by an RT5, and is re-fetched once a withdraw or a change in RT5 references frees a slot. A refusal of an RT5 or a referenced RT2 is logged once until room opens up.
-- Timer handling when space frees up: while retries are active, the next retry runs immediately without waiting for the backoff delay and keeps the current count. Even during the 5-minute pause, the tracked-state rewrite step runs once, and if it fails the 5-minute pause restarts from then. A loc-rib re-fetch resets its count to zero just like a binding change; if retries still stop because the loc-rib cannot be read, that family is fetched again after 5 minutes.
+- Timer handling when space frees up: while retries are active, the next retry runs immediately without waiting for the backoff delay and keeps the current count. Even during the 5-minute pause, the tracked-state rewrite step runs once, and if it fails the 5-minute pause restarts from then. A re-fetch triggered by a free slot can retry a failed loc-rib read. During the pause it also runs the tracked pass, but a failed write still waits for the original deadline. If the read keeps failing, Vinbero retries the family when the pause ends.
+- EVPN RT1 and MUP share a timer. The first table to free a slot sets the wait for the batch. Each table starts at 10 seconds. If a replay still exceeds the same table's limit, its next wait doubles, up to 5 minutes. A replay that fits resets the wait to 10 seconds. If another replay covers a family before the timer fires, Vinbero skips that family when the batch comes due. Vinbero logs one count of routes refused at these limits per replay.
 
 ### When IPv4 and IPv6 unicast routes arrive from several peers
 
@@ -725,7 +726,7 @@ A VRF with a bridge facet and neither a kernel device nor ACs takes no host rout
 With two route reflectors, routes for the same NLRI arrive once per neighbor. The applier remembers RT1 (per-ES and per-EVI), RT2 and RT3 routes per neighbor (per path with ADD-PATH), and counts RT4 per neighbor as well.
 
 - For RT2 and RT3, one route per NLRI is chosen and applied to the data plane.
-- Vinbero counts all tracked RT1 routes, up to 8,192 per-ES and 4,096 per-EVI NLRIs. Freeing a slot does not trigger replay of excess routes. As long as any per-ES route points at a PE, that PE is treated as attached to the segment, and among PEs referenced by per-EVI routes, the attached ones become aliasing members unless any PE's per-ES route sets Single-Active. See [ecmp.md](./ecmp.md).
+- Vinbero counts all tracked RT1 routes, up to 8,192 per-ES and 4,096 per-EVI NLRIs. If a table refuses a new NLRI at its limit, freeing a slot in that table schedules an EVPN replay. Vinbero batches these requests with MUP retries. As long as any per-ES route points at a PE, that PE is treated as attached to the segment, and among PEs referenced by per-EVI routes, the attached ones become aliasing members unless any PE's per-ES route sets Single-Active. See [ecmp.md](./ecmp.md).
 
 Selection, failover and resource cleanup follow these rules:
 
@@ -1113,7 +1114,12 @@ The same rule applies when GoBGP turns an update rejected by import policy into 
 The SDK's MUP controller also ignores T1STs with TEID 0.
 
 Vinbero tracks up to 1,024 ISDs, 1,024 DSDs, 4,096 T1STs and 4,096 T2STs.
-Freeing a slot does not automatically replay routes rejected at the limit.
+IPv4 and IPv6 share each limit. If a table refuses a new key, Vinbero remembers the family of the refused route.
+When a key leaves that table, Vinbero batches releases with EVPN RT1 retries and requests a replay of the affected families from the current loc-rib.
+For example, removing an IPv4 ISD can trigger a replay of `mup_ipv6` if the table refused an IPv6 ISD.
+A route withdrawn before replay stays absent. If a table fills up again and refuses a route during replay, the next capacity retry waits for another slot to open.
+During a replay, Vinbero checks all sessions once after processing the ISD and DSD changes, even if reading the snapshot failed partway through.
+A withdrawn T2ST frees its slot only after Vinbero removes its uplink entry.
 `mup_uplink_v4_map` and `mup_uplink_v6_map` each hold 4,096 entries.
 
 Vinbero keeps up to 32 paths per MUP route, one per peer and path ID.

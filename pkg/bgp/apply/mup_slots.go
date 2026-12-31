@@ -229,8 +229,9 @@ func (a *Applier) trackMUPT2ST(key mupT2STKey) []mupT1STKey {
 func (a *Applier) forgetMUPT1ST(key mupT1STKey) {
 	if st, ok := a.mupT1ST[key]; ok {
 		a.unindexMUPT1ST(key, st)
+		delete(a.mupT1ST, key)
+		a.retryAfterReleaseLocked(tableT1ST)
 	}
-	delete(a.mupT1ST, key)
 	removeFromSet(a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
 }
 
@@ -239,8 +240,9 @@ func (a *Applier) forgetMUPT2ST(key mupT2STKey) {
 		// A forgotten session was withdrawn first (withdrawMUPT2ST), so
 		// its anchor is gone already.
 		a.dropMUPT2STAnchor(key, st)
+		delete(a.mupT2ST, key)
+		a.retryAfterReleaseLocked(tableT2ST)
 	}
-	delete(a.mupT2ST, key)
 	removeFromSet(a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
 }
 

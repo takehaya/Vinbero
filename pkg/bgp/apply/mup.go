@@ -368,9 +368,9 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, wit
 	}
 	switch r.Type {
 	case bgp.MUPRouteTypeISD:
-		a.applyMUPISD(r, o, withdraw)
+		a.applyMUPISD(fam, r, o, withdraw)
 	case bgp.MUPRouteTypeDSD:
-		a.applyMUPDSD(r, o, withdraw)
+		a.applyMUPDSD(fam, r, o, withdraw)
 	case bgp.MUPRouteTypeT1ST:
 		a.applyMUPT1ST(fam, r, o, withdraw)
 	case bgp.MUPRouteTypeT2ST:
@@ -384,7 +384,9 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, wit
 // route in the resolution table, then, when the path the resolution uses
 // changed, re-reconciles every downlink session: an arriving ISD may satisfy
 // a deferred T1ST, a withdrawn one may strand an installed T1ST.
-func (a *Applier) applyMUPISD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
+// During replay the final tracked pass sweeps both kinds of sessions
+// once for all ISD and DSD changes, even if the snapshot failed.
+func (a *Applier) applyMUPISD(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	prefix, err := netip.ParsePrefix(r.Prefix)
 	if err != nil {
 		a.logger.Error("parse MUP ISD prefix", zap.String("prefix", r.Prefix), zap.Error(err))
@@ -414,7 +416,7 @@ func (a *Applier) applyMUPISD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 		layout := mupDownlinkArgsLayout(prefix.Addr().Is4(), r.SIDStructure, r.EndpointBehavior)
 		p := mupISDPath{mupPathOrigin: o, prefix: prefix, sid: r.SRv6SID, rts: slices.Clone(r.RTs), layout: layout}
 		var ok bool
-		if changed, ok = a.putMUPISDPath(key, p); !ok {
+		if changed, ok = a.putMUPISDPath(fam, key, p); !ok {
 			return
 		}
 		a.logMUPISDArgsLayout(r, layout)
@@ -422,7 +424,7 @@ func (a *Applier) applyMUPISD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	a.logger.Info("MUP ISD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
 		zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID), zap.Stringer("source", o.source))
-	if changed {
+	if changed && !a.replaying.Load() {
 		a.reconcileAllMUPT1STLocked()
 	}
 }
@@ -430,13 +432,15 @@ func (a *Applier) applyMUPISD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 // putMUPISDPath records p as its source's path of the ISD under key. ok is
 // false when a bound refused it (logged); changed reports whether the path
 // the resolution uses changed.
-func (a *Applier) putMUPISDPath(key mupISDKey, p mupISDPath) (changed, ok bool) {
+func (a *Applier) putMUPISDPath(fam bgp.Family, key mupISDKey, p mupISDPath) (changed, ok bool) {
 	e, exists := a.mupISD[key]
 	if !exists {
 		if len(a.mupISD) >= maxMUPDiscoveryRoutes {
-			a.logger.Warn("MUP ISD table full; dropping route",
-				zap.Int("max", maxMUPDiscoveryRoutes),
-				zap.String("rd", key.rd), zap.String("prefix", key.prefix))
+			if a.refuseCapacityLocked(tableISD, fam) {
+				a.logger.Warn("MUP ISD table full; dropping route",
+					zap.Int("max", maxMUPDiscoveryRoutes),
+					zap.String("rd", key.rd), zap.String("prefix", key.prefix))
+			}
 			return false, false
 		}
 		a.mupISD[key] = &mupISDEntry{mupISDPath: p}
@@ -460,6 +464,7 @@ func (a *Applier) dropMUPISDPath(key mupISDKey, src bgp.PathSource) (found, chan
 	found, empty := dropMUPPath(&e.mupISDPath, &e.others, src)
 	if empty {
 		delete(a.mupISD, key)
+		a.retryAfterReleaseLocked(tableISD)
 	}
 	return found, found && first
 }
@@ -484,7 +489,7 @@ func (a *Applier) logMUPISDArgsLayout(r *bgp.MUPRoute, layout mupArgsLayout) {
 // applyMUPDSD records (or removes) one path of a Direct Segment Discovery
 // route in the resolution table, keyed by its MUP segment id, then, when the
 // path the resolution uses changed, re-reconciles every uplink session.
-func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
+func (a *Applier) applyMUPDSD(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	key := mupDSDKey{rd: r.RD, address: r.Address}
 	var changed bool
 	if withdraw {
@@ -518,26 +523,28 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 		}
 		var ok bool
 		p := mupDSDPath{mupPathOrigin: o, segID: seg, sid: r.SRv6SID, rts: slices.Clone(r.RTs)}
-		if changed, ok = a.putMUPDSDPath(key, p); !ok {
+		if changed, ok = a.putMUPDSDPath(fam, key, p); !ok {
 			return
 		}
 	}
 	a.logger.Info("MUP DSD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
 		zap.String("address", r.Address), zap.String("sid", r.SRv6SID), zap.Stringer("source", o.source))
-	if changed {
+	if changed && !a.replaying.Load() {
 		a.reconcileAllMUPT2STLocked()
 	}
 }
 
 // putMUPDSDPath is putMUPISDPath for a DSD.
-func (a *Applier) putMUPDSDPath(key mupDSDKey, p mupDSDPath) (changed, ok bool) {
+func (a *Applier) putMUPDSDPath(fam bgp.Family, key mupDSDKey, p mupDSDPath) (changed, ok bool) {
 	e, exists := a.mupDSD[key]
 	if !exists {
 		if len(a.mupDSD) >= maxMUPDiscoveryRoutes {
-			a.logger.Warn("MUP DSD table full; dropping route",
-				zap.Int("max", maxMUPDiscoveryRoutes),
-				zap.String("rd", key.rd), zap.String("address", key.address))
+			if a.refuseCapacityLocked(tableDSD, fam) {
+				a.logger.Warn("MUP DSD table full; dropping route",
+					zap.Int("max", maxMUPDiscoveryRoutes),
+					zap.String("rd", key.rd), zap.String("address", key.address))
+			}
 			return false, false
 		}
 		a.mupDSD[key] = &mupDSDEntry{mupDSDPath: p}
@@ -559,6 +566,7 @@ func (a *Applier) dropMUPDSDPath(key mupDSDKey, src bgp.PathSource) (found, chan
 	found, empty := dropMUPPath(&e.mupDSDPath, &e.others, src)
 	if empty {
 		delete(a.mupDSD, key)
+		a.retryAfterReleaseLocked(tableDSD)
 	}
 	return found, found && first
 }
@@ -696,8 +704,10 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 	st, ok := a.mupT1ST[key]
 	switch {
 	case !ok && len(a.mupT1ST) >= maxMUPSessions:
-		a.logger.Warn("MUP T1ST table full; dropping route",
-			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+		if a.refuseCapacityLocked(tableT1ST, fam) {
+			a.logger.Warn("MUP T1ST table full; dropping route",
+				zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+		}
 		return
 	case !ok:
 		st = &mupSessionState{mupSessionPath: p}
@@ -1244,8 +1254,10 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 	st, ok := a.mupT2ST[key]
 	switch {
 	case !ok && len(a.mupT2ST) >= maxMUPSessions:
-		a.logger.Warn("MUP T2ST table full; dropping route",
-			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("endpoint", r.Endpoint))
+		if a.refuseCapacityLocked(tableT2ST, fam) {
+			a.logger.Warn("MUP T2ST table full; dropping route",
+				zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("endpoint", r.Endpoint))
+		}
 		return
 	case !ok:
 		st = &mupSessionState{mupSessionPath: p}
