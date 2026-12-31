@@ -1,7 +1,6 @@
 package export
 
 import (
-	"cmp"
 	"errors"
 	"maps"
 	"net"
@@ -120,7 +119,7 @@ type lastCircuit struct {
 	at      bpf.HeadendL2Key
 	rowGone bool // the row went, so a local row is a new one
 	esi     esiID
-	tied    time.Time // since when the row is a tie
+	tied    time.Time // when the repair worker found the row to be a tie
 }
 
 // maxDeparted bounds the circuits a domain remembers of MACs that have
@@ -160,7 +159,7 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 	} else {
 		last := lastCircuit{at: at, rowGone: !f.row.local(), esi: d.esi}
 		if f.row == rowTied {
-			last.tied = cmp.Or(st.onSegment[mac].tied, time.Now())
+			last.tied = st.onSegment[mac].tied
 		}
 		st.onSegment[mac] = last
 	}
@@ -283,8 +282,9 @@ func (e *EVPNExporter) fdbRowLocked(bd uint16, st *bdState, mac string) (fdbRow,
 	return rowLearned, k
 }
 
-// tieWait bounds how long a remote row counts as a tie. It gives another member
-// of the segment a few runs of its repair worker.
+// tieWait bounds how long a remote row counts as a tie, from when the repair
+// worker finds it (settleTiesLocked). It gives another member of the segment a
+// few runs of its own worker.
 const tieWait = 3 * repairPause
 
 // tiedLocked reports whether the RT2 behind a remote row with ESI zero leaves
@@ -295,7 +295,7 @@ const tieWait = 3 * repairPause
 func (e *EVPNExporter) tiedLocked(st *bdState, mac string) bool {
 	r, ok := e.evpn.(macRepairer)
 	last := st.onSegment[mac]
-	if !ok || last.esi == (esiID{}) || !last.tied.IsZero() && time.Since(last.tied) > tieWait {
+	if !ok || last.esi == (esiID{}) || !last.tied.IsZero() && time.Since(last.tied) >= tieWait {
 		return false
 	}
 	for key := range st.hostsByMAC[mac] {

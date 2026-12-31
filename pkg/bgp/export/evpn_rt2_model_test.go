@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -197,9 +199,20 @@ func (m *esiModel) step(rng *rand.Rand) (pass bool) {
 		m.reported[mac] = event
 		logf("row of %s gone, event %t", mac, event)
 	case r < 35:
+		if rng.IntN(2) == 0 {
+			m.each(func(e *EVPNExporter) { e.OnLocalMAC(100, hw, false) })
+		}
 		m.fdb[mac], m.remote[mac], m.waits[mac] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: 3}, true, true
 		m.moved[mac] = rng.IntN(2) == 0
 		logf("%s remote, moved %t", mac, m.moved[mac])
+		if rng.IntN(2) == 0 {
+			for range 1 + tieWait/repairPause {
+				m.on.repairMACs(m.t.Context())
+				time.Sleep(repairPause)
+			}
+			logf("repair worker for %v", tieWait)
+			m.checkTies()
+		}
 	case r < 40:
 		m.fdb[mac] = &bpf.FdbEntry{Oif: k.Ifindex, PeerIndex: k.VlanId, IsStatic: 1}
 		logf("pin %s on %+v", mac, k)
@@ -359,6 +372,28 @@ func (m *esiModel) checkRetried() {
 	}
 }
 
+// checkTies requires, once the repair worker has run for long enough, that no
+// host known to have lost its row is advertised on a segment while fdb_map has
+// it behind another PE without one. A moved host is left to the pass, and so is
+// a failed withdrawal.
+func (m *esiModel) checkTies() {
+	m.t.Helper()
+	if m.unsettled {
+		return
+	}
+	st := m.on.bds[100]
+	for mac, last := range st.onSegment {
+		if f := m.fdb[mac]; f == nil || f.IsRemote == 0 || m.moved[mac] || !last.rowGone || last.esi == (esiID{}) {
+			continue
+		}
+		for k := range st.advertisedHosts {
+			if k.MAC == mac {
+				m.t.Fatalf("%s is still advertised\n%s", mac, strings.Join(m.log[max(0, len(m.log)-25):], "\n"))
+			}
+		}
+	}
+}
+
 func (m *esiModel) check(pass bool) {
 	m.t.Helper()
 	for i := range 5 {
@@ -420,12 +455,14 @@ func (m *esiModel) check(pass bool) {
 // sequence some RT2 updates fail, and the ESIs must be right after the next
 // pass.
 func TestAutoESIHostModel(t *testing.T) {
-	for seed := range uint64(300) {
-		m := newESIModel(t)
-		m.failures = seed%2 == 1
-		rng := rand.New(rand.NewPCG(seed, 11))
-		for range 300 {
-			m.check(m.step(rng))
+	synctest.Test(t, func(t *testing.T) {
+		for seed := range uint64(300) {
+			m := newESIModel(t)
+			m.failures = seed%2 == 1
+			rng := rand.New(rand.NewPCG(seed, 11))
+			for range 300 {
+				m.check(m.step(rng))
+			}
 		}
-	}
+	})
 }

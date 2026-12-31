@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -918,90 +919,177 @@ func TestAutoESIRetriesAreBounded(t *testing.T) {
 	}
 }
 
+// tiedHost is a silent host of the segment whose routes this PE advertises.
+type tiedHost struct {
+	*adHost
+	r *repairRecorder
+}
+
+func newTiedHost(t *testing.T) tiedHost {
+	h := tiedHost{adHost: newADHost(t, true)}
+	h.CircuitChanged(8, 10, 100, adID, true)
+	h.r = &repairRecorder{adRecorder: h.a, live: true}
+	h.evpn = h.r
+	h.learn()
+	delete(h.entries, adMAC.String())
+	h.OnLocalMAC(100, adMAC, false)
+	return h
+}
+
+func (h tiedHost) remote(id esiID) {
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: id}
+}
+
+func (h tiedHost) kept(t *testing.T, when string, want bool) {
+	t.Helper()
+	if o, ok := h.bds[100].advertisedHosts[h.kv]; ok != want || ok && o.esi != adID {
+		t.Fatalf("%s: %+v (%t)", when, o, ok)
+	}
+}
+
+// work runs the repair worker for d. The host must stay all that time.
+func (h tiedHost) work(t *testing.T, when string, d time.Duration) {
+	t.Helper()
+	for ; d > 0; d -= repairPause {
+		h.repairMACs(t.Context())
+		h.kept(t, when, true)
+		time.Sleep(repairPause)
+	}
+}
+
 // Another member of the segment that restarts advertises a silent host with ESI
 // zero until its worker finds the host behind this PE. As long as GoBGP has
 // this PE's routes they stay, whatever looks at the host, but not for good.
 func TestAutoESISilentHostTied(t *testing.T) {
-	setup := func(remote esiID) (*adHost, *repairRecorder) {
-		h := newADHost(t, true)
-		h.CircuitChanged(8, 10, 100, adID, true)
-		r := &repairRecorder{adRecorder: h.a, live: true}
-		h.evpn = r
-		h.learn()
-		delete(h.entries, adMAC.String())
-		h.OnLocalMAC(100, adMAC, false)
-		h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: remote}
-		return h, r
-	}
-	kept := func(when string, h *adHost, want bool) {
-		t.Helper()
-		if o, ok := h.bds[100].advertisedHosts[h.kv]; ok != want || ok && o.esi != adID {
-			t.Fatalf("%s: %+v (%t)", when, o, ok)
-		}
-	}
-	since := func(h *adHost) time.Time { return h.bds[100].onSegment[adMAC.String()].tied }
-	for name, look := range map[string]func(*adHost){
-		"pass":           func(h *adHost) { h.WithdrawGoneMACs() },
-		"neighbour":      func(h *adHost) { h.OnLocalNeigh(100, adMAC, h.ip, true) },
-		"second address": func(h *adHost) { h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("2001:db8::9"), true) },
-		"other circuit":  func(h *adHost) { h.CircuitPortChanged(8, false) },
-		"IRB": func(h *adHost) {
+	for name, look := range map[string]func(tiedHost){
+		"pass":           func(h tiedHost) { h.WithdrawGoneMACs() },
+		"neighbour":      func(h tiedHost) { h.OnLocalNeigh(100, adMAC, h.ip, true) },
+		"second address": func(h tiedHost) { h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("2001:db8::9"), true) },
+		"other circuit":  func(h tiedHost) { h.CircuitPortChanged(8, false) },
+		"IRB": func(h tiedHost) {
 			h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:77"})
 		},
 	} {
-		h, _ := setup(esiID{})
-		look(h)
-		first := since(h)
-		look(h)
-		kept(name, h, true)
-		if first.IsZero() || since(h) != first {
-			t.Fatalf("%s: a tie since %v, then %v", name, first, since(h))
-		}
-		st := h.bds[100]
-		last := st.onSegment[adMAC.String()]
-		last.tied = first.Add(-tieWait - time.Second)
-		st.onSegment[adMAC.String()] = last
-		look(h)
-		h.WithdrawGoneMACs()
-		kept(name+", it lasts", h, false)
+		synctest.Test(t, func(t *testing.T) {
+			h := newTiedHost(t)
+			h.remote(esiID{})
+			look(h)
+			h.kept(t, name, true)
+			h.repairMACs(t.Context())
+			time.Sleep(tieWait - time.Nanosecond)
+			look(h)
+			h.kept(t, name+" again", true)
+			time.Sleep(time.Nanosecond)
+			look(h)
+			h.WithdrawGoneMACs()
+			h.kept(t, name+", it lasts", false)
+		})
 	}
 
-	h, _ := setup(esiID{})
+	h := newTiedHost(t)
+	h.remote(esiID{})
+	h.r.live = false
 	h.WithdrawGoneMACs()
-	delete(h.entries, adMAC.String())
-	h.WithdrawGoneMACs()
-	kept("the other member withdrew", h, true)
-	if !since(h).IsZero() {
-		t.Fatal("still a tie")
-	}
-
-	h, r := setup(esiID{})
-	r.live = false
-	h.WithdrawGoneMACs()
-	kept("GoBGP withdrew the route for a move", h, false)
+	h.kept(t, "GoBGP withdrew the route for a move", false)
 
 	// Such a host has ESI zero here too, so the other member would not find it
 	// on the segment.
-	h = newADHost(t, true)
-	h.evpn = &repairRecorder{adRecorder: h.a, live: true}
-	h.CircuitChanged(7, 20, 100, esiID{}, true)
-	h.row.PeerIndex = 0
-	h.learn()
-	h.want(t, "perhaps on the segment", esiID{})
-	delete(h.entries, adMAC.String())
-	h.OnLocalMAC(100, adMAC, false)
-	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
-	h.WithdrawGoneMACs()
-	h.none(t, "perhaps on the segment, and remote")
+	p := newADHost(t, true)
+	p.evpn = &repairRecorder{adRecorder: p.a, live: true}
+	p.CircuitChanged(7, 20, 100, esiID{}, true)
+	p.row.PeerIndex = 0
+	p.learn()
+	p.want(t, "perhaps on the segment", esiID{})
+	delete(p.entries, adMAC.String())
+	p.OnLocalMAC(100, adMAC, false)
+	p.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	p.WithdrawGoneMACs()
+	p.none(t, "perhaps on the segment, and remote")
 
-	h, _ = setup(adID)
+	h = newTiedHost(t)
+	h.remote(adID)
 	h.WithdrawGoneMACs()
-	kept("the other member knows the segment", h, false)
+	h.kept(t, "the other member knows the segment", false)
 
-	h, _ = setup(esiID{})
+	h = newTiedHost(t)
+	h.remote(esiID{})
 	h.WithdrawGoneMACs()
 	h.CircuitPortChanged(7, false)
-	kept("this member's link goes down", h, false)
+	h.kept(t, "this member's link goes down", false)
+}
+
+// The repair worker alone withdraws a silent host whose remote row with ESI zero
+// lasts, 15 to 20 seconds after the row appeared. The row of the next member
+// that restarts gets the same time.
+func TestAutoESITieEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTiedHost(t)
+		h.work(t, "no row", time.Minute)
+		for range 2 { // two members restart, one after the other
+			h.remote(esiID{})
+			h.work(t, "a member restarts", 2*repairPause)
+			delete(h.entries, adMAC.String())
+			h.work(t, "it withdrew", time.Minute)
+		}
+
+		// The other member learned the host. This PE leaves its route to the
+		// FDB pass, as each of two members could otherwise yield to the other.
+		h.remote(esiID{})
+		h.work(t, "a member restarts", 2*repairPause)
+		h.remote(adID)
+		h.work(t, "and learns the host", time.Minute)
+
+		h.remote(esiID{})
+		h.work(t, "the host moved", tieWait)
+		h.a.withdrawErr = errors.New("busy")
+		h.repairMACs(t.Context())
+		h.kept(t, "failed withdrawal", true)
+		h.a.withdrawErr = nil
+		h.repairMACs(t.Context())
+		h.kept(t, "the host moved", false)
+		h.repairMACs(t.Context())
+		delete(h.entries, adMAC.String())
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.kept(t, "an event after the row went", true)
+	})
+}
+
+// A move with a higher sequence number is no tie. It ends one at once, and is
+// left to the next pass if there was none.
+func TestAutoESITieTurnsIntoMove(t *testing.T) {
+	h := newTiedHost(t)
+	h.remote(esiID{})
+	h.r.live = false
+	h.repairMACs(t.Context())
+	h.kept(t, "a move", true)
+	h.r.live = true
+	h.repairMACs(t.Context())
+	h.kept(t, "a tie", true)
+	h.r.live = false
+	h.repairMACs(t.Context())
+	h.kept(t, "a tie that became a move", false)
+}
+
+// The place of a withdrawn host goes to one the cap holds back.
+func TestAutoESITieEndsAtTheCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTiedHost(t)
+		b := evpnTestBinding()
+		b.MaxPrefixes = 1
+		if err := h.EnableBD(b, 100, 10); err != nil {
+			t.Fatal(err)
+		}
+		next := net.HardwareAddr{2, 0, 0, 0, 0, 99}
+		h.entries[next.String()] = &bpf.FdbEntry{Oif: 9}
+		h.OnLocalNeigh(100, next, netip.MustParseAddr("192.0.2.99"), true)
+		h.remote(esiID{})
+		h.work(t, "the host moved", tieWait)
+		h.repairMACs(t.Context())
+		h.kept(t, "the host moved", false)
+		if n := len(h.bds[100].advertisedHosts); n != 1 {
+			t.Fatalf("%d hosts advertised", n)
+		}
+	})
 }
 
 // A host left to another PE does not hold up the hosts the cap holds back.
