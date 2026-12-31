@@ -64,7 +64,7 @@ type EthernetSegments struct {
 	operatorDF map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
 	// The RD and link policy are control-plane settings absent from esi_map.
 	export  map[[bpf.ESILen]byte]segmentExport
-	writing *segmentWrite
+	command *segmentWrite
 	rt4Auto bool
 	logger  *zap.Logger
 }
@@ -138,7 +138,8 @@ type segmentWrite struct {
 	entry    *bpf.EsiEntry
 	settings SegmentSettings
 	err      error
-	liveDF   [16]byte
+	latest   *bpf.EsiEntry
+	finished bool
 }
 
 func (s *EthernetSegments) settingsLocked(esi [bpf.ESILen]byte, replaced [16]byte) SegmentSettings {
@@ -155,24 +156,42 @@ func (s *EthernetSegments) BeginOperatorWrite(esi [bpf.ESILen]byte, replaced [16
 	defer s.mu.Unlock()
 	prev, err := s.previous(esi)
 	w := &segmentWrite{esi: esi, entry: prev, settings: s.settingsLocked(esi, replaced), err: err}
-	s.writing = w
+	s.command = w
 	return func() [16]byte {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.writing = nil
-		return w.liveDF
+		w.finished = true
+		if e := w.latest; e != nil && e.IsLocalAttached() && e.DfMode != bpf.DFRFC7432 {
+			return e.DfPeSrcAddr
+		}
+		s.command = nil
+		return [16]byte{}
 	}
 }
 
 // Keep the result of successful map writes only for the duration of this
 // command. This is for reporting, never an input to election.
 func (s *EthernetSegments) noteWriteLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
-	if w := s.writing; w != nil && w.esi == esi {
-		w.liveDF = [16]byte{}
-		if entry != nil && entry.IsLocalAttached() && entry.DfMode != bpf.DFRFC7432 {
-			w.liveDF = entry.DfPeSrcAddr
+	if w := s.command; w != nil && w.esi == esi {
+		w.latest = entry
+	}
+}
+
+// ReplyEntry reads the live entry for the command response. If a map
+// outage extends through the reply, use the last successful write from
+// this command, including any intervening election. Only the response
+// may consume this result, and the next command always supersedes it.
+func (s *EthernetSegments) ReplyEntry(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, err := s.maps.GetEsi(esi)
+	if w := s.command; w != nil && w.finished && w.esi == esi {
+		s.command = nil
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) && w.latest != nil {
+			return w.latest, nil
 		}
 	}
+	return entry, err
 }
 
 // ListSnapshot reads committed entries and their settings together. A save
@@ -192,7 +211,7 @@ func (s *EthernetSegments) ListSnapshot(replaced func([bpf.ESILen]byte) [16]byte
 	for esi := range entries {
 		settings[esi] = s.settingsLocked(esi, replaced(esi))
 	}
-	if h := s.writing; h != nil {
+	if h := s.command; h != nil && !h.finished {
 		if h.err != nil {
 			return nil, nil, h.err
 		}

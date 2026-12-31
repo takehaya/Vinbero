@@ -598,3 +598,44 @@ func TestDFReplyDuringElection(t *testing.T) {
 		t.Fatalf("inconsistent reply: %v %v", resp, err)
 	}
 }
+
+type dfReplyMaps struct {
+	*bpf.MapOperations
+	fail bool
+}
+
+func (m *dfReplyMaps) GetEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	if m.fail {
+		return nil, errors.New("map unavailable")
+	}
+	return m.MapOperations.GetEsi(esi)
+}
+
+func TestDFReplyReadOutage(t *testing.T) {
+	s, _, _, store := dfTestServer(t)
+	maps := &dfReplyMaps{MapOperations: s.mapOps}
+	book := vinbero.NewEthernetSegments(maps, store, nil)
+	a := apply.NewApplier(maps, locator.NewManager(), vrfbgp.NewManager(), esNoFIB{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	a.SetESBook(book)
+	s.SetSegments(book)
+	s.SetOperatorWrite(a.WriteOperatorES)
+	s.SetOperatorDFWrite(a.WriteOperatorDF)
+	s.df = a
+	const raw = "01:00:00:00:00:00:00:00:01:00"
+	id, _ := bpf.ParseESI(raw)
+	if _, err := s.createOne(&v1.EthernetSegment{Esi: raw, LocalAttached: true, LocalPeSrcAddr: "fc00::2"}); err != nil {
+		t.Fatal(err)
+	}
+	store.setSave(func() error {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeEthernetSegment, RD: "65000:2", ESI: id, ESImportRT: "01:00:00:00:00:01", NextHop: "fc00::1",
+		}})
+		maps.fail = true
+		return nil
+	})
+	resp, err := s.EsSetDf(t.Context(), connect.NewRequest(&v1.EsSetDfRequest{Esi: raw, DfPeSrcAddr: "fc00::2"}))
+	if err != nil || resp.Msg.Updated.DfPeSrcAddr != "fc00::1" || resp.Msg.Updated.ReplacedDfPeSrcAddr != "fc00::2" {
+		t.Fatalf("lost the successful election during a read outage: %v %v", resp, err)
+	}
+}

@@ -849,3 +849,27 @@ func TestLegacyDFReplacementSameAddressAndClear(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyDFManualRestoredDuringFailedWrite(t *testing.T) {
+	fh := newFakeHeadend()
+	seedLocalEsi(fh, testESI, "fd00:9:9::")
+	e := fh.esis[testESI]
+	e.DfPeSrcAddr = e.LocalPeSrcAddr
+	manual := netip.MustParseAddr("fd00:2:2::").As16()
+	a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][16]byte{testESI: manual}})
+	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+	a.ElectRestoredDF(testESI)
+	if a.ReplacedDF(testESI) != manual {
+		t.Fatal("expected the earlier DF to displace the manual choice")
+	}
+	err := a.WriteOperatorDF(testESI, func() error {
+		a.EVPNEndOfRIB()
+		fh.esiGetErr = errors.New("map unavailable")
+		return fh.esiGetErr
+	})
+	fh.esiGetErr = nil
+	if err == nil || e.DfPeSrcAddr != manual || a.ReplacedDF(testESI) != ([16]byte{}) {
+		t.Fatalf("manual choice restored but marked displaced: %v %+v %x", err, e, a.ReplacedDF(testESI))
+	}
+}

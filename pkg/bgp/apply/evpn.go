@@ -2153,10 +2153,11 @@ func (a *Applier) electDFOnEntry(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, wasA
 	}
 	if w := a.evpn.esWriting; w == nil || w.esi != esi {
 		a.cancelLegacyRetryLocked(esi)
-		// Only restoring the manual rule itself clears a replacement.
-		if keepingManual && a.evpn.replacedDF[esi] != ([16]byte{}) {
-			delete(a.evpn.replacedDF, esi)
-		}
+	}
+	// Ending a hold can restore the manual rule even during a save.
+	// Merely electing the same address again does not restore that rule.
+	if keepingManual && a.evpn.replacedDF[esi] != ([16]byte{}) {
+		delete(a.evpn.replacedDF, esi)
 	}
 	if warn {
 		a.logger.Warn("EVPN DF kept as the operator set it, another PE, while no RT4 of another PE is there: this PE forwards no BUM to the segment; if that PE is down, give the DF with es df-set or es df-clear",

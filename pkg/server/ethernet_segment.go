@@ -341,7 +341,11 @@ func (s *EthernetSegmentServer) currentDF(esi [bpf.ESILen]byte) (*bpf.EsiEntry, 
 	var entry *bpf.EsiEntry
 	var mark [16]byte
 	s.withReplacements(func(replaced func([bpf.ESILen]byte) [16]byte) {
-		if cur, err := s.getEsi(esi); err == nil {
+		get := s.getEsi
+		if s.segments != nil {
+			get = s.segments.ReplyEntry
+		}
+		if cur, err := get(esi); err == nil {
 			entry, mark = cur, replaced(esi)
 		}
 	})
