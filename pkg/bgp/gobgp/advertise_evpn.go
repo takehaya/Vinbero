@@ -127,20 +127,55 @@ func addSegmentMAC(seq *uint32) pathAdder {
 	}
 }
 
-// PushUnclaimedMAC advertises an RT2 with ESI zero unless another PE
-// advertises the MAC. PushEVPNMac would take the MAC over from that PE. GoBGP
-// checks and adds in one step. The error is bgp.ErrMACElsewhere then.
+// PushUnclaimedMAC advertises an RT2 with ESI zero unless that takes the MAC
+// over from another PE. The error is bgp.ErrMACElsewhere then. GoBGP checks and
+// adds in one step, but refuses for a route under any target of this one. With
+// symmetric IRB that can be the same MAC in another bridge domain of the L3 VRF.
 func (e *evpnProducerSession) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 	return e.session.pushMAC(r, e.producer, func(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
 		added, err := srv.RestoreEVPNMacPath(path)
 		if err != nil {
 			return uuid.Nil, err
 		}
-		if added == nil {
+		if added != nil {
+			return added.UUID, nil
+		}
+		if taken, err := takesOverMAC(srv, r); err != nil {
+			return uuid.Nil, err
+		} else if taken {
 			return uuid.Nil, bgp.ErrMACElsewhere
 		}
-		return added.UUID, nil
+		return addLocalPath(srv, path)
 	})
+}
+
+// takesOverMAC reports whether r, advertised with addLocalPath, takes its MAC
+// over from another PE: from one in its own bridge domain, or from one that
+// has the MAC on a segment in another domain of the L3 VRF. Among routes with
+// ESI zero GoBGP withdraws none, so those of another domain stay.
+func takesOverMAC(srv *gobgpsrv.BgpServer, r bgp.EVPNRoute) (bool, error) {
+	mac, err := net.ParseMAC(r.MAC)
+	if err != nil {
+		return false, err
+	}
+	taken := false
+	for _, of := range []struct {
+		targets []string
+		esiZero bool // counts too
+	}{{r.RTs, true}, {r.L3RTs, false}} {
+		rts, err := parseRouteTargets(of.targets)
+		if err != nil {
+			return false, err
+		}
+		if err := srv.ListEVPNMacPaths(rts, mac, func(p *apiutil.Path) bool {
+			_, esi, ok := macRoute(p)
+			taken = taken || ok && p.PeerAddress.IsValid() && (of.esiZero || esi != [10]byte{})
+			return !taken
+		}); err != nil {
+			return false, err
+		}
+	}
+	return taken, nil
 }
 
 func (s *Session) pushMAC(r bgp.EVPNRoute, producer string, add pathAdder) error {

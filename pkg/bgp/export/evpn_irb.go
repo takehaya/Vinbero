@@ -314,8 +314,10 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 	return r, true
 }
 
-// unclaimedPusher advertises an RT2 unless another PE advertises its MAC. The
-// error is bgp.ErrMACElsewhere then.
+// unclaimedPusher advertises an RT2 unless that takes its MAC over from another
+// PE. The error is bgp.ErrMACElsewhere then. It is for new routes. One that is
+// advertised already is replaced as usual, because the reconcile that forces
+// that has withdrawn the hosts fdb_map holds behind another PE.
 type unclaimedPusher interface {
 	PushUnclaimedMAC(bgp.EVPNRoute) error
 }

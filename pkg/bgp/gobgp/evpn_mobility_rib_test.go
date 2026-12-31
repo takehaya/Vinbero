@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -272,5 +273,64 @@ func TestPushUnclaimedMAC(t *testing.T) {
 		waitUntil(t, "the route at the peer", func() bool { return mobilityTestCount(b) == 1 })
 		mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
 		waitUntil(t, "its withdrawal at the peer", func() bool { return mobilityTestCount(b) == 0 })
+	}
+}
+
+// The bridge domains of an L3 VRF share its route target, but not their MACs. A
+// host is advertised although another domain has its MAC at another PE. If that
+// one is on a segment, GoBGP would withdraw it there, so it comes first.
+func TestPushUnclaimedMACInOtherDomain(t *testing.T) {
+	a, port := startAutoESISpeaker(t, 1, true)
+	b, _ := startAutoESISpeaker(t, 2, false)
+	mobilityTestHub(t, a, nil, 2)
+	mobilityTestConnect(t, b, 2, port, nil)
+	exp := a.AsEVPNProducer(ProducerExport).(*evpnProducerSession)
+	peer := b.AsEVPNProducer(ProducerExport)
+	symmetric := func(r bgp.EVPNRoute, bd int) bgp.EVPNRoute {
+		r.RD = fmt.Sprintf("%s:%d", strings.TrimSuffix(r.RD, ":100"), bd)
+		r.RTs, r.L3RTs = []string{fmt.Sprintf("65000:%d", bd)}, []string{"65000:900"}
+		r.L3SRv6SID, r.RouterMAC = "fd00:9:1:90::", "02:00:00:00:09:01"
+		return r
+	}
+	own := symmetric(autoESITestRoute(1, mobilityTestMAC, "10.0.150.9", [10]byte{}), 150)
+	key := bgp.EVPNMACKey{RD: own.RD, MAC: own.MAC, IPAddr: own.IPAddr}
+	for _, tc := range []struct {
+		name string
+		bd   int
+		esi  [10]byte
+		err  error
+	}{
+		{"other domain", 200, [10]byte{}, nil},
+		{"other domain, on a segment", 200, autoESITestID, bgp.ErrMACElsewhere},
+		{"own domain", 150, [10]byte{}, bgp.ErrMACElsewhere},
+	} {
+		other := symmetric(autoESITestRoute(2, mobilityTestMAC, "10.0.200.9", tc.esi), tc.bd)
+		mobilityTestCheck(t, peer.PushEVPNMac(t.Context(), other))
+		waitUntil(t, "the peer's route", func() bool { return mobilityTestCount(a) == 1 })
+		if err := exp.PushUnclaimedMAC(own); !errors.Is(err, tc.err) {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if tc.err == nil {
+			second := own
+			second.IPAddr = "10.0.150.10"
+			mobilityTestCheck(t, exp.PushUnclaimedMAC(second))
+			waitUntil(t, "the routes at the peer", func() bool { return mobilityTestCount(b) == 2 })
+			time.Sleep(200 * time.Millisecond)
+			if n := localEVPNMacCount(t, b); n != 1 || mobilityTestCount(a) != 1 {
+				t.Fatalf("%s: the peer has %d routes of its own", tc.name, n)
+			}
+			mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
+			key := key
+			key.IPAddr = second.IPAddr
+			mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
+			waitUntil(t, "its withdrawal at the peer", func() bool { return mobilityTestCount(b) == 0 })
+		}
+		if tc.esi != ([10]byte{}) {
+			mobilityTestCheck(t, exp.PushEVPNMac(t.Context(), own))
+			waitUntil(t, "a plain push takes the MAC over", func() bool { return localEVPNMacCount(t, b) == 0 })
+			mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
+		}
+		mobilityTestCheck(t, peer.WithdrawEVPNMac(t.Context(), bgp.EVPNMACKey{RD: other.RD, MAC: other.MAC, IPAddr: other.IPAddr}))
+		waitUntil(t, "the peer's withdrawal", func() bool { return mobilityTestCount(a) == 0 && mobilityTestCount(b) == 0 })
 	}
 }
