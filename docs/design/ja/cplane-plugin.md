@@ -85,7 +85,7 @@ headend の適用は、daemon が 1 つだけ持つ `pkg/headend.Reconciler` を
 | behavior claim | `--behavior` | その codepoint を載せた経路を受け取り、その codepoint で広告する | `cplane-custom-behavior` | [behavior の claim](#behavior-の-claim) |
 | input policy | `--input-policy` | context ごとに届く経路を選ぶ。group と composition には必須 | `cplane-custom-behavior` | [input policy の制限](#input-policy-の制限) |
 | `ls` の入力 | `--family ls` と peer を挙げた grant | BGP-LS の topology を読む | `cplane-srpce` | [BGP-LS の topology を受け取る](#bgp-ls-の-topology-を受け取る) |
-| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV や large community を付け、opaque family を originate し、tick を受ける（0 より大きく 100 ms 未満の間隔は 100 ms に切り上げる） | `custom-bgp-opaque`、`cplane-anycast` | なし |
+| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV や large community を付け、opaque family を originate し、tick を受ける（0 より大きく 100 ms 未満の間隔を vinberod が 100 ms に切り上げると、CLI が警告する） | `custom-bgp-opaque`、`cplane-anycast` | なし |
 
 ## 運用
 

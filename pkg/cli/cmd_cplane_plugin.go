@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane"
 )
 
 // cplaneSubcommand builds `vbctl plugin cplane`, which manages the
@@ -184,6 +185,9 @@ func cplaneSubcommand() *cli.Command {
 						}))
 					if err != nil {
 						return err
+					}
+					if tickMs > 0 && time.Duration(tickMs)*time.Millisecond < cplane.MinTickInterval {
+						fmt.Fprintf(os.Stderr, "Warning: --tick-ms %d rounded up to %d ms\n", tickMs, cplane.MinTickInterval.Milliseconds())
 					}
 					verb := "Registered"
 					if resp.Msg.GetReplaced() {

@@ -83,7 +83,7 @@ Registration specifies capabilities, scope, behavior claims, and other grants to
 | behavior claim | `--behavior` | receive the routes that carry that codepoint, and advertise with it | `cplane-custom-behavior` | [Behavior claims](#behavior-claims) |
 | input policy | `--input-policy` | choose, per context, which routes arrive; required for groups and composition | `cplane-custom-behavior` | [Limits of the input policy](#limits-of-the-input-policy) |
 | `ls` input | `--family ls` and a grant naming peers | read the BGP-LS topology | `cplane-srpce` | [BGP-LS topology input](#bgp-ls-topology-input) |
-| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach a sub-sub-TLV or a large community, originate an opaque family, receive ticks (nonzero intervals below 100 ms round up to 100 ms) | `custom-bgp-opaque`, `cplane-anycast` | none |
+| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach a sub-sub-TLV or a large community, originate an opaque family, receive ticks (the CLI warns when vinberod rounds a nonzero interval below 100 ms up to 100 ms) | `custom-bgp-opaque`, `cplane-anycast` | none |
 
 ## Operation
 

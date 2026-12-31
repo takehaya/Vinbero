@@ -514,3 +514,15 @@ func TestCplanePluginCommandsFailWhenTheServerDoes(t *testing.T) {
 		{"plugin", "cplane", "stats"},
 	})
 }
+
+func TestRegisterWarnsAboutShortTicks(t *testing.T) {
+	register := &rpc[v1.CplanePluginRegisterRequest, v1.CplanePluginRegisterResponse]{procedure: vinberov1connect.PluginServiceCplanePluginRegisterProcedure}
+	run := vinberoCLI(t, register)
+	for _, ms := range []string{"0", "1", "99", "100"} {
+		_, stderr, err := run("plugin", "cplane", "register", "--name", "p", "--native", "impl", "--tick-ms", ms)
+		want := ms == "1" || ms == "99"
+		if err != nil || strings.Contains(stderr, "--tick-ms") != want || (want && !strings.Contains(stderr, "100")) {
+			t.Errorf("--tick-ms %s: stderr=%q err=%v", ms, stderr, err)
+		}
+	}
+}
