@@ -120,9 +120,6 @@ func (a *Applier) finishCapacityReplay(families []bgp.Family, err error) {
 		}
 	}
 	c.renewed = capacityBatch{}
-	if c.pending == (capacityBatch{}) {
-		c.stopTimerLocked()
-	}
 	n := c.refusals
 	c.refusals, c.rejected = 0, capacityBatch{}
 	c.mu.Unlock()
@@ -151,6 +148,11 @@ func (c *capacityRetry) settleLocked(delivered refusedFamilies, first, last capa
 		} else if c.refused[i]|c.pending[i]|c.requested[i] == 0 {
 			c.delay[i] = capacityRetryMin
 		}
+	}
+	// A release in another table can start a new batch as soon as
+	// we drop mu. Stop this batch's timer before it can be replaced.
+	if c.pending == (capacityBatch{}) {
+		c.stopTimerLocked()
 	}
 }
 

@@ -677,3 +677,31 @@ func TestCapacityRetryPartialSnapshotBackoff(t *testing.T) {
 		requests.check(t, bgp.FamilyEVPN)
 	})
 }
+
+// A MUP release can occur as soon as the EVPN part of the replay
+// settles. Replacing the batch must leave no timer running after Close.
+func TestCapacityRetryStopsTimerBeforeNextRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := evpnApplier(t)
+		fillCapacity(a, maxTrackedEviADs+1, capacityEVI)
+		fillCapacity(a, maxMUPDiscoveryRoutes+1, capacityISD)
+		a.Apply(withdrawn(capacityEVI(0)))
+		first := a.capacity.timer
+		if first == nil {
+			t.Fatal("missing EVPN timer")
+		}
+
+		a.evpnMu.Lock()
+		a.capacity.settleLocked(refusedEVPN, tablePerES, tablePerEVI)
+		a.evpnMu.Unlock()
+		a.Apply(withdrawn(capacityISD(0)))
+		second := a.capacity.timer
+		a.Close()
+		if second == nil || second == first {
+			t.Fatal("MUP release did not start its own timer")
+		}
+		if first.Stop() || second.Stop() {
+			t.Fatal("a capacity timer was still running after Close")
+		}
+	})
+}
