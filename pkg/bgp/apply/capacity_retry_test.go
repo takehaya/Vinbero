@@ -705,3 +705,43 @@ func TestCapacityRetryStopsTimerBeforeNextRelease(t *testing.T) {
 		}
 	})
 }
+
+// The old batch expires while a replay is delivering routes. A slot
+// opened after that replay refused a route needs a new, longer wait.
+func TestCapacityRetryExpiredBatchDuringReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := evpnApplier(t)
+		defer a.Close()
+		var requests capacityRequests
+		a.SetCapacityRetry(requests.record)
+		fillCapacity(a, maxMUPDiscoveryRoutes+2, capacityISD)
+		v6 := mupISD("65000:1", "2001:db8::/64", capacitySID, bgp.SIDStructure{})
+		v6.Family = bgp.FamilyMUPIPv6
+		a.Apply(v6)
+		a.Apply(withdrawn(capacityISD(0)))
+		time.Sleep(9 * time.Second)
+
+		fams := []bgp.Family{bgp.FamilyMUPIPv4}
+		err := a.ReplayFamiliesAndReconcile(fams, func(scope ReplayScope) error {
+			return scope(func() error {
+				a.Apply(capacityISD(maxMUPDiscoveryRoutes))
+				a.Apply(capacityISD(maxMUPDiscoveryRoutes + 1))
+				time.Sleep(2 * time.Second)
+				requests.check(t)
+				bad := capacityISD(1)
+				bad.MUP.SRv6SID = "::"
+				a.Apply(bad)
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// IPv6 was due at ten seconds and was outside this snapshot.
+		requests.check(t, bgp.FamilyMUPIPv6)
+		time.Sleep(19 * time.Second)
+		requests.check(t)
+		time.Sleep(time.Second)
+		requests.check(t, bgp.FamilyMUPIPv4)
+	})
+}

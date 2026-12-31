@@ -61,8 +61,9 @@ type capacityRetry struct {
 	// Batch releases across tables without taking evpnMu and mupMu
 	// together. Never acquire either table lock while holding mu.
 	mu        sync.Mutex
-	pending   capacityBatch // waiting for the timer or callback
-	requested capacityBatch // handed to the replayer
+	pending   capacityBatch // waiting for the timer
+	due       capacityBatch // expired, waiting for the callback or the tracked pass
+	requested capacityBatch // handed to the replayer or retried by the current delivery
 	rejected  capacityBatch // refused during this scoped delivery
 	renewed   capacityBatch // released after a refusal in that same delivery
 	refusals  int
@@ -138,14 +139,15 @@ func (c *capacityRetry) settleLocked(delivered refusedFamilies, first, last capa
 		c.refused[i] &^= delivered &^ c.rejected[i]
 		// An intervening snapshot also covers a batch still waiting.
 		// A slot opened after a refusal needs another snapshot.
-		covered := c.pending[i] & delivered &^ c.renewed[i]
+		covered := (c.pending[i] | c.due[i]) & delivered &^ c.renewed[i]
 		c.pending[i] &^= covered
+		c.due[i] &^= covered
 		retried := c.requested[i]&delivered != 0 || covered != 0
 		c.requested[i] &^= delivered
 		// Both MUP families share one limit and one delay.
 		if retried && c.rejected[i]&delivered != 0 {
 			c.delay[i] = c.doubledDelayLocked(i)
-		} else if c.refused[i]|c.pending[i]|c.requested[i] == 0 {
+		} else if c.refused[i]|c.pending[i]|c.due[i]|c.requested[i] == 0 {
 			c.delay[i] = capacityRetryMin
 		}
 	}
@@ -174,7 +176,22 @@ func (a *Applier) retryAfterReleaseLocked(table capacityTable) {
 	if c.closed {
 		return
 	}
-	if c.pending == (capacityBatch{}) {
+	released := c.refused[table]
+	c.refused[table] = 0
+	renewed := released & c.rejected[table]
+	if c.timer == nil && c.due != (capacityBatch{}) && renewed == 0 {
+		// Join the expired batch while it waits for the callback.
+		c.due[table] |= released
+		return
+	}
+	// A batch can expire during delivery. Count the expired requests
+	// this replay refused as retries. Only those families need a new
+	// wait, so other expired requests can still run after the pass.
+	c.requested[table] |= c.due[table] & renewed
+	c.due[table] &^= renewed
+	c.renewed[table] |= renewed
+	c.pending[table] |= released &^ c.due[table]
+	if c.timer == nil {
 		delay := max(capacityRetryMin, c.delay[table])
 		if c.requested[table] != 0 && c.rejected[table] != 0 {
 			// This replay has already refused a key, but settleLocked
@@ -189,13 +206,14 @@ func (a *Applier) retryAfterReleaseLocked(table capacityTable) {
 				return // a completed replay cancelled this batch
 			}
 			c.timer = nil
+			for i, mask := range c.pending {
+				c.due[i] |= mask
+			}
+			c.pending = capacityBatch{}
 			a.flushCapacityRetryLocked()
 		})
 		c.timer = timer
 	}
-	c.renewed[table] |= c.refused[table] & c.rejected[table]
-	c.pending[table] |= c.refused[table]
-	c.refused[table] = 0
 }
 
 func (a *Applier) flushCapacityRetry() {
@@ -209,7 +227,7 @@ func (a *Applier) flushCapacityRetry() {
 // the snapshot itself. Caller holds capacity.mu.
 func (a *Applier) flushCapacityRetryLocked() {
 	c := &a.capacity
-	if c.pending == (capacityBatch{}) || c.timer != nil || a.replaying.Load() {
+	if c.due == (capacityBatch{}) || a.replaying.Load() {
 		return
 	}
 	f := a.onCapacityFreed.Load()
@@ -217,7 +235,7 @@ func (a *Applier) flushCapacityRetryLocked() {
 		return
 	}
 	var pending refusedFamilies
-	for i, mask := range c.pending {
+	for i, mask := range c.due {
 		pending |= mask
 		c.requested[i] |= mask
 	}
@@ -231,7 +249,7 @@ func (a *Applier) flushCapacityRetryLocked() {
 	if pending&refusedMUPv6 != 0 {
 		families = append(families, bgp.FamilyMUPIPv6)
 	}
-	c.pending = capacityBatch{}
+	c.due = capacityBatch{}
 	(*f)(families)
 }
 
@@ -240,6 +258,7 @@ func (c *capacityRetry) stop() {
 	defer c.mu.Unlock()
 	c.closed = true
 	c.pending = capacityBatch{}
+	c.due = capacityBatch{}
 	c.stopTimerLocked()
 }
 
