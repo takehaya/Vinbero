@@ -760,7 +760,8 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
   - The watcher checks that the AC still belongs to the BD and that its port is up, learning, forwarding, unlocked and admits the VLAN. Bridge and port addresses and permanent, static, sticky or externally learned bridge entries are excluded.
   - The applier accepts the report only while a received RT2 still holds the static remote entry for the reported peer under this AS's EVPN owner. A dynamic entry learned from the core still requires a live bridge notification or ageing in tc mode.
 - On a local Ethernet Segment, XDP sends this tc report only if `--auto-esi-routes` is enabled and the remote entry has the circuit's nonzero ESI.
-  The watcher learns the MAC on the reported port and VLAN, even if the port has several circuits in this BD.
+  The watcher records the reported port and VLAN. A nonzero VLAN identifies the exact circuit even on a port with several circuits in this BD.
+  An untagged report records VLAN zero, so the port-only rule below applies.
   With the option off, ESI zero or a different ESI, takeover on that segment still requires a live bridge learn.
 - Takeover in an xdp-mode BD: when a frame from a local port has a source MAC with a remote entry that the XDP learner may not overwrite (a received RT2's or one learned from the core), the data plane reports it at most once per second per MAC and 64 times per second per CPU, and takeover runs through the same steps as a bridge learn: a local entry overwrites a core-learned entry, and an RT2 entry yields through the applier. When takeover is refused (for example for a sticky RT2 or an operator entry), the entry stays and a later frame can trigger another report. A core-learned remote entry is not reported for a port on a segment because frames from the segment's other PE would turn the entry remote again each time.
 - Target convergence and rate limits: under normal load the first eligible frame triggers takeover within one second. Both modes share a limit of one held report per BD and MAC per second and 64 per CPU per second. If rate limiting or a full ring suppresses a report, a subsequent eligible frame or live bridge learn retries it; reconciliation alone cannot recover a missed observation.
@@ -821,7 +822,13 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 | No such segment | ESI zero | ESI zero |
 | Unknown: no local entry, and not last seen on such a segment | ESI zero, unless another PE advertises the MAC | Same |
 
-- Some FDB entries name only the port: when the port has several circuits in the domain, `fdb create`, learning through the bridge and takeover through an xdp-mode report do not record which one. Such an entry puts the host on a segment if and only if every circuit of that port in the domain is on that same segment. Otherwise every such host on the port uses ESI zero. The decision to take a MAC over and the repair described below follow the same rule. The next frame that XDP sees adds the circuit to a learned entry, and the ESI follows at the next FDB pass. A static entry keeps naming the port only.
+- VLAN zero in the FDB identifies only the port. It can mean an untagged circuit or a circuit whose VLAN is unknown.
+  When a port has several circuits in the domain, `fdb create`, bridge learns and takeover through an xdp-mode report record VLAN zero.
+  For these entries the host belongs to a segment only if every circuit on that port in the domain belongs to the same segment.
+  Otherwise the host uses ESI zero and taking over a matching RT2 on the untagged circuit advances the sequence number.
+  The repair described below follows the same rule.
+  When XDP sees a frame on a circuit with a nonzero VLAN, it records the circuit in the learned entry. The ESI follows at the next FDB pass.
+  Further untagged frames leave the ambiguity in place. A static port-only entry stays that way.
 - Give the port the same circuits on every member. If one member mixes circuits, its ESI-zero routes can take the hosts over, and they are then reachable only through that member.
 - A static entry (`fdb create`) follows the table too, so a host pinned on the segment keeps the segment ESI. Once its circuit is deleted or moved to another domain, the pinned host counts as being on no segment. `fdb create` and `fdb delete` take effect at the next FDB pass.
 - An SVI neighbour is unknown when its FDB entry aged out before a restart, before the binding was removed and added again or before the option was enabled, and when `fdb_map` had no room for its MAC. It is advertised as without the option, because it may be a silent single-homed host. It may also be on the segment, so a PE with such a segment does not take it over from another PE that advertises it. Every FDB pass checks again whether that PE still does. The first frame settles where the host is.
