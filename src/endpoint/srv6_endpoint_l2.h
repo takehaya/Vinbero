@@ -505,7 +505,9 @@ static __always_inline int process_end_dt2m_nosrh(
     __u16 l3_offset)
 {
     struct dt2m_es es = {};
-    if (aux) {
+    // Only Ethernet frames are subject to split horizon and DF filtering.
+    // end_dt2_nosrh handles an IP payload with l2_nosrh_not_a_frame.
+    if (aux && nexthdr == IPPROTO_ETHERNET) {
         int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr, &es);
         if (act != DT2M_FILTER_CONTINUE)
             return act;
