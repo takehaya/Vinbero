@@ -76,7 +76,9 @@ type bdState struct {
 	// unsettled holds the MACs the periodic pass decides again without an
 	// event: those whose routes the last decision held back, those on an
 	// unknown circuit, and those that did not get all their routes changed.
-	unsettled map[string]struct{}
+	// True marks those the repair worker tries again too, because a route was
+	// left to another PE.
+	unsettled map[string]bool
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
 	waiting *waitingSet[bgp.EVPNMACKey]
@@ -629,7 +631,7 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 		onSegment:       onSegment,
-		unsettled:       make(map[string]struct{}),
+		unsettled:       make(map[string]bool),
 	}
 	if prior := e.bds[bdID]; prior != nil {
 		e.unindexBDRDLocked(bdID, prior.binding.RD)

@@ -136,17 +136,19 @@ type hostDecision struct {
 func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDecision {
 	f, at, clear := e.rt2FactsLocked(bd, st, mac)
 	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
+	elsewhere, unsettled := st.unsettled[mac]
 	if f.row == rowRemote {
 		st.lostRow(mac)
-		delete(st.unsettled, mac)
+		if !elsewhere {
+			delete(st.unsettled, mac)
+		}
 		return d
 	}
-	_, unsettled := st.unsettled[mac]
 	d.changed = unsettled || !d.advertise || d.esi != st.onSegment[mac].esi
 	if d.advertise && !d.yield {
 		delete(st.unsettled, mac)
 	} else {
-		st.unsettled[mac] = struct{}{}
+		st.unsettled[mac] = false
 	}
 	if f.at == atPlain || f.at == atUnknown {
 		delete(st.onSegment, mac)
@@ -306,7 +308,7 @@ func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDe
 		}
 	}
 	if d.changed && errors.Join(errs...) != nil {
-		st.unsettled[mac] = struct{}{}
+		st.unsettled[mac] = false
 	}
 }
 
@@ -350,10 +352,13 @@ func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
 	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
 		if !st.present(mac) {
 			delete(st.unsettled, mac)
-		} else if d := e.decideLocked(bd, st, mac); d.changed {
-			if !d.row.local() {
-				st.forgetMAC(st.macKey(mac))
-			}
+			continue
+		}
+		d := e.decideLocked(bd, st, mac)
+		if !d.row.local() {
+			st.forgetMAC(st.macKey(mac))
+		}
+		if d.changed {
 			e.putAllLocked(bd, st, mac, d)
 		}
 	}

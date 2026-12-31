@@ -375,7 +375,8 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		origin, err = e.pushMACLocked(bdID, key, r, d.segment, was, origin)
 	}
 	if errors.Is(err, bgp.ErrMACElsewhere) {
-		return nil // the MAC stays unsettled
+		st.unsettled[key.MAC] = true
+		return nil
 	}
 	if err != nil {
 		e.logPushErrorLocked(st, key, "advertise RT2 MAC+IP for local IRB host", err,

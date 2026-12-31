@@ -404,12 +404,16 @@ func TestAutoESIOptOutKeepsCircuit(t *testing.T) {
 
 // A pass takes back a host whose neighbour entry went while its withdrawal
 // failed, and must not bring it back. After opt-out it still does while the
-// domain remembers a circuit that was on a segment.
+// domain remembers a circuit that was on a segment. In a domain with a segment
+// it does for any host.
 func TestAutoESIRetriesNeighbourWithdrawal(t *testing.T) {
-	for _, optOut := range []bool{false, true} {
+	for _, when := range []string{"option on", "opted out", "host on no segment"} {
 		h := newADHost(t, true)
+		if when == "host on no segment" {
+			h.row.Oif, h.row.PeerIndex = 8, 0
+		}
 		h.learn()
-		if optOut {
+		if when == "opted out" {
 			if err := h.EnableES(adID, adRD, testLocalPE); err != nil {
 				t.Fatal(err)
 			}
@@ -422,7 +426,7 @@ func TestAutoESIRetriesNeighbourWithdrawal(t *testing.T) {
 		pushed := len(h.a.pushed)
 		h.WithdrawGoneMACs()
 		if len(h.bds[100].advertisedHosts) != 0 || len(h.a.pushed) != pushed || len(h.a.withdrawn) != 1 {
-			t.Fatalf("opt-out %t: no retry: %v", optOut, h.a.events)
+			t.Fatalf("%s: no retry: %v", when, h.a.events)
 		}
 	}
 }
@@ -670,6 +674,36 @@ func TestAutoESIWithheldHostLeaves(t *testing.T) {
 	}
 }
 
+// A host held back whose entry turns remote has moved. Its MAC is forgotten.
+func TestAutoESIWithheldHostMoves(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitPortChanged(7, false)
+	h.OnLocalMAC(100, adMAC, true)
+	st := h.bds[100]
+	if len(st.unsettled) != 1 || len(st.local) != 1 {
+		t.Fatalf("held back %v, local %v", st.unsettled, st.local)
+	}
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.WithdrawGoneMACs()
+	if len(st.unsettled) != 0 || len(st.local) != 0 {
+		t.Fatalf("held back %v, local %v", st.unsettled, st.local)
+	}
+}
+
+// The event that first finds a host on a circuit that is down withdraws all its
+// routes, not only the one the event is about.
+func TestAutoESIWithheldAtOnce(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitChanged(8, 10, 100, adID, false)
+	h.CircuitChanged(9, 10, 100, esiID{}, true)
+	h.row.Oif = 9
+	h.learn()
+	h.want(t, "on no segment", esiID{})
+	h.row.Oif = 8
+	h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.3"), true)
+	h.none(t, "on a segment circuit that is down")
+}
+
 // A push that fails while a pass or an event brings the routes in line is
 // reported, so that a refill stops for the retry.
 func TestAutoESIReportsFailedChange(t *testing.T) {
@@ -709,12 +743,12 @@ func TestAutoESIUnseenHost(t *testing.T) {
 // claimRecorder refuses an RT2 whose MAC another PE advertises.
 type claimRecorder struct {
 	*adRecorder
-	elsewhere string // the MAC
+	elsewhere string // the MAC, or "*" for every one
 	refusals  int
 }
 
 func (c *claimRecorder) PushUnclaimedMAC(r bgp.EVPNRoute) error {
-	if r.MAC == c.elsewhere {
+	if r.MAC == c.elsewhere || c.elsewhere == "*" {
 		c.refusals++
 		return bgp.ErrMACElsewhere
 	}
@@ -746,12 +780,109 @@ func TestAutoESIUnknownHostElsewhere(t *testing.T) {
 	if len(h.a.pushed) != pushed+1 || c.refusals != 2 {
 		t.Fatalf("new IRB: %d pushes, %d refusals", len(h.a.pushed)-pushed, c.refusals)
 	}
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:78"})
+	h.none(t, "new IRB, and fdb_map has the host behind the other PE")
+	if len(h.a.pushed) != pushed+1 {
+		t.Fatalf("pushed %+v", h.a.pushed[pushed+1:])
+	}
 	for _, auto := range []bool{true, false} {
 		h := newADHost(t, auto)
 		h.evpn = &claimRecorder{h.a, adMAC.String(), 0}
 		h.row.Oif, h.row.PeerIndex = 8, 0
 		h.learn()
 		h.want(t, "learned here", esiID{})
+	}
+}
+
+// The repair worker advertises a host left to another PE soon after that PE
+// withdrew, whether fdb_map had the host there in between or not. The host's
+// bridge domain needs no circuit for that.
+func TestAutoESIRetriesHostElsewhere(t *testing.T) {
+	for name, row := range map[string]*bpf.FdbEntry{
+		"no row":            nil,
+		"row on no segment": {IsRemote: 1},
+		"row on a segment":  {IsRemote: 1, Esi: adID},
+	} {
+		h := newADHost(t, true)
+		b := evpnTestBinding()
+		b.VRFName, b.VRFID, b.RD = "evi200", 4, "65000:200"
+		h.SetBDIRB(200, &BDIRBExportConfig{Asymmetric: true})
+		if err := h.EnableBD(b, 200, 20); err != nil {
+			t.Fatal(err)
+		}
+		c := &claimRecorder{h.a, adMAC.String(), 0}
+		h.evpn = c
+		st := h.bds[200]
+		v6 := netip.MustParseAddr("2001:db8::9")
+		delete(h.entries, adMAC.String())
+		h.OnLocalNeigh(200, adMAC, h.ip, true)
+		if row != nil {
+			h.entries[adMAC.String()] = row
+			h.OnLocalNeigh(200, adMAC, v6, true)
+			h.WithdrawGoneMACs()
+			h.repairMACs(t.Context())
+			delete(h.entries, adMAC.String())
+		} else {
+			h.OnLocalNeigh(200, adMAC, v6, true)
+		}
+		asked := c.refusals
+		h.repairMACs(t.Context())
+		if len(st.advertisedHosts) != 0 || c.refusals != asked+2 {
+			t.Fatalf("%s: advertised %v, asked %d times", name, st.advertisedHosts, c.refusals-asked)
+		}
+		c.elsewhere = ""
+		h.repairMACs(t.Context())
+		if len(st.advertisedHosts) != 2 {
+			t.Fatalf("%s: the other PE left: advertised %v", name, st.advertisedHosts)
+		}
+		h.OnLocalNeigh(200, adMAC, h.ip, false)
+		h.OnLocalNeigh(200, adMAC, v6, false)
+		h.WithdrawGoneMACs()
+		if len(st.unsettled) != 0 || st.rt2Count() != 0 {
+			t.Fatalf("%s: the host left: %v, %d routes", name, st.unsettled, st.rt2Count())
+		}
+	}
+}
+
+// One run of the worker tries a bounded number of hosts again. That does not
+// hold up a host of another domain that turned out to be behind another member.
+func TestAutoESIRetriesAreBounded(t *testing.T) {
+	h := newADHost(t, true)
+	b := evpnTestBinding()
+	b.VRFName, b.VRFID, b.RD = "evi200", 4, "65000:200"
+	h.SetBDIRB(200, &BDIRBExportConfig{Asymmetric: true})
+	if err := h.EnableBD(b, 200, 20); err != nil {
+		t.Fatal(err)
+	}
+	c := &claimRecorder{h.a, "*", 0}
+	h.evpn = c
+	for i := range maxRetries + 10 {
+		mac := net.HardwareAddr{2, 0, 0, 1, byte(i >> 8), byte(i)}
+		h.OnLocalNeigh(100, mac, netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), true)
+	}
+	asked := c.refusals
+	h.repairMACs(t.Context())
+	if n := c.refusals - asked; n != maxRetries {
+		t.Fatalf("asked for %d hosts", n)
+	}
+	for range 8 { // the order of the domains varies
+		delete(h.entries, adMAC.String())
+		c.elsewhere = ""
+		h.OnLocalNeigh(200, adMAC, h.ip, true)
+		c.elsewhere = "*"
+		h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+		h.repairMACs(t.Context())
+		if n := len(h.bds[200].advertisedHosts); n != 0 {
+			t.Fatalf("%d hosts of the other domain advertised", n)
+		}
+	}
+	c.elsewhere = ""
+	for _, want := range []int{maxRetries, maxRetries + 10} {
+		h.repairMACs(t.Context())
+		if n := len(h.bds[100].advertisedHosts); n != want {
+			t.Fatalf("%d hosts advertised, want %d", n, want)
+		}
 	}
 }
 
