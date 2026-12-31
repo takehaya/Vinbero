@@ -314,16 +314,16 @@ Schema: `proto/vinbero/v1/vinbero.proto` (13 RPCs). Single management surface fo
 
 | RPC method | Request / Response | Key behavior |
 |---|---|---|
-| `VrfCreate` | `VrfCreateRequest` / `VrfCreateResponse` | Creates or adopts kernel-device facets (`name`, `table_id`, `members`, `enable_l3mdev_rule`, `no_unreachable_default`); returns `created` (with `vrf_id` and `ifindex`) and `errors`. `acs`, `vrf_id`, `ifindex`, and `bridge` must be unset |
+| `VrfCreate` | `VrfCreateRequest` / `VrfCreateResponse` | Creates or adopts kernel-device facets (`name`, `table_id`, `members`, `enable_l3mdev_rule`, `no_unreachable_default`); returns `created` (with `vrf_id`, `ifindex`, and [`dropped_members`](persistence.md#a-repeated-create-or-attach)) and `errors`. `acs`, `vrf_id`, `ifindex`, and `bridge` must be unset |
 | `VrfDelete` | `VrfDeleteRequest` / `VrfDeleteResponse` | Deletes `names`; returns `deleted_names` and `errors`. Rejects while any SID, AC, binding, bridge, IRB, headend entry, or plugin decap-VRF grant references the VRF |
-| `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | Attaches L2 `Bridge{name, bd_id, members}` (`ifindex` unset) to `vrf_name`, registers with FDBWatcher, and returns updated `vrf` |
+| `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | Attaches L2 `Bridge{name, bd_id, members}` (`ifindex` unset) to `vrf_name`, registers with FDBWatcher, and returns updated `vrf` with [`dropped_members`](persistence.md#a-repeated-create-or-attach) |
 | `VrfBridgeDetach` | `VrfBridgeDetachRequest` / `VrfBridgeDetachResponse` | Deletes the attached kernel bridge. Returns `failed_precondition` if an IRB facet, non-exporter SID reference, or runtime-added member port remains |
 | `VrfBridgeMemberAdd` | `VrfBridgeMemberAddRequest` / `VrfBridgeMemberAddResponse` | Enslaves `interface_name` to the VRF's bridge, persists it in `state.json`, and returns updated `vrf` |
 | `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | Releases a runtime-added port from the bridge and forgets it; rejects config-owned members with `failed_precondition` |
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | Adds ingress AC (`VrfAc{interface_name, vlan, remove_with_interface}`) to `name`, creating the VRF if absent, and returns `vrf` |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | Removes the specified ingress AC from `name` |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | Replaces the global ingress policy (`VrfPolicy{default_deny, deny_action}`; `default_deny` required, `deny_action` `"drop"` default or `"pass"`) |
-| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | Returns all VRFs with every facet plus global `policy`. `skip_member_check: true` skips scanning host interfaces for `members_without_ac`. `dropped_members` lists the [members the last start dropped](persistence.md#joining-a-dropped-member-again) |
+| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | Returns all VRFs with every facet plus global `policy`. `skip_member_check: true` skips scanning host interfaces for `members_without_ac`. `dropped_members` lists the [members dropped since the last start](persistence.md#joining-a-dropped-member-again) |
 | `VrfIrbAttach` | `VrfIrbAttachRequest` / `VrfIrbAttachResponse` | Attaches `VrfIrb` (`l3_vrf`, `anycast_mac`, `anycast_ipv4`, `anycast_ipv6`, `mode`: `"symmetric"` / `"asymmetric"`, `arp_nd_suppression`) to `vrf_name`'s bridge facet and returns `vrf` |
 | `VrfIrbDetach` | `VrfIrbDetachRequest` / `VrfIrbDetachResponse` | Detaches the IRB facet from `vrf_name` |
 | `VrfIrbList` | `VrfIrbListRequest` / `VrfIrbListResponse` | Lists all `VrfIrbEntry` objects (`vrf_name`, `bridge_name`, `bd_id`, `svi_ifindex`, `l3_vrf_id`, `irb`) |

@@ -121,7 +121,7 @@ The state file identifies a member by its name only, so a port created again for
 Startup therefore leaves a recorded port as it is, drops it from the record, and logs one warning in these cases:
 
 - **The port has another master now.** The warning names that master.
-- **The port has no master, and an AC that classifies its frames is in another VRF.** The warning names the VRF. These ACs are the untagged ones on the port's name and altnames, and for a VLAN device also the AC of that VLAN on its parent. One of them in another VRF is enough, even when another one is in the recorded VRF.
+- **The port has no master, and an AC that classifies its frames is in another VRF.** The warning names the VRF. These ACs are the untagged ones on the port's name and altnames, and for a VLAN device also the AC of that VLAN on its parent. For stacked VLAN devices such as `eth0.100.200`, the AC of VLAN 200 on `eth0.100` and the AC of VLAN 100 on `eth0` count; one of VLAN 200 on `eth0` does not, because XDP reads the outer tag. One of them in another VRF is enough, even when another one is in the recorded VRF.
 
 An AC does not count as another VRF's in these cases:
 
@@ -133,11 +133,22 @@ An AC does not count as another VRF's in these cases:
 The config is applied at every start.
 A member it declares is joined to the config's device, also from another master, and leaves the record of any other device with a warning.
 
+#### A repeated create or attach
+
+`VrfCreate` and `VrfBridgeAttach` for a device that has a record also join its recorded members, by the same rules and with the same warning.
+They go by the ACs in effect at that time, including changes made by command since the start.
+
+- A port that the rules leave out does not fail the call. The response lists it in `dropped_members`, and `vinbero vrf create` and `vinbero vrf bridge-attach` print it.
+- A port that the request names is joined whatever its ACs and its master.
+- A recorded port that the config declares as a member of the device is joined whatever its ACs, but only the start takes it from another master.
+- `VrfBridgeAttach` names the bridge's owner, so the exception for a bridge recorded without one does not apply.
+
 #### Joining a dropped member again
 
 The warning has the command that joins the port to the recorded device again (`join`), and the config entry that does so at every start (`in_config`).
 A dropped member that is not joined again stays out after the next host reboot too.
-`vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until a record names the port again or vinberod starts again.
+`vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until the port joins a device again by command or config, or vinberod starts again. The list is not saved, so after that start only the log of the earlier one names them.
+A port put back by hand (`ip link set master`) is not recorded and stays out after the next host reboot. The recorded ports are the `members` in `vinbero --json vrf show`.
 
 While the port's AC is in another VRF, a join by command lasts only until the next host reboot. For a lasting join, do one of the following:
 

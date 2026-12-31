@@ -24,9 +24,19 @@ type memberPort struct {
 type memberPlan struct {
 	requested []string     // the names the request gives, for the record
 	ports     []memberPort // the ports to enslave: the requested, then the recorded ones
-	// lost are the recorded members that now have another master: they are
-	// left there, and the device's record drops them.
+	// lost are the recorded members the device's record drops.
 	lost []string
+	// left are the lost ones that are on the host but belong elsewhere now
+	// (leavePlannedLocked).
+	left []leftPort
+}
+
+// leftPort is a port the list's device does not take: it has another master,
+// or its ACs are in vrfs.
+type leftPort struct {
+	list memberList
+	port memberPort
+	vrfs []string
 }
 
 // planMembers resolves the requested members. A name that does not resolve
@@ -48,15 +58,21 @@ func planMembers(requested []string) (memberPlan, error) {
 // back gets its ports again instead of a record that lists ports it does not
 // have. self is the ifindex of the existing device, 0 when there is none.
 //
-// Only a port without a master is taken. The request did not name these
-// ports, so one that has another master by now is not moved: it is lost to
-// this device. One that is not on the host stays in the record, and the next
-// create or start enslaves it once it is back; a runtime member is lost, as
-// at a start: its workload is gone. A runtime member never fails the call,
-// here or in enslavePorts: the config attaches its bridges during the boot,
-// which a workload's port must not block.
-func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, recorded []string, runtime bool) error {
-	for _, name := range recorded {
+// The request did not name these ports, so they are taken by the start's
+// rules: only one without a master, and without an AC in a VRF the device does
+// not serve unless the config declares it for the device (otherVRFs). Another one is lost to this device, which does
+// not fail the call: the ports the request names have nothing to do with it.
+// They are taken whatever their master and ACs, also when the record has the
+// port under another name. One that is not on the host stays in the record,
+// and the next create or start enslaves it once it is back; a runtime member
+// is lost, as at a start: its workload is gone. A runtime member never fails
+// the call, here or in enslavePorts: the config attaches its bridges during
+// the boot, which a workload's port must not block.
+func (m *ResourceManager) planRecorded(p *memberPlan, l memberList, self int) error {
+	device, runtime := l.device, l.runtime
+	requested := slices.Clone(p.ports)
+	var owners portOwners
+	for _, name := range *l.names {
 		if slices.Contains(p.requested, name) {
 			continue
 		}
@@ -76,13 +92,24 @@ func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, r
 		if err != nil {
 			return fmt.Errorf("recorded member %s lookup: %w", name, err)
 		}
-		if master := link.Attrs().MasterIndex; master != 0 && master != self {
-			m.logger.Warn("a recorded member now has another master; leaving it there and dropping it from the record",
-				zap.String("device", device), zap.String("member", name), zap.Int("master_ifindex", master))
-			p.lost = append(p.lost, name)
+		index, master := link.Attrs().Index, link.Attrs().MasterIndex
+		if slices.ContainsFunc(requested, func(r memberPort) bool { return r.link.Attrs().Index == index }) {
 			continue
 		}
-		p.ports = append(p.ports, memberPort{name: name, link: link, runtime: runtime})
+		port := memberPort{name: name, link: link, runtime: runtime}
+		var vrfs []string
+		if master == 0 {
+			if owners.vrfsOf == nil {
+				owners = m.acOwners()
+			}
+			vrfs = m.otherVRFs(l, port, m.portACVRFs(owners, port))
+		}
+		if master != 0 && master != self || len(vrfs) > 0 {
+			p.lost = append(p.lost, name)
+			p.left = append(p.left, leftPort{l, port, vrfs})
+			continue
+		}
+		p.ports = append(p.ports, port)
 	}
 	return nil
 }
@@ -164,8 +191,8 @@ func memberLists(s *ManagedState) []memberList {
 
 // dropFromOthersLocked drops the ports device has now from the records of
 // every other bridge and VRF. A port has one master, so a second record of
-// it would move it back at the next start. Nor are they members the start
-// dropped any more. The caller holds m.mu and stages the change together with
+// it would move it back at the next start. Nor are they dropped members any
+// more. The caller holds m.mu and stages the change together with
 // device's own record.
 func (m *ResourceManager) dropFromOthersLocked(device string, ports []memberPort) {
 	lists := m.memberListsLocked()

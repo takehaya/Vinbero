@@ -97,7 +97,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	}
 	existing, self := existingDevice(name)
 	if recorded {
-		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
+		if err := m.planRecorded(&plan, memberList{device: name, vrf: name, names: &tracked.Members}, self); err != nil {
 			return 0, fmt.Errorf("VRF %s: %w", name, err)
 		}
 	}
@@ -323,8 +323,8 @@ func (m *ResourceManager) ListVrfs() []ManagedVrf {
 // rule — never unenslave or remove), so the state must record the union or an
 // adopt with unspecified members/l3mdev (the CLI defaults) would silently
 // weaken what Reconcile recreates after a reboot. Shrinking a device is a
-// delete + recreate, same as changing its table; only the members lost to
-// another master leave the record (planRecorded). The unreachable-default
+// delete + recreate, same as changing its table; only the members that belong
+// elsewhere now leave the record (planRecorded). The unreachable-default
 // setting is recorded as given (CreateVrf refuses one that differs from a
 // tracked VRF's), and added joins the families whose route Vinbero added,
 // in the same change that drops what the call had pending, but for
@@ -336,6 +336,7 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan mem
 	defer m.mu.Unlock()
 	defer func() { staged = m.stageLocked() }()
 	m.dropFromOthersLocked(name, plan.ports)
+	m.leavePlannedLocked(plan)
 	m.dropPendingLocked(name, tableID) // added says what the call put in
 	m.markPendingLocked(name, tableID, stillPending)
 	for i := range m.state.VRFs {

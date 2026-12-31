@@ -1021,7 +1021,7 @@ func sortACs(acs []AC) {
 // kernel VRF device and each bridge, by device name. The record is what a
 // restart enslaves again, and only the mechanics layer knows what a create
 // made of it: the members a tracked device already had join the requested
-// ones, and one that now has another master leaves.
+// ones, and one that belongs elsewhere now leaves.
 type MemberRecorder interface {
 	RecordedMembers() (vrfs, bridges map[string][]string)
 }
