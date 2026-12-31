@@ -278,6 +278,64 @@ func TestStartLeavesPortOfTwoTenants(t *testing.T) {
 	}
 }
 
+// The port of tenant-a's record is gone, and one of tenant-b has its name while
+// the daemon runs: made again, or renamed, when the AC of the config keeps the
+// old name and the map has the port by its ifindex. A repeated create of
+// tenant-a's device does not take it, so the kernel does not switch or route
+// in tenant-a what XDP classifies into tenant-b.
+func TestCreateAgainLeavesPortOfAnotherTenant(t *testing.T) {
+	for _, kind := range []string{"vrf", "bridge"} {
+		for _, how := range []string{"made again", "renamed"} {
+			t.Run(kind+"/"+how, func(t *testing.T) { testCreateAgainLeavesPort(t, kind, how == "renamed") })
+		}
+	}
+}
+
+func testCreateAgainLeavesPort(t *testing.T, kind string, renamed bool) {
+	withKernelNetns(t)
+	addTap(t, "tap0")
+	addTap(t, "tap1")
+	v, m := newKernelIngress(t)
+	v.resMgr.SetACLookup(m.TenantsOf)
+	v.resMgr.StartComplete()
+	master := kernelLink(t, joinTenantA(t, v, m, kind)).Attrs().Index
+	if err := netlink.LinkDel(kernelLink(t, "tap0")); err != nil {
+		t.Fatal(err)
+	}
+	name := "tap0"
+	if renamed {
+		name = "tapb"
+	}
+	addTap(t, name)
+	tenantB := addKernelAC(t, v, m, "tenant-b", name)
+	port := attachIngress(t, v, name)
+	if renamed {
+		l := kernelLink(t, name)
+		if err := errors.Join(netlink.LinkSetDown(l), netlink.LinkSetName(l, "tap0"), netlink.LinkSetUp(l)); err != nil {
+			t.Fatal(err)
+		}
+		reconcileKernel(t, v, m)
+	}
+	var err error
+	if kind == "bridge" {
+		_, err = m.AttachBridge("tenant-a", vrf.Bridge{Name: "br-a", BdID: 100, Members: []string{"tap1"}}, v.resMgr)
+	} else {
+		_, err = m.CreateDevice("tenant-a", vrf.Device{TableID: 101, Members: []string{"tap1"}}, v.resMgr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := ingressOf(t, v, int(port.Ifindex)); id != tenantB {
+		t.Errorf("tap0 is classified into VRF %d, want %d", id, tenantB)
+	}
+	if got := kernelLink(t, "tap0").Attrs().MasterIndex; got != 0 {
+		t.Errorf("tap0 of tenant-b has master %d, tenant-a's device is %d", got, master)
+	}
+	if got := kernelLink(t, "tap1").Attrs().MasterIndex; got != master {
+		t.Errorf("tap1 has master %d, want %d", got, master)
+	}
+}
+
 // A bridge member the config names is moved into its bridge at every start.
 func TestStartMovesConfigBridgeMember(t *testing.T) {
 	withKernelNetns(t)

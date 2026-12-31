@@ -122,7 +122,7 @@ host を再起動した後は、どの port にも master がありません。
 そのため次の場合、vinberod は port をそのままにして記録から外し、warning を 1 回出します。
 
 - **port に別の master がある場合。** warning にその master を示します。
-- **port に master がなく、port のフレームを分類する AC が別の VRF にある場合。** warning にその VRF を示します。対象は、port の名前と altname に付けた untagged の AC です。VLAN device では、親の interface に付けた同じ VLAN の AC も対象です。記録どおりの VRF に AC があっても、別の VRF に 1 つでもあれば戻しません。
+- **port に master がなく、port のフレームを分類する AC が別の VRF にある場合。** warning にその VRF を示します。対象は、port の名前と altname に付けた untagged の AC です。VLAN device では、親の interface に付けた同じ VLAN の AC も対象です。`eth0.100.200` のように VLAN device を重ねた場合は、`eth0.100` に付けた VLAN 200 の AC と、`eth0` に付けた VLAN 100 の AC が対象です。XDP は外側の tag を読むため、`eth0` に付けた VLAN 200 の AC は対象になりません。記録どおりの VRF に AC があっても、別の VRF に 1 つでもあれば戻しません。
 
 次の場合は、AC が別の VRF にあるとはみなしません。
 
@@ -134,11 +134,22 @@ host を再起動した後は、どの port にも master がありません。
 config は起動のたびに適用します。
 config が宣言する member は、別の master があっても config の device に入れ、ほかの device の記録からは warning を出して外します。
 
+#### 作成や attach のやり直し
+
+記録のある device に対する `VrfCreate` と `VrfBridgeAttach` も、記録された member を同じ規則で戻し、外すときは同じ warning を出します。
+判断には、その時点で有効な AC を使います。起動後にコマンドで変更した AC も反映します。
+
+- 規則により外した port があっても、呼び出しは失敗しません。応答の `dropped_members` にその port を示し、`vinbero vrf create` と `vinbero vrf bridge-attach` も表示します。
+- 要求が名指しした port は、AC や master にかかわらず device に入れます。
+- 記録された port を config がその device の member として宣言していれば、AC にかかわらず device に入れます。ただし、別の master から取り戻すのは起動時だけです。
+- `VrfBridgeAttach` は bridge の所有者を指定するため、所有者が分からない bridge についての例外は当てはまりません。
+
 #### 外した member を戻す
 
 warning には、port を記録どおりの device に戻すコマンド (`join`) と、起動のたびに戻すための config の項目 (`in_config`) を示します。
 外した member は、戻さないかぎり、次に host を再起動した後も外れたままです。
-`vinbero vrf show` は外した member を表示します (`VrfShow` の `dropped_members`)。port が再び記録されるか、vinberod を次に起動するまで表示します。
+`vinbero vrf show` は外した member を表示します (`VrfShow` の `dropped_members`)。コマンドか config で port をいずれかの device に入れるか、vinberod を次に起動するまで表示します。この一覧は保存しないため、次の起動の後は、外したときの log にしか残りません。
+手作業 (`ip link set master`) で戻した port は記録されず、次に host を再起動した後は外れたままです。記録されている port は、`vinbero --json vrf show` の `members` で確認できます。
 
 AC が別の VRF にあるあいだは、コマンドで戻しても次の host の再起動までしか続きません。再起動後も戻すには、次のいずれかを行ってください。
 

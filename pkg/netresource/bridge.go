@@ -1,6 +1,7 @@
 package netresource
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -38,11 +39,14 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 		if tracked.VRF != "" && ownerVRF != "" && tracked.VRF != ownerVRF {
 			return 0, fmt.Errorf("bridge %s is owned by vrf %q, requested %q", name, tracked.VRF, ownerVRF)
 		}
-		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
-			return 0, fmt.Errorf("bridge %s: %w", name, err)
-		}
-		if err := m.planRecorded(&plan, name, self, tracked.RuntimeMembers, true); err != nil {
-			return 0, fmt.Errorf("bridge %s: %w", name, err)
+		owner := cmp.Or(tracked.VRF, ownerVRF)
+		for _, l := range []memberList{
+			{device: name, vrf: owner, bridge: true, names: &tracked.Members},
+			{device: name, vrf: owner, bridge: true, runtime: true, names: &tracked.RuntimeMembers},
+		} {
+			if err := m.planRecorded(&plan, l, self); err != nil {
+				return 0, fmt.Errorf("bridge %s: %w", name, err)
+			}
 		}
 	}
 
@@ -193,7 +197,7 @@ func (m *ResourceManager) ListBridges() []ManagedBridge {
 // runtime only ever converges a bridge upward (enslave missing members, never
 // unenslave), so the state must record the union or an adopt with unspecified
 // members would silently weaken what Reconcile recreates after a reboot. Only
-// the members lost to another master leave it (planRecorded). Shrinking a
+// the members that belong elsewhere now leave it (planRecorded). Shrinking a
 // bridge is a detach + re-attach. The caller has already verified bd_id /
 // owner identity against the tracked entry. The ports leave the records of
 // the other devices in the same change (dropFromOthersLocked).
@@ -202,6 +206,7 @@ func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, plan mem
 	defer m.mu.Unlock()
 	defer func() { staged = m.stageLocked() }()
 	m.dropFromOthersLocked(name, plan.ports)
+	m.leavePlannedLocked(plan)
 	for i := range m.state.Bridges {
 		if m.state.Bridges[i].Name != name {
 			continue

@@ -1021,7 +1021,7 @@ func sortACs(acs []AC) {
 // kernel VRF device and each bridge, by device name. The record is what a
 // restart enslaves again, and only the mechanics layer knows what a create
 // made of it: the members a tracked device already had join the requested
-// ones, and one that now has another master leaves.
+// ones, and one that belongs elsewhere now leaves.
 type MemberRecorder interface {
 	RecordedMembers() (vrfs, bridges map[string][]string)
 }
@@ -2382,7 +2382,7 @@ func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, ta
 			if id, mapped := m.mapping[port]; !mapped || id != s.id {
 				// The map has the AC's port in another VRF, or not at all.
 				unclaimed = true
-				m.unclaimLocked(programmed, s.name, port)
+				m.unclaimLocked(programmed, idx)
 				continue
 			}
 			unclaimed = unclaimed || was != 0 && was != idx && was != s.programmed[ac]
@@ -2391,15 +2391,15 @@ func (m *Manager) mergeLinkChangesLocked(res resolvedACs, snaps []acSnapshot, ta
 	return unclaimed
 }
 
-// unclaimLocked gives the ACs of other VRFs that resolved to the port the
-// ifindex they had before. The port is owner's: they matched a name it had in
-// between. The next run would keep them on it, and the owner's AC out of its
-// own port, if the port has yet another name by then. It walks every AC, once
-// for each AC that follows a rename into another VRF's entry. Caller holds
-// m.mu.
-func (m *Manager) unclaimLocked(programmed map[runtimeACKey]uint32, owner string, port bpf.IngressACKey) {
+// unclaimLocked gives the ACs that resolved to the port index the ifindex they
+// had before, on every VLAN: they matched a name it had in between. The next
+// run would keep them on it, and the AC that followed the port out of it, if
+// the port has yet another name by then. The ACs that followed it have the
+// port already. It walks every AC, once for each AC that follows a rename into
+// another VRF's entry. Caller holds m.mu.
+func (m *Manager) unclaimLocked(programmed map[runtimeACKey]uint32, index uint32) {
 	for key, idx := range programmed {
-		if idx != port.Ifindex || key.ac.VLAN != port.VlanId || key.vrf == owner {
+		if idx != index {
 			continue
 		}
 		if before, known := m.programmed[key]; known {

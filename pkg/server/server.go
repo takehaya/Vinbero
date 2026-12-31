@@ -577,6 +577,7 @@ func (s *Server) Setup() {
 	vrfServer.SetIRBOps(s.resMgr)
 	if s.resMgr != nil {
 		vrfServer.SetDroppedMembers(s.resMgr.DroppedMembers)
+		s.resMgr.SetACLookup(s.vrfBgpMgr.VRF().TenantsOf)
 	}
 	if s.vrfExporter != nil {
 		vrfServer.SetExporter(s.vrfExporter)

@@ -56,6 +56,26 @@ func (m *Manager) bindingsLocked() *deviceBindings {
 	return b
 }
 
+// TenantsOf returns the VRFs that the frames of one VLAN (0: untagged) of a
+// port belong to: those with an AC on one of its names, and the one that
+// ingress_vrf_map has its ifindex in, which an AC of the config keeps there
+// after the port is renamed. The global VRF is the underlay, no tenant.
+func (m *Manager) TenantsOf(names []string, index int, vlan uint16) (vrfs []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if vrf := m.byID[m.mapping[bpf.IngressACKey{Ifindex: uint32(index), VlanId: vlan}]]; vrf != "" && vrf != GlobalVRFName {
+		vrfs = append(vrfs, vrf)
+	}
+	for _, name := range names {
+		for _, ac := range m.bindingsLocked().acs[name] {
+			if ac.key.ac.VLAN == vlan && ac.key.vrf != GlobalVRFName && !slices.Contains(vrfs, ac.key.vrf) {
+				vrfs = append(vrfs, ac.key.vrf)
+			}
+		}
+	}
+	return vrfs
+}
+
 // IngressRevision identifies the last full reconciliation. Only that
 // operation can resolve another device's ACs onto a reused ifindex.
 func (m *Manager) IngressRevision() uint64 {

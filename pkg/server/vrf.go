@@ -134,9 +134,9 @@ type VrfServer struct {
 	// warn about the setups the data plane cannot serve
 	// (vinbero.L2Circuits.CheckBridgeMembers); nil checks nothing.
 	bridgeMembers func(bridge string, members []string)
-	// dropped lists the members the start dropped from the records
-	// (netresource.ResourceManager.DroppedMembers), for VrfShow; nil lists
-	// none.
+	// dropped lists the members dropped from the records
+	// (netresource.ResourceManager.DroppedMembers), for the answers of
+	// VrfCreate, VrfBridgeAttach and VrfShow; nil lists none.
 	dropped func() []netresource.DroppedMember
 	logger  *zap.Logger
 	// mu serializes the mutation handlers' mutate+reconcile(+rollback)
@@ -235,7 +235,8 @@ func (s *VrfServer) SetBridgeMemberCheck(fn func(bridge string, members []string
 	s.bridgeMembers = fn
 }
 
-// SetDroppedMembers installs the lister of the members the start dropped.
+// SetDroppedMembers installs the lister of the members dropped from the
+// records.
 func (s *VrfServer) SetDroppedMembers(fn func() []netresource.DroppedMember) {
 	s.dropped = fn
 }
@@ -335,9 +336,10 @@ func (s *VrfServer) VrfCreate(
 	}
 	// Read once all are done: a later item can take a port from the VRF of
 	// an earlier one.
+	dropped := s.droppedMembers()
 	for _, name := range done {
 		if v, ok := s.mgr.Get(name); ok {
-			resp.Created = append(resp.Created, vrfToProto(v))
+			resp.Created = append(resp.Created, withDropped(v, dropped))
 		}
 	}
 	// Also after an error: a device can be in place with its record unsaved.
@@ -935,7 +937,7 @@ func (s *VrfServer) VrfBridgeAttach(
 	if followErr != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("bridge attached, but %w", followErr))
 	}
-	return connect.NewResponse(&v1.VrfBridgeAttachResponse{Vrf: vrfToProto(attached)}), nil
+	return connect.NewResponse(&v1.VrfBridgeAttachResponse{Vrf: withDropped(attached, s.droppedMembers())}), nil
 }
 
 // checkBridgeMembers runs the bridge member check, if one is installed.
@@ -1669,14 +1671,8 @@ func (s *VrfServer) VrfShow(
 	dropped := s.droppedMembers()
 	out := make([]*v1.Vrf, 0, len(vrfs))
 	for _, v := range vrfs {
-		pv := vrfToProto(v)
+		pv := withDropped(v, dropped)
 		pv.MembersWithoutAc = uncovered[v.Name]
-		if v.Device != nil {
-			pv.DroppedMembers = dropped[v.Name]
-		}
-		if v.Bridge != nil {
-			pv.DroppedMembers = append(pv.DroppedMembers, dropped[v.Bridge.Name]...)
-		}
 		if v.Device != nil && !v.Device.NoUnreachableDefault {
 			pv.TableHeldOpen = s.mgr.TableHeldOpen(v.Device.TableID)
 		}
@@ -1691,8 +1687,21 @@ func (s *VrfServer) VrfShow(
 	return connect.NewResponse(&v1.VrfShowResponse{Vrfs: out, Policy: policy}), nil
 }
 
-// droppedMembers returns the members the start dropped, by the VRF device or
-// bridge that recorded them.
+// withDropped is vrfToProto with the members dropped from the records of the
+// VRF's device and bridge.
+func withDropped(v vrf.VRF, dropped map[string][]*v1.DroppedMember) *v1.Vrf {
+	pv := vrfToProto(v)
+	if v.Device != nil {
+		pv.DroppedMembers = slices.Clone(dropped[v.Name])
+	}
+	if v.Bridge != nil {
+		pv.DroppedMembers = append(pv.DroppedMembers, dropped[v.Bridge.Name]...)
+	}
+	return pv
+}
+
+// droppedMembers returns the members dropped from the records, by the VRF
+// device or bridge that recorded them.
 func (s *VrfServer) droppedMembers() map[string][]*v1.DroppedMember {
 	if s.dropped == nil {
 		return nil

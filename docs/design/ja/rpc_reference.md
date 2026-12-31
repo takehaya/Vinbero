@@ -314,16 +314,16 @@ Connect Go の JSON コーデックは既定で `protojson.UnmarshalOptions{Disc
 
 | RPC メソッド | リクエスト / レスポンス | 主な挙動 |
 |---|---|---|
-| `VrfCreate` | `VrfCreateRequest` / `VrfCreateResponse` | `vrfs` の kernel device facet（`name`、`table_id`、`members`、`enable_l3mdev_rule`、`no_unreachable_default`）を作成・取り込みし、`created`（`vrf_id`・`ifindex` 付き）と `errors` を返す。`acs`/`vrf_id`/`ifindex`/`bridge` は未設定必須 |
+| `VrfCreate` | `VrfCreateRequest` / `VrfCreateResponse` | `vrfs` の kernel device facet（`name`、`table_id`、`members`、`enable_l3mdev_rule`、`no_unreachable_default`）を作成・取り込みし、`created`（`vrf_id`・`ifindex`・[`dropped_members`](persistence.md#作成や-attach-のやり直し) 付き）と `errors` を返す。`acs`/`vrf_id`/`ifindex`/`bridge` は未設定必須 |
 | `VrfDelete` | `VrfDeleteRequest` / `VrfDeleteResponse` | `names` の VRF を削除し、`deleted_names` と `errors` を返す。SID、AC、binding、bridge、IRB、headend entry、plugin decap-VRF grant が残っていれば拒否 |
-| `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | `vrf_name` に L2 bridge facet（`Bridge{name, bd_id, members}`、`ifindex` 未設定必須）を接続し、FDBWatcher に登録して更新後の `vrf` を返す |
+| `VrfBridgeAttach` | `VrfBridgeAttachRequest` / `VrfBridgeAttachResponse` | `vrf_name` に L2 bridge facet（`Bridge{name, bd_id, members}`、`ifindex` 未設定必須）を接続し、FDBWatcher に登録して更新後の `vrf` を [`dropped_members`](persistence.md#作成や-attach-のやり直し) 付きで返す |
 | `VrfBridgeDetach` | `VrfBridgeDetachRequest` / `VrfBridgeDetachResponse` | `vrf_name` の bridge を削除。IRB facet、exporter 以外の SID 参照、実行時追加 port が残っていれば `failed_precondition` |
 | `VrfBridgeMemberAdd` | `VrfBridgeMemberAddRequest` / `VrfBridgeMemberAddResponse` | `interface_name` を attached bridge に enslave して `state.json` へ記録し、更新後の `vrf` を返す |
 | `VrfBridgeMemberRemove` | `VrfBridgeMemberRemoveRequest` / `VrfBridgeMemberRemoveResponse` | 実行時追加 port を bridge から解放し記録を削除。設定ファイル由来の member は `failed_precondition` |
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | `name` に ingress AC（`VrfAc{interface_name, vlan, remove_with_interface}`）を追加し、未作成 VRF なら作成して `vrf` を返す |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | `name` から指定の ingress AC を削除 |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | グローバル ingress policy（`VrfPolicy{default_deny, deny_action}`、`default_deny` 必須、`deny_action` は `"drop"` 既定または `"pass"`）を全体置換 |
-| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | 全 VRF の全 facet とグローバル `policy` を返す。`skip_member_check: true` でホスト全 interface 走査と `members_without_ac` 計算を省略。`dropped_members` は[直近の起動で外した member](persistence.md#外した-member-を戻す) |
+| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | 全 VRF の全 facet とグローバル `policy` を返す。`skip_member_check: true` でホスト全 interface 走査と `members_without_ac` 計算を省略。`dropped_members` は[直近の起動以降に外した member](persistence.md#外した-member-を戻す) |
 | `VrfIrbAttach` | `VrfIrbAttachRequest` / `VrfIrbAttachResponse` | `vrf_name` の bridge facet に `VrfIrb`（`l3_vrf`、`anycast_mac`、`anycast_ipv4`、`anycast_ipv6`、`mode`: `"symmetric"` / `"asymmetric"`、`arp_nd_suppression`）を接続し `vrf` を返す |
 | `VrfIrbDetach` | `VrfIrbDetachRequest` / `VrfIrbDetachResponse` | `vrf_name` から IRB facet を切り離す |
 | `VrfIrbList` | `VrfIrbListRequest` / `VrfIrbListResponse` | 全 IRB 設定を `VrfIrbEntry`（`vrf_name`、`bridge_name`、`bd_id`、`svi_ifindex`、`l3_vrf_id`、`irb`）一覧で返す |

@@ -213,7 +213,7 @@ func TestVrfShow(t *testing.T) {
 	})
 	wantLines(t, strings.Join(lines[6:], "\n"),
 		"vrf vrf100: member ports without an AC, whose encapsulation the VRF table drops: eth2, eth3",
-		"vrf evi-100: the last start of vinberod dropped eth7 from the members of br100: its AC is in VRF vrf300; join it again",
+		"vrf evi-100: vinberod dropped eth7 from the members of br100: its AC is in VRF vrf300; join it again",
 		"vrf vrf300: table 300 is open, without the unreachable default, for the End.DT4 SID fc00::4/128")
 	checkJSON(t, run, r.show.resp, "vrf", "show")
 }
