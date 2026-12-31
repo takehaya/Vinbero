@@ -233,8 +233,9 @@ End.DT2 で MAC を学習させるには、送信側 PE で `source_locator` と
 
 ローカルエントリには、MAC が属する回線の VLAN も記録します。格納場所は、リモートエントリが `peer_index` に使う 2 byte の領域です。untagged 回線や回線がない場合は 0 になります。XDP の学習はフレームが入ってきた回線の VLAN を記録し、ホストが同じポートの別回線へ移ると書き換えます。広告する MAC は変わらないため、control plane へ通知するのは別ポートへの移動だけです。
 
-tc モードの bridge からの学習、xdp モードの通知による MAC の引き継ぎ、`FdbCreate` による静的エントリの作成では、ポートと BD だけが分かります。そのポートに該当 BD の回線が 1 つだけある場合はその VLAN を記録し、回線がない場合や複数ある場合は 0 を記録します。bridge の FDB を読み直すときも同じです。たとえば、その BD の回線が VLAN 200 の 1 つだけなら、tag なしフレームを送るホストを bridge が学習したときもエントリには VLAN 200 が入ります。静的エントリに回線の変更を反映するには、エントリを書き直してください。
-一方、tc モードで自動広告を有効にした segment の ESI と一致する RT2 から MAC を引き継ぐときは、回線が複数あっても XDP の通知にある VLAN を記録します。
+tc モードの bridge からの学習、xdp モードの通知による RT2 からの MAC の引き継ぎ、`FdbCreate` による静的エントリの作成では、ポートと BD だけが分かります。そのポートに該当 BD の回線が 1 つだけある場合はその VLAN を記録し、回線がない場合や複数ある場合は 0 を記録します。bridge の FDB を読み直すときも同じです。たとえば、その BD の回線が VLAN 200 の 1 つだけなら、tag なしフレームを送るホストを bridge が学習したときもエントリには VLAN 200 が入ります。静的エントリに回線の変更を反映するには、エントリを書き直してください。
+`--auto-esi-routes` が有効な segment で、tc モードの通知により ESI が一致する RT2 から MAC を引き継ぐときは、回線が複数あっても受信時の VLAN を記録します。
+core から学習した entry を XDP の通知で置き換えるときも、この設定が有効ならどちらのモードでも受信時の VLAN を記録します。
 
 End.DT2U と、FDB に一致したときの End.DT2M は、tag のないフレームを VLAN 非ゼロのローカルエントリへ送る際に tag を補います。`{port, VLAN}` がまだその BD の回線であれば、redirect 前にその VLAN（優先度 0）の 802.1Q tag を付けます。これにより、`{port, VLAN}` 回線配下のホストが、他 PE から tag なしで届いたフレームを受け取れます。非対称 IRB でルーティングしたフレーム（入口 PE を tag なしで送出）や、他 PE の untagged 回線から来たフレームがこれに当たります。
 
@@ -252,7 +253,7 @@ group bit の立った送信元 MAC（broadcast と multicast）は単一ホス�
 
 tc モードで bridge が MAC の学習を通知すると、End.DT2 で学習した remote entry を置き換えるか、[MAC Mobility](./srv6_bgp.md#mac-mobility) で受信 RT2 から MAC を引き継ぎます。
 bridge が通知なしで entry を更新しても、AC の port 自体が BD の bridge に属していれば XDP がホストの復帰を通知できます。
-Ethernet Segment 上では、`--auto-esi-routes` が有効で、remote entry の ESI が回線の 0 以外の ESI と一致することも必要です。
+Ethernet Segment 上では `--auto-esi-routes` を有効にしてください。静的な remote entry の場合は、回線の 0 以外の ESI と一致することも必要です。
 
 ### bridge の local エントリーと ageing
 

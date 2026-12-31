@@ -43,12 +43,15 @@ static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifi
                                             union fdb_forward old, __u8 mode, const struct ethhdr *eth,
                                             const struct fdb_entry *entry)
 {
+    struct fdb_held_report report = {};
     if (!old.is_static || mode != BUM_MODE_XDP) {
         struct headend_l2_key ac = { .ifindex = ifindex, .vlan_id = vlan_id };
         struct headend_l2_ext_val *x = bpf_map_lookup_elem(&headend_l2_ext_map, &ac);
         if (x && !esi_is_zero(x->esi)) {
             if ((old.is_static && !fdb_esi_equal(x->esi, entry->esi)) || !esi_auto_routes(x))
                 return;
+            __builtin_memcpy(report.esi, x->esi, ESI_LEN);
+            vlan_id |= FDB_EVENT_SEGMENT;
             if (!old.is_static)
                 vlan_id |= FDB_EVENT_CORE_HELD;
         } else if (!old.is_static && mode != BUM_MODE_XDP) {
@@ -64,23 +67,23 @@ static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifi
             vlan_id |= FDB_EVENT_8021AD;
     }
     __u64 now = bpf_ktime_get_ns();
-    __u64 *last = bpf_map_lookup_elem(&fdb_held_event_map, key);
-    if (last && now < *last + FDB_HELD_EVENT_INTERVAL_NS)
+    struct fdb_held_report *last = bpf_map_lookup_elem(&fdb_held_event_map, key);
+    if (last && now < last->at + FDB_HELD_EVENT_INTERVAL_NS)
         return;
     // More held MACs than the map holds would each be new again with every
     // frame: the budget bounds what they send.
     if (!fdb_event_budget_take(&fdb_held_budget_map, now, FDB_HELD_EVENTS_PER_CPU))
         return;
-    if (last)
-        *last = now;
-    else
-        bpf_map_update_elem(&fdb_held_event_map, key, &now, BPF_ANY);
-    if (mode == BUM_MODE_XDP && !(vlan_id & FDB_EVENT_CORE_HELD))
-        bum_fdb_event_emit(key->bd_id, key->mac, ifindex, FDB_EVENT_REMOTE_HELD, 0, 0);
-    else
-        bum_fdb_event_emit(key->bd_id, key->mac, ifindex,
-                           mode == BUM_MODE_XDP ? FDB_EVENT_REMOTE_HELD : FDB_EVENT_TC_HELD,
-                           old.peer_index, vlan_id);
+    report.at = now;
+    report.kind = mode == BUM_MODE_XDP ? FDB_EVENT_REMOTE_HELD : FDB_EVENT_TC_HELD;
+    report.ifindex = ifindex;
+    if (mode != BUM_MODE_XDP || (vlan_id & FDB_EVENT_SEGMENT)) {
+        report.peer_index = old.peer_index;
+        report.vlan_id = vlan_id;
+    }
+    bpf_map_update_elem(&fdb_held_event_map, key, &report, BPF_ANY);
+    bum_fdb_event_emit(key->bd_id, key->mac, ifindex, report.kind,
+                       report.peer_index, report.vlan_id);
 }
 
 static __always_inline void fdb_learn_source(

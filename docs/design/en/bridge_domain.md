@@ -237,8 +237,8 @@ For End.DT2 learning, match the sending PE's `source_locator` base to its `defau
 
 A local entry also records the VLAN of the circuit its MAC is behind, stored in the two bytes where a remote entry keeps its `peer_index`. The value is 0 for an untagged circuit or when there is no circuit. XDP learning writes the VLAN of the circuit the frame came in on, and writes it again when the host moves to another circuit of the same port. Only a move to another port is reported to the control plane, because the advertised MAC stays the same.
 
-A bridge learn, a takeover through an xdp-mode report and a static entry created with `FdbCreate` identify only the port and BD. If the port has exactly one circuit in that BD, they record its VLAN; otherwise they record 0. This also applies when the watcher replays a bridge entry. For example, if a host sends untagged frames on a port whose only circuit in the BD uses VLAN 200, a bridge entry for that host selects VLAN 200 too. Write a static entry again to pick up a change in the port's circuits.
-A tc report for a matching automatic segment carries the ingress VLAN, which the watcher records even on a port with several circuits.
+A bridge learn, an RT2 takeover through an xdp-mode report and a static entry created with `FdbCreate` identify only the port and BD. If the port has exactly one circuit in that BD, they record its VLAN; otherwise they record 0. This also applies when the watcher replays a bridge entry. For example, if a host sends untagged frames on a port whose only circuit in the BD uses VLAN 200, a bridge entry for that host selects VLAN 200 too. Write a static entry again to pick up a change in the port's circuits.
+On a segment with `--auto-esi-routes`, the watcher records the ingress VLAN even on a port with several circuits when a tc report takes over a matching RT2 or when a report in either mode replaces a core learn.
 
 When End.DT2U, or End.DT2M on an FDB hit, sends a frame without a tag to a local entry whose VLAN is not 0, and `{port, VLAN}` is still a circuit of the BD, it adds an 802.1Q tag with that VLAN and priority 0 before the redirect. This is how a host behind a `{port, VLAN}` circuit receives what another PE sends untagged: a frame routed by asymmetric IRB, which leaves the ingress PE without a tag, or a frame from an untagged circuit of the BD on the other PE.
 
@@ -256,7 +256,7 @@ A source MAC with the group bit set (broadcast or multicast) names no single hos
 
 In tc mode a live bridge learn can replace a remote entry learned by End.DT2 or take over a received RT2 through [MAC Mobility](./srv6_bgp.md#mac-mobility).
 If the bridge refreshes its entry silently, XDP can still report the return when the AC port itself belongs to the BD's bridge.
-On an Ethernet Segment this requires `--auto-esi-routes` and a remote entry with the same nonzero ESI.
+On an Ethernet Segment this requires `--auto-esi-routes`. A static remote entry must also have the same nonzero ESI as the circuit.
 
 ### Local entries of the bridge and ageing
 

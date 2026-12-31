@@ -44,8 +44,14 @@ func (m *MapOperations) LearnHeldFdb(ev FdbEvent) (bool, error) {
 	if err != nil || ac.BdId != ev.BdID {
 		return false, err
 	}
-	if ev.CoreHeld {
-		return m.reclaimCoreLocked(ev)
+	if ev.Segment || ev.CoreHeld {
+		reported, err := m.segmentReportLocked(ev)
+		if err != nil || reported == 0 {
+			return false, err
+		}
+		if ev.CoreHeld {
+			return m.reclaimCoreLocked(ev, reported)
+		}
 	}
 	vlan := m.circuitVlanLocked(ev.BdID, ev.Oif)
 	if vlan != ev.VLAN {
@@ -60,28 +66,37 @@ func (m *MapOperations) LearnHeldFdb(ev FdbEvent) (bool, error) {
 	return m.learnFdb(ev.BdID, ev.MAC, ev.Oif, vlan, true)
 }
 
+// segmentReportLocked checks the AC again after any bridge query or RT2
+// release. The applier restores its route if the circuit changed.
+func (m *MapOperations) segmentReportLocked(ev FdbEvent) (uint64, error) {
+	var last BpfFdbHeldReport
+	if err := m.objs.FdbHeldEventMap.Lookup(buildFdbKey(ev.BdID, ev.MAC), &last); err != nil {
+		return 0, err
+	}
+	if !ev.matches(last) || !ev.CoreHeld && last.Esi != ev.RT2ESI {
+		return 0, nil
+	}
+	ext, err := m.GetHeadendL2Ext(ev.Oif, ev.VLAN)
+	if err != nil || ext.BdId != ev.BdID || ext.Esi != last.Esi || ext.Esi == [ESILen]byte{} {
+		return 0, err
+	}
+	es, err := m.GetEsi(ext.Esi)
+	if err != nil || es.LocalAttached == 0 || !es.AutoESIRoutes() {
+		return 0, err
+	}
+	return last.At, nil
+}
+
 // reclaimCoreLocked replaces only the unowned core learn that stopped the
 // local learner. The held budget records the report time in the same clock
 // as LastSeen. Even a new observation behind the same peer takes precedence.
 // The caller holds headendL2Lifecycle. As in LearnFdb the last lookup is a
 // snapshot relative to packet learners.
-func (m *MapOperations) reclaimCoreLocked(ev FdbEvent) (bool, error) {
-	ext, err := m.GetHeadendL2Ext(ev.Oif, ev.VLAN)
-	if err != nil || ext.BdId != ev.BdID || ext.Esi == [ESILen]byte{} {
-		return false, err
-	}
-	es, err := m.GetEsi(ext.Esi)
-	if err != nil || es.LocalAttached == 0 || !es.AutoESIRoutes() {
-		return false, err
-	}
+func (m *MapOperations) reclaimCoreLocked(ev FdbEvent, reported uint64) (bool, error) {
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
 	key := buildFdbKey(ev.BdID, ev.MAC)
 	if _, owned, err := m.fdbOwners.Lookup(key); err != nil || owned {
-		return false, err
-	}
-	var reported uint64
-	if err := m.objs.FdbHeldEventMap.Lookup(key, &reported); err != nil {
 		return false, err
 	}
 	var row FdbEntry
@@ -92,7 +107,7 @@ func (m *MapOperations) reclaimCoreLocked(ev FdbEvent) (bool, error) {
 		return false, nil
 	}
 	local := FdbEntry{Oif: ev.Oif, BdId: ev.BdID, PeerIndex: ev.VLAN, LastSeen: CurrentKtimeNs()}
-	err = m.objs.FdbMap.Update(key, &local, ebpf.UpdateExist)
+	err := m.objs.FdbMap.Update(key, &local, ebpf.UpdateExist)
 	return err == nil, err
 }
 

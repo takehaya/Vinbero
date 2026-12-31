@@ -598,3 +598,69 @@ func TestCoreHeldSegmentReturn(t *testing.T) {
 		}
 	}
 }
+
+// Two reports for the same MAC can be queued while the reader is busy.
+// A later return on another VLAN cannot validate the older one.
+func TestCoreHeldQueuedCircuits(t *testing.T) {
+	f := newFdbAtomicFixture(t)
+	m := f.h.mapOps
+	rd := drainFdbEvents(t, f.h.objs)
+	es := &EsiEntry{LocalAttached: 1}
+	es.SetAutoESIRoutes(true)
+	for _, vid := range []uint16{100, 200} {
+		id := [ESILen]byte{0, byte(vid)}
+		must(t, "segment", m.CreateEsi(id, es))
+		must(t, "circuit", m.CreateHeadendL2(1, vid, headendL2TestEntry(100), id))
+		f.h.run(f.remote[0])
+		binary.BigEndian.PutUint16(f.local[14:], vid)
+		f.h.run(f.local)
+		if vid == 100 {
+			must(t, "expire report", f.h.objs.FdbHeldEventMap.Delete(buildFdbKey(100, f.mac)))
+		}
+	}
+	for _, vid := range []uint16{100, 200} {
+		ev, ok := nextFdbEvent(t, rd)
+		if !ok || !ev.CoreHeld || ev.VLAN != vid {
+			t.Fatalf("missing VLAN %d return: %+v", vid, ev)
+		}
+		if ok, err := m.LearnHeldFdb(ev); err != nil || ok != (vid == 200) {
+			t.Fatalf("VLAN %d return installed=%t err=%v", vid, ok, err)
+		}
+	}
+}
+
+// The applier releases the matching RT2 before it calls LearnHeldFdb.
+// If the circuit changed while the report was queued, it must put it back.
+func TestTCHeldSegmentChanged(t *testing.T) {
+	f := newFdbAtomicFixture(t)
+	m := f.h.mapOps
+	rd := drainFdbEvents(t, f.h.objs)
+	id, other := [ESILen]byte{0, 1}, [ESILen]byte{0, 2}
+	es := &EsiEntry{LocalAttached: 1}
+	es.SetAutoESIRoutes(true)
+	must(t, "segment", m.CreateEsi(id, es))
+	must(t, "second segment", m.CreateEsi(other, es))
+	must(t, "circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
+	key := buildFdbKey(100, f.mac)
+	must(t, "RT2", f.h.objs.FdbMap.Put(key, &FdbEntry{IsRemote: 1, IsStatic: 1, Esi: id}))
+	f.h.run(f.local)
+	ev, ok := nextFdbEvent(t, rd)
+	if !ok || ev.Kind != FdbEventTCHeld {
+		t.Fatalf("missing tc report: %+v", ev)
+	}
+	must(t, "release", f.h.objs.FdbMap.Delete(key))
+	ev.RT2ESI = other
+	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
+		t.Errorf("claimed another segment's RT2 on the same peer: %t %v", ok, err)
+	}
+	ev.RT2ESI = id
+	es.SetAutoESIRoutes(false)
+	must(t, "opt out", m.CreateEsi(id, es))
+	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
+		t.Errorf("installed after opt-out: %t %v", ok, err)
+	}
+	must(t, "rebind", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), other))
+	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
+		t.Errorf("installed on another segment: %t %v", ok, err)
+	}
+}

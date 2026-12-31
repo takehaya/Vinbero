@@ -450,9 +450,8 @@ func TestXDPBumLearningEvents(t *testing.T) {
 // TestXDPBumReportsMACHeldByAnEntry: in an xdp-mode BD, a frame from a
 // local port whose source MAC has a remote entry the learner may not
 // replace is reported as FDB_EVENT_REMOTE_HELD, once per second per MAC,
-// and the entry stays for the control plane to replace. Not for a static
-// local entry, nor for a remote one learned from the core when the port is
-// on a segment.
+// and the entry stays for the control plane to replace. Static local
+// entries stay silent. A core learn on a segment requires automatic routes.
 func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
 	src := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01} // newTestEthernet's source
 	esi := [ESILen]byte{0, 0xaa, 1}
@@ -505,7 +504,7 @@ func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
 			}
 			// Once the interval has passed, it is.
 			past := CurrentKtimeNs() - 2_000_000_000
-			must(t, "age the last report", h.objs.FdbHeldEventMap.Put(key, past))
+			must(t, "age the last report", h.objs.FdbHeldEventMap.Put(key, &BpfFdbHeldReport{At: past}))
 			h.run(vlanFrame(t, bcast))
 			if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
 				t.Fatalf("after the interval: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
@@ -608,7 +607,7 @@ func TestTCHeldReport(t *testing.T) {
 		must(t, "remove the segment", h.objs.HeadendL2ExtMap.Delete(ac))
 		report(true)
 		report(false)
-		must(t, "expire last report", h.objs.FdbHeldEventMap.Put(key, CurrentKtimeNs()-2_000_000_000))
+		must(t, "expire last report", h.objs.FdbHeldEventMap.Put(key, &BpfFdbHeldReport{At: CurrentKtimeNs() - 2_000_000_000}))
 		n, err := ebpf.PossibleCPU()
 		must(t, "count CPUs", err)
 		spent := make([]BpfFdbHeldBudget, n)
