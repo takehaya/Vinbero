@@ -31,14 +31,16 @@ type adSpeaker interface {
 }
 
 type adDF interface {
-	RT4Sent(esiID)
+	LegacyRT4Changed(esiID, netip.Addr)
+	RT4SentFrom(esiID, netip.Addr)
 	RT4Failed(esiID) error
 }
 
 type circuit struct {
-	bd  uint16
-	esi esiID
-	up  bool
+	bd      uint16
+	esi     esiID
+	up      bool
+	unknown bool
 }
 
 type adSegment struct {
@@ -47,16 +49,14 @@ type adSegment struct {
 	covered   map[uint16]bool
 	rewriting bool
 	pending   map[bgp.EVPNADKey]bool
-	rt4Err    error
 	rd        string
-	source    netip.Addr
-	rfc       bool
 	sent      map[bgp.EVPNADKey]bgp.EVPNRoute
 }
 
 // All indexes share the exporter's lock. A segment or BD can arrive last.
 // Keep down circuits too, so a stale learn cannot re-advertise a lost port.
 type adState struct {
+	bridge    map[esiID]bridgeCount
 	aliasRefs map[string]int
 	heldSIDs  map[string]recordPolicy
 	deferDF   bool
@@ -73,7 +73,7 @@ type adState struct {
 	retry     map[esiID]error
 }
 
-// DeferAutoDF lets automatic segments publish RT4 before FDB replay
+// DeferAutoDF lets segments publish RT4 before FDB replay
 // without spending the RFC 7432 wait before neighbors can respond.
 func (e *EVPNExporter) DeferAutoDF() func() {
 	if e == nil {
@@ -87,9 +87,9 @@ func (e *EVPNExporter) DeferAutoDF() func() {
 		defer e.mu.Unlock()
 		e.ad.deferDF = false
 		if df, ok := e.mobility.(adDF); ok {
-			for id, s := range e.ad.segments {
-				if s.rfc && e.es[id].rfc && s.rt4Err == nil {
-					df.RT4Sent(id)
+			for id, adv := range e.es {
+				if adv.rfc && e.rt4Adds[id] == nil {
+					df.RT4SentFrom(id, adv.localPE)
 				}
 			}
 		}
@@ -139,8 +139,13 @@ func (e *EVPNExporter) ReserveSegmentRoutes(saved *netresource.ManagedBgpRoutes)
 	}
 }
 
-func (e *EVPNExporter) reservedMACLocked(key bgp.EVPNMACKey) bool {
+func (e *EVPNExporter) reservedMACLocked(key bgp.EVPNMACKey, segment bool) bool {
 	if len(e.ad.bootMAC) == 0 {
+		return false
+	}
+	// Until the first complete snapshot, a learn on an automatic segment
+	// can look like an ordinary learn. Protect saved keys through replay.
+	if !segment && !(e.unreadable && len(e.ad.segments) > 0) {
 		return false
 	}
 	key.RD = vpnid.Canonical(key.RD)
@@ -149,6 +154,7 @@ func (e *EVPNExporter) reservedMACLocked(key bgp.EVPNMACKey) bool {
 
 func newADState() adState {
 	return adState{
+		bridge:    make(map[esiID]bridgeCount),
 		aliasRefs: map[string]int{},
 		heldSIDs:  map[string]recordPolicy{},
 		ports:     make(map[uint32]map[uint16]circuit),
@@ -203,6 +209,7 @@ func (a *adState) index(c circuit, delta int) {
 	if c.esi == (esiID{}) {
 		return
 	}
+	a.countBridge(c, delta)
 	countAC(a.byBD, c.bd, c.esi, delta)
 	countAC(a.byES, c.esi, c.bd, delta)
 	if a.segments[c.esi] != nil {
@@ -222,12 +229,22 @@ func (a *adState) adjust(bd uint16, n int) {
 }
 
 // CircuitChanged receives committed headend changes. An empty ESI with BD zero deletes the AC.
-// Point-to-point circuits have BD zero and keep their segment route.
+// A point-to-point circuit has BD zero and does not carry bridge traffic.
 func (e *EVPNExporter) CircuitChanged(port uint32, vid, bd uint16, id esiID, up bool) {
+	e.circuitChanged(port, vid, circuit{bd: bd, esi: id, up: up})
+}
+
+// CircuitUnknown preserves the caller's fallback for A-D and host routes
+// while suspending RT4 tracking until the next notification or dump.
+func (e *EVPNExporter) CircuitUnknown(port uint32, vid, bd uint16, id esiID, up bool) {
+	e.circuitChanged(port, vid, circuit{bd: bd, esi: id, up: up, unknown: true})
+}
+
+func (e *EVPNExporter) circuitChanged(port uint32, vid uint16, next circuit) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	old := e.ad.ports[port][vid]
-	next := circuit{bd, id, up}
+	bd, id := next.bd, next.esi
 	if old == next {
 		return
 	}
@@ -257,11 +274,11 @@ func (e *EVPNExporter) CircuitPortChanged(port uint32, up bool) {
 	defer e.mu.Unlock()
 	ids, bds := map[esiID]bool{}, map[uint16]bool{}
 	for vid, c := range e.ad.ports[port] {
-		if c.up == up {
+		if c.up == up && !c.unknown {
 			continue
 		}
 		next := c
-		next.up = up
+		next.up, next.unknown = up, false
 		e.ad.index(next, 1)
 		e.ad.index(c, -1)
 		e.ad.ports[port][vid] = next
@@ -271,6 +288,11 @@ func (e *EVPNExporter) CircuitPortChanged(port uint32, up bool) {
 }
 
 func (e *EVPNExporter) circuitsChangedLocked(ids map[esiID]bool, bds map[uint16]bool) {
+	// During a retry of the boot snapshot, only update indexes. Reconcile
+	// once the whole replay succeeds, after the last extension read.
+	if e.unreadable {
+		return
+	}
 	for id := range ids {
 		e.syncADLocked(id)
 	}
@@ -283,7 +305,7 @@ func (e *EVPNExporter) circuitsChangedLocked(ids map[esiID]bool, bds map[uint16]
 }
 
 // StartSegmentInputs replays circuits before enabling bridge domains.
-// A failed optional replay is retried before the first opt-in.
+// Retry a failed optional replay in the background and before opt-in.
 func (e *EVPNExporter) StartSegmentInputs(required bool, circuits func() error) error {
 	e.inputMu.Lock()
 	defer e.inputMu.Unlock()
@@ -299,10 +321,31 @@ func (e *EVPNExporter) startInputsLocked(required bool) error {
 		if required {
 			return fmt.Errorf("read EVPN circuits: %w", err)
 		}
-		e.logger.Warn("starting without automatic ESI routes", zap.Error(err))
+		e.mu.Lock()
+		if !e.unreadable {
+			e.logger.Warn("circuit list unreadable, retrying", zap.Error(err))
+		}
+		e.unreadable = true
+		e.mu.Unlock()
 		return nil
 	}
 	e.startCircuits = nil
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.unreadable {
+		e.unreadable = false
+		// A full replay restored evidence for every configured segment.
+		for id := range e.links {
+			e.syncADLocked(id)
+		}
+		// MACs learned before the snapshot had no known circuit. Recheck
+		// them even when a down AC leaves A-D coverage empty throughout.
+		for bd := range e.ad.enabled {
+			if st := e.bds[bd]; st != nil && !st.draining {
+				e.reconcileMACsLocked(bd, st)
+			}
+		}
+	}
 	return nil
 }
 
@@ -359,22 +402,19 @@ func (e *EVPNExporter) AutoESIError(id esiID) string {
 	defer e.mu.Unlock()
 	var reasons []string
 	if s := e.ad.segments[id]; s != nil {
-		if nh, err := netip.ParseAddr(e.nextHop); err != nil || nh != s.source {
-			reasons = append(reasons, fmt.Sprintf("bgp.global.next_hop (%s) differs from --local-pe (%s), shared hosts may be treated as moves", e.nextHop, s.source))
+		if nh, err := netip.ParseAddr(e.nextHop); err != nil || nh != e.links[id].want.localPE {
+			reasons = append(reasons, fmt.Sprintf("bgp.global.next_hop (%s) differs from --local-pe (%s), shared hosts may be treated as moves", e.nextHop, e.links[id].want.localPE))
 		}
 	}
 	if err := e.ad.retry[id]; err != nil {
 		reasons = append(reasons, strings.ReplaceAll(err.Error(), "\n", ", "))
-	} else if len(e.ad.live[id]) == 0 && e.ad.byES[id][0] == 0 {
+	} else if _, ok := e.es[id]; !ok && e.ad.segments[id] != nil {
 		reasons = append(reasons, "no running circuit")
 	}
 	return strings.Join(reasons, ", ")
 }
 
-func (e *EVPNExporter) configureADLocked(id esiID, rd string, src netip.Addr, rfc bool) error {
-	if _, ok := e.evpn.(adSpeaker); !ok || id == (esiID{}) {
-		return errors.New("automatic RT1 requires an A-D speaker and a nonzero ESI")
-	}
+func (e *EVPNExporter) configureADLocked(id esiID, rd string, rfc bool) error {
 	s := e.ad.segments[id]
 	if s == nil {
 		for bd, n := range e.ad.byES[id] {
@@ -389,11 +429,11 @@ func (e *EVPNExporter) configureADLocked(id esiID, rd string, src netip.Addr, rf
 		}
 		e.ad.segments[id] = s
 	}
-	s.rd, s.source, s.rfc = rd, src, rfc
-	e.syncADLocked(id)
+	s.rd = rd
+	e.syncActiveADLocked(id, s, true)
 	e.refreshSegmentLocked(id)
 	if rfc {
-		return e.ad.segments[id].rt4Err
+		return e.rt4Adds[id]
 	}
 	return nil
 }
@@ -491,7 +531,9 @@ func (e *EVPNExporter) retryADLocked() {
 		}
 	}
 	for id := range e.ad.retry {
-		e.syncADLocked(id)
+		if e.rt4Adds[id] == nil {
+			e.syncADLocked(id)
+		}
 	}
 }
 
@@ -499,13 +541,20 @@ func (e *EVPNExporter) syncADLocked(id esiID) {
 	s := e.ad.segments[id]
 	if s == nil {
 		_ = e.finishADLocked(id)
+		if e.links[id] != nil {
+			_, _ = e.reconcileRT4Locked(id, false)
+		}
 		return
 	}
+	e.syncActiveADLocked(id, s, false)
+}
+
+func (e *EVPNExporter) syncActiveADLocked(id esiID, s *adSegment, configured bool) {
 	// A failure (such as an oversized RT union) and its recovery can
 	// affect existing domains other than the one that changed.
 	retrying := e.ad.retry[id] != nil
 	old := s.covered
-	err := e.publishADLocked(id, s)
+	err := e.publishADLocked(id, s, configured)
 	if err == nil {
 		delete(e.ad.retry, id)
 	} else {
@@ -519,33 +568,13 @@ func (e *EVPNExporter) syncADLocked(id esiID) {
 	}
 }
 
-func (e *EVPNExporter) publishADLocked(id esiID, s *adSegment) error {
-	df, _ := e.mobility.(adDF)
-	s.rt4Err = nil
-	if len(e.ad.live[id]) == 0 && e.ad.byES[id][0] == 0 {
-		s.covered = nil
-		err := e.withdrawADLocked(s, nil)
-		e.disableESLocked(id)
-		if df != nil && s.rfc {
-			err = errors.Join(err, df.RT4Failed(id))
-		}
+func (e *EVPNExporter) publishADLocked(id esiID, s *adSegment, configured bool) error {
+	published, err := e.reconcileRT4Locked(id, configured)
+	if !published {
 		return err
 	}
-	if prev, ok := e.es[id]; !ok || prev.rd != s.rd || prev.localPE != s.source || prev.rfc != s.rfc {
-		if err := e.pushRT4Locked(id, s.rd, s.source, s.rfc); err != nil {
-			s.rt4Err = err
-			if _, ok := e.es[id]; !ok {
-				s.covered = nil
-			}
-			err = errors.Join(err, e.pruneLostLocked(id, s))
-			if df != nil && s.rfc {
-				err = errors.Join(err, df.RT4Failed(id))
-			}
-			return err
-		}
-	}
-	if df != nil && s.rfc && !e.ad.deferDF {
-		df.RT4Sent(id)
+	if err != nil {
+		return errors.Join(err, e.pruneLostLocked(id, s))
 	}
 	return e.updateCoverageLocked(id, s)
 }

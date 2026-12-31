@@ -27,7 +27,7 @@ type holdingES struct {
 	last             [bpf.IPv6AddrLen]byte
 }
 
-func (h *holdingES) ConfigureES(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _, _ bool) error {
+func (h *holdingES) ConfigureESLinks(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _, _ bool, _ string) error {
 	h.mu.Lock()
 	h.calls++
 	first := h.calls == 1

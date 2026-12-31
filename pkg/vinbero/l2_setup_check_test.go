@@ -190,12 +190,45 @@ func TestBridgeVlanPortsRetriesInterruptedDump(t *testing.T) {
 	}
 }
 
-type bootCircuitSink struct{ up bool }
+type bootCircuitSink struct {
+	up, unknown bool
+	changes     int
+}
+
+func (s *bootCircuitSink) CircuitUnknown(_ uint32, _, _ uint16, _ [bpf.ESILen]byte, up bool) {
+	s.up, s.unknown = up, true
+}
 
 func (s *bootCircuitSink) CircuitChanged(_ uint32, _, _ uint16, _ [bpf.ESILen]byte, up bool) {
+	s.changes++
 	s.up = up
 }
 func (*bootCircuitSink) CircuitPortChanged(uint32, bool) {}
+
+func TestCircuitSinkCreateLookupError(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bootCircuitSink
+	}{
+		{unix.EINTR, bootCircuitSink{unknown: true}},
+		{netlink.LinkNotFoundError{}, bootCircuitSink{changes: 1}},
+	} {
+		port := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}
+		c, _, _ := newTestCircuits(map[uint32]LinkID{7: port})
+		var sink bootCircuitSink
+		if err := c.setCircuitSink(&sink, func() ([]netlink.Link, error) { return nil, nil }, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.create(circuitOn(port, 10, 100, esi1), func(int) (netlink.Link, error) {
+			return nil, tc.err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if sink != tc.want {
+			t.Fatalf("post-create lookup %T: got %+v, want %+v", tc.err, sink, tc.want)
+		}
+	}
+}
 
 func TestCircuitSinkInterruptedDump(t *testing.T) {
 	c, m, logs := observedCircuits(t, nil, nil)
@@ -228,7 +261,7 @@ func TestCircuitSinkMissingLink(t *testing.T) {
 			}
 			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: i, RawFlags: unix.IFF_RUNNING}}, tc.err
 		})
-		if err != nil || calls != 1 || sink.up != tc.up {
+		if err != nil || calls != 1 || sink.up != tc.up || sink.unknown != errors.Is(tc.err, unix.EINTR) {
 			t.Fatalf("lookup %v: %v calls=%d up=%v", tc.err, err, calls, sink.up)
 		}
 	}
@@ -256,8 +289,8 @@ func TestCircuitSinkRetryClearsPartialSnapshot(t *testing.T) {
 	list := func() ([]netlink.Link, error) {
 		return []netlink.Link{&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 7, RawFlags: unix.IFF_RUNNING}}}, nil
 	}
-	if err := c.setCircuitSink(&sink, list, nil); !errors.Is(err, unix.EIO) || sink.up || c.sink != nil {
-		t.Fatalf("failed dump left a circuit: err=%v up=%t", err, sink.up)
+	if err := c.setCircuitSink(&sink, list, nil); !errors.Is(err, unix.EIO) || sink.changes != 0 || c.sink != nil {
+		t.Fatalf("failed dump exposed a partial snapshot: err=%v changes=%d", err, sink.changes)
 	}
 	if err := c.setCircuitSink(&sink, list, nil); err != nil || !sink.up || len(c.published) != 2 {
 		t.Fatalf("retry: err=%v up=%t published=%d", err, sink.up, len(c.published))

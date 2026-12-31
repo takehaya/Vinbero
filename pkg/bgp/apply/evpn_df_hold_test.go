@@ -275,6 +275,9 @@ func TestKeepEarlierDF_HeldDFStandsOverTheOperatorDF(t *testing.T) {
 	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
 		t.Errorf("DF = %s after the hold with no RT4, want the operator's fd00:2:2::", got)
 	}
+	if got := a.ReplacedDF(testESI); got != ([16]byte{}) {
+		t.Errorf("the manual DF is back in force but still marked replaced: %x", got)
+	}
 }
 
 // The RT4 of a PE between the earlier run's DF and this PE leaves that DF

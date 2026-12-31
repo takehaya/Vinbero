@@ -2,6 +2,7 @@ package apply
 
 import (
 	"net/netip"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -237,6 +238,11 @@ func (a *Applier) releaseEarlierDF() int {
 	a.handESReplayOwedLocked()
 	for esi, entry := range entries {
 		a.electDF(esi, entry)
+		// A successful election removes the wait. If the map read
+		// or rank write failed, resume the paused retry.
+		if w := a.evpn.dfTimers[esi]; w != nil && w.elapsed {
+			w.timer.Reset(time.Second)
+		}
 	}
 	return len(held)
 }

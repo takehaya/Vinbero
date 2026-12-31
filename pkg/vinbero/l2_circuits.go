@@ -165,6 +165,10 @@ func indexOfCircuit(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan ui
 // request created to CheckCreated, which logs those that are part of a
 // bridge-domain setup the data plane cannot serve (l2_setup_check.go).
 func (c *L2Circuits) Create(ckt L2Circuit) error {
+	return c.create(ckt, netlink.LinkByIndex)
+}
+
+func (c *L2Circuits) create(ckt L2Circuit, lookup func(int) (netlink.Link, error)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.createLocked(ckt); err != nil {
@@ -172,8 +176,9 @@ func (c *L2Circuits) Create(ckt L2Circuit) error {
 	}
 	if c.sink != nil {
 		port := ckt.Link.Ifindex
-		l, err := netlink.LinkByIndex(int(port))
-		c.publishLocked(bpf.HeadendL2Key{Ifindex: port, VlanId: ckt.VLAN}, ckt.Entry.BdId, ckt.ESI, err == nil && portRunning(l.Attrs()))
+		l, err := lookup(int(port))
+		unknown := err != nil && !errors.As(err, &netlink.LinkNotFoundError{})
+		c.publishLocked(bpf.HeadendL2Key{Ifindex: port, VlanId: ckt.VLAN}, ckt.Entry.BdId, ckt.ESI, err == nil && portRunning(l.Attrs()), unknown)
 	}
 	return nil
 }
@@ -547,6 +552,9 @@ func sameMAC(hw net.HardwareAddr, saved string) bool {
 type CircuitSink interface {
 	CircuitChanged(port uint32, vid, bd uint16, esi [bpf.ESILen]byte, up bool)
 	CircuitPortChanged(port uint32, up bool)
+	// On a lookup error, automatic routes assume up during an interrupted
+	// boot dump and down on create. Neither is evidence for DF election.
+	CircuitUnknown(port uint32, vid, bd uint16, esi [bpf.ESILen]byte, up bool)
 }
 
 func (c *L2Circuits) SetCircuitSink(s CircuitSink) error {
@@ -564,6 +572,16 @@ func (c *L2Circuits) setCircuitSink(s CircuitSink, list func() ([]netlink.Link, 
 	if err != nil {
 		return err
 	}
+	// Read every extension before publishing any circuit. During a retry,
+	// concurrent bridge and FDB updates can already use the sink's indexes.
+	esis := make(map[bpf.HeadendL2Key][bpf.ESILen]byte, len(entries))
+	for k := range entries {
+		ext, err := c.maps.GetHeadendL2Ext(k.Ifindex, k.VlanId)
+		if err != nil {
+			return err
+		}
+		esis[k] = ext.Esi
+	}
 	links, err := dumpLinks(list)
 	partial := errors.Is(err, netlink.ErrDumpInterrupted)
 	if partial {
@@ -572,22 +590,13 @@ func (c *L2Circuits) setCircuitSink(s CircuitSink, list func() ([]netlink.Link, 
 		return err
 	}
 	up := make(map[uint32]bool)
+	unknown := make(map[uint32]bool)
 	for _, l := range links {
 		a := l.Attrs()
 		up[uint32(a.Index)] = portRunning(a)
 	}
-	c.sink, c.published = s, make(map[bpf.HeadendL2Key]bool)
+	c.sink, c.published = s, make(map[bpf.HeadendL2Key]bool, len(entries))
 	for k, e := range entries {
-		ext, err := c.maps.GetHeadendL2Ext(k.Ifindex, k.VlanId)
-		if err != nil {
-			// A later opt-in can retry this snapshot. Drop partial
-			// results before detaching from subsequent circuit changes.
-			for key := range c.published {
-				c.unpublishLocked(key)
-			}
-			c.sink, c.published = nil, nil
-			return err
-		}
 		if _, found := up[k.Ifindex]; partial && !found {
 			link, err := lookup(int(k.Ifindex))
 			switch {
@@ -598,16 +607,21 @@ func (c *L2Circuits) setCircuitSink(s CircuitSink, list func() ([]netlink.Link, 
 			default:
 				// An inconclusive lookup must not suppress a live segment.
 				c.logger.Warn("cannot verify circuit port until the next sweep", zap.Uint32("ifindex", k.Ifindex), zap.Error(err))
+				unknown[k.Ifindex] = true
 				up[k.Ifindex] = true
 			}
 		}
-		c.publishLocked(k, e.BdId, ext.Esi, up[k.Ifindex])
+		c.publishLocked(k, e.BdId, esis[k], up[k.Ifindex], unknown[k.Ifindex])
 	}
 	return nil
 }
 
-func (c *L2Circuits) publishLocked(k bpf.HeadendL2Key, bd uint16, esi [bpf.ESILen]byte, up bool) {
+func (c *L2Circuits) publishLocked(k bpf.HeadendL2Key, bd uint16, esi [bpf.ESILen]byte, up, unknown bool) {
 	c.published[k] = true
+	if unknown {
+		c.sink.CircuitUnknown(k.Ifindex, k.VlanId, bd, esi, up)
+		return
+	}
 	c.sink.CircuitChanged(k.Ifindex, k.VlanId, bd, esi, up)
 }
 

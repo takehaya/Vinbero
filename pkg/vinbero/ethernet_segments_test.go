@@ -1,6 +1,7 @@
 package vinbero
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -474,5 +475,33 @@ func TestRFCDFInvalidRecord(t *testing.T) {
 	saved.DfPeSrcAddr = "fd00::2"
 	if _, _, err := SegmentEntry(saved); err == nil {
 		t.Fatal("restored a static DF in RFC mode")
+	}
+}
+
+func TestDFLinkTrackingPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, _, _ := bootSegments(t, path)
+	for _, policy := range []string{"auto", "on", "off", "auto"} {
+		if err := s.CreateWithTracking(esi2, esEntry(true, 2, "fd00::1", ""), "65000:1", policy); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetDF(esi2, [16]byte{}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil || bytes.Contains(raw, []byte("df_link_tracking")) != (policy != "auto") {
+			t.Fatalf("%s: %s %v", policy, raw, err)
+		}
+		s, _, _ = bootSegments(t, path)
+		if rd, got := s.ExportSettings(esi2); got != policy || rd != "65000:1" {
+			t.Fatalf("restore: %q %q", rd, got)
+		}
+	}
+	rec := segmentRecord(esi2, esEntry(true, 2, "fd00::1", ""), "10.0.0.1:1")
+	for _, p := range []string{"invalid", "off"} {
+		rec.DFLinkTracking, rec.AutoESIRoutes = p, p == "off"
+		if _, _, err := SegmentEntry(rec); err == nil {
+			t.Fatalf("accepted invalid policy %q", p)
+		}
 	}
 }
