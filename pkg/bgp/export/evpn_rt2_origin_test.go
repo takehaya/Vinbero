@@ -713,7 +713,8 @@ func (c *claimRecorder) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 }
 
 // A host on an unknown circuit is left to another PE that advertises it, and
-// the pass asks again. One that is advertised already is pushed as usual.
+// the pass asks again. One that is advertised already is pushed as usual, and
+// one that is learned here is taken over.
 func TestAutoESIUnknownHostElsewhere(t *testing.T) {
 	h := newADHost(t, true)
 	c := &claimRecorder{h.a, adMAC.String(), 0}
@@ -735,6 +736,13 @@ func TestAutoESIUnknownHostElsewhere(t *testing.T) {
 	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:77"})
 	if len(h.a.pushed) != pushed+1 || c.refusals != 2 {
 		t.Fatalf("new IRB: %d pushes, %d refusals", len(h.a.pushed)-pushed, c.refusals)
+	}
+	for _, auto := range []bool{true, false} {
+		h := newADHost(t, auto)
+		h.evpn = &claimRecorder{h.a, adMAC.String(), 0}
+		h.row.Oif, h.row.PeerIndex = 8, 0
+		h.learn()
+		h.want(t, "learned here", esiID{})
 	}
 }
 

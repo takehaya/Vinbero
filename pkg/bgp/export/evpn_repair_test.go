@@ -152,22 +152,27 @@ func TestAutoESIDelayedRepair(t *testing.T) {
 }
 
 // The repair restores the route of a host pinned on a segment with the option.
-// The operator owns the entry then.
+// The operator owns the entry then. Without an entry the exporter remembers
+// where the host was, but the repair does not rely on that.
 func TestAutoESIRepairPin(t *testing.T) {
-	for _, moved := range []bool{false, true} {
+	for _, now := range []string{"pinned", "moved", "gone"} {
 		e, r, ops := repairSetup(t)
 		attachAD(t, e)
 		e.OnLocalMAC(100, adMAC, true)
 		row := ops.entries[adMAC.String()]
 		row.IsStatic, ops.owned = 1, true
 		e.WithdrawGoneMACs()
-		if moved {
+		switch now {
+		case "moved":
 			row.Oif = 9
+		case "gone":
+			delete(ops.entries, adMAC.String())
+			ops.owned = false
 		}
 		st, keys := e.repairKeys(100)
 		e.repairMissing(100, st, keys[0], uuid.UUID{1}, r)
-		if (r.attempts == 0) != moved {
-			t.Fatalf("pin moved %t: %d attempts", moved, r.attempts)
+		if (r.attempts != 0) != (now == "pinned") {
+			t.Fatalf("%s: %d attempts", now, r.attempts)
 		}
 	}
 }
