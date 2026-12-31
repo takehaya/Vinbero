@@ -435,6 +435,17 @@ func (st *bdState) present(mac string) bool {
 	return st.isLocal(st.macKey(mac)) || len(st.hostsByMAC[mac]) > 0
 }
 
+// hostAdvertised reports whether a MAC+IP route of a neighbour with mac is
+// advertised.
+func (st *bdState) hostAdvertised(mac string) bool {
+	for key := range st.hostsByMAC[mac] {
+		if _, ok := st.advertisedHosts[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // lostRow records that the row that named mac's last circuit is gone.
 func (st *bdState) lostRow(mac string) {
 	if last, ok := st.onSegment[mac]; ok {

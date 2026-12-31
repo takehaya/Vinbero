@@ -149,14 +149,18 @@ func (e *EVPNExporter) settleHosts() {
 // withdraws a host whose row stays one. Each such row gets its own time: the
 // member that restarted withdraws within seconds, and the next one may restart
 // before an event or an FDB pass looks at the host. It reads the rows of the
-// hosts whose own row is known to be gone. One that went unseen is known from
-// the next event or pass.
+// advertised hosts whose own row is known to be gone. One that went unseen is
+// known from the next event or pass.
 func (e *EVPNExporter) settleTiesLocked(bd uint16, st *bdState) {
 	for mac, last := range st.onSegment {
 		if !last.rowGone || last.esi == (esiID{}) {
 			continue
 		}
-		id, remote := e.remoteRowLocked(bd, mac)
+		var id esiID
+		remote := false
+		if st.hostAdvertised(mac) {
+			id, remote = e.remoteRowLocked(bd, mac)
+		}
 		switch {
 		case !remote || id != (esiID{}):
 			last.tied = time.Time{}

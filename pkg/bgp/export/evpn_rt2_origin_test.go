@@ -1103,22 +1103,49 @@ func TestAutoESITieAfterOptOut(t *testing.T) {
 	h.kept(t, "pass after opt-out", false)
 }
 
-// The worker reads fdb_map for the hosts without a row of their own only.
+// The worker reads fdb_map only for advertised hosts without a row of their own.
+// One that moved or left stays in the domain's memory and must cost nothing. If
+// it comes back, its next tie gets the full time.
 func TestAutoESITieReads(t *testing.T) {
-	h := newTiedHost(t)
-	fdb := &countingFDB{fdbEntrySidOps: h.sidOps.(*fdbEntrySidOps)}
-	h.sidOps = fdb
-	h.settleHosts()
-	if fdb.reads != 1 {
-		t.Fatalf("%d reads for a silent host", fdb.reads)
-	}
-	h.entries[adMAC.String()] = h.row
-	h.learn()
-	fdb.reads = 0
-	h.settleHosts()
-	if fdb.reads != 0 {
-		t.Fatalf("%d reads for a host with a row", fdb.reads)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h := newTiedHost(t)
+		fdb := &countingFDB{fdbEntrySidOps: h.sidOps.(*fdbEntrySidOps)}
+		h.sidOps = fdb
+		reads := func(when string, want int) {
+			t.Helper()
+			fdb.reads = 0
+			h.settleHosts()
+			if fdb.reads != want {
+				t.Fatalf("%s: %d reads, want %d", when, fdb.reads, want)
+			}
+		}
+		back := func() {
+			h.r.live = true
+			h.entries[adMAC.String()] = h.row
+			h.learn()
+			reads("own row", 0)
+			delete(h.entries, adMAC.String())
+			h.OnLocalMAC(100, adMAC, false)
+			reads("silent", 1)
+		}
+		back()
+		for range 2 {
+			h.remote(esiID{})
+			h.work(t, "remote row", tieWait)
+			h.repairMACs(t.Context())
+			h.kept(t, "moved", false)
+			h.r.live = false
+			reads("moved", 0)
+			h.OnLocalNeigh(100, adMAC, h.ip, true)
+			reads("moved, neighbour reported", 0)
+			back()
+		}
+		h.OnLocalNeigh(100, adMAC, h.ip, false)
+		if _, known := h.bds[100].onSegment[adMAC.String()]; !known {
+			t.Fatal("the host's circuit is forgotten")
+		}
+		reads("departed", 0)
+	})
 }
 
 // A move with a higher sequence number is no tie. It ends one at once, and is
