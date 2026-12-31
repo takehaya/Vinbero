@@ -1,9 +1,11 @@
 package export
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -390,6 +392,187 @@ func TestDFUnknownEvidence(t *testing.T) {
 		}
 		if logs.FilterMessage("DF link tracking changed").Len() != 4 {
 			t.Fatal(logs.All())
+		}
+	})
+}
+
+// The retry worker uses the recorder under e.mu. Virtual time alone
+// does not synchronize its next read with changes to the injected faults.
+func (a *adRecorder) clearRT4Faults(e *EVPNExporter) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a.pushErr, a.esWithdrawErr = nil, nil
+}
+
+func advanceDFRetry(ms int) {
+	time.Sleep(time.Duration(ms) * time.Millisecond)
+	synctest.Wait()
+}
+
+func TestDFEarlyRetry(t *testing.T) {
+	for _, automatic := range []bool{false, true} {
+		t.Run(fmt.Sprint(automatic), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e, a, _ := newADExporter(t)
+				e.CircuitChanged(7, 10, 100, adID, true)
+				if err := e.ConfigureES(adID, adRD, testLocalPE, false, automatic); err != nil {
+					t.Fatal(err)
+				}
+				stop := e.StartRT4Retry(t.Context())
+				defer stop()
+				synctest.Wait()
+				a.esOps = nil
+				check := func(want ...string) {
+					t.Helper()
+					e.mu.Lock()
+					defer e.mu.Unlock()
+					if !slices.Equal(a.esOps, want) {
+						t.Fatalf("attempts %v, want %v", a.esOps, want)
+					}
+					a.esOps = nil
+				}
+				del, add := "withdraw "+adRD, "push "+netip.AddrFrom16(testLocalPE).String()
+				a.esWithdrawErr = errors.New("withdraw")
+				e.CircuitPortChanged(7, false)
+				advanceDFRetry(99)
+				check(del)
+				advanceDFRetry(1)
+				check(del)
+				advanceDFRetry(899)
+				check()
+				a.clearRT4Faults(e)
+				advanceDFRetry(1)
+				check(del)
+				a.pushErr = errors.New("push")
+				e.CircuitPortChanged(7, true)
+				advanceDFRetry(99)
+				check(add)
+				advanceDFRetry(1)
+				check(add)
+				advanceDFRetry(899)
+				check()
+				a.clearRT4Faults(e)
+				advanceDFRetry(1)
+				check(add)
+				e.WithdrawGoneMACs()
+				advanceDFRetry(1000)
+				check()
+			})
+		})
+	}
+}
+
+// A regular tick falls between the failed withdrawal and its replacement.
+// Retrying the withdrawal first would briefly remove a live candidate.
+func TestDFEarlyRetryReplacesWithdrawal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, a, _ := newADExporter(t)
+		e.CircuitChanged(7, 10, 100, adID, true)
+		if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+			t.Fatal(err)
+		}
+		stop := e.StartRT4Retry(t.Context())
+		defer stop()
+		synctest.Wait()
+		advanceDFRetry(950)
+		a.esWithdrawErr = errors.New("withdraw")
+		e.CircuitPortChanged(7, false)
+		advanceDFRetry(10)
+		a.clearRT4Faults(e)
+		a.pushErr = errors.New("push")
+		e.CircuitPortChanged(7, true)
+		a.clearRT4Faults(e)
+		advanceDFRetry(99)
+		e.mu.Lock()
+		attempts := slices.Clone(a.esOps)
+		e.mu.Unlock()
+		if len(attempts) != 3 {
+			t.Fatalf("superseded retry: %v", attempts)
+		}
+		advanceDFRetry(1)
+		if len(a.pushedES) != 2 || e.PendingRT4Withdrawals() != 0 {
+			t.Fatalf("replacement: %v", a.esOps)
+		}
+		advanceDFRetry(1000)
+		if len(a.esOps) != 4 || len(a.withdrawnES) != 0 {
+			t.Fatalf("late delete or duplicate push: %v", a.esOps)
+		}
+	})
+}
+
+func TestDFEarlyRetryOnlyDueKeys(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, a, _ := newADExporter(t)
+		second := adID
+		second[9]++
+		for i, id := range []esiID{adID, second} {
+			e.CircuitChanged(uint32(i+7), 10, 100, id, true)
+			if err := e.EnableES(id, adRD, testLocalPE); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stop := e.StartRT4Retry(t.Context())
+		defer stop()
+		synctest.Wait()
+		a.esWithdrawErr = errors.New("withdraw")
+		const newRD = "10.0.0.1:8"
+		if err := e.EnableES(adID, newRD, testLocalPE); err != nil {
+			t.Fatal(err)
+		}
+		e.CircuitPortChanged(7, false)
+		advanceDFRetry(50)
+		e.CircuitPortChanged(8, false)
+		a.clearRT4Faults(e)
+		check := func(n int, id esiID, rd string) {
+			t.Helper()
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if len(a.withdrawnES) != n || a.withdrawnES[n-1].ESI != id || a.withdrawnES[n-1].RD != rd {
+				t.Fatalf("want withdrawal %d of %x/%s, got %v", n, id, rd, a.withdrawnES)
+			}
+		}
+		advanceDFRetry(50)
+		check(1, adID, newRD)
+		advanceDFRetry(50)
+		check(2, second, adRD)
+		advanceDFRetry(850)
+		check(3, adID, adRD)
+		a.pushErr = errors.New("push")
+		e.CircuitPortChanged(7, true)
+		e.CircuitPortChanged(8, true)
+		e.CircuitPortChanged(7, false)
+		e.DisableES(second)
+		a.clearRT4Faults(e)
+		n := len(a.esOps)
+		advanceDFRetry(1000)
+		if len(a.esOps) != n {
+			t.Fatalf("late resurrection: %v", a.esOps)
+		}
+	})
+}
+
+func TestDFEarlyRetryShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, a, _ := newADExporter(t)
+		e.CircuitChanged(7, 10, 100, adID, true)
+		if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		stop := e.StartRT4Retry(ctx)
+		defer stop()
+		a.esWithdrawErr = errors.New("withdraw")
+		e.CircuitPortChanged(7, false)
+		cancel()
+		synctest.Wait()
+		a.clearRT4Faults(e)
+		advanceDFRetry(100)
+		if len(a.esOps) != 2 {
+			t.Fatalf("retry after cancellation: %v", a.esOps)
+		}
+		e.WithdrawGoneMACs()
+		if len(a.withdrawnES) != 1 || e.PendingRT4Withdrawals() != 0 {
+			t.Fatalf("FDB pass skipped the pending withdrawal: %v", a.esOps)
 		}
 	})
 }

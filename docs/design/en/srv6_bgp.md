@@ -803,7 +803,18 @@ An operator RT4 advertised by hand without `--rd` on the segment gets no automat
 Vinberod checks Linux `IFF_RUNNING` on the configured device, including a VLAN device if that is the circuit device.
 Tags on the same device share its state.
 An administrative shutdown or loss of carrier clears the running flag. Bridge forwarding state and VLAN membership do not enter the election.
-The one-minute link dump repairs missed notifications in either direction.
+
+If a link notification is missed, vinberod checks up to 64 interfaces each second in rotation while EVPN receives circuit updates.
+It counts each interface with an ESI bridge circuit once, regardless of the number of VLANs, and stops polling when there are none.
+For a stable set of N such interfaces, expect to detect a missed loss or recovery within about `ceil(N / 64)` seconds if lookups succeed and the watcher keeps up.
+For example, 65 interfaces take two seconds per round.
+An inconclusive lookup leaves the previous state in place.
+Vinberod still checks all links every minute and on resubscription.
+
+If a link change triggers an RT4 advertisement or withdrawal that fails, vinberod retries it once after 100 ms if still needed.
+Further attempts follow the regular one-second timer and FDB reconciliation.
+Peer propagation and DF election take additional time.
+
 If the initial circuit list or a circuit's link state is unreadable, vinberod falls back to configuration-driven RT4 and reports the reason in the log and `vinbero es list`.
 It retries the list every second.
 Use `TRACKED`, `REASON` and `RUNNING/TOTAL` to check coverage and `RT4_ADVERTISED` and `RT4_PENDING` to check publication.

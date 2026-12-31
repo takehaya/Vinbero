@@ -27,7 +27,7 @@ func (e *EVPNExporter) withdrawRT4Locked(esi [bpf.ESILen]byte, rd string) {
 	if pending {
 		return
 	}
-	e.logger.Warn("RT4 withdrawal pending, will retry in one second",
+	e.logger.Warn("RT4 withdrawal pending, will retry",
 		zap.String("esi", bpf.FormatESI(esi)), zap.String("rd", rd), zap.Error(err))
 }
 
@@ -45,7 +45,9 @@ func (e *EVPNExporter) finishRT4WithdrawalLocked(esi [bpf.ESILen]byte, rd, messa
 
 func (e *EVPNExporter) retryESWithdrawalsLocked(esi [bpf.ESILen]byte) {
 	for rd := range e.rt4Retry[esi] {
-		e.withdrawRT4Locked(esi, rd)
+		if !e.earlyPendingLocked(esi, rd) {
+			e.withdrawRT4Locked(esi, rd)
+		}
 	}
 }
 
