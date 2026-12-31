@@ -86,7 +86,7 @@ static __always_inline int process_end_dx2v_nosrh(
     if (!aux) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     if (nexthdr != IPPROTO_ETHERNET) // see l2_nosrh_not_a_frame
-        return l2_nosrh_not_a_frame(ctx, l3_offset);
+        return l2_nosrh_not_a_frame(ctx);
 
     __u16 table_id = aux->dx2v.table_id;
 

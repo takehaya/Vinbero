@@ -53,49 +53,12 @@ static __noinline int gtp6d_srh_fits_packet(const struct ipv6hdr *ip6h,
 // A packet with Segments Left above 0 that End.M.GTP6.D does not convert, or
 // one other than UDP at End.M.GTP6.D.Di. RFC 9433 Sec.6.3 and 6.4 (S02-S03)
 // discard it. Here it is dropped, as SEGMENTS_LEFT_DROP, only when it looks
-// like a bounce: it is untagged, and the port's route sends it out of the
-// port it came in on with its two MAC addresses swapped, back to the node
-// whose route led here.
-//
-// The kernel gets every other one, since a lookup on the port cannot tell
-// where it ends. The SID can be an address in the VRF of a VLAN device or of
-// the bridge above the port, and the kernel then processes the segment; or
-// the route leads to the node that owns the SID. A loop of tagged packets, or
-// one through another interface, is therefore not stopped here: it ends with
-// the Hop Limit. No ICMPv6 Parameter Problem is sent, as for the other drops
-// of this program.
-//
-// Two devices above the port do not show in the frame: a VLAN device whose
-// tag the NIC removed before XDP, and an ipvlan device. A SID that one of
-// them owns in another VRF needs a port's route that does not lead back, for
-// example a blackhole route for the locator.
-//
-// __noinline keeps the lookup's parameters off the caller's stack.
-static __noinline int gtp6d_segments_left(struct xdp_md *ctx)
+// like a bounce (srv6_fib_bounce_verdict), and goes to the kernel otherwise.
+// No ICMPv6 Parameter Problem is sent, as for the other drops of this
+// program.
+static __always_inline int gtp6d_segments_left(struct xdp_md *ctx)
 {
-    void *data_end = (void *)(long)ctx->data_end;
-    struct ethhdr *eth = (void *)(long)ctx->data;
-    struct ipv6hdr *ip6h = (void *)(eth + 1);
-    struct bpf_fib_lookup p = {};
-
-    if ((void *)(ip6h + 1) > data_end || eth->h_proto != bpf_htons(ETH_P_IPV6))
-        return XDP_PASS;
-
-    // Protocol and flow label pick the kernel's leg of a multipath route.
-    p.family = AF_INET6;
-    p.l4_protocol = ip6h->nexthdr;
-    p.flowinfo = ipv6_flow_label(ip6h);
-    __builtin_memcpy(p.ipv6_src, &ip6h->saddr, sizeof(p.ipv6_src));
-    __builtin_memcpy(p.ipv6_dst, &ip6h->daddr, sizeof(p.ipv6_dst));
-    p.ifindex = ctx->ingress_ifindex;
-
-    __u32 flags = srv6_fib_global_flags(AF_INET6, p.ipv6_dst);
-    if (bpf_fib_lookup(ctx, &p, sizeof(p), flags) == BPF_FIB_LKUP_RET_SUCCESS &&
-        p.ifindex == ctx->ingress_ifindex &&
-        !__builtin_memcmp(p.dmac, eth->h_source, ETH_ALEN) &&
-        !__builtin_memcmp(p.smac, eth->h_dest, ETH_ALEN))
-        return xdp_drop_ctx(ctx, STATS_SEGMENTS_LEFT_DROP);
-    return XDP_PASS;
+    return srv6_fib_bounce_verdict(ctx, STATS_SEGMENTS_LEFT_DROP);
 }
 
 // Copy the nchunks * 8 bytes of IPv6 + SRH at l3_offset, and the head before
@@ -363,7 +326,7 @@ static __always_inline int process_end_m_gtp6_d(
 // source S, with Args.Mob.Session in SRH[0], as H.M.GTP6.D does for a
 // headend entry. A packet that is not GTP-U (S10-S11) goes to the kernel,
 // and so does any packet to a SID with no policy bound, unless it carries a
-// tunnel payload the kernel would forward (endpoint_not_decapsulated).
+// tunnel payload that only bounces (endpoint_not_decapsulated).
 //
 // Receives: [Eth][tags?][IPv6(DA=SID)][UDP:2152][GTP-U(+ext)][Inner IP]
 // Produces: [Eth][IPv6(DA=first SID of B)][SRH(B, Args.Mob.Session in SRH[0])][Inner IP]
@@ -376,7 +339,7 @@ static __always_inline int process_end_m_gtp6_d_nosrh(
     __u16 l3_offset)
 {
     if (ip6h->nexthdr != IPPROTO_UDP)
-        return endpoint_not_decapsulated(ctx, ip6h->nexthdr, l3_offset);
+        return endpoint_not_decapsulated(ctx, ip6h->nexthdr);
     if (!aux || aux->gtp6d.num_segments == 0)
         return XDP_PASS;
 
@@ -434,7 +397,7 @@ static __always_inline int process_end_m_gtp6_d_di(
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (srh->segments_left == 0)
-        return endpoint_not_decapsulated(ctx, srh->nexthdr, l3_offset);
+        return endpoint_not_decapsulated(ctx, srh->nexthdr);
     if (srh->nexthdr == IPPROTO_UDP)
         return XDP_PASS;
     return gtp6d_segments_left(ctx);

@@ -3,13 +3,8 @@ package bpf
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"net"
-	"strings"
 	"testing"
-
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 )
 
 // A SID that ends the segment list (a decapsulation or a cross-connect)
@@ -71,55 +66,6 @@ func TestXDPProgTerminalSIDDropsSegmentsLeft(t *testing.T) {
 				t.Errorf("the dropped packet was changed")
 			}
 		})
-	}
-}
-
-// Without an SRH, End.DT2, End.DT2M, End.DX2V and End.DX2 take an Ethernet frame
-// only. Another tunnel payload (IPv4 or IPv6 behind the IPv6 header) that
-// the kernel would forward, unchanged towards the route covering the SID,
-// is dropped, as with an SRH. One for an address of this node goes to the
-// kernel, which may serve it (a tunnel device of its own, say).
-func TestXDPProgL2SIDTakesNoL3PayloadWithoutSRH(t *testing.T) {
-	port := slotEmptyEnv(t)
-	h := newXDPTestHelperWithStats(t)
-	for _, c := range []struct {
-		name    string
-		install func(sid string)
-	}{
-		{"End.DT2", func(sid string) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2, 100) }},
-		{"End.DT2M", func(sid string) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2M, 100) }},
-		{"End.DX2V", func(sid string) { h.createSidFunctionWithTableID(sid+"/128", actionEndDX2V, 10) }},
-		{"End.DX2", func(sid string) { h.createSidFunctionWithOIF(sid+"/128", actionEndDX2, 1) }},
-	} {
-		for _, d := range []struct {
-			sid  string
-			want uint32
-		}{
-			{"fd00:5e:5e::30", XDP_DROP}, // routed through the port
-			{"fd00:5e::1", XDP_PASS},     // the port's own address
-		} {
-			c.install(d.sid)
-			for _, inner := range []innerPacketType{innerTypeIPv4, innerTypeIPv6} {
-				src, dst := net.ParseIP("10.0.0.1"), net.ParseIP("192.0.2.100")
-				if inner == innerTypeIPv6 {
-					src, dst = net.ParseIP("2001:db8:1::1"), net.ParseIP("2001:db8:2::1")
-				}
-				pkt, err := buildEncapsulatedPacketNoSRH(net.ParseIP("fd00:1:1::1"), net.ParseIP(d.sid), src, dst, inner)
-				must(t, "build the packet", err)
-				// Not a subtest: the namespace belongs to this goroutine's thread.
-				delta := statDelta(t, h)
-				ret, _ := h.runOnIfindex(pkt, port)
-				var wantDrops uint64
-				if d.want == XDP_DROP {
-					wantDrops = 1
-				}
-				if ret != d.want || delta("DECAP_PROTO_DROP") != wantDrops {
-					t.Errorf("%s at %s, inner %v: action %d, DECAP_PROTO_DROP +%d; want %d, +%d",
-						c.name, d.sid, inner, ret, delta("DECAP_PROTO_DROP"), d.want, wantDrops)
-				}
-			}
-			must(t, "delete the SID", h.mapOps.DeleteSidFunction(d.sid+"/128", OwnerRPC))
-		}
 	}
 }
 
@@ -235,85 +181,7 @@ func TestXDPProgTransitSRHBounds(t *testing.T) {
 // came from. It passes wherever the lookup on the port cannot tell that,
 // above all when the kernel owns the SID in a VRF the port is not in.
 func TestXDPProgEndMGtp6DSegmentsLeftNotConverted(t *testing.T) {
-	port := slotEmptyEnv(t) // routes fd00:5e:5e::/48 to fd00:5e::2, owns fd00:5e::1
-	const peerMAC, otherMAC, routerMAC = "02:00:00:00:ec:01", "02:00:00:00:ec:09", "02:00:00:00:5e:01"
-	ip := func(args string) { t.Helper(); ipCmd(t, strings.Fields(args)...) }
-	index := func(name string) uint32 {
-		t.Helper()
-		l, err := netlink.LinkByName(name)
-		must(t, "find "+name, err)
-		return uint32(l.Attrs().Index)
-	}
-	for _, c := range []string{
-		"link set slot-port address " + routerMAC, // removes the neighbour entries
-		"-6 neigh add fd00:5e::2 lladdr " + peerMAC + " dev slot-port nud permanent",
-		// The main table sends every SID below back to the peer. ::/1 also
-		// covers what a tagged frame holds where an untagged one has its DA.
-		"-6 route add ::/1 via fd00:5e::2 dev slot-port",
-		"-6 route add fd00:aa::/48 via fd00:5e::2 dev slot-port",
-		"-6 route add fd00:ba::/48 via fd00:5e::2 dev slot-port",
-		"-6 route add fd00:bc::/48 via fd00:5e::2 dev slot-port",
-		"-6 route add fd00:5e:9::/48 via fd00:5e::9 dev slot-port", // no neighbour entry
-		"-6 route add blackhole fd00:5e:b1::/48",
-		// A second link to the same peer, with the same addresses on it.
-		"link add slot-up2 address " + routerMAC + " type dummy",
-		"link set slot-up2 up",
-		"-6 addr add fd00:6e::1/64 dev slot-up2 nodad",
-		"-6 neigh add fd00:6e::2 lladdr " + peerMAC + " dev slot-up2 nud permanent",
-		"-6 route add fd00:5e:6e::/48 via fd00:6e::2 dev slot-up2",
-	} {
-		ip(c)
-	}
-	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "slot-vrf"}, Table: 100}); err != nil {
-		if errors.Is(err, unix.EOPNOTSUPP) {
-			t.Skipf("kernel lacks the vrf module: %v", err)
-		}
-		t.Fatalf("add VRF: %v", err)
-	}
-	for _, c := range []string{
-		"link set slot-vrf up",
-		// The VRF owns a SID on the port's VLAN device, on a bridge above
-		// another port, and on a port of its own.
-		"link add link slot-port name slot-port.100 type vlan id 100",
-		"link set slot-port.100 master slot-vrf up",
-		"-6 addr add fd00:aa::d6/64 dev slot-port.100 nodad",
-		"link add slot-br type bridge",
-		"link set slot-br master slot-vrf up",
-		"link add slot-member type dummy",
-		"link set slot-member master slot-br up",
-		"-6 addr add fd00:bc::d6/64 dev slot-br nodad",
-		"link add slot-vport address " + routerMAC + " type dummy",
-		"link set slot-vport master slot-vrf up",
-		"-6 addr add fd00:ba::d6/64 dev slot-vport nodad",
-		"-6 neigh add fd00:ba::2 lladdr " + peerMAC + " dev slot-vport nud permanent",
-		"-6 route add fd00:ba:5e::/48 via fd00:ba::2 dev slot-vport vrf slot-vrf",
-	} {
-		ip(c)
-	}
-	const routed = "fd00:5e:5e::d6"
-	places := []struct {
-		name     string
-		sid      string
-		in       uint32
-		dst, src string // MAC addresses of the frame
-		tags     int    // -1: with one tag and with two
-		bounces  bool
-	}{
-		{"routed back to the sender", routed, port, routerMAC, peerMAC, 0, true},
-		{"routed back to the sender, tagged", routed, port, routerMAC, peerMAC, -1, false},
-		{"routed to another node on the link", routed, port, routerMAC, otherMAC, 0, false},
-		{"sent to another MAC address, as a macvlan device has", routed, port, otherMAC, peerMAC, 0, false},
-		{"routed through another link", "fd00:5e:6e::d6", port, routerMAC, peerMAC, 0, false},
-		{"routed to an unresolved neighbour", "fd00:5e:9::d6", port, routerMAC, peerMAC, 0, false},
-		{"blackhole route", "fd00:5e:b1::d6", port, routerMAC, peerMAC, 0, false},
-		{"no route", "fd00:7f::d6", port, routerMAC, peerMAC, 0, false},
-		{"own address", "fd00:5e::1", port, routerMAC, peerMAC, 0, false},
-		{"own address, frame without MAC addresses", "fd00:5e::1", port, "00:00:00:00:00:00", "00:00:00:00:00:00", 0, false},
-		{"address of a VLAN device in a VRF", "fd00:aa::d6", port, routerMAC, peerMAC, 1, false},
-		{"address of a bridge in a VRF, on a member port", "fd00:bc::d6", index("slot-member"), routerMAC, peerMAC, 0, false},
-		{"address of a port in a VRF", "fd00:ba::d6", index("slot-vport"), routerMAC, peerMAC, 0, false},
-		{"routed back to the sender in the VRF of the port", "fd00:ba:5e::d6", index("slot-vport"), routerMAC, peerMAC, 0, true},
-	}
+	port, places := bounceEnv(t)
 	h := newXDPTestHelperWithStats(t)
 	outer := net.ParseIP("2001:db8:1::1")
 	in4s, in4d := net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2")
@@ -349,7 +217,7 @@ func TestXDPProgEndMGtp6DSegmentsLeftNotConverted(t *testing.T) {
 	}
 	// The UDP and GTP-U headers and the inner packet of gtpu.
 	gpdu := func(edit func([]byte)) []byte {
-		pkt, err := gtpu(net.ParseIP(routed), 1)
+		pkt, err := gtpu(net.ParseIP("fd00:5e:5e::d6"), 1)
 		must(t, "build GTP-U", err)
 		body := bytes.Clone(pkt[ethHeaderLen+ipv6HeaderLen+srhBaseLen+2*ipv6AddrLen:])
 		edit(body)
@@ -403,14 +271,12 @@ func TestXDPProgEndMGtp6DSegmentsLeftNotConverted(t *testing.T) {
 		dropIn := c.action == actionEndMGTP6DDI
 		for _, at := range places {
 			// Not subtests: the namespace belongs to this goroutine's thread.
-			must(t, "create "+at.sid, h.mapOps.CreateSidFunction(at.sid+"/128", &SidFunctionEntry{Action: c.action}, c.aux(), OwnerRPC))
+			sid := at.sid()
+			must(t, "create "+sid, h.mapOps.CreateSidFunction(sid+"/128", &SidFunctionEntry{Action: c.action}, c.aux(), OwnerRPC))
 			frame := func(p packet, sl uint8, tags int) []byte {
-				pkt, err := p.build(net.ParseIP(at.sid), sl)
+				pkt, err := p.build(net.ParseIP(sid), sl)
 				must(t, "build "+p.name, err)
-				dst, _ := net.ParseMAC(at.dst)
-				src, _ := net.ParseMAC(at.src)
-				copy(pkt, append(dst, src...))
-				return gtpTagCases[tags].tag(pkt)
+				return at.frame(t, pkt, tags)
 			}
 			check := func(p packet, sl uint8, tags int, drop bool) {
 				t.Helper()
@@ -426,12 +292,8 @@ func TestXDPProgEndMGtp6DSegmentsLeftNotConverted(t *testing.T) {
 						c.name, at.name, sl, p.name, gtpTagCases[tags].name, ret, delta("SEGMENTS_LEFT_DROP"), delta("DROP"), !bytes.Equal(out, pkt), want, drops, drops)
 				}
 			}
-			tags := []int{at.tags}
-			if at.tags < 0 {
-				tags = []int{1, 2}
-			}
 			for _, sl := range []uint8{1, 2} {
-				for _, n := range tags {
+				for _, n := range at.tags {
 					for _, p := range notUDP {
 						check(p, sl, n, at.bounces)
 					}
@@ -453,7 +315,7 @@ func TestXDPProgEndMGtp6DSegmentsLeftNotConverted(t *testing.T) {
 					}
 				}
 			}
-			must(t, "delete "+at.sid, h.mapOps.DeleteSidFunction(at.sid+"/128", OwnerRPC))
+			must(t, "delete "+sid, h.mapOps.DeleteSidFunction(sid+"/128", OwnerRPC))
 		}
 	}
 }

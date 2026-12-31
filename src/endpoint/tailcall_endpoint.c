@@ -83,8 +83,8 @@ static __always_inline int nosrh_decap_and_fib(struct xdp_md *ctx,
 // (DEFINE_ENDPOINT_LOCALSID_OR): RFC 8986 Sec.4.16.3 decapsulates an IPv4
 // or IPv6 payload for a USD SID, and every other packet is the SID's
 // upper-layer header, which the kernel processes or refuses (Sec.4.1.1),
-// as for classic End.X and uA without an SRH, unless the kernel would
-// forward it (endpoint_not_decapsulated). The exposed packet is looked
+// as for classic End.X and uA without an SRH, unless it only bounces
+// (endpoint_not_decapsulated). The exposed packet is looked
 // up in End.T's VRF, or on the ingress interface; a plugin SID that handed
 // its packet to the built-in needs a VRF grant (resolve_decap_vrf).
 static __always_inline int endpoint_nosrh_usd(struct xdp_md *ctx,
@@ -95,7 +95,7 @@ static __always_inline int endpoint_nosrh_usd(struct xdp_md *ctx,
     __u8 nh = tctx->inner_proto;
     if (tctx->sid_entry.flavor != SRV6_LOCAL_FLAVOR_USD ||
         (nh != IPPROTO_IPIP && nh != IPPROTO_IPV6))
-        return endpoint_not_decapsulated(ctx, nh, l3_off);
+        return endpoint_not_decapsulated(ctx, nh);
     __u32 fib_ifindex;
     if (resolve_decap_vrf(&tctx->sid_entry, aux, ctx, &fib_ifindex) != 0)
         return XDP_DROP;
@@ -173,7 +173,7 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
 DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end, process_end,
                             endpoint_nosrh_usd(ctx, tctx, NULL, l3_off))
 DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di,
-                            endpoint_not_decapsulated(ctx, tctx->inner_proto, l3_off))
+                            endpoint_not_decapsulated(ctx, tctx->inner_proto))
 // End.AN (service programming, SR-aware service): the packet processing
 // is exactly End — the co-located service understands the SRH itself.
 // The dedicated slot exists for per-SID accounting and as the anchor for
@@ -205,7 +205,7 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
              tctx->inner_proto == IPPROTO_IPV6))
             TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux,
                                                     tctx->inner_proto, l3_off, ADJ_DECAP_ANY));
-        TAILCALL_RETURN(ctx,endpoint_not_decapsulated(ctx, tctx->inner_proto, l3_off));
+        TAILCALL_RETURN(ctx,endpoint_not_decapsulated(ctx, tctx->inner_proto));
     }
 
     struct ethhdr *eth;
@@ -217,7 +217,7 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
     TAILCALL_RETURN(ctx,action);
 }
 DEFINE_ENDPOINT_LOCALSID_AUX_OR(tailcall_endpoint_end_b6, process_end_b6_insert,
-                                endpoint_not_decapsulated(ctx, tctx->inner_proto, l3_off))
+                                endpoint_not_decapsulated(ctx, tctx->inner_proto))
 SEC("xdp")
 int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
 {
@@ -231,12 +231,12 @@ int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
     int action;
     if (tctx->dispatch_type == DISPATCH_NOSRH) {
         if (!(tctx->sid_entry.flavor & B6_CSID_FLAG))
-            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, tctx->inner_proto, l3_off));
+            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, tctx->inner_proto));
         if (!aux)
             TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
         // Without an SRH REPLACE ignores the index (RFC 9800 Sec.4.2).
         if (aux->b6_csid.kind == B6_REPLACE)
-            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, tctx->inner_proto, l3_off));
+            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, tctx->inner_proto));
         if (aux->b6_csid.kind != B6_NEXT)
             TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_USID_DROP));
         ip6h = (void *)(long)ctx->data + l3_off;
@@ -245,7 +245,7 @@ int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
         action = b6_next(ctx, ip6h, aux);
         if (action == B6_USE_SRH) {
             usid_count_end(ctx, tctx);
-            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, tctx->inner_proto, l3_off));
+            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, tctx->inner_proto));
         }
     } else {
         TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
@@ -266,7 +266,7 @@ int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
         }
         // Both classic and REPLACE return PASS at the end of the list.
         if (action == XDP_PASS)
-            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, srh->nexthdr, l3_off));
+            TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, srh->nexthdr));
     }
     if (action != B6_ADVANCED)
         TAILCALL_RETURN(ctx, action);
@@ -327,7 +327,7 @@ int tailcall_endpoint_end_m_gtp6_d(struct xdp_md *ctx)
     if (!gtp6d_srh_fits_packet(ip6h, srh, (void *)(long)ctx->data_end))
         TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP));
     if (srh->segments_left == 0)
-        TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, srh->nexthdr, l3_off));
+        TAILCALL_RETURN(ctx, endpoint_not_decapsulated(ctx, srh->nexthdr));
 
     int action = GTP6D_NOT_CONVERTED;
     if (srh->nexthdr == IPPROTO_UDP)
@@ -360,7 +360,7 @@ int tailcall_endpoint_end_dx2(struct xdp_md *ctx)
         __builtin_memcpy(&oif, aux->nexthop.nexthop, sizeof(__u32));
         if (oif == 0) TAILCALL_RETURN(ctx,XDP_DROP);
         if (tctx->inner_proto != IPPROTO_ETHERNET) // see l2_nosrh_not_a_frame
-            TAILCALL_RETURN(ctx,l2_nosrh_not_a_frame(ctx, l3_off));
+            TAILCALL_RETURN(ctx,l2_nosrh_not_a_frame(ctx));
         if (CALL_WITH_CONST_L3(l3_off, srv6_decap_l2_nosrh, ctx, tctx->inner_proto) != 0)
             TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
         TAILCALL_RETURN(ctx,xdp_redirect_dev(ctx, oif));
