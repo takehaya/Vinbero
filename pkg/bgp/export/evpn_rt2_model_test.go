@@ -130,9 +130,17 @@ func (m *esiModel) step(rng *rand.Rand) (pass bool) {
 	}
 	switch {
 	case r < 20:
+		// A new row names the port only, or a circuit the domain has.
+		if m.circ[k].bd != 100 {
+			k.VlanId = 0
+		}
 		before := m.fdb[mac]
 		m.fdb[mac] = &bpf.FdbEntry{Oif: k.Ifindex, PeerIndex: k.VlanId}
 		delete(m.remote, mac)
+		if rng.IntN(5) == 0 {
+			logf("learn %s on %+v without an event", mac, k)
+			return false
+		}
 		m.learned[mac] = true
 		m.each(func(e *EVPNExporter) { e.OnLocalMAC(100, hw, true) })
 		logf("learn %s on %+v", mac, k)

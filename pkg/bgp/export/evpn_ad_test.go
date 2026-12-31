@@ -34,6 +34,8 @@ type adRecorder struct {
 	refused, failWithdraw bool
 	refuseEVI             bool
 	macErr                error // fails the RT2 pushes and withdrawals only
+	refuseMACOnly         bool
+	hostErr               error // fails the MAC+IP withdrawals only
 }
 
 func (a *adRecorder) PushEVPNEthernetAD(_ context.Context, r bgp.EVPNRoute) error {
@@ -60,12 +62,18 @@ func (a *adRecorder) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
 	if a.macErr != nil {
 		return a.macErr
 	}
+	if a.refuseMACOnly && r.IPAddr == "" {
+		return bgp.ErrAdvertisedByAnotherProducer
+	}
 	a.events = append(a.events, "MAC")
 	return a.fakeEVPNAdv.PushEVPNMac(ctx, r)
 }
 func (a *adRecorder) WithdrawEVPNMac(ctx context.Context, k bgp.EVPNMACKey) error {
 	if a.macErr != nil {
 		return a.macErr
+	}
+	if a.hostErr != nil && k.IPAddr != "" {
+		return a.hostErr
 	}
 	return a.fakeEVPNAdv.WithdrawEVPNMac(ctx, k)
 }

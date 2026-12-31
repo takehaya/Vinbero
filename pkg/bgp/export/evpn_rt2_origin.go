@@ -221,13 +221,14 @@ func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2
 
 // still reports whether a row names the circuit the host was last on, which
 // need not be in the domain any more (found). A MAC learned after that has
-// VLAN zero in its row, so a VLAN that is not found is an older row. It can
-// have replaced one that named only the port.
+// VLAN zero in its row, so a row with a VLAN that is not found is older, even
+// if the row before it is known to be gone. It can also have replaced one
+// that named only the port.
 func (l lastCircuit) still(row fdbRow, at bpf.HeadendL2Key, found bool) bool {
 	switch {
 	case !row.local():
 		return true
-	case row == rowStatic || l.rowGone:
+	case row == rowStatic || l.rowGone && (found || at.VlanId == 0):
 		return false
 	default:
 		return at == l.at || !found && l.at == bpf.HeadendL2Key{Ifindex: at.Ifindex}
@@ -315,9 +316,7 @@ func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d rt2Decisi
 func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
 	d := e.decideLocked(bd, st, key.MAC)
 	if d.changed {
-		if err := e.putAllLocked(bd, st, key.MAC, d); err != nil || !force {
-			return err
-		}
+		_ = e.putAllLocked(bd, st, key.MAC, d) // another route may have failed
 	}
 	return e.putLocked(bd, st, key, d, force)
 }
@@ -353,8 +352,8 @@ func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d h
 // without an event. As without the option, the pass withdraws a route whose
 // MAC is a remote entry, and leaves the sequence of a host on no segment to
 // the event that announces it. With it, the pass also withdraws a route whose
-// MAC or neighbour left, and rewrites one with another ESI than decided, if
-// that failed before. The caller holds e.mu.
+// MAC or neighbour left, or that is held back, and rewrites one with another
+// ESI than decided, if that failed before. The caller holds e.mu.
 func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) {
 	d := e.decideLocked(bd, st, key.MAC)
 	if d.changed {
@@ -368,7 +367,7 @@ func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey)
 	case gone:
 		st.forgetMAC(key)
 		_ = e.withdrawMACLocked(bd, st, key)
-	case !d.changed && (d.segment || stale):
+	case !d.changed && (!d.advertise || d.segment || stale):
 		_ = e.putLocked(bd, st, key, d, false)
 	}
 }

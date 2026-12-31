@@ -179,6 +179,9 @@ func TestRT2Facts(t *testing.T) {
 		{"port only, segments without the option", learned(8, 0), nil, steps{circ(8, 10, 100, esiID{}), circ(8, 20, 100, other)}, with(rowLearned, at(atPlain)), false},
 		{"port only, all circuits down", learned(7, 0), nil, steps{circ(7, 20, 100, adID), down}, with(rowLearned, at(atDown)), true},
 		{"learned, circuit removed, row gone since", learned(7, 0), gone(7, 0), steps{circ(7, 0, 100, adID), detach(7, 0), detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
+		{"learned on a circuit removed since, row gone before", learned(7, 10), gone(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atLost)), false},
+		{"learned on a circuit removed since, port only before", learned(7, 10), gone(7, 0), steps{detach(7, 10)}, with(rowLearned, alone(atLost)), false},
+		{"learned on a circuit removed since, another one before", learned(7, 20), gone(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
 		{"learned, opted out, row gone since", learned(7, 10), gone(7, 10), steps{optOut}, with(rowLearned, alone(atPlain)), true},
 		{"absent, circuit removed, row gone since", nil, gone(7, 10), steps{detach(7, 10)}, alone(atLost), false},
 		{"port only, learned after its circuit was removed", learned(7, 0), on(7, 10), steps{detach(7, 10)}, with(rowLearned, alone(atPlain)), false},
@@ -796,6 +799,15 @@ func TestAutoESINextRowEndsMemory(t *testing.T) {
 		h.learn()
 		h.want(t, "learned again", esiID{})
 	})
+	t.Run("circuit removed before the new row is known", func(t *testing.T) {
+		h := newADHost(t, true)
+		h.learn()
+		age(h)
+		h.entries[adMAC.String()] = h.row // learned by XDP, without an event
+		h.CircuitChanged(7, 10, 0, esiID{}, false)
+		h.WithdrawGoneMACs()
+		h.none(t, "the row names the removed circuit")
+	})
 	t.Run("circuit leaves the segment", func(t *testing.T) {
 		h := newADHost(t, true)
 		h.learn()
@@ -905,6 +917,38 @@ func TestAutoESIRetriesFailedMove(t *testing.T) {
 	h.entries[adMAC.String()] = plain
 	h.WithdrawGoneMACs()
 	h.want(t, "pass", esiID{})
+}
+
+// The withdrawal of a MAC+IP route fails when the neighbour leaves, when its
+// circuit goes down, and when the neighbour is back. The pass repeats it.
+func TestAutoESIRetriesHeldBackWithdrawal(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitChanged(7, 20, 100, esiID{}, true)
+	h.row.PeerIndex = 0
+	h.learn()
+	h.a.hostErr = errors.New("busy")
+	h.OnLocalNeigh(100, adMAC, h.ip, false)
+	h.CircuitPortChanged(7, false)
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	if len(h.bds[100].advertisedHosts) != 1 {
+		t.Fatal("expected a failed withdrawal")
+	}
+	h.a.hostErr = nil
+	h.WithdrawGoneMACs()
+	h.none(t, "pass")
+}
+
+// An operator's route takes the place of the MAC-only route. A change of the
+// IRB still reaches the MAC+IP route of the host.
+func TestAutoESIForcedPushDespiteRefusedMAC(t *testing.T) {
+	h := newADHost(t, true)
+	h.a.refuseMACOnly = true
+	h.learn()
+	pushed := len(h.a.pushed)
+	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:77"})
+	if len(h.a.pushed) == pushed {
+		t.Fatal("the MAC+IP route keeps the old IRB")
+	}
 }
 
 // A host without an FDB row gets no further event when its circuit is up
