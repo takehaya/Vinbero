@@ -352,20 +352,23 @@ func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d h
 // periodic pass: "fdb create", "fdb delete" and the data plane change a row
 // without an event. As without the option, the pass withdraws a route whose
 // MAC is a remote entry, and leaves the sequence of a host on no segment to
-// the event that announces it. The caller holds e.mu.
+// the event that announces it. With it, the pass also withdraws a route whose
+// MAC or neighbour left, and rewrites one with another ESI than decided, if
+// that failed before. The caller holds e.mu.
 func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) {
 	d := e.decideLocked(bd, st, key.MAC)
 	if d.changed {
 		_ = e.putAllLocked(bd, st, key.MAC, d)
 	}
-	host := key.IPAddr != ""
+	host, stale := key.IPAddr != "", st.sentESI(key) != d.esi
+	gone := d.row == rowRemote || !host && !d.row.local() || !st.isLocal(key) && (stale || e.usesSegmentsLocked(bd, st))
 	switch {
-	case !host && !d.row.local():
+	case gone && host:
+		_ = e.withdrawHostLocked(bd, st, key)
+	case gone:
 		st.forgetMAC(key)
 		_ = e.withdrawMACLocked(bd, st, key)
-	case host && (d.row == rowRemote || !st.isLocal(key) && e.usesSegmentsLocked(bd, st)):
-		_ = e.withdrawHostLocked(bd, st, key)
-	case d.segment && !d.changed && st.isLocal(key):
+	case !d.changed && (d.segment || stale):
 		_ = e.putLocked(bd, st, key, d, false)
 	}
 }
@@ -403,6 +406,14 @@ func (st *bdState) isLocal(key bgp.EVPNMACKey) bool {
 	}
 	_, ok := local[key]
 	return ok
+}
+
+// sentESI is the ESI the advertised RT2 key carries.
+func (st *bdState) sentESI(key bgp.EVPNMACKey) esiID {
+	if key.IPAddr != "" {
+		return st.advertisedHosts[key].esi
+	}
+	return st.advertised[key].esi
 }
 
 // present reports whether mac has a route to advertise or to hold back.

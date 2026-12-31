@@ -452,6 +452,9 @@ func TestAutoESIPassSkipsForgottenKeys(t *testing.T) {
 	if len(h.a.pushed) != pushed {
 		t.Fatalf("pushed %v", h.a.pushed[pushed:])
 	}
+	h.a.stuckMAC = ""
+	h.WithdrawGoneMACs()
+	h.none(t, "the segment's ESI stayed on a departed host")
 }
 
 // A MAC+IP route carries the MAC's mobility sequence only while the host has
@@ -866,6 +869,42 @@ func TestAutoESIOffPassRepeatsNoPush(t *testing.T) {
 	h.none(t, "pass")
 	h.learn()
 	h.want(t, "event", esiID{})
+}
+
+// The withdrawal of the MAC-only route fails when the row goes, and an
+// operator then pins the host. The pin does not bring that route back.
+func TestAutoESIRetriesFailedWithdrawal(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	h.a.macErr = errors.New("write failed")
+	delete(h.entries, adMAC.String())
+	h.OnLocalMAC(100, adMAC, false)
+	h.a.macErr = nil
+	h.entries[adMAC.String()] = &bpf.FdbEntry{Oif: 9, IsStatic: 1}
+	h.WithdrawGoneMACs()
+	st := h.bds[100]
+	if o := st.advertisedHosts[h.kv]; len(st.advertised) != 0 || len(st.advertisedHosts) != 1 || o.esi != (esiID{}) {
+		t.Fatalf("advertised %v and %v", st.advertised, st.advertisedHosts)
+	}
+}
+
+// Every update fails while the host moves to a port on no segment and then to
+// another PE. When it is back on that port, the pass corrects the ESI its
+// routes still carry.
+func TestAutoESIRetriesFailedMove(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	h.want(t, "on the segment", adID)
+	h.a.macErr = errors.New("write failed")
+	plain := &bpf.FdbEntry{Oif: 9}
+	h.entries[adMAC.String()] = plain
+	h.learn()
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.a.macErr = nil
+	h.entries[adMAC.String()] = plain
+	h.WithdrawGoneMACs()
+	h.want(t, "pass", esiID{})
 }
 
 // A host without an FDB row gets no further event when its circuit is up
