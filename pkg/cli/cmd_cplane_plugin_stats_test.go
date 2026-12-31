@@ -8,6 +8,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -22,6 +23,8 @@ func TestCplanePluginListAndMutationCommands(t *testing.T) {
 			want: &v1.CplanePluginUnregisterRequest{Name: "bgp-observer"}},
 		{name: "forget", rpc: forget, args: []string{"plugin", "cplane", "forget", "--name", "bgp-observer"},
 			want: &v1.CplanePluginForgetRequest{Name: "bgp-observer"}},
+		{name: "force forget", rpc: forget, args: []string{"plugin", "cplane", "forget", "--name", "bgp-observer", "--force"},
+			want: &v1.CplanePluginForgetRequest{Name: "bgp-observer", Force: proto.Bool(true)}},
 	})
 
 	run := vinberoCLI(t, rpcs...)
@@ -513,4 +516,16 @@ func TestCplanePluginCommandsFailWhenTheServerDoes(t *testing.T) {
 		{"plugin", "cplane", "list"},
 		{"plugin", "cplane", "stats"},
 	})
+}
+
+func TestRegisterWarnsAboutShortTicks(t *testing.T) {
+	register := &rpc[v1.CplanePluginRegisterRequest, v1.CplanePluginRegisterResponse]{procedure: vinberov1connect.PluginServiceCplanePluginRegisterProcedure}
+	run := vinberoCLI(t, register)
+	for _, ms := range []string{"0", "1", "99", "100"} {
+		_, stderr, err := run("plugin", "cplane", "register", "--name", "p", "--native", "impl", "--tick-ms", ms)
+		want := ms == "1" || ms == "99"
+		if err != nil || strings.Contains(stderr, "--tick-ms") != want || (want && !strings.Contains(stderr, "100")) {
+			t.Errorf("--tick-ms %s: stderr=%q err=%v", ms, stderr, err)
+		}
+	}
 }

@@ -103,7 +103,7 @@ Main subcommands:
 | `plugin` | Validate, register, and unregister XDP plugins, and manage control-plane plugins via `plugin cplane` |
 | `completion` | Output shell completion scripts for bash and zsh |
 
-Run `vinbero <command> --help` for detailed options on each subcommand. Use the global `--json` flag for JSON output on list commands. `plugin aux list` currently prints a table even with this flag. See the [status exercise](plugin_status.md) for reading control-plane plugin runtime status.
+Run `vinbero <command> --help` for detailed options on each subcommand. Use the global `--json` flag for JSON output on list commands. `vinbero --json plugin aux list` prints an array of entries with `index` and `owner`. See the [status exercise](plugin_status.md) for reading control-plane plugin runtime status.
 
 ## L2VPN (P2MP) setup example
 
@@ -415,7 +415,9 @@ For scriptable JSON output, pass the global `--json` flag:
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
-JSON field names match the `.proto` definitions, and empty lists typically print as `[]`. `vinbero --json device list` returns an object, `{"devices": []}` when empty. For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects paths that are currently down.
+JSON field names match the `.proto` definitions, and empty lists typically print as `[]`. `vinbero --json device list` returns an object, `{"devices": []}` when empty.
+Use `vinbero device list --json-array` to print the array directly.
+For example, `vinbero --json prober status | jq '.paths[] | select(.up == false)'` selects paths that are currently down.
 
 ## Bulk deletion (flush)
 

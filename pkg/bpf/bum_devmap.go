@@ -735,6 +735,10 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 			err = b.flood.Put(ifindex, v)
 		}
 		if err == nil {
+			if s.memberBDs[ifindex][bdID].gone {
+				// The insertion succeeded despite an inconclusive lookup.
+				s.memberBDs[ifindex][bdID] = memberState{up: true}
+			}
 			b.devices = append(b.devices, ifindex)
 			continue
 		}
@@ -743,6 +747,11 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 		}
 		b.state.placed.acs = slices.DeleteFunc(slices.Clone(b.state.placed.acs), func(ac uint32) bool { return ac == ifindex })
 		_ = b.local.Delete(ifindex)
+		if s.memberBDs[ifindex][bdID].gone {
+			continue // already reported before the failed lookup
+		}
+		// The next build must not report this disappearance again.
+		s.memberBDs[ifindex][bdID] = memberState{up: true, gone: true}
 		s.logger.Warn("xdp BUM: cannot add a local AC to the BD devmap; AC left out",
 			zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", ifindex), zap.Error(err))
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/evpn"
 )
 
 // An older server silently ignores unknown protobuf fields.
@@ -63,27 +65,33 @@ func dfIDString(id uint32) string {
 }
 
 func printESList(entries []*v1.EthernetSegment) {
-	headers := []string{"ESI", "LOCAL_ATTACHED", "LOCAL_PE", "DF_PE", "MODE", "RD", "DF_ELECTION", "N", "RANK", "ORIGINS", "BD", "V", "SOURCE", "ROLE", "FALLBACK_ESI", "DF_STATUS", "AUTO_ESI_ROUTES"}
+	headers := []string{"ESI", "LOCAL_ATTACHED", "LOCAL_PE", "DF_PE", "MODE", "RD", "DF_ELECTION", "N", "RANK", "ORIGINS", "BD", "V", "SOURCE", "ROLE", "FALLBACK_ESI", "DF_STATUS", "AUTO_ESI_ROUTES", "DF_LINK_TRACKING", "TRACKED", "REASON", "RUNNING/TOTAL", "RT4_ADVERTISED", "RT4_PENDING"}
 	var rows [][]string
 	for _, e := range entries {
 		base := []string{e.Esi, fmt.Sprint(e.LocalAttached), e.LocalPeSrcAddr, e.DfPeSrcAddr, formatEsiMode(e.RedundancyMode), e.Rd}
+		extra := []string{e.GetDfLinkTracking(), fmt.Sprint(e.DfLinkTracked), e.DfLinkReason, fmt.Sprintf("%d/%d", e.RunningBridgeCircuits, e.BridgeCircuits), fmt.Sprint(e.Rt4Advertised), e.Rt4Pending}
 		auto := fmt.Sprint(e.GetAutoEsiRoutes())
 		if e.AutoEsiRoutesError != "" {
 			auto += " (" + e.AutoEsiRoutesError + ")"
 		}
 		if e.DfElection != v1.DfElection_DF_ELECTION_RFC7432 {
-			rows = append(rows, append(base, "legacy", "", "", "", "", "", "", "", "", "", auto))
+			status := ""
+			if e.ReplacedDfPeSrcAddr != "" {
+				status = "replaced " + e.ReplacedDfPeSrcAddr
+			}
+			rows = append(rows, slices.Concat(base, []string{"legacy", "", "", "", "", "", "", "", "", status, auto}, extra))
 			continue
 		}
 		base = append(base, "rfc7432", fmt.Sprint(e.DfCount), fmt.Sprint(e.DfRank), strings.Join(e.Origins, ","))
 		status := e.DfNotReadyReason
-		if e.DfHeld {
-			status = "held"
-		} else if e.DfReady {
+		if e.DfReady && status == "" {
 			status = "ready"
+			if e.DfHeld {
+				status = "held"
+			}
 		}
 		if len(e.DomainDfs) == 0 {
-			rows = append(rows, append(base, "", "", "", "", "", status, auto))
+			rows = append(rows, slices.Concat(base, []string{"", "", "", "", "", status, auto}, extra))
 		}
 		for _, d := range e.DomainDfs {
 			src, role := "vlan", "non-DF"
@@ -96,8 +104,39 @@ func printESList(entries []*v1.EthernetSegment) {
 			if d.LocalDf {
 				role = "DF"
 			}
-			rows = append(rows, append(base[:len(base):len(base)], fmt.Sprint(d.BdId), fmt.Sprint(d.DfId), src, role, d.FallbackEsi, status, auto))
+			rows = append(rows, slices.Concat(base, []string{fmt.Sprint(d.BdId), fmt.Sprint(d.DfId), src, role, d.FallbackEsi, status, auto}, extra))
 		}
 	}
 	printTable(headers, rows)
+}
+
+func setESOptions(c *cli.Context, entry *v1.EthernetSegment) error {
+	auto, tracking := c.IsSet("auto-esi-routes"), c.IsSet("df-link-tracking")
+	if !auto && !tracking {
+		return nil
+	}
+	policy := c.String("df-link-tracking")
+	if tracking {
+		if err := evpn.ValidateDFLinkTracking(policy, c.Bool("auto-esi-routes")); err != nil {
+			return err
+		}
+	}
+	caps, err := clientsFromContext(c).Es.EsList(context.Background(), connect.NewRequest(&v1.EsListRequest{}))
+	if err != nil {
+		return err
+	}
+	if auto {
+		if !caps.Msg.SupportsAutoEsiRoutes {
+			return fmt.Errorf("upgrade vinberod before setting --auto-esi-routes")
+		}
+		enabled := c.Bool("auto-esi-routes")
+		entry.AutoEsiRoutes = &enabled
+	}
+	if tracking {
+		if !caps.Msg.SupportsDfLinkTracking {
+			return fmt.Errorf("upgrade vinberod before setting --df-link-tracking")
+		}
+		entry.DfLinkTracking = &policy
+	}
+	return nil
 }

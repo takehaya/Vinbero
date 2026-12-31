@@ -151,7 +151,7 @@ Ethernet Segment 上では、`--auto-esi-routes` が有効で、受信 RT2 の E
 
 PE 1 は宛先が自分の SID でも SID として処理せず、`blue` の headend 経路を引きます。`10.2.0.20/32` (RT2) があればその経路を、なければ `10.2.0.0/24` (RT5) を使い、PE 2 の End.DT4 に向けて encap します。PE 2 が decap して自分の `blue` の FIB を引くため、PE 1 に BD 200 の FDB は不要です。
 
-headend 経路がないときや [ローカル経路が優先されるとき](vrf.md#connected-prefix-と自分のアドレス) は、XDP はパケットをそのまま kernel に渡します。選んだ経路の slot に program がなければ `PKT_PARSE_DROP` で破棄します。
+headend 経路がないときや [ローカル経路が優先されるとき](vrf.md#connected-prefix-と自分のアドレス) は、XDP はパケットをそのまま kernel に渡します。選んだ経路の slot に program がなければ `SLOT_EMPTY_DROP` で破棄します。
 
 ### 非対称 IRB
 
@@ -162,7 +162,7 @@ PE 1 は `blue` の kernel FIB から出口の SVI と宛先 MAC を求めます
 asymmetric IRB では、IP 以外のフレーム、優先度だけを示す tag（VLAN ID 0）が付いたフレーム、VLAN tag が複数あるフレームをそのまま kernel に渡します。
 XDP が扱うのは tag なし、または 0 以外の VLAN ID を持つ tag が 1 個付いた IP フレームです。BD 200 の FDB がリモート PE を指し、BD peer が存在すれば、XDP は受信時の VLAN tag があれば外し、送信元と宛先の MAC を書き換えて L2 で encap します。
 ECMP group または選んだ path を解決できない場合、XDP は peer 自身の segment を使います。この場合に備えて BGP は先頭 member の SID を ES peer に記録します。
-参照先を解決できず、代わりに使う segment もないときだけ `ECMP_DEAD_DROP` で破棄します。L2 headend の slot が空なら `PKT_PARSE_DROP` で破棄します。次の場合はフレームをそのまま kernel に渡します。
+参照先を解決できず、代わりに使う segment もないときだけ `ECMP_DEAD_DROP` で破棄します。L2 headend の slot が空なら `SLOT_EMPTY_DROP` で破棄します。次の場合はフレームをそのまま kernel に渡します。
 
 - neighbour が未解決のとき
 - FDB に宛先がない、または宛先がローカルのとき

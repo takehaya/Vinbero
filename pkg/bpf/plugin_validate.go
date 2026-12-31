@@ -35,23 +35,18 @@ var ErrPluginIntegrityMapWrite = errors.New("plugin integrity map write")
 // trusts their contents: the tail-call context carries the SID action the
 // aux discriminator reads, the aux table holds behavior parameters, and the
 // SID function table maps SIDs to actions. A plugin that writes any of them
-// forges the scope. The PROG_ARRAYs are included so a plugin cannot swap
-// the program a slot dispatches to.
+// forges the scope.
 var integrityMapNames = map[string]struct{}{
-	"fdb_map":               {},
-	"bd_peer_map":           {},
-	"bd_peer_reverse_map":   {},
-	"esi_peer_map":          {}, // RT4 split-horizon membership is host-only.
-	"mup_uplink_v4_map":     {},
-	"mup_uplink_v6_map":     {},
-	"tailcall_ctx_map":      {},
-	"sid_aux_map":           {},
-	"sid_function_map":      {},
-	"sr_policy_map":         {}, // Steering of every route on a policy.
-	MapNameSidEndpointProgs: {},
-	MapNameHeadendV4Progs:   {},
-	MapNameHeadendV6Progs:   {},
-	MapNameHeadendL2Progs:   {},
+	"fdb_map":             {},
+	"bd_peer_map":         {},
+	"bd_peer_reverse_map": {},
+	"esi_peer_map":        {}, // RT4 split-horizon membership is host-only.
+	"mup_uplink_v4_map":   {},
+	"mup_uplink_v6_map":   {},
+	"tailcall_ctx_map":    {},
+	"sid_aux_map":         {},
+	"sid_function_map":    {},
+	"sr_policy_map":       {}, // Steering of every route on a policy.
 }
 
 // SymTailcallEpilogue is the BPF subprogram every plugin must call before

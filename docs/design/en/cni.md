@@ -335,6 +335,12 @@ ip6tables -t nat -I POSTROUTING 1 -m owner --socket-exists -s 2001:db8::1/128 -d
 ```
 
 If the [prober](ecmp.md#prober) sends from the same loopback through an SR Policy, also exempt its local probes to the first SID's locator where necessary.
+For example, on node 1 use the following rule if the first SID is in `fd00:2::/48`.
+Substitute the source loopback and locator for your path.
+
+```bash
+ip6tables -t nat -I POSTROUTING 1 -m owner --socket-exists -s 2001:db8::1/128 -d fd00:2::/48 -j RETURN
+```
 
 ## Installation
 

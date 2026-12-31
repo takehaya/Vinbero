@@ -434,6 +434,9 @@ func pluginAuxCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					if useJSON(c) {
+						return printJSON(resp.Msg.Entries)
+					}
 					tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 					if _, err := fmt.Fprintln(tw, "INDEX\tOWNER"); err != nil {
 						return err

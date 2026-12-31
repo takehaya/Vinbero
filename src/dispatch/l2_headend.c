@@ -277,7 +277,8 @@ static __always_inline int try_l2_headend(
     if (!encap)
         return xdp_drop_stat(STATS_ECMP_DEAD_DROP, pkt_len);
 
-    if (tailcall_ctx_write_headend(encap, 0, DISPATCH_HEADEND_L2, encap->mode, flow_hash) == 0)
-        bpf_tail_call(ctx, &headend_l2_progs, encap->mode);
-    return xdp_drop_stat(STATS_PKT_PARSE_DROP, pkt_len);
+    if (tailcall_ctx_write_headend(encap, 0, DISPATCH_HEADEND_L2, encap->mode, flow_hash) != 0)
+        return xdp_drop_stat(STATS_PKT_PARSE_DROP, pkt_len);
+    bpf_tail_call(ctx, &headend_l2_progs, encap->mode);
+    return xdp_drop_stat(STATS_SLOT_EMPTY_DROP, pkt_len);
 }

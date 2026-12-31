@@ -394,15 +394,27 @@ Manages RFC 7432 Ethernet Segments (ESI master table) and Designated Forwarder (
 
 | Subcommand | Flags | Description |
 |---|---|---|
-| `create` | `--esi` (required), `--local-attached` (bool), `--local-pe` (required with `--local-attached`), `--df-election` (`legacy` default or `rfc7432`; omit to keep), `--df-pe` (initial DF in legacy mode), `--mode` (default `ALL_ACTIVE`: `SINGLE_HOMING`, `ALL_ACTIVE`, `SINGLE_ACTIVE`), `--rd` (RD for RT4 auto-advertise) | Register an Ethernet Segment. `SINGLE_ACTIVE` is recorded but forwards as `ALL_ACTIVE` (a non-DF PE suppresses only BUM) |
+| `create` | `--esi` (required), `--local-attached` (bool), `--local-pe` (required with `--local-attached`), `--df-election` (`legacy` default or `rfc7432`; omit to keep), `--df-link-tracking` (`auto`, `on`, `off`), `--auto-esi-routes` (bool), `--df-pe` (initial DF in legacy mode), `--mode` (default `ALL_ACTIVE`: `SINGLE_HOMING`, `ALL_ACTIVE`, `SINGLE_ACTIVE`), `--rd` (RD for RT4 auto-advertise) | Register an Ethernet Segment. `SINGLE_ACTIVE` is recorded but forwards as `ALL_ACTIVE` (a non-DF PE suppresses only BUM) |
 | `delete` | `--esi` (required) | Delete an Ethernet Segment. Delete referencing L2 circuits first |
 | `list` | none (supports global `--json`) | List Ethernet Segments and DF state (`rfc7432` adds `N`, `RANK`, `ORIGINS`, `BD`, `V`, `SOURCE`, `ROLE`, `FALLBACK_ESI`, `DF_STATUS`) |
-| `df-set` | `--esi` (required), `--pe` (required, IPv6) | Promote a PE to Designated Forwarder |
+| `df-set` | `--esi` (required), `--pe` (required, IPv6) | Set the legacy DF until the next RT4 election |
 | `df-clear` | `--esi` (required) | Clear Designated Forwarder so all attached PEs forward BUM |
+
+`--df-link-tracking` defaults to `auto` for a new segment. Omit it on update to preserve the policy.
+With `auto`, RT4 follows known bridge circuits. Use `on` to require a running bridge circuit even after deleting the last one, or `off` to ignore link state.
+`--auto-esi-routes` enables automatic Ethernet A-D and the learned ESI on RT2 and cannot be combined with `off`.
+The CLI checks daemon support before sending either option.
+
+`vinbero es list` and `vinbero --json es list` show the policy, tracking status and reason, running and total bridge circuits, RT4 advertisement status and pending operations with their errors.
+When an election replaces a manual DF, `DF_PE` shows the elected PE and `DF_STATUS` shows `replaced <address>` with the operator's choice (`replaced_df_pe_src_addr` in JSON).
+A later election can pick that PE again without restoring the manual choice.
+The indication stays until you set or clear the DF, replace the segment or restart the daemon, which recomputes the status.
+To keep that choice through link changes, set `--df-link-tracking off` on every PE or omit `--rd` on every PE and operate without RT4. Both options disable automatic link failover.
+See [DF failover](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) for the limits.
 
 ```bash
 vinbero es create --esi 01:aa:bb:cc:00:00:01:00:05:00 \
-  --local-attached --local-pe fc00:1::1 --df-election rfc7432 --rd 65000:1
+  --local-attached --local-pe fc00:1::1 --df-election legacy --df-link-tracking on --rd 65000:1
 vinbero es list
 vinbero es df-set --esi 01:aa:bb:cc:00:00:01:00:05:00 --pe fc00:1::1
 vinbero es df-clear --esi 01:aa:bb:cc:00:00:01:00:05:00
@@ -649,7 +661,7 @@ Unlike raw `bgp advertise-mup`, `--next-hop` is optional on `mup create` and `mu
 | `create` | `--route-type` (required: `isd \| dsd \| t1st \| t2st`), `--rd` (required), `--route-targets`, `--prefix`, `--address`, `--teid`, `--teid-len` (default `32`), `--qfi`, `--rqi` (stored locally, not carried in the T1ST NLRI), `--endpoint`, `--source`, `--segment-id2`, `--segment-id4`, `--sid`, `--next-hop` (optional, defaults to `bgp.global.next_hop`) | Define a local MUP route and advertise it into BGP |
 | `update` | same as `create` | Replace a local MUP route and re-advertise it |
 | `delete` | `--route-type` (required), `--rd` (required), `--prefix` (`isd`/`t1st`), `--address` (`dsd`), `--teid` (`t2st`; ignored for `t1st`, which is keyed on `rd + prefix`), `--teid-len` (default `32`), `--endpoint` (`t2st`) | Delete a local MUP route and withdraw it from BGP |
-| `list` | none (supports global `--json`) | List MUP routes originated by this node (`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`) |
+| `list` | none (supports global `--json`) | List MUP routes originated by this node (`TYPE`, `RD`, `PREFIX/ADDR/ENDPOINT`, `TEID`, `NEXT_HOP`, `SID`, `TEID_LEN`, `RQI`, `ROUTE_TARGETS`, `ROUTE_TARGETS_DERIVED`). The table prints `-` for a missing SID or an empty route target list |
 
 ```bash
 vinbero mup create --route-type t1st --rd 65000:100 --route-targets 65000:100 \
@@ -671,7 +683,7 @@ Attaches and detaches XDP and TC programs on network interfaces without restarti
 |---|---|---|
 | `attach` | `--name` (required), `--mode` (`driver \| generic \| offload`, defaults to `internal.bpf.device_mode`; supports global `--json`) | Attach XDP and TC programs to an interface (persisted across daemon restarts) |
 | `detach` | `--name` (required) | Detach programs from an interface attached via `device attach` |
-| `list` | none (supports global `--json`) | List attached interfaces (`NAME`, `IFINDEX`, `MODE`, `SOURCE` as `config` or `api`, `RX_VLAN_OFFLOAD` as `off`, `turned-off`, `on`, `software`, or `unknown`) |
+| `list` | `--json-array` for a bare array, global `--json` for an object with a `devices` array | List attached interfaces (`NAME`, `IFINDEX`, `MODE`, `SOURCE` as `config` or `api`, `RX_VLAN_OFFLOAD` as `off`, `turned-off`, `on`, `software`, or `unknown`) |
 
 ```bash
 vinbero device attach --name eth3 --mode generic
@@ -747,7 +759,7 @@ Allocates, updates, reads, and frees standalone `plugin_aux` indices independent
 | `get` | `--map-type` (required), `--slot` (required), `--index` (required) | Show owner, `has_aux_type`, and raw hex bytes for an aux index |
 | `free` | `--map-type` (required), `--slot` (required), `--index` (required) | Release an aux index back to the allocator |
 | `purge` | `--map-type` (required), `--slot` (required) | Free aux indices owned by `(map-type, slot)` that no SID uses (reports any in-use indices kept) |
-| `list` | `--map-type` (optional), `--slot` (honored only with `--match-slot`), `--match-slot` (bool) | List live aux indices and owners (`INDEX`, `OWNER`) |
+| `list` | `--map-type` (optional), `--slot` (honored only with `--match-slot`), `--match-slot` (bool) | List live aux indices and owners (`INDEX`, `OWNER`). Global `--json` prints an array |
 
 ```bash
 vinbero plugin aux alloc --map-type endpoint --slot 32 --json '{"prefix":"2001:db8::/32"}'
@@ -768,7 +780,7 @@ Registering a `--name` that is already running upgrades that instance in place.
 | `list` | none (supports global `--json`) | List registered control-plane plugin names, including stopped ones (unrestored plugins appear in `stats`) |
 | `stats` | `--name` (optional single plugin; supports global `--json`) | Report running/stopped status, dropped/restart/quarantine counts, quotas, WASM memory pages, Scopes, input/output status, unrestored plugins, and draining local SIDs |
 | `publications` | `--name` (required) | Stream a snapshot of a plugin's publication state and quoted key/value pairs |
-| `forget` | `--name` (required) | Remove an unrestored plugin from the store and release its claimed behaviors and withheld MUP/EVPN routes without touching BPF map entries |
+| `forget` | `--name` (required), `--force` | Remove an unrestored plugin from the store and release its claimed behaviors and withheld MUP/EVPN routes. Use `unregister` to clean up forwarding state. If headend cleanup fails, `--force` leaves headends and their owner records in the maps. All other checks still apply |
 
 All flags accepted by `plugin cplane register`:
 

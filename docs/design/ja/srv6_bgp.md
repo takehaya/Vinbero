@@ -763,6 +763,50 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 
 1 つの顧客を 2 台の PE に収容する multi-homing 構成では、BUM が両 PE から二重配送される問題が生じます。また、片方が受けた BUM が他方経由で顧客へ戻りループすることもあります。これらを防ぐ仕組みが Designated Forwarder (DF) と split-horizon です。
 
+**回線が停止したときの DF の交代**
+
+EVPN auto-advertise を有効にし、segment に `--local-attached` と `--rd` を指定します。
+各 bridge 回線にも同じ ESI を設定してください。
+稼働中の最後の bridge 回線が停止すると、vinberod は直ちに RT4 を取り下げます。
+ほかの PE は取り下げを受信すると、残った member から DF を選び直します。
+選出済みの `rfc7432` の PE は、segment 内の各 service の担当を計算し直します。
+自 PE しかいなければ交代先はありません。
+最初の回線が稼働すると、直ちに RT4 を再広告します。
+Ethernet A-D 経路の自動広告を使わない場合も同じです。
+
+segment ごとに `vinbero es create --df-link-tracking` で動作を選べます。
+更新時に省略すると現在の設定を維持します。
+
+| 設定 | vinberod が RT4 を広告する条件 |
+|---|---|
+| `auto` (更新前からある segment も含めた既定値) | 把握している bridge 回線のうち 1 つ以上が稼働中であること。bridge 回線がなければ設定だけで広告します。ただし `--auto-esi-routes` が有効で回線が 1 つもない場合は、最初の回線を待ちます。 |
+| `on` | 設定中も含めて、bridge 回線が 1 つ以上稼働している間だけ広告します。 |
+| `off` | 回線の状態にかかわらず設定どおり広告します。`--auto-esi-routes` とは併用できません。 |
+
+point-to-point 回線 (BD 0) は bridge 回線に数えません。
+point-to-point 回線だけの segment では、`auto` は回線が停止しても RT4 を維持します。
+最後の bridge 回線を削除したり、その interface を破棄したりすると、`auto` では RT4 が再び広告され、切断された PE にトラフィックが戻ることがあります。
+回線を削除したときも候補から外すには `on` を指定してください。
+segment に `--rd` を指定せずに手動で広告した RT4 では、回線が停止しても DF は自動で交代しません。
+
+vinberod は回線に指定した device の Linux の `IFF_RUNNING` を確認します。
+VLAN device を指定した場合はその device の状態を使い、同じ device 上のタグはすべて同じ状態として扱います。
+管理操作で停止したときや carrier を失ったときはこのフラグが落ちます。
+bridge の転送状態や VLAN への所属は判定に使いません。
+停止や復旧の通知を取りこぼした場合は、1 分ごとに全 link の状態を読み直して反映します。
+初回の回線一覧や回線の稼働状態を読み取れない場合は設定どおりに RT4 を広告し、ログと `vinbero es list` に理由を表示します。
+一覧の取得は 1 秒ごとに再試行します。
+追跡の有無、理由、稼働回線数は `TRACKED`、`REASON`、`RUNNING/TOTAL` で、広告の状態は `RT4_ADVERTISED` と `RT4_PENDING` で確認できます。
+
+**制限**
+
+- 1 つでも bridge 回線が稼働していれば segment 全体の RT4 が残ります。ある VLAN や BD の DF でその service の回線がすべて停止すると、その service 宛てのリモート BUM は届きません。Vinbero は AC の状態を考慮する DF 選出をほかの PE とネゴシエーションする機能を持ちません。
+- BD 全体に 1 つの DF 判定が適用される場合があります。ESI を持つ回線が停止して自 PE が DF から外れると、ほかの port で通信が続いていても、そこにリモート BUM が届かなくなります。回線を登録していない bridge member や、流れているフレームと VLAN が異なる AC も対象です。
+- `rfc7432` では、ほかの PE は RT4 を受け取るとすぐに復旧した PE に担当を戻します。segment に PE が 1 台しかない場合でも、回線が復旧するたびに RT4 を再広報してから約 3 秒待って転送を始めます。これより短い間隔で停止と復旧を繰り返すと、その PE の担当する service に BUM が届かない状態が続きます。graceful restart 中は、前回の状態の保持が終わるまで転送を再開できません。
+- `legacy` では回線が停止しても自 PE を DF と表示することがあります。復旧後、RT4 が伝わるまでの間に BUM が重複したり CE に戻ったりすることがあります。
+- `legacy` では、いずれかの PE が回線の停止や復旧に伴って RT4 を取り下げたり再広報したりすると、手動指定した DF が変わることがあります。回線の状態が変わっても手動指定を維持するには、全 PE で `--df-link-tracking off` を指定するか、全 PE で `--rd` を省略して RT4 を使わずに運用します。どちらの場合も回線の停止に応じた DF の自動交代は行いません。
+- v0.2.1 の PE は自分の回線が停止しても RT4 を取り下げません。DF になり得るすべての PE を更新してください。
+
 **all-active の segment での自動広告**
 
 `bgp.global.evpn_auto_advertise` を有効にし、予約値以外の ESI と Type 1 の RD (IPv4 アドレスと番号) を指定して、自 PE が接続する segment を作ります。
@@ -772,20 +816,22 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 既定では無効です。更新時に指定を省くと設定が残り、`--auto-esi-routes=false` で無効に戻せます。
 
 有効、無効のどちらを指定しても、CLI は vinberod がこの設定に対応していることを確認してから要求を送ります。
-回線一覧を取得できず、この設定が有効な segment が保存されていれば、vinberod は起動を中止します。
-有効な segment がなければ、警告を記録して通常の広告を始め、最初に設定を有効にするときに再取得します。
+起動時に回線一覧を取得できなくても、この設定の有無にかかわらず vinberod は警告を記録して起動を続けます。
+一覧を取得するまでは設定どおりに RT4 を広告し、学習した MAC を ESI 0 で広告することがあります。
+1 秒ごとに取得を再試行し、成功したら経路を照合し直します。
+稼働中にこの設定を有効にするときも一覧の取得を再試行し、取得できなければ要求を拒否します。
 自動広告を無効にして起動を拒否された場合は、[Ethernet Segment の永続化](persistence.md#ethernet-segment) を参照してください。
 同一 segment での EVI の RD の重複、257 種類以上の export RT、ほかの producer との key の競合は、有効にする前に検査して拒否します。
 後から RD が重複するか RT 数の上限を超えると、解消するまで segment 全体で RT2 の ESI を 0 に戻します。
 
-最初の bridge 回線が稼働すると、vinberod は RT4 を広告します。point-to-point 回線 (BD 0) がある場合は停止中も RT4 を維持し、その回線の RT1 は広告しません。
+point-to-point 回線 (BD 0) の RT1 は広告しません。
 稼働中の回線がある広告対象の bridge domain については、MAC を学習する前に、まず segment 全体の per-ES RT1 を 1 本、次に domain ごとの per-EVI RT1 を 1 本ずつ広告します。
 非 DF の PE も unicast 用にこれらの経路を広告します。
 自 PE の RT4 と、対象 domain の RT を含む per-ES RT1 が local RIB に入ると、MAC と MAC+IP の RT2 に学習した回線の ESI を載せます。
 per-EVI RT1 が欠けていると、この PE を経由する aliasing は使えませんが、直接転送する RT2 には segment の ESI を載せられます。
 per-ES RT1 が対象に含めていない domain では ESI を 0 にします。
-広告に失敗すると、vinberod は 1 度だけ警告し、`vinbero es list` の最終列 (`AUTO_ESI_ROUTES`) に理由を表示します。
-RT1、RT4 の広告や RT2 の書き換えに失敗した場合は、回線の状態が変わったときか次の FDB 照合時に再試行します。
+自動広告に失敗すると、vinberod は 1 度だけ警告し、`vinbero es list` の `AUTO_ESI_ROUTES` 列に理由を表示します。
+RT1 の広告や RT2 の書き換えに失敗した場合は、回線の状態が変わったときと FDB の照合時に再試行します。
 照合間隔は既定で 300 秒、aging を 0 に設定すると 30 秒です。
 5 秒おきの確認で行うのは、消えた MAC 経路の復旧と、再起動後に同じ segment のほかの PE へ譲る処理 (後述) だけです。
 回線が稼働するまでは同じ欄に `no running circuit` と表示します。
@@ -850,7 +896,7 @@ tc モードでは netlink の再購読後などに watcher が bridge の FDB �
 
 ある domain で稼働中の最後の回線が停止するか削除されると、その per-EVI RT1 を取り下げます。
 広告対象がなくなるときは、ほかの PE がすべての alias group から自 PE を一度に外せるように、先に per-ES RT1 を取り下げます。
-point-to-point 回線がないときは、稼働中の回線がなくなると RT4 も取り下げます。
+point-to-point 回線があっても、稼働中の最後の bridge 回線が停止すると RT4 を取り下げます。
 split horizon には local bias を使います。Arg.FE2 による絞り込み、AC ごとの DF 選出、single-active の予備経路には対応していません。
 
 **順次更新する手順**
@@ -887,7 +933,7 @@ RT4 や手動で広告した A-D 経路、古い A-D 経路が見えても、対
 無効にした PE がホストを再学習して大きな sequence number で ESI 0 の RT2 を広告すると、ほかの PE の `fdb_map` で local entry が静的な remote entry に置き換わることがあります。
 Linux bridge に学習情報が残っていても、定期確認では広告を復旧できません。
 その PE の session が切れた場合、残った PE が再広告するには、ホストが送ったフレームから再学習する必要があります。
-設定を無効にすると、最後の回線が停止しても RT4 の広告が続きます。
+Ethernet A-D の自動広告を無効にしても、`--df-link-tracking off` を指定しない限り RT4 は引き続き回線の状態に従います。
 aliasing で転送先となった PE に local entry がないと、End.DT2U がその domain 内で unicast を flooding することがあります。
 競合経路が残る間は再広告できません。graceful restart や long-lived graceful restart で保持した経路も対象です。
 vinberod は確認が一巡するたびに 5 秒待ち、設定が無効な segment も含めて自 PE の広告の UUID を再確認します。
@@ -920,11 +966,11 @@ DF 選出の設定は PE 間で揃えてください。
 - `legacy` から `rfc7432` への移行手順と状態表示: まず全 PE を更新し、`legacy` のまま必要な `--df-id` を設定して `vinbero_l2_is_df` を呼ぶ plugin を再ビルドします。次に既存の `es create` 引数に `--df-election rfc7432` を加えて短時間で順次切り替えます。切り替え中は一時的に BUM の二重配送や欠損が起き得ます。
   たとえば V=101 で PE が 2 台なら、順位が先の PE だけが legacy の間は両方が転送し、後の PE だけが legacy の間はどちらも転送しません。
   初めて接続するときは、RT4 の広報に成功した後の 3 秒間の待機中は非 DF として扱います。
-  起動時に `auto_esi_routes` が有効な segment では、vinberod が BGP neighbor を追加してからこの待機を始めます。
+  起動時には、vinberod が BGP neighbor を追加してから待機を始めます。
   RT4 の広報に失敗すると、`es create` はエラーを返します。設定は保存されますが、自 PE は非 DF のままです。
-  `auto_esi_routes` が有効なら、vinberod は回線の状態が変わったときか次の FDB 照合時 (既定で 300 秒ごと、aging が 0 なら 30 秒ごと) に再試行し、RT4 の広告に成功すると待機を始めます。
-  無効なら、原因を直して同じコマンドを再実行してください。
-  - `es list` の `DF_STATUS` 欄には、広報成功前が `RT4 not advertised`、広報後 3 秒間が `waiting`、初回 map 更新失敗時が `map write failed` (成功まで 1 秒ごとに再試行)、順位書き込み完了後が `ready`、graceful restart 中の前回順位維持中が `held` と表示されます。
+  vinberod は RT4 の広告を 1 秒ごとに再試行し、FDB の照合時にも再試行します。
+  RT4 の広告に成功すると待機を始めます。
+  - `es list` の `DF_STATUS` 欄には、広報成功前が `RT4 not advertised`、広報後 3 秒間が `waiting`、3 秒経過後も graceful restart の保持が続く場合が `waiting for graceful restart`、初回 map 更新失敗時が `map write failed` (成功まで 1 秒ごとに再試行)、順位書き込み完了後が `ready`、graceful restart 中に前回の順位を使える間だけ `held` と表示されます。
   - `vinbero es list` で候補、N、V が全 PE で一致し、各 BD の DF が 1 台だけであることを確認してください。旧版へ戻す前は全 PE を `--df-election legacy` と `--df-id auto` へ戻します。
 
 手動で DF を指定できるのは `legacy` 方式のときだけです。
@@ -932,7 +978,15 @@ DF 選出の設定は PE 間で揃えてください。
 - operator による手動 DF (`es create --df-pe` または `es df-set`) の扱いは次のとおりです。
   - election がその segment について他 PE の RT4 を持たない間だけ有効です。EVPN を運ばない BGP PE がこれに該当し、自分を選ぶと全 PE が DF になります。他 PE の RT4 が届くと election の結果に切り替わります。その RT4 がすべて withdraw されたときは、手動指定の PE が停止している可能性があるため、自 PE を DF にします。
   - 手動 DF は、次の `es create` や `es df-set`、または再起動時に再び有効になります。前回 run の DF を保持する graceful restart では、保持終了後に他 PE の RT4 を未受信なら有効になり、前回 run で効いていた場合は維持します。残した DF が他 PE の場合、その PE が停止しているとどの PE も BUM を転送しなくなるため、vinberod は Warn ログを出力します。
-  - `es df-set` は直ちに `esi_map` へ書き込みますが、他 PE の RT4 がある場合は次の RT4 受信で election が上書きします。他 PE の RT4 がすべて取り下げられると、自 PE が DF になります。
+  - `es df-set` は指定した DF を直ちに `esi_map` に書き込みます。他 PE の RT4 があれば、次に RT4 が更新または撤回されたときに DF を選び直します。`legacy` では回線の状態に応じて自 PE が RT4 を取り下げたときと再び広報したときにも、自 PE で DF を選び直します。手動指定は RT4 では伝わりません。全 PE で同じ DF を指定していても、復旧後はアドレスが最小の PE が DF になります。
+  - 手動で指定した PE に代わって別の PE が DF に選ばれると、手動指定の効力は失われます。
+    その後の選出で同じ PE が再び DF になっても、`es list` の `DF_STATUS` には `replaced <手動指定したアドレス>` が残り、`DF_PE` には選出した PE が表示されます。
+    JSON では `replaced_df_pe_src_addr` に手動指定したアドレスが入ります。
+    同じアドレスを再び指定する場合も `es df-set` を実行します。指定を取り消すには `es df-clear` を使います。
+  - `vinberod` の稼働中に DF を手動で指定すると、指定後に初めて別の PE が DF に選ばれたときに限り、ESI と交代前後のアドレスをログに記録します。
+    設定の書き込み中に交代した場合は、コマンドの応答で結果を返し、交代のログは出しません。
+    state file には手動指定したアドレスが残ります。
+    再起動時には選出結果をもとに表示を更新し、復元した指定については交代のログを出しません。
   - EVPN auto-advertise が有効で `rd` を持つ segment は、自 PE の RT4 を使って他 PE が選出するため、RT4 の送出成否にかかわらず常に election に任せます。起動時・`es create` 時・RT4 受信時に選出します。ただし `local_pe_src_addr` が routable でない segment は RT4 が広報されず、他 PE はこの PE を除いて選出します。この PE 自身は自アドレスを含めて最小を選び、自アドレスが IPv4-mapped なら DF を書きません。EVPN を運ばない BGP session 環境では全 PE が自分を選んでしまうため、`rd` を付けないでください。
   - 手動広報した RT4 (`bgp advertise-evpn-es`) は考慮しないため、手動広報する segment には手動 DF を設定しないでください。`es create`、`es df-set`、`es df-clear` の応答と `es list` は election 後の `esi_map` 上の DF を返し、state file には operator 指定の DF を保持します。
 - `local_pe_src_addr` と RT4 広報の検証規則は次のとおりです。
@@ -941,7 +995,7 @@ DF 選出の設定は PE 間で揃えてください。
   - BGP speaker が有効なとき、attached segment の `es create` は routable でない `local_pe_src_addr` (IPv4、IPv4-mapped、`::`、loopback、link-local、multicast) を拒否します。RT4 で広報できず複数 PE が DF になり得るためです。`legacy` の `--df-pe` や `es df-set` も同様の検証を行い、`es df-set` では空や `::` も拒否します。DF なしにするには `es df-clear` を使ってください。
   - BGP 無効時はこれらの検証を行わず、`es df-set` の空や `::` は `es df-clear` と同じ動作になります。BGP 無効時や旧版で保存された非 routable アドレスの segment も起動時に復元されますが、BGP 有効時は Warn ログを出すため routable なアドレスで作り直してください。非 routable な `local_pe_src_addr` の RT4 は広告せず、既広告分も撤去します。不正な手動 DF は `es df-set`、`es df-clear`、または election で上書きされるまで残ります。
 - EVPN auto-advertise が RT4 の撤去に失敗すると、ほかの PE がこの PE を引き続き DF に選ぶことがあります。
-  `vinberod` は `es delete` の後も、定期的に FDB を照合するたびに撤去を再試行します。
+  `vinberod` は `es delete` の後も、1 秒ごとに撤去を再試行し、FDB の照合時にも再試行します。
   同じ ESI と RD で RT4 の広告に成功すると、その組の再試行を取り消します。
   以前の RD の撤去は引き続き試みます。
   撤去待ちになったときに一度だけ、警告に ESI と RD を記録します。
@@ -984,7 +1038,7 @@ crafted RT4 の氾濫による membership の無制限な増加を防ぐため�
 
 graceful restart で前回のエントリを再利用できるときの扱いは、方式によって異なります。
 
-- `rfc7432` の場合: 前回の N と順位を維持したまま origin を集め、最初の EVPN End-of-RIB の到着または再起動時の掃除開始時点で DF を選び直します。segment の差し替えでも保持を終了します。すでに順位が決まっており `rfc7432` のまま接続と `local_pe_src_addr` を維持している場合は 3 秒待たずに選び直します。一方、`rfc7432` への切り替え、再接続、または送信元アドレス変更時は RT4 広報成功から 3 秒待ちます。
+- `rfc7432` では前回の N と順位を維持したまま origin を集めます。最初の EVPN End-of-RIB の到着、再起動時の掃除、segment の差し替えのいずれかで保持を終了します。すでに順位が決まっており `rfc7432` のまま接続と `local_pe_src_addr` を維持している場合は 3 秒待たずに選び直します。`rfc7432` への切り替え、再接続、または送信元アドレス変更時は RT4 広報成功から 3 秒待ちます。保持中に回線の停止で RT4 を取り下げると、前回の順位を消します。保持が終了し、かつ RT4 の再広報に成功してから 3 秒が経過するまで、自 PE は非 DF のままです。
 - `legacy` の場合 (`pin_maps.enabled: true` の graceful restart): `esi_map` と `esi_peer_map` が前回 run の DF と member を保持し、最初の EVPN End-of-RIB 到着 (未到着なら再起動の掃除) まで保持を続けます。保持中は自 PE と受信 RT4 に加え、前回 run の残存 member と DF (operator 指定の DF なら通常起動と同様に維持) を候補に含め、`esi_peer_map` にも残します。受信後に取り下げられた候補は外れます。保持終了時に、どの RT4 も戻さなかった member を消して受信 RT4 から DF を選び直します。詳細は [persistence.md](persistence.md#ethernet-segment) を参照してください。cold start では DF が operator 指定か未指定 (全 PE 転送) のためこの待機は不要です。
 
 ### data plane の分担
@@ -1237,7 +1291,8 @@ Vinbero は経路や SR Policy の受信に加えて広報も行えます。ロ�
 - MUP 経路の鍵管理: route type ごとの鍵は、ISD が `{RD, prefix}`、DSD が `{RD, address}`、T1ST が `{RD, prefix}`、T2ST が `{RD, endpoint, TEID, TEID prefix 長}` です。
   - T1ST の TEID は鍵に含まれないため、同じ prefix に新しい TEID を広報すると前の経路を置き換え、削除・withdraw も TEID を参照しません。T1ST の RQI は経路とともに保存されて `vinbero --json mup list` にも表示されますが、NLRI に RQI フィールドがないため広報されず、受信側 PE は 0 として扱います。
   - T2ST の TEID は NLRI が運ばない prefix 長以降の bit を 0 にして扱うため、そこだけが違う 2 つの TEID は同一経路になります。削除・取り消しで一致する鍵がない場合は、同じ RD と endpoint の経路に対し指定 TEID (末尾 bit を 0 にしない値) を照合し、TEID 一致で prefix 長だけが異なる経路があればエラーでその長さを通知します。該当する経路がなければ成功を返します。短い `--teid-len` の経路に `--teid-len` を省いて TEID を渡した場合などは一致せず成功が返り経路が残るため、TEID は `vinbero --json mup list` の出力どおりに `--teid-len` と併せて指定してください。RD・endpoint・TEID が同じで prefix 長が異なる T2ST が 2 本ある場合、片方を削除した後に同じ削除を繰り返すと、もう片方が残っている間はエラーになります。
-- MUP 経路の route target 自動追従: route target を指定しない MUP 経路 (`mup create` および `bgp advertise-mup`) は、RD に一致する VRF binding の該当 family (`mup_ipv4` / `mup_ipv6`) の export RT で広報します。該当 binding がない場合や同 RD の binding が 2 つ以上ある場合は RT を付けません。binding の作成・RT 変更・RD 変更・unbind で export RT が変わると新しい RT で広報し直します。失敗した経路は warning ログを出し、次の binding 変更・経路更新・再起動まで旧 RT のまま残ります。明示指定した RT は binding に追従しません。`vinbero --json mup list` は `MupService` の経路を返します。通常の表では省略する `rqi`、`teid_len`、`route_targets`、`route_targets_derived` も確認できます。
+- MUP 経路の route target 自動追従: route target を指定しない MUP 経路 (`mup create` および `bgp advertise-mup`) は、RD に一致する VRF binding の該当 family (`mup_ipv4` / `mup_ipv6`) の export RT で広報します。該当 binding がない場合や同 RD の binding が 2 つ以上ある場合は RT を付けません。binding の作成・RT 変更・RD 変更・unbind で export RT が変わると新しい RT で広報し直します。失敗した経路は warning ログを出し、次の binding 変更・経路更新・再起動まで旧 RT のまま残ります。明示指定した RT は binding に追従しません。`vinbero mup list` は `MupService` の経路ごとに TEID 長、RQI、route target の一覧、route target が binding に由来するかどうかを表示します。
+  `--json` での項目名は順に `teid_len`、`rqi`、`route_targets`、`route_targets_derived` です。
   binding の RT への追従を保つには、binding 由来を示す `route_targets_derived` を付けたまま `MupUpdate` に渡すか、`vinbero mup update` で `--route-targets` を省きます。
 - EVPN 経路の producer 分離: EVPN 広報には EVPN auto-advertise (`vinbero:export`) と `bgp advertise-evpn-*` RPC (`vinbero:operator`) の 2 つの書き手があり、VPN 経路と同様に producer 名で所有権を分けます。どちらも RT1 から RT5 まで送信できます。RT1 の自動広告には `--auto-esi-routes` が必要です。片方が key を持つ間はもう片方の同一経路広報を拒否し、他方による取り消し試行では warning を出します。
   - auto-advertise や plugin が所有する VPN・unicast・EVPN 経路は operator から取り消せず、GoBGP がすでに取り下げていても RPC は所有者名付きでエラーを返します。operator 自身の記録を消した場合や所有者不在時は成功します。

@@ -478,19 +478,12 @@ func TestXDPProgIRB_EmptyTailcallSlotDrops(t *testing.T) {
 	hostMAC := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x07}
 	srcAddr, segs := setupIRBEnv(t, h, 100, 0, 7, gwMAC)
 
-	// Mode 20 is an unregistered headend plugin slot -> bpf_tail_call returns.
-	entry := &HeadendEntry{Mode: 20, NumSegments: 1, SrcAddr: srcAddr, Segments: segs}
-	if err := h.mapOps.CreateHeadendV4In(7, "10.30.0.0/24", entry, OwnerRPC); err != nil {
-		t.Fatalf("CreateHeadendV4In: %v", err)
-	}
-	before := readStatPackets(t, h)["PKT_PARSE_DROP"]
-	pkt := buildIRBEthIPv4(t, hostMAC, gwMAC, 0, net.ParseIP("10.10.0.10"), net.ParseIP("10.30.0.1"), 64, 1)
-	if ret, _ := h.runOnIfindex(pkt, 1); ret != XDP_DROP {
-		t.Fatalf("IRB empty tailcall slot: ret=%d, want XDP_DROP", ret)
-	}
-	if after := readStatPackets(t, h)["PKT_PARSE_DROP"]; after != before+1 {
-		t.Errorf("PKT_PARSE_DROP = %d, want %d", after, before+1)
-	}
+	h.createHeadendEntryWithMode("10.30.0.0/24", srcAddr, [16]byte{}, segs, 1, true, emptyHeadendSlot)
+	h.createHeadendEntryWithMode("2001:db8:30::/64", srcAddr, [16]byte{}, segs, 1, false, emptyHeadendSlot)
+	pkt4 := buildIRBEthIPv4(t, hostMAC, gwMAC, 0, net.ParseIP("10.10.0.10"), net.ParseIP("10.30.0.1"), 64, 1)
+	pkt6 := buildIRBEthIPv6(t, hostMAC, gwMAC, 0, net.ParseIP("2001:db8:10::10"), net.ParseIP("2001:db8:30::1"), 64)
+	checkEmptyHeadendDrop(t, h, pkt4, 1, MapTypeHeadendV4)
+	checkEmptyHeadendDrop(t, h, pkt6, 1, MapTypeHeadendV6)
 }
 
 func TestSetIrbGatewaysAndReadMapUsage(t *testing.T) {
@@ -1185,4 +1178,10 @@ func TestXDPAsymmetricIRB_OffSubnetRT5Fallthrough(t *testing.T) {
 	if out[innerOff]>>4 != 6 || out[innerOff+7] != 63 {
 		t.Errorf("IPv6 RT5 inner header version=%d hl=%d, want v6 hl=63", out[innerOff]>>4, out[innerOff+7])
 	}
+
+	// A more specific route selects an empty slot after the same fallback.
+	env.h.createHeadendEntryWithMode("10.99.0.5/32", env.srcAddr, [16]byte{}, env.rt5Segs, 1, true, emptyHeadendSlot)
+	env.h.createHeadendEntryWithMode("2001:db8:99::5/128", env.srcAddr, [16]byte{}, env.rt5Segs, 1, false, emptyHeadendSlot)
+	checkEmptyHeadendDrop(t, env.h, pkt4, env.ingressIdx, MapTypeHeadendV4)
+	checkEmptyHeadendDrop(t, env.h, pkt6, env.ingressIdx, MapTypeHeadendV6)
 }

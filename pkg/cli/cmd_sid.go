@@ -218,8 +218,9 @@ func sidCreateAction(c *cli.Context) error {
 		return err
 	}
 
-	resp, err := clients.Sid.SidFunctionCreate(context.Background(),
-		connect.NewRequest(&v1.SidFunctionCreateRequest{SidFunctions: []*v1.SidFunction{sid}}))
+	req := &v1.SidFunctionCreateRequest{SidFunctions: []*v1.SidFunction{sid}}
+	warnEmptyCreate(len(req.SidFunctions))
+	resp, err := clients.Sid.SidFunctionCreate(context.Background(), connect.NewRequest(req))
 	if err != nil {
 		return err
 	}

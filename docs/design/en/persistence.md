@@ -146,8 +146,10 @@ They go by the ACs in effect at that time, including changes made by command sin
 #### Joining a dropped member again
 
 The warning has the command that joins the port to the recorded device again (`join`), and the config entry that does so at every start (`in_config`).
+After startup, the `vrf create` command includes `--no-unreachable-default` if the current VRF opts out, even if its setting differs from the startup config.
 A dropped member that is not joined again stays out after the next host reboot too.
-`vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until the port joins a device again by command or config, or vinberod starts again. The list is not saved, so after that start only the log of the earlier one names them.
+`vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until the port joins a device again by command or config, you remove it from that bridge with `vinbero vrf bridge-member-remove`, or vinberod starts again. The list is not saved, so after that start only the log of the earlier one names them.
+If you remove the last dropped bridge member during startup and the removal fails to save the change, vinberod retries the save when startup completes.
 A port put back by hand (`ip link set master`) is not recorded and stays out after the next host reboot. The recorded ports are the `members` in `vinbero --json vrf show`.
 
 While the port's AC is in another VRF, a join by command lasts only until the next host reboot. For a lasting join, do one of the following:
@@ -320,7 +322,15 @@ To recover, start vinberod with `--bgp-enabled` and `bgp.global.evpn_auto_advert
 Repeat `vinbero es create` for each affected segment with its saved settings and `--auto-esi-routes=false`.
 If it uses RFC DF election, also pass `--df-election legacy` before disabling export.
 Verify the settings with `vinbero es list`, then disable export or BGP.
-With `auto_esi_routes` enabled, RT4 waits for a running circuit even in `legacy` mode unless the segment has a point-to-point circuit.
+The segment record omits `df_link_tracking` for `auto`, the default for old and new records.
+The values `on` and `off` write the key and require a build that understands it.
+Before downgrading, repeat the saved settings with `--df-link-tracking auto` to remove the key.
+A segment with automatic Ethernet A-D cannot use `off`.
+
+Vinberod saves neither link state nor circuit history.
+The exporter reads circuits before segments, so a tracked segment with all bridge links down sends no RT4 at startup.
+With `auto`, losing the last device can remove the last known circuit and restore configuration-driven RT4. Use `on` to require a running bridge circuit.
+Graceful restart leaves advertisements in place. If a link fails during the outage, peers may retain the stale RT4 until restart or expiry.
 At cold start the exporter rebuilds automatic routes from segments, circuits, bindings and local learns before the first End-of-RIB.
 A graceful restart reuses eligible pinned service SIDs. The automatic routes themselves are never saved.
 
@@ -339,7 +349,7 @@ Ethernet Segments created with `vinbero es create` (`EsCreate`) are saved in `ru
 ]
 ```
 
-The state file saves `df_election` for `rfc7432` segments and `df_id` for circuits with an override. It omits both keys for legacy segments with automatic IDs so older daemons can read the records. Before downgrading, switch back to `legacy` and clear the overrides. An attached `rfc7432` segment requires BGP, EVPN auto-advertise, and an RD at startup. An invalid restored service ID triggers a warning and a non-DF verdict. A reusable RFC entry holds the previous N and rank until the first EVPN End-of-RIB, sweep, or operator replacement; origins shown during this hold reflect replay so far plus this PE's address. Without a reusable entry, the PE stays non-DF for three seconds after sending RT4.
+The state file saves `df_election` for `rfc7432` segments and `df_id` for circuits with an override. It omits both keys for legacy segments with automatic IDs so older daemons can read the records. Before downgrading, switch back to `legacy` and clear the overrides. An attached `rfc7432` segment requires BGP, EVPN auto-advertise, and an RD at startup. An invalid restored service ID triggers a warning and a non-DF verdict. A reusable RFC entry holds the previous N and rank until the first EVPN End-of-RIB, sweep, or operator replacement. The displayed origins include this PE and the origins received so far. A link-driven RT4 withdrawal clears the rank. The PE must then wait for both the end of the hold and the three-second wait after it advertises RT4 again. Without a reusable entry, the PE stays non-DF for three seconds after sending RT4.
 
 In `legacy` mode, `df_pe_src_addr` is the DF set by the operator with `es create`, `df-set`, or `df-clear`. A DF chosen by BGP DF election is not recorded. At startup the recorded DF goes into `esi_map` and stays in force until BGP DF election receives an RT4 from another PE for the segment. Under graceful restart when the previous run's DF is held, the recorded DF takes effect only when the hold ends with no remote RT4 received since startup, unless the previous run already left that DF in force. As an exception, a segment with an `rd` while EVPN auto-advertise is enabled lets BGP DF election decide its DF at start as long as its ESI passes validation; see [srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon). `rd` is used for RT4 auto-advertise and is not stored in `esi_map`, so it lives only in `state.json`.
 
@@ -349,7 +359,7 @@ Restoration rules:
 
 - Restoration runs right after reading state, before L2 headend circuits are restored and before VRF table reconciliation, EVPN sweep, XDP attach, and BGP. Split horizon and DF decisions apply from the first frame of a circuit with an ESI, and BGP DF election sees local attachment from the first received RT4.
 - Ethernet Segment records carry no interface, so they are restored directly without matching. Whether a circuit with an ESI returns follows circuit matching rules (ifindex, name, and MAC must match): if an interface disappears, the circuit does not return, but its Ethernet Segment stays. Deleting an interface during operation behaves the same way.
-- In `legacy` mode with BGP enabled, before peers are added, locally attached Ethernet Segments re-elect their DF (except those held under graceful restart) and advertise RT4 when EVPN auto-advertise is on and an `rd` is set, matching `es create`.
+- In `legacy` mode with BGP enabled, locally attached segments re-elect their DF before peers are added, except during a graceful restart hold. Segments with an RD follow the same [RT4 link policy](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) as `es create`.
 - Startup does not stop when an Ethernet Segment or L2 headend circuit ESI in `state.json` fails the per-type ESI layout check in [srv6_bgp.md](srv6_bgp.md). Both are restored to the data plane with a warning showing the ESI, and the segment skips startup DF election and RT4 advertisement. DF election on receiving another PE's RT4 still runs because GoBGP's receiving side passes ESIs of type 6 and above. Delete the entry with `vinbero es delete` (or `hl2 delete` for circuits) and recreate it with a valid ESI.
 
 In `legacy` mode with `pin_maps.enabled: true`, BGP, and `graceful_restart`, when the previous run's still-attached programs use these same two maps (pinned per load under `links/progs/`, see [Attaching the XDP program](#attaching-the-xdp-program)), their contents are held under the following rules:
@@ -894,7 +904,7 @@ EVPN and plugin local SID graceful restart have the following limitations:
 - A plugin local SID whose first post-restart declaration changes aux bytes or slot is deleted and recreated, causing a brief interruption. For locator, argument length, `csid_flavor`, or decap VRF changes, see the [SID recovery rules](#persistence-layer-statejson); an old entry no longer matching the record is deleted immediately, as described in [cplane-plugin.md](cplane-plugin.md#the-data-plane-boundary-and-aux).
 - A plugin with an input policy retains local SIDs in scope and takes them over on re-declaration regardless of keyed groups. Its advertisements are cleared at registration and return with post-replay declarations; see [cplane-plugin.md](cplane-plugin.md#local-sids-and-daemon-restart).
 - If a plugin's first declaration misses the 5-second wait, VRF routes using its SIDs enter BGP after this node's End-of-RIB, so peers drop those routes in the meantime.
-- A slot whose recorded XDP plugin fails to reload stays empty until re-registered after the RPC server starts and replacement finishes. Packets hitting SIDs or headend entries dispatching to that slot are dropped and counted as `SLOT_EMPTY_DROP` when the kernel would forward them, or continue locally when it would not (local address or no route); packets from a tenant-VRF headend entry pass to the kernel for VRF routing, and VRF routes using those SIDs are not advertised.
+- A slot whose recorded XDP plugin fails to reload stays empty until re-registered after the RPC server starts and replacement finishes. XDP counts `SLOT_EMPTY_DROP` for L2 headend and IRB packets, and for SID and global-VRF L3 headend packets that the ingress port’s FIB would forward. Other SID packets continue to the headend lookup. Other L3 headend packets, including ordinary tenant traffic, go to the kernel. VRF routes using those SIDs are not advertised.
 - Unbound XDP maps such as counters start empty after a restart.
 
 To stop completely so peers also purge routes, set both `graceful_restart.enabled` and `graceful_restart.long_lived.enabled` to `false`, restart, and then stop.

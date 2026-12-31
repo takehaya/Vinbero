@@ -87,10 +87,11 @@ type FdbEventSource interface {
 // FDBWatcher watches Linux bridge FDB updates via Netlink and syncs them to BPF fdb_map.
 // Also runs a periodic aging timer to delete stale dynamic entries.
 type FDBWatcher struct {
-	mapOps  fdbMapOps
-	logger  *zap.Logger
-	mu      sync.RWMutex
-	allowed map[int]uint16 // bridge ifindex → bd_id (for O(1) filter)
+	mapOps      fdbMapOps
+	logger      *zap.Logger
+	mu          sync.RWMutex
+	allowed     map[int]uint16 // bridge ifindex → bd_id (for O(1) filter)
+	bridgeCount map[uint16]int // bridges registered per BD, guarded by mu
 	// macSinks receives every local MAC change, in registration order.
 	// Empty unless EVPN auto-advertise is on or a consumer added itself.
 	macSinks []macSinkEntry
@@ -156,8 +157,16 @@ func NewFDBWatcher(mapOps *bpf.MapOperations, logger *zap.Logger) *FDBWatcher {
 func (w *FDBWatcher) RegisterBridge(ifindex int, bdID uint16) {
 	w.mu.Lock()
 	prev, had := w.allowed[ifindex]
-	w.allowed[ifindex] = bdID
-	replay := w.started && (!had || prev != bdID) && !w.isXDPLearnedLocked(bdID)
+	changed := !had || prev != bdID
+	if changed {
+		w.unregisterBridgeLocked(ifindex)
+		if w.bridgeCount == nil {
+			w.bridgeCount = make(map[uint16]int)
+		}
+		w.allowed[ifindex] = bdID
+		w.bridgeCount[bdID]++
+	}
+	replay := w.started && changed && !w.isXDPLearnedLocked(bdID)
 	w.mu.Unlock()
 	w.logger.Info("Registered bridge for FDB watching",
 		zap.Int("ifindex", ifindex),
@@ -190,7 +199,19 @@ func (w *FDBWatcher) syncBridge(ifindex int, bdID uint16) {
 func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.unregisterBridgeLocked(ifindex)
+}
+
+func (w *FDBWatcher) unregisterBridgeLocked(ifindex int) {
+	bdID, ok := w.allowed[ifindex]
+	if !ok {
+		return
+	}
 	delete(w.allowed, ifindex)
+	w.bridgeCount[bdID]--
+	if w.bridgeCount[bdID] == 0 {
+		delete(w.bridgeCount, bdID)
+	}
 }
 
 // ForgetBridgeDomain removes from fdb_map the MACs of bdID learned on the
@@ -1010,11 +1031,21 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	if !w.bridgeRegistered(neigh.MasterIndex, bdID) {
+	w.mu.RLock()
+	registered, ok := w.allowed[neigh.MasterIndex]
+	overlap := w.bridgeCount[bdID] > 1
+	w.mu.RUnlock()
+	if !ok || registered != bdID {
 		return
 	}
-	oif, ok := w.bridgeDeletePort(bdID, neigh)
+	oif, ok := w.bridgeDeletePort(bdID, neigh, overlap)
 	if !ok {
+		// A route may already own the MAC. Withdraw any old local
+		// advertisement and let the claimer clear duplicate status.
+		if !w.mapOps.LocalFdbSeen(bdID, mac, 0) {
+			w.notifyMAC(sinks, bdID, mac, false)
+			w.releaseLocal(bdID, mac)
+		}
 		return
 	}
 	err := w.mapOps.DeleteLearnedFdb(bdID, mac, oif)
@@ -1035,13 +1066,18 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 // still exist. Check its own address to spare MACs XDP learned on an
 // L2 circuit outside the bridge. DeleteLearnedFdb rechecks ownership
 // and the port before deleting.
-func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) (uint32, bool) {
+//
+// While registrations overlap, also check the master for learned
+// addresses. The old bridge can report a permanent MAC that the new
+// bridge learned dynamically on the same port. Caller holds localMu.
+func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh, overlap bool) (uint32, bool) {
 	reported := uint32(n.LinkIndex)
-	if n.State&netlink.NUD_PERMANENT == 0 {
+	permanent := n.State&netlink.NUD_PERMANENT != 0
+	if !permanent && !overlap {
 		return reported, true
 	}
 	candidate := reported
-	if n.LinkIndex == n.MasterIndex {
+	if permanent && n.LinkIndex == n.MasterIndex {
 		entry, err := w.mapOps.GetFdb(bdID, n.HardwareAddr)
 		if err != nil || entry.IsRemote != 0 || entry.IsStatic != 0 || entry.Oif == reported {
 			return reported, true
@@ -1052,14 +1088,20 @@ func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh) (uint32, bo
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
 		return candidate, true
 	}
-	if err != nil || port.MasterIndex == n.MasterIndex || !bytes.Equal(port.HardwareAddr, n.HardwareAddr) {
+	if err != nil && overlap {
+		w.logger.Warn("keeping learned MAC after bridge port lookup failed",
+			zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", candidate),
+			zap.String("mac", n.HardwareAddr.String()), zap.Error(err))
+		return 0, false
+	}
+	if err != nil || port.MasterIndex == n.MasterIndex {
 		return reported, true
 	}
-	// Registration can replay the same port on a replacement bridge
-	// before the old bridge is unregistered. Ignore the delayed delete
-	// whether Linux reported it on the bridge or on the port itself.
 	if port.MasterIndex != 0 && w.bridgeRegistered(port.MasterIndex, bdID) {
 		return 0, false
+	}
+	if candidate != reported && !bytes.Equal(port.HardwareAddr, n.HardwareAddr) {
+		return reported, true
 	}
 	return candidate, true
 }
