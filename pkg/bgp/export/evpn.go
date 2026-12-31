@@ -111,7 +111,7 @@ type bdState struct {
 // FDB the FDBWatcher observes, so re-advertising cannot loop.
 type EVPNExporter struct {
 	// Starting circuit replay calls into the exporter, so it cannot run
-	// under mu. Only boot and automatic segment preflight take inputMu.
+	// under mu. Boot, retry and automatic segment preflight take inputMu.
 	inputMu       sync.Mutex
 	startCircuits func() error
 	ad            adState
@@ -134,7 +134,10 @@ type EVPNExporter struct {
 	irbCfg  map[uint16]*BDIRBExportConfig
 	// An ES can have several old RDs awaiting withdrawal, even after deletion.
 	// Index them by ESI so deleting one segment only retries its own routes.
-	rt4Retry map[[bpf.ESILen]byte]map[string]struct{}
+	rt4Retry   map[esiID]map[string]error
+	rt4Adds    map[esiID]error
+	links      map[esiID]*dfLink
+	unreadable bool
 	// es maps a locally-attached Ethernet Segment ID to the RD and address its
 	// RT4 was advertised with, so DisableES can build the withdraw key and
 	// EnableES can tell a changed address. RT4 carries no SRv6 SID, so there is
@@ -212,7 +215,9 @@ func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manag
 		bdsByRD:  make(map[string]map[uint16]struct{}),
 		irbCfg:   make(map[uint16]*BDIRBExportConfig),
 		es:       make(map[[bpf.ESILen]byte]esAdvert),
-		rt4Retry: make(map[[bpf.ESILen]byte]map[string]struct{}),
+		rt4Retry: make(map[esiID]map[string]error),
+		rt4Adds:  make(map[esiID]error),
+		links:    make(map[esiID]*dfLink),
 	}
 }
 
@@ -318,9 +323,16 @@ func (e *EVPNExporter) EnableESWithDF(esi [bpf.ESILen]byte, rd string, localPE [
 	return e.ConfigureES(esi, rd, localPE, rfc, false)
 }
 
-// ConfigureES publishes the committed segment. For automatic A-D, link
-// changes drive RT4 and its DF timer as well as both forms of RT1.
+// ConfigureES uses the default link policy.
 func (e *EVPNExporter) ConfigureES(esi esiID, rd string, localPE [16]byte, rfc, auto bool) error {
+	return e.ConfigureESLinks(esi, rd, localPE, rfc, auto, "auto")
+}
+
+// ConfigureESLinks retains the desired RT4 independently of its publication.
+func (e *EVPNExporter) ConfigureESLinks(esi esiID, rd string, localPE [16]byte, rfc, auto bool, policy string) error {
+	if err := evpn.ValidateDFLinkTracking(policy, auto); err != nil {
+		return err
+	}
 	if err := evpn.ValidateESI(esi); err != nil {
 		return fmt.Errorf("ESI %s is not advertised: %w", bpf.FormatESI(esi), err)
 	}
@@ -340,10 +352,24 @@ func (e *EVPNExporter) ConfigureES(esi esiID, rd string, localPE [16]byte, rfc, 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if auto {
-		return e.configureADLocked(esi, rd, src, rfc)
+		if _, ok := e.evpn.(adSpeaker); !ok || esi == (esiID{}) {
+			return errors.New("automatic RT1 requires an A-D speaker and a nonzero ESI")
+		}
+	}
+	d := e.links[esi]
+	if d == nil {
+		d = &dfLink{lastReason: "initial"}
+		e.links[esi] = d
+	}
+	d.want = esAdvert{rd: rd, localPE: src, rfc: rfc}
+	d.policy = policy
+	if auto {
+		return e.configureADLocked(esi, rd, rfc)
 	}
 	e.stopADLocked(esi)
-	return e.pushRT4Locked(esi, rd, src, rfc)
+	// Explicit ordinary upserts have always refreshed their route in place.
+	_, err = e.reconcileRT4Locked(esi, true)
+	return err
 }
 
 func (e *EVPNExporter) pushRT4Locked(esi esiID, rd string, src netip.Addr, rfc bool) error {
@@ -391,7 +417,7 @@ func (e *EVPNExporter) pushRT4Locked(esi esiID, rd string, src netip.Addr, rfc b
 		e.withdrawRT4Locked(esi, prev.rd)
 	}
 	e.es[esi] = esAdvert{rd: rd, localPE: src, rfc: rfc}
-	e.logger.Info("ethernet segment enabled for EVPN RT4 auto advertise",
+	e.logger.Info("advertised Ethernet Segment RT4",
 		zap.String("esi", bpf.FormatESI(esi)), zap.String("rd", rd),
 		zap.String("local_pe", src.String()), zap.String("es_import_rt", esImportRT))
 	return nil
@@ -401,6 +427,8 @@ func (e *EVPNExporter) pushRT4Locked(esi esiID, rd string, src netip.Addr, rfc b
 func (e *EVPNExporter) DisableES(esi [bpf.ESILen]byte) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	delete(e.links, esi)
+	delete(e.rt4Adds, esi)
 	e.retryESWithdrawalsLocked(esi)
 	e.stopADLocked(esi)
 	e.disableESLocked(esi)
@@ -785,6 +813,8 @@ func (e *EVPNExporter) SIDsForBD(bdID uint16) []string {
 func (e *EVPNExporter) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	clear(e.links)
+	clear(e.rt4Adds)
 	for id := range e.ad.segments {
 		e.removeADLocked(id)
 	}
@@ -812,6 +842,8 @@ func (e *EVPNExporter) Detach() {
 	clear(e.bds)
 	clear(e.bdsByRD)
 	clear(e.irbCfg)
+	clear(e.links)
+	clear(e.rt4Adds)
 	clear(e.rt4Retry)
 	clear(e.es)
 	e.ad = newADState()
@@ -932,7 +964,7 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 func (e *EVPNExporter) WithdrawGoneMACs() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.retryRT4WithdrawalsLocked()
+	e.retryRT4Locked()
 	e.retryADLocked()
 	for _, bdID := range slices.Sorted(maps.Keys(e.bds)) {
 		st := e.bds[bdID]
@@ -1153,7 +1185,7 @@ func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey
 		return nil
 	}
 	r := e.macRouteLocked(st, key, origin)
-	if d.segment && e.reservedMACLocked(key) {
+	if e.reservedMACLocked(key, d.segment) {
 		return nil
 	}
 	origin, err := e.pushMACLocked(bdID, key, r, d.segment, was, origin)

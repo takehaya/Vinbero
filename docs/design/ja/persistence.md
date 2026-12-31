@@ -147,8 +147,10 @@ config が宣言する member は、別の master があっても config の dev
 #### 外した member を戻す
 
 warning には、port を記録どおりの device に戻すコマンド (`join`) と、起動のたびに戻すための config の項目 (`in_config`) を示します。
+起動後は、起動時の config と設定が違っていても、現在の VRF が unreachable default を使わない場合に `vrf create` コマンドに `--no-unreachable-default` が付きます。
 外した member は、戻さないかぎり、次に host を再起動した後も外れたままです。
-`vinbero vrf show` は外した member を表示します (`VrfShow` の `dropped_members`)。コマンドか config で port をいずれかの device に入れるか、vinberod を次に起動するまで表示します。この一覧は保存しないため、次の起動の後は、外したときの log にしか残りません。
+`vinbero vrf show` は外した member を表示します (`VrfShow` の `dropped_members`)。コマンドか config で port をいずれかの device に入れるか、`vinbero vrf bridge-member-remove` でその bridge から外すか、vinberod を次に起動するまで表示します。この一覧は保存しないため、次の起動の後は、外したときの log にしか残りません。
+起動中に `bridge-member-remove` で一覧から最後の member を外し、変更の保存に失敗した場合、vinberod は起動完了時にもう一度保存します。
 手作業 (`ip link set master`) で戻した port は記録されず、次に host を再起動した後は外れたままです。記録されている port は、`vinbero --json vrf show` の `members` で確認できます。
 
 AC が別の VRF にあるあいだは、コマンドで戻しても次の host の再起動までしか続きません。再起動後も戻すには、次のいずれかを行ってください。
@@ -321,7 +323,17 @@ locator の作成時は SID 一覧を確認し、名前と prefix を予約し�
 該当する segment ごとに、保存した設定に `--auto-esi-routes=false` を指定して `vinbero es create` を再実行します。
 RFC 方式で DF を選出している場合は、広告を止める前に `--df-election legacy` も指定します。
 `vinbero es list` で設定を確認してから、自動広告または BGP を無効にします。
-`auto_esi_routes` が有効で segment に point-to-point 回線がない場合は、`legacy` でも回線が稼働するまで RT4 を広告しません。
+既存の記録でも新規作成時でも、`df_link_tracking` の既定値は `auto` で、この場合は項目を保存しません。
+`on` と `off` を指定すると項目を保存するため、この項目を読める版が必要です。
+旧版に戻す前に、保存した設定に `--df-link-tracking auto` を指定して再作成し、この項目を取り除いてください。
+Ethernet A-D を自動広告する segment には `off` を指定できません。
+
+回線の稼働状態や過去の所属は保存しません。
+起動時に exporter は segment より先に回線を読み込むため、追跡対象の bridge 回線がすべて停止していれば RT4 を広告しません。
+`auto` では、最後の device が消えると回線の記録も消えて RT4 の広告が再開することがあります。
+稼働中の bridge 回線を必須にするには `on` を指定してください。
+graceful restart では経路を取り下げません。
+停止中に回線が切れると、再起動するか保持期限が切れるまでほかの PE に古い RT4 が残ることがあります。
 通常の起動では、最初の End-of-RIB までに segment、回線、binding、学習済みの local MAC から自動広告する経路を組み立て直します。
 graceful restart では pin 済みの service SID のうち引き継げるものを使います。自動広告する経路自体は保存しません。
 
@@ -340,7 +352,7 @@ graceful restart では pin 済みの service SID のうち引き継げるもの
 ]
 ```
 
-`rfc7432` 方式を選んだ segment では `df_election` を、ID を指定した回線では `df_id` を `state.json` に保存します。旧版はこの 2 項目を読めないため、旧版へ戻す前に方式を `legacy` に戻して ID 指定を解除してください。自 PE が接続する `rfc7432` の segment がある場合、起動時にも BGP、EVPN auto-advertise、RD が必要です。復元した回線の ID が不正であれば警告を出し、その BD では非 DF として扱います。前回の entry を再利用できる場合、最初の EVPN End-of-RIB か再起動時の掃除、あるいは運用者による差し替えまで前回の N と順位を保ちます。その間に表示する origin は、再受信済み分と自 PE のアドレスです。再利用できない場合は、RT4 の広報から 3 秒間は非 DF として扱います。
+`rfc7432` 方式を選んだ segment では `df_election` を、ID を指定した回線では `df_id` を `state.json` に保存します。旧版はこの 2 項目を読めないため、旧版へ戻す前に方式を `legacy` に戻して ID 指定を解除してください。自 PE が接続する `rfc7432` の segment がある場合、起動時にも BGP、EVPN auto-advertise、RD が必要です。復元した回線の ID が不正であれば警告を出し、その BD では非 DF として扱います。前回の entry を再利用できる場合、最初の EVPN End-of-RIB か再起動時の掃除、あるいは運用者による差し替えまで前回の N と順位を保ちます。その間に表示する origin は、再受信済み分と自 PE のアドレスです。保持中に回線の停止で RT4 を取り下げると、前回の順位を消します。保持が終了し、かつ RT4 の再広報から 3 秒が経過するまで、自 PE は非 DF のままです。前回の entry を再利用できない場合は、RT4 の広報から 3 秒間は非 DF として扱います。
 
 `legacy` 方式の `df_pe_src_addr` には、operator が `es create`、`df-set`、`df-clear` で指定した DF を保存します。BGP の DF 選出が決めた DF は保存しません。起動時は記録した DF を `esi_map` に書き込み、他の PE から RT4 を受信するまでその DF を維持します。後述の graceful restart で前回の DF を保持する場合、記録済み DF が効くのは保持終了後に他 PE の RT4 を一度も受けていないときだけです。ただし前回の run ですでにその DF が効いていた場合は例外です。例外として、EVPN auto-advertise が有効で `rd` を持つ segment では、ESI が検証を通る限り起動時に BGP の DF 選出が DF を決めます。仕様は [srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) を参照してください。`rd` は RT4 の auto-advertise に使う値であり、`esi_map` には保存されないため `state.json` にだけ残ります。
 
@@ -350,7 +362,7 @@ Ethernet Segment は `pin_maps` の有無にかかわらず `state.json` から�
 
 - 復元は state 読み込みの直後、L2 headend 回線の復元より前に実行します。VRF table の reconcile、EVPN の掃除、XDP attach、BGP より前であるため、ESI を持つ回線の最初のフレームから split horizon と DF 判定が効き、BGP の DF 選出も最初の RT4 から local attach を認識できます。
 - Ethernet Segment の記録は interface を持たないため、照合せずそのまま復元します。ESI を持つ回線は回線側の照合規則 (ifindex、名前、MAC の一致) で復元可否が決まるため、interface が消えて回線が戻らなくても Ethernet Segment は残ります。稼働中に interface を削除した場合も同じです。
-- `legacy` かつ BGP 有効の起動では、peer 追加前に local attach の Ethernet Segment の DF を選び直し (graceful restart で保持するものを除く)、EVPN auto-advertise が有効で `rd` を持つものの RT4 を広告します。これは `es create` の直後と同じ動作です。
+- `legacy` かつ BGP 有効の起動では、graceful restart で保持している場合を除き、peer 追加前に local attach の Ethernet Segment の DF を選び直します。RD がある場合は `es create` と同じ [RT4 の広告条件](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) を適用します。
 - `state.json` の Ethernet Segment や L2 headend 回線の ESI が規定の形式 ([srv6_bgp.md](srv6_bgp.md) の ESI type 別レイアウト) を満たさなくても起動は止めません。data plane へ復元したうえで ESI を含む警告を出力し、起動時の DF 選出と RT4 広告は行いません。他 PE の RT4 受信時の DF 選出は通常どおり動作します。type 6 以上の ESI を GoBGP の受信側が通すためです。該当の記録は `vinbero es delete` (回線は `hl2 delete`) で削除し、正しい ESI で作り直してください。
 
 `legacy` 方式で `pin_maps.enabled: true` と BGP および `graceful_restart` を有効にした場合、前回の run が attach したまま残した program が `esi_map` と `esi_peer_map` を使っているとき (`links/progs/` の下にも pin されます。[XDP program の attach](#xdp-program-の-attach) を参照) は、次の規則で中身を保持します。

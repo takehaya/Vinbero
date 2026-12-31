@@ -41,8 +41,13 @@ clean: ## Remove build related file
 	rm -fr ./out/bin
 
 ## Test:
+.PHONY: test-cli-deps
+test-cli-deps: ## Check that the CLI does not link the plugin runtime
+	@deps="$$($(GOCMD) list -deps ./cmd/vinbero)" || exit 1; \
+		printf '%s\n' "$$deps" | awk '/^github[.]com\/tetratelabs\/wazero(\/|$$)/ { print "vinbero links " $$0; exit 1 }'
+
 .PHONY: test-runnable
-test-runnable: ## check no panic at init()
+test-runnable: test-cli-deps ## check no panic at init()
 	@for file in $(TARGETS); do \
 		echo [test] $$file; \
 		./out/bin/$$file -v; \

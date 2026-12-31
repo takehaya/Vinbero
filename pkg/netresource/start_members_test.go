@@ -419,6 +419,13 @@ func TestCreateAgainAfterTheStart(t *testing.T) {
 				if in := recordsOf(m, "sp0"); !slices.Equal(in, []string{r.device}) || masterOf(t, "sp0") != linkIndex(t, r.device) {
 					t.Errorf("after a create that names %s sp0 has master %d and is recorded in %v", name, masterOf(t, "sp0"), in)
 				}
+				// The port already belongs to this device. Repeating the
+				// call without naming it must keep that explicit choice.
+				if logs := again(); logs.Len() != 0 {
+					t.Errorf("already joined: warnings %+v", logs.All())
+				}
+				wantOnlyIn(t, m, "sp0", r.device)
+				wantDropped(t, m)
 				setMaster(t, "sp0", "")
 			}
 		})
@@ -640,6 +647,38 @@ func TestACsOfStackedVLANDevices(t *testing.T) {
 		if got, err := o.acVRFsOf(links[i]); err != nil || !slices.Equal(got, want) {
 			t.Errorf("%s: %v (%v), want %v", links[i].Attrs().Name, got, err, want)
 		}
+	}
+}
+
+func TestACOfVLANDeviceWithoutParentIndex(t *testing.T) {
+	byIndex := linkByIndex
+	t.Cleanup(func() { linkByIndex = byIndex })
+	linkByIndex = func(i int) (netlink.Link, error) {
+		t.Fatalf("looked up parent ifindex %d", i)
+		return nil, nil
+	}
+	o := portOwners{vrfsOf: acsOf(map[acKey]string{{"v7", 0}: "own"})}
+	vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "v7", NetNsID: -1}, VlanId: 7}
+	if got, err := o.acVRFsOf(vlan); err != nil || !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("ACs = %v, %v", got, err)
+	}
+}
+
+// A stale bridge record can have the same device name as a VRF record.
+// A plan for the VRF must only change that record.
+func TestLeavePlannedMatchesDeviceKind(t *testing.T) {
+	m := newTestManager(t)
+	m.state.Bridges = []ManagedBridge{{Name: "blue", Members: []string{"sp0"}}}
+	m.state.VRFs = []ManagedVrf{{Name: "blue", Members: []string{"sp0"}}}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.leavePlannedLocked(memberPlan{left: []leftPort{{
+		list: memberList{device: "blue"},
+		port: memberPort{name: "sp0", link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0"}}},
+		vrfs: []string{"tenant-b"},
+	}}})
+	if len(m.state.VRFs[0].Members) != 0 || !slices.Equal(m.state.Bridges[0].Members, []string{"sp0"}) {
+		t.Errorf("VRF members %v, bridge members %v", m.state.VRFs[0].Members, m.state.Bridges[0].Members)
 	}
 }
 
@@ -988,6 +1027,36 @@ func TestJoinOfAPortWithItsACElsewhere(t *testing.T) {
 	}
 }
 
+func TestRemoveBridgeMemberKeepsDroppedVRFPort(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	m.state.Bridges = []ManagedBridge{{Name: "blue"}}
+	m.state.VRFs = []ManagedVrf{{Name: "blue", Members: []string{"sp0"}}}
+	m.mu.Lock()
+	m.leavePlannedLocked(memberPlan{left: []leftPort{{
+		list: memberList{device: "blue"},
+		port: memberPort{name: "sp0", link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "sp0"}}},
+		vrfs: []string{"tenant-b"},
+	}}})
+	m.mu.Unlock()
+	if err := m.RemoveBridgeMember("blue", "sp0"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.DroppedMembers(); len(got) != 1 || got[0].Device != "blue" || got[0].Name != "sp0" {
+		t.Errorf("dropped VRF member lost on bridge removal: %v", got)
+	}
+	// Before StartComplete, a failed start must leave the original
+	// VRF member on disk without adding it to the bridge.
+	saved, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vrfs, bridges := saved.RecordedMembers()
+	if !slices.Equal(vrfs["blue"], []string{"sp0"}) || len(bridges["blue"]) != 0 {
+		t.Errorf("saved VRF members %v, bridge members %v", vrfs, bridges)
+	}
+}
+
 // The start's list of dropped members forgets a port that joined a device,
 // whatever happens to it later, and those of a deleted device.
 func TestDroppedMemberIsForgotten(t *testing.T) {
@@ -1000,6 +1069,11 @@ func TestDroppedMemberIsForgotten(t *testing.T) {
 		name, kind string
 		then       func(*testing.T, *ResourceManager)
 	}{
+		{"removed under its other name", "bridge member", func(t *testing.T, m *ResourceManager) {
+			if err := m.RemoveBridgeMember("br-a", "sp0"); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"joined under its other name", "bridge member", join},
 		{"joined without the recorded name", "bridge member", func(t *testing.T, m *ResourceManager) {
 			port, err := netlink.LinkByName("sp0")
@@ -1100,4 +1174,45 @@ func linkIndex(t *testing.T, name string) int {
 		t.Fatal(err)
 	}
 	return l.Attrs().Index
+}
+
+// The RPC listener starts just before StartComplete. Removing the last
+// dropped port in that window must not lose the startup save on a write error.
+func TestStartCompleteRetriesDroppedPortRemoval(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "sp0")
+	recordPort(t, m, "bridge member", "sp0")
+	setMaster(t, "sp0", "")
+	next, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.SetConfigPorts(ConfigPorts{Members: map[string][]string{"br-b": {"sp0"}}})
+	if err := next.Reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if got := next.DroppedMembers(); len(got) != 1 || got[0].Name != "sp0" {
+		t.Fatalf("dropped members = %v", got)
+	}
+	fail := true
+	writeHook(t, func([]byte) error {
+		if fail {
+			return errors.New("state write failed")
+		}
+		return nil
+	})
+	if err := next.RemoveBridgeMember("br-a", "sp0"); !errors.Is(err, ErrPersist) {
+		t.Fatalf("remove: %v, want ErrPersist", err)
+	}
+	wantDropped(t, next)
+	fail = false
+	next.StartComplete()
+	saved, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in := recordsOf(saved, "sp0"); len(in) != 0 {
+		t.Errorf("removed port still recorded in %v", in)
+	}
 }

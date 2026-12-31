@@ -114,7 +114,9 @@ func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
 const maxRetries = 1024
 
 // settleHosts does for the hosts of an unknown circuit what cannot wait for the
-// FDB pass, which runs only every few minutes. The caller must not hold e.mu.
+// FDB pass, which runs only every few minutes. It covers domains without a known
+// circuit too: a failed read at startup leaves the circuit list empty. The
+// caller must not hold e.mu.
 func (e *EVPNExporter) settleHosts() {
 	e.mu.Lock()
 	defer e.mu.Unlock()

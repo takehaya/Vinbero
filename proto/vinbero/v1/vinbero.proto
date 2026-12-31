@@ -645,8 +645,7 @@ message EthernetSegment {
   // Segment route). When set together with local_attached=true and EVPN
   // auto-advertise on, the daemon originates the RT4 automatically (the
   // ES-Import route target is derived from the ESI). Empty disables RT4
-  // auto-advertise for this ES. With auto_esi_routes, RT4 waits for a
-  // running circuit unless the segment has a point-to-point circuit.
+  // auto-advertise for this ES. See df_link_tracking for link loss.
   // The same RD identifies the per-ES RT1.
   string rd = 6;
   // Omission keeps the previous mode, defaulting to legacy on creation.
@@ -669,6 +668,20 @@ message EthernetSegment {
   optional bool auto_esi_routes = 15;
   // Output only. Why the segment's automatic routes are incomplete.
   string auto_esi_routes_error = 16;
+  // auto (default), on or off. Omit on update to keep the previous policy.
+  // auto tracks known bridge circuits. Automatic ESI routes require tracking
+  // even before the first circuit, except for point-to-point only segments.
+  optional string df_link_tracking = 17;
+  // Output only. When untracked, the reason explains the fallback.
+  bool df_link_tracked = 18;
+  string df_link_reason = 19;
+  uint32 running_bridge_circuits = 20;
+  uint32 bridge_circuits = 21;
+  bool rt4_advertised = 22;
+  // Output only. Pending operations include their RD and latest error.
+  string rt4_pending = 23;
+  // Output only. The recorded legacy DF when election chose a different PE.
+  string replaced_df_pe_src_addr = 24;
 }
 
 message EsCreateRequest {
@@ -692,6 +705,7 @@ message EsListResponse {
   repeated EthernetSegment entries = 1;
   bool supports_df_election = 2;
   bool supports_auto_esi_routes = 3;
+  bool supports_df_link_tracking = 4;
 }
 
 message EsSetDfRequest {
@@ -756,7 +770,8 @@ message Vrf {
   // at its start, or in a repeated VrfCreate or VrfBridgeAttach that did not
   // name them, because the port belongs elsewhere. Unless a command or the
   // config joins one again, it stays out after a reboot of the host too. Listed
-  // until the port joins a device again or the daemon starts again.
+  // until the port joins a device again, VrfBridgeMemberRemove removes
+  // it from this bridge, or the daemon starts again.
   // Server-reported (VrfCreate, VrfBridgeAttach, VrfShow).
   repeated DroppedMember dropped_members = 13;
 }

@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vinbero"
@@ -56,7 +57,8 @@ type recordingES struct {
 	localPE           [bpf.IPv6AddrLen]byte // of the last EnableES
 }
 
-func (r *recordingES) ConfigureES(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _, _ bool) error {
+func (*recordingES) DFLinkStatus([10]byte) export.DFLinkStatus { return export.DFLinkStatus{} }
+func (r *recordingES) ConfigureESLinks(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte, _, _ bool, _ string) error {
 	r.enabled++
 	r.localPE = localPE
 	return r.fail

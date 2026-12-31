@@ -55,6 +55,9 @@ Docker、`containerlab`、`sudo` に加え、`ce-mh` 用の `bonding` カーネ�
 
 ## 構成の仕組み
 
+この構成では `es create` で `--rd` を指定せず、RT4 を手動で広告します。
+`--df-link-tracking` を指定しても、回線の停止時にこの手動経路は取り下げられません。
+
 multi-home する PE（`pe1` と `pe2`）は、`pe*/start.sh` と `pe*/vinbero.yml` で次のように構成します。
 
 - ES 側の customer ポート（`eth2`）を bd 100 に bridge し、`vbctl es create --esi <ESI> --local-attached --local-pe <encap source> --mode ALL_ACTIVE` で Ethernet Segment を登録します。あわせて `hl2` headend に同じ ESI を付けて TX/RX split-horizon に使います。

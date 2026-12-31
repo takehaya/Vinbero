@@ -612,7 +612,8 @@ type recordedACs struct{ bds []uint16 }
 func (s *recordedACs) CircuitChanged(_ uint32, _, bd uint16, _ [10]byte, _ bool) {
 	s.bds = append(s.bds, bd)
 }
-func (*recordedACs) CircuitPortChanged(uint32, bool) {}
+func (*recordedACs) CircuitUnknown(uint32, uint16, uint16, [10]byte, bool) {}
+func (*recordedACs) CircuitPortChanged(uint32, bool)                       {}
 
 func TestAutoESICircuitCommit(t *testing.T) {
 	l := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}

@@ -16,16 +16,18 @@ func (e *EVPNExporter) withdrawRT4Locked(esi [bpf.ESILen]byte, rd string) {
 	err := e.evpn.WithdrawEVPNEthernetSegment(context.Background(), key)
 	if err == nil {
 		e.finishRT4WithdrawalLocked(esi, rd, "pending RT4 withdrawal succeeded")
+		e.legacyRT4ChangedLocked(esi, rd)
 		return
 	}
-	if _, pending := e.rt4Retry[esi][rd]; pending {
-		return
-	}
+	_, pending := e.rt4Retry[esi][rd]
 	if e.rt4Retry[esi] == nil {
-		e.rt4Retry[esi] = make(map[string]struct{})
+		e.rt4Retry[esi] = make(map[string]error)
 	}
-	e.rt4Retry[esi][rd] = struct{}{}
-	e.logger.Warn("RT4 withdrawal pending, will retry on the next FDB pass",
+	e.rt4Retry[esi][rd] = err
+	if pending {
+		return
+	}
+	e.logger.Warn("RT4 withdrawal pending, will retry in one second",
 		zap.String("esi", bpf.FormatESI(esi)), zap.String("rd", rd), zap.Error(err))
 }
 

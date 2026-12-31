@@ -187,6 +187,9 @@ func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 			e.RuntimeMembers = slices.DeleteFunc(e.RuntimeMembers, isMember)
 		}
 	}
+	m.leftMembers = slices.DeleteFunc(m.leftMembers, func(left leftMember) bool {
+		return left.bridge && left.Device == bridge && slices.ContainsFunc(left.names, isMember)
+	})
 	g := m.stageLocked()
 	m.mu.Unlock()
 	if err := m.waitDurable(g); err != nil {
