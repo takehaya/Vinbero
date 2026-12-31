@@ -662,6 +662,42 @@ func TestDeviceIngressRetryLinkRead(t *testing.T) {
 	}
 }
 
+// The interface loses the name after it was looked up: the attach would
+// record it under another interface's name.
+func TestDeviceIngressNameMovesDuringLookup(t *testing.T) {
+	v, _, ops := newIngressDevice(t)
+	v.ingress.lookup = func(idx uint32) (vrf.Links, error) {
+		renameIface(ops.fakeLinkOps, "p4", "p5")
+		return ops.lookup(idx)
+	}
+	if _, err := v.AttachDevice("p4", ""); !errors.Is(err, vrf.ErrIngressChanged) || ops.attaches != 0 || ops.live() != 0 {
+		t.Fatalf("attach = %v, calls %v; want it refused without a program", err, ops.calls)
+	}
+}
+
+// A port whose name and altname are ACs of two VRFs on one VLAN has no single
+// tenant, so its attach is refused.
+func TestDeviceIngressTwoVRFsClaimThePort(t *testing.T) {
+	v, m, ops := newIngressDevice(t)
+	delete(ops.ifindexes, "p4")
+	addIngressAC(t, m, ops, "other", 0, true)
+	for tenant, name := range map[string]string{"tenant": "p4", "tenant-b": "alt4"} {
+		if _, err := m.AddAC(tenant, vrf.AC{Interface: name}); err != nil {
+			t.Fatal(err)
+		}
+		m.MarkRuntimeAC(tenant, vrf.AC{Interface: name}, false)
+	}
+	if err := m.Reconcile(ops.resolve, ops); err != nil {
+		t.Fatal(err)
+	}
+	ops.ifindexes["p4"], ops.ifindexes["alt4"] = 10, 10
+	ops.altnames = map[string]bool{"alt4": true}
+	_, err := v.AttachDevice("p4", "")
+	if err == nil || !strings.Contains(err.Error(), "already claimed by vrf_id") || ops.attaches != 0 {
+		t.Fatalf("attach = %v, calls %v; want it refused without a program", err, ops.calls)
+	}
+}
+
 func TestDeviceIngressRenameDuringReconcile(t *testing.T) {
 	for _, phase := range []string{"repair", "full", "detached", "old-name"} {
 		t.Run(phase, func(t *testing.T) {

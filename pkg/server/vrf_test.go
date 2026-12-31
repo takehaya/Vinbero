@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
@@ -34,10 +37,14 @@ type fakeProgrammer struct {
 	irbEnabled  bool
 	irbErr      error
 	calls       int
+	onIngress   func() // runs during SetIngressVrf
 }
 
 func (f *fakeProgrammer) SetIngressVrf(mapping map[bpf.IngressACKey]uint32) error {
 	f.mapping = mapping
+	if f.onIngress != nil {
+		f.onIngress()
+	}
 	return nil
 }
 
@@ -2602,6 +2609,51 @@ func TestVrfServer_ShowTableHeldOpen(t *testing.T) {
 	}
 	if !strings.Contains(got["vrf-a"], "{eth6, vlan 0}") || got["vrf-o"] != "" {
 		t.Errorf("table_held_open = %v, want the circuit on vrf-a only", got)
+	}
+}
+
+// VrfShow reports the members the start dropped on the VRF whose device or
+// bridge recorded them.
+func TestVrfServer_ShowDroppedMembers(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	ctx := context.Background()
+	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "vrf-a", TableId: 600}, {Name: "vrf-b", TableId: 601}}})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	if _, err := s.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{VrfName: "vrf-a", Bridge: &v1.Bridge{Name: "br-a", BdId: 100}})); err != nil {
+		t.Fatal(err)
+	}
+	s.SetDroppedMembers(func() []netresource.DroppedMember {
+		return []netresource.DroppedMember{
+			{Device: "br-a", Name: "eth7", Reason: "its AC is in VRF vrf-b"},
+			{Device: "vrf-a", Name: "eth6", Reason: "it has another master, br-op"},
+			{Device: "br-gone", Name: "eth8"},
+		}
+	})
+	resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, v := range resp.Msg.Vrfs {
+		for _, d := range v.DroppedMembers {
+			got[v.Name] += d.InterfaceName + " of " + d.Device + ": " + d.Reason + "; "
+		}
+	}
+	if want := "eth6 of vrf-a: it has another master, br-op; eth7 of br-a: its AC is in VRF vrf-b; "; got["vrf-a"] != want || len(got) != 1 {
+		t.Errorf("dropped_members = %v, want %q on vrf-a only", got, want)
+	}
+}
+
+func TestServerShowsTheStartsDroppedMembers(t *testing.T) {
+	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(&config.Config{}, nil, resMgr, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
+	s.Setup()
+	if s.vrfSrv.dropped == nil {
+		t.Error("the VRF service does not list the members the start dropped")
 	}
 }
 

@@ -226,28 +226,30 @@ func (m *ResourceManager) EnslavedRuntimeMembers(bridge string) ([]string, error
 }
 
 // enslaveRuntimeMembers re-enslaves a reconciled bridge's runtime members
-// and returns the ones to keep. A runtime member that is gone, or whose name
-// now belongs to a port enslaved elsewhere, is dropped with a warning: its
-// workload went away while the daemon was down, and that must not block the
-// boot. A member that fails for another reason (a lookup or enslave error)
-// is kept with a warning, so a transient failure does not forget it; the
-// next start tries again. Called by Reconcile with m.mu held.
-func (m *ResourceManager) enslaveRuntimeMembers(bridge string, ifindex uint32, members []string) []string {
-	if len(members) == 0 {
-		return members
+// and drops the ones not to keep from its record. A runtime member that is
+// gone, or whose name now belongs to a port enslaved elsewhere, is dropped
+// with a warning: its workload went away while the daemon was down, and that
+// must not block the boot. A member that fails for another reason (a lookup
+// or enslave error) is kept with a warning, so a transient failure does not
+// forget it; the next start tries again. Called by Reconcile with m.mu held.
+func (m *ResourceManager) enslaveRuntimeMembers(b *ManagedBridge) {
+	bridge := b.Name
+	if len(b.RuntimeMembers) == 0 {
+		return
 	}
-	br, err := netlink.LinkByIndex(int(ifindex))
+	br, err := netlink.LinkByIndex(int(b.Ifindex))
 	if err != nil {
 		m.logger.Warn("Reconcile: bridge lookup failed; keeping its runtime members unenslaved",
 			zap.String("bridge", bridge), zap.Error(err))
-		return members
+		return
 	}
-	kept := make([]string, 0, len(members))
-	for _, member := range members {
+	l := memberList{device: bridge, vrf: b.VRF, bridge: true, runtime: true, names: &b.RuntimeMembers}
+	for _, member := range slices.Clone(b.RuntimeMembers) {
 		port, err := netlink.LinkByName(member)
 		if errors.As(err, &netlink.LinkNotFoundError{}) {
 			m.logger.Warn("Reconcile: dropping vanished bridge member",
 				zap.String("bridge", bridge), zap.String("member", member))
+			b.RuntimeMembers = slices.DeleteFunc(b.RuntimeMembers, func(n string) bool { return n == member })
 			continue
 		}
 		if err == nil {
@@ -256,14 +258,10 @@ func (m *ResourceManager) enslaveRuntimeMembers(bridge string, ifindex uint32, m
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrEnslavedElsewhere):
-			m.logger.Warn("Reconcile: dropping bridge member",
-				zap.String("bridge", bridge), zap.String("member", member), zap.Error(err))
-			continue
+			m.leaveInMasterLocked(l, memberPort{name: member, link: port})
 		default:
 			m.logger.Warn("Reconcile: bridge member not enslaved; keeping it for the next start",
 				zap.String("bridge", bridge), zap.String("member", member), zap.Error(err))
 		}
-		kept = append(kept, member)
 	}
-	return kept
 }

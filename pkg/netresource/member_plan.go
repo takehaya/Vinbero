@@ -138,34 +138,40 @@ func linkNames(link netlink.Link) []string {
 // memberList is one list of member names in a record of the state.
 type memberList struct {
 	device  string // the bridge or VRF the record is of
-	runtime bool   // the bridge's RuntimeMembers
+	vrf     string // its VRF; "" for a bridge recorded without an owner
+	bridge  bool
+	runtime bool // the bridge's RuntimeMembers
 	names   *[]string
 }
 
 // memberListsLocked returns every member list of the state, in the order
 // Reconcile restores them. The caller holds m.mu and uses them under it.
-func (m *ResourceManager) memberListsLocked() []memberList {
+func (m *ResourceManager) memberListsLocked() []memberList { return memberLists(m.state) }
+
+func memberLists(s *ManagedState) []memberList {
 	var out []memberList
-	for i := range m.state.Bridges {
-		b := &m.state.Bridges[i]
-		out = append(out, memberList{device: b.Name, names: &b.Members},
-			memberList{device: b.Name, runtime: true, names: &b.RuntimeMembers})
+	for i := range s.Bridges {
+		b := &s.Bridges[i]
+		out = append(out, memberList{device: b.Name, vrf: b.VRF, bridge: true, names: &b.Members},
+			memberList{device: b.Name, vrf: b.VRF, bridge: true, runtime: true, names: &b.RuntimeMembers})
 	}
-	for i := range m.state.VRFs {
-		v := &m.state.VRFs[i]
-		out = append(out, memberList{device: v.Name, names: &v.Members})
+	for i := range s.VRFs {
+		v := &s.VRFs[i]
+		out = append(out, memberList{device: v.Name, vrf: v.Name, names: &v.Members})
 	}
 	return out
 }
 
 // dropFromOthersLocked drops the ports device has now from the records of
 // every other bridge and VRF. A port has one master, so a second record of
-// it would move it back at the next start. The caller holds m.mu and stages
-// the change together with device's own record.
+// it would move it back at the next start. Nor are they members the start
+// dropped any more. The caller holds m.mu and stages the change together with
+// device's own record.
 func (m *ResourceManager) dropFromOthersLocked(device string, ports []memberPort) {
 	lists := m.memberListsLocked()
 	for _, p := range ports {
 		names := p.names()
+		m.portJoinedLocked(names)
 		for _, l := range lists {
 			if l.device == device {
 				continue

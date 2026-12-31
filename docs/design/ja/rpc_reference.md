@@ -323,7 +323,7 @@ Connect Go の JSON コーデックは既定で `protojson.UnmarshalOptions{Disc
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | `name` に ingress AC（`VrfAc{interface_name, vlan, remove_with_interface}`）を追加し、未作成 VRF なら作成して `vrf` を返す |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | `name` から指定の ingress AC を削除 |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | グローバル ingress policy（`VrfPolicy{default_deny, deny_action}`、`default_deny` 必須、`deny_action` は `"drop"` 既定または `"pass"`）を全体置換 |
-| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | 全 VRF の全 facet とグローバル `policy` を返す。`skip_member_check: true` でホスト全 interface 走査と `members_without_ac` 計算を省略 |
+| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | 全 VRF の全 facet とグローバル `policy` を返す。`skip_member_check: true` でホスト全 interface 走査と `members_without_ac` 計算を省略。`dropped_members` は[直近の起動で外した member](persistence.md#外した-member-を戻す) |
 | `VrfIrbAttach` | `VrfIrbAttachRequest` / `VrfIrbAttachResponse` | `vrf_name` の bridge facet に `VrfIrb`（`l3_vrf`、`anycast_mac`、`anycast_ipv4`、`anycast_ipv6`、`mode`: `"symmetric"` / `"asymmetric"`、`arp_nd_suppression`）を接続し `vrf` を返す |
 | `VrfIrbDetach` | `VrfIrbDetachRequest` / `VrfIrbDetachResponse` | `vrf_name` から IRB facet を切り離す |
 | `VrfIrbList` | `VrfIrbListRequest` / `VrfIrbListResponse` | 全 IRB 設定を `VrfIrbEntry`（`vrf_name`、`bridge_name`、`bd_id`、`svi_ifindex`、`l3_vrf_id`、`irb`）一覧で返す |

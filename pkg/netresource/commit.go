@@ -137,7 +137,7 @@ const statePrettyLimitBytes = 64 * 1024
 // The caller holds mu.
 func (m *ResourceManager) marshalLocked() ([]byte, uint64, error) {
 	gen := m.staged.Load()
-	data, err := marshalState(m.state)
+	data, err := marshalState(m.withLeftMembersLocked())
 	return data, gen, err
 }
 

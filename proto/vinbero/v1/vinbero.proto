@@ -743,6 +743,18 @@ message Vrf {
   // start that finds none. Server-reported (VrfShow).
   string table_held_open = 11;
   VrfIrb irb = 12; // Symmetric EVPN IRB facet; unset = none
+  // Members the daemon's start dropped from the record of this VRF's device or
+  // bridge, because the port belongs elsewhere. Unless a command or the config
+  // joins one again, it stays out after a reboot of the host too. Listed until
+  // a record names the port again or the daemon starts again. Server-reported
+  // (VrfShow).
+  repeated DroppedMember dropped_members = 13;
+}
+
+message DroppedMember {
+  string interface_name = 1;
+  string device = 2; // the VRF device or bridge that recorded it
+  string reason = 3; // what the port belongs to instead
 }
 
 // VrfIrb configures EVPN IRB on a VRF's bridge facet (SVI).

@@ -323,7 +323,7 @@ Schema: `proto/vinbero/v1/vinbero.proto` (13 RPCs). Single management surface fo
 | `VrfAcAdd` | `VrfAcAddRequest` / `VrfAcAddResponse` | Adds ingress AC (`VrfAc{interface_name, vlan, remove_with_interface}`) to `name`, creating the VRF if absent, and returns `vrf` |
 | `VrfAcRemove` | `VrfAcRemoveRequest` / `VrfAcRemoveResponse` | Removes the specified ingress AC from `name` |
 | `VrfSetPolicy` | `VrfSetPolicyRequest` / `VrfSetPolicyResponse` | Replaces the global ingress policy (`VrfPolicy{default_deny, deny_action}`; `default_deny` required, `deny_action` `"drop"` default or `"pass"`) |
-| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | Returns all VRFs with every facet plus global `policy`. `skip_member_check: true` skips scanning host interfaces for `members_without_ac` |
+| `VrfShow` | `VrfShowRequest` / `VrfShowResponse` | Returns all VRFs with every facet plus global `policy`. `skip_member_check: true` skips scanning host interfaces for `members_without_ac`. `dropped_members` lists the [members the last start dropped](persistence.md#joining-a-dropped-member-again) |
 | `VrfIrbAttach` | `VrfIrbAttachRequest` / `VrfIrbAttachResponse` | Attaches `VrfIrb` (`l3_vrf`, `anycast_mac`, `anycast_ipv4`, `anycast_ipv6`, `mode`: `"symmetric"` / `"asymmetric"`, `arp_nd_suppression`) to `vrf_name`'s bridge facet and returns `vrf` |
 | `VrfIrbDetach` | `VrfIrbDetachRequest` / `VrfIrbDetachResponse` | Detaches the IRB facet from `vrf_name` |
 | `VrfIrbList` | `VrfIrbListRequest` / `VrfIrbListResponse` | Lists all `VrfIrbEntry` objects (`vrf_name`, `bridge_name`, `bd_id`, `svi_ifindex`, `l3_vrf_id`, `irb`) |

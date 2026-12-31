@@ -61,10 +61,10 @@ The ResourceManager in `pkg/netresource/manager.go` handles Network Resource rec
 
 1. Reads `state.json` at startup and checks the recorded Bridge and VRF devices over netlink.
    - If a record defines a VRF with table 253–255, startup stops first without resolving duplicate ports or altering recorded members. See [vrf.md](vrf.md#kernel-device-facet).
-   - If two device records hold the same port, for example from state written by an earlier version that did not update the original record when a port moved, startup settles on one device and logs a warning. The port stays with whichever device currently holds it and is removed from the other records. If no device holds it, such as after a host reboot, nothing indicates which record is newer, so the port stays in the last record declaring it as a member, counting bridges first and then VRFs. If no record declares it and it appears only in `runtime_members`, it stays in the first record. The warning names the device that kept the port and the devices it was removed from; if the choice is backwards, recreate or reattach the port on the intended device.
+   - If two device records hold the same port, for example from state written by an earlier version that did not update the original record when a port moved, startup settles on one device and logs a warning. The port stays with whichever device currently holds it and is removed from the other records. If no device holds it, such as after a host reboot, the record of the VRF that has the port's AC wins. Without such an AC nothing indicates which record is newer, so the port stays in the last record declaring it as a member, counting bridges first and then VRFs. If no record declares it and it appears only in `runtime_members`, it stays in the first record. The warning names the device that kept the port and the devices it was removed from; if the choice is backwards, recreate or reattach the port on the intended device.
 2. Recreates missing devices using the equivalent of `ip link add`.
 3. Adopts existing devices with the same validation and convergence as Create: link type check, bringing the link up, enslaving missing members, setting the VRF table's unreachable default, and updating the ifindex.
-   - At startup, members declared in the record are reclaimed even from another master, and startup is refused if they are missing from the host. During operation, Create does not reclaim members omitted from the request from another master and does not fail if they are absent from the host. See [vrf.md](vrf.md#kernel-device-facet).
+   - Startup joins the recorded members as described in [Members at a start](#members-at-a-start), and is refused if one declared at create or attach time is missing from the host. During operation, Create does not reclaim members omitted from the request from another master and does not fail if they are absent from the host. See [vrf.md](vrf.md#kernel-device-facet).
    - A VRF record holds the unreachable default setting (`no_unreachable_default`) and the address families of routes that Vinbero added itself (`unreachable_default_added`). An older record without that setting is treated as undecided; at startup it is settled from the config value (or the default if config omits it) and written back.
    - Before a create, adopt, or startup reconcile adds an unreachable default route, it records the route as pending (`unreachable_default_pending`: VRF name, table, and families) if the table does not already hold it. Startup saves the pending routes of all VRFs in one write before adding any. If `vinberod` exits before saving the VRF record, the next startup assigns the pending families to the VRF record on that table.
    - If a create never saved a record, the routes stay pending while a VRF device of that name exists on the table, because lookups for its ports terminate on them. Another tracked VRF on the same table that does not opt out takes them over instead. A later create of that VRF claims them, and the first startup after the device is gone removes them under VRF delete rules. Routes that a failed create could not remove stay pending the same way. See [vrf.md](vrf.md#kernel-device-facet).
@@ -113,6 +113,55 @@ Go's JSON decoder processes the sections in file order.
 - A later `null` clears the whole section.
 
 The `state.json` format is an internal implementation detail, and hand-editing is discouraged. Operate through the `vinbero` CLI except for the repair steps above or reassigning the owning VRF of a bridge record.
+
+### Members at a start
+
+After a host reboot no port has a master, and startup joins every recorded member to its bridge or VRF device again.
+The state file identifies a member by its name only, so a port created again for another tenant can have the name of a recorded one.
+Startup therefore leaves a recorded port as it is, drops it from the record, and logs one warning in these cases:
+
+- **The port has another master now.** The warning names that master.
+- **The port has no master, and an AC that classifies its frames is in another VRF.** The warning names the VRF. These ACs are the untagged ones on the port's name and altnames, and for a VLAN device also the AC of that VLAN on its parent. One of them in another VRF is enough, even when another one is in the recorded VRF.
+
+An AC does not count as another VRF's in these cases:
+
+- The AC's VRF and the recorded device's VRF use the same routing table.
+- They are the L3 VRF and the owner of a bridge with an IRB.
+- The bridge that records the port is a member of the AC's VRF. A membership made by hand (`ip link set master`) counts only while it exists, so not after a host reboot.
+- The bridge was recorded by an earlier version, without its owner.
+
+The config is applied at every start.
+A member it declares is joined to the config's device, also from another master, and leaves the record of any other device with a warning.
+
+#### Joining a dropped member again
+
+The warning has the command that joins the port to the recorded device again (`join`), and the config entry that does so at every start (`in_config`).
+A dropped member that is not joined again stays out after the next host reboot too.
+`vinbero vrf show` lists dropped members (`dropped_members` in `VrfShow`) until a record names the port again or vinberod starts again.
+
+While the port's AC is in another VRF, a join by command lasts only until the next host reboot. For a lasting join, do one of the following:
+
+- Move the AC to the recorded device's VRF (in the config, if that declares the AC), then run the command.
+- Declare the port as a member of the recorded device in the config. This also takes the port from another master at every start.
+- If the AC's VRF is to use the bridge, declare the bridge as a member of that VRF's device, in the config or with `vinbero vrf create`, and run the command.
+
+#### Ports joined by name only
+
+Startup joins a port without a master by its name when nothing contradicts the record. That includes a port with:
+
+- no AC
+- only tagged ACs, such as a trunk, whichever VRFs they are in
+- an AC in `global`
+- only an L2 headend circuit, even in another bridge domain
+
+If you reuse the name of a recorded member for another tenant's port, give the new port its master or its untagged AC before vinberod starts.
+
+#### A start that does not complete
+
+The state file keeps a dropped member until the start is complete, unless another device records the port by then. A start that fails does not lose the member, and the next start decides again.
+If vinberod is killed before the start is complete and the host reboots, a port that had another master has none at the next start. It is then joined to the recorded device unless its AC is in another VRF.
+
+A port recorded under `runtime_members` that is missing from the host leaves the record.
 
 ### VRF BGP bindings
 

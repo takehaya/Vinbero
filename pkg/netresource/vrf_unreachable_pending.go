@@ -267,7 +267,7 @@ func (m *ResourceManager) snapshotState() ([]byte, error) {
 // of the same name and table) and the pending list. The start writes this
 // while it has not succeeded, before it adds routes and when it fails: what
 // else it changed in memory (the records' members and runtime members, the
-// choices of settleSharedMembersLocked, the ifindexes) holds for a start that
+// choices of settleMembersLocked, the ifindexes) holds for a start that
 // succeeds, and the next start works it out again. The file is then behind
 // memory (fileBehind).
 func (m *ResourceManager) persistRouteOwnership(before []byte) error {

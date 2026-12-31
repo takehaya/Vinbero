@@ -134,7 +134,11 @@ type VrfServer struct {
 	// warn about the setups the data plane cannot serve
 	// (vinbero.L2Circuits.CheckBridgeMembers); nil checks nothing.
 	bridgeMembers func(bridge string, members []string)
-	logger        *zap.Logger
+	// dropped lists the members the start dropped from the records
+	// (netresource.ResourceManager.DroppedMembers), for VrfShow; nil lists
+	// none.
+	dropped func() []netresource.DroppedMember
+	logger  *zap.Logger
 	// mu serializes the mutation handlers' mutate+reconcile(+rollback)
 	// sequence and the device / bridge create+delete flows. SetIngressVrf /
 	// SetIngressPolicy replace the maps with a snapshot-then-rollback strategy
@@ -229,6 +233,11 @@ func (s *VrfServer) SetDeviceAttached(fn func(name string) (uint32, bool)) {
 // VrfBridgeMemberAdd run on the members they enslave.
 func (s *VrfServer) SetBridgeMemberCheck(fn func(bridge string, members []string)) {
 	s.bridgeMembers = fn
+}
+
+// SetDroppedMembers installs the lister of the members the start dropped.
+func (s *VrfServer) SetDroppedMembers(fn func() []netresource.DroppedMember) {
+	s.dropped = fn
 }
 
 // SetL2CircuitPorts installs the lister of the ports that carry an L2
@@ -1657,10 +1666,17 @@ func (s *VrfServer) VrfShow(
 	if !req.Msg.GetSkipMemberCheck() {
 		uncovered = s.membersWithoutAC()
 	}
+	dropped := s.droppedMembers()
 	out := make([]*v1.Vrf, 0, len(vrfs))
 	for _, v := range vrfs {
 		pv := vrfToProto(v)
 		pv.MembersWithoutAc = uncovered[v.Name]
+		if v.Device != nil {
+			pv.DroppedMembers = dropped[v.Name]
+		}
+		if v.Bridge != nil {
+			pv.DroppedMembers = append(pv.DroppedMembers, dropped[v.Bridge.Name]...)
+		}
 		if v.Device != nil && !v.Device.NoUnreachableDefault {
 			pv.TableHeldOpen = s.mgr.TableHeldOpen(v.Device.TableID)
 		}
@@ -1673,6 +1689,19 @@ func (s *VrfServer) VrfShow(
 	policy := policyToProto(s.mgr.Policy())
 	s.mu.Unlock()
 	return connect.NewResponse(&v1.VrfShowResponse{Vrfs: out, Policy: policy}), nil
+}
+
+// droppedMembers returns the members the start dropped, by the VRF device or
+// bridge that recorded them.
+func (s *VrfServer) droppedMembers() map[string][]*v1.DroppedMember {
+	if s.dropped == nil {
+		return nil
+	}
+	out := map[string][]*v1.DroppedMember{}
+	for _, d := range s.dropped() {
+		out[d.Device] = append(out[d.Device], &v1.DroppedMember{InterfaceName: d.Name, Device: d.Device, Reason: d.Reason})
+	}
+	return out
 }
 
 // membersWithoutAC lists, by VRF, the member ports no AC covers: those of a
