@@ -305,6 +305,9 @@ Schema: `proto/vinbero/v1/vinbero.proto` (5 RPCs). Manages RFC 7432 Ethernet Seg
 | `EsClearDf` | `EsClearDfRequest` / `EsClearDfResponse` | Clears static DF selection for `esi` and returns `updated` |
 
 `EthernetSegment` carries `esi`, `local_attached`, `local_pe_src_addr` (required when `local_attached: true`), `df_pe_src_addr`, `redundancy_mode` (`SINGLE_ACTIVE` is recorded only; forwarding behaves as `ALL_ACTIVE`), `rd` (enables RT4 auto-advertise when `local_attached: true` and EVPN auto-advertise is on), and `df_election` (`DF_ELECTION_LEGACY` or `DF_ELECTION_RFC7432`).
+The optional `df_link_tracking` string accepts `auto`, `on` or `off` and preserves the old setting when omitted on update.
+Check `EsListResponse.supports_df_link_tracking` before setting it.
+`EsList` returns `df_link_tracked`, `df_link_reason`, `running_bridge_circuits`, `bridge_circuits`, `rt4_advertised` and `rt4_pending` for [DF failover](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon).
 
 ### VRF, Devices, and Locators
 

@@ -775,6 +775,48 @@ Under RFC 7432 §15, a host that moves from another PE to a port of this PE take
 
 When one customer hangs off two PEs (multi-homing), BUM can reach the customer twice, once from each PE, or BUM that one PE received can be sent back to the customer through the other PE and loop. The Designated Forwarder (DF) and split-horizon prevent this.
 
+**DF failover on link loss**
+
+Set `--local-attached` and `--rd` with EVPN auto-advertise enabled and give each bridge circuit the segment's ESI.
+When the last running bridge circuit stops, vinberod immediately withdraws its RT4.
+After peers receive the withdrawal, they elect a new DF among the remaining members.
+A ready `rfc7432` peer recomputes the assignment for every service on the segment.
+If this PE is the only member, there is no backup.
+The first running circuit brings RT4 back immediately.
+This works with or without automatic Ethernet A-D routes.
+
+Choose the policy per segment with `vinbero es create --df-link-tracking`.
+Omit the flag on update to keep the current setting.
+
+| Policy | When vinberod advertises RT4 |
+|---|---|
+| `auto` (default, including upgrades) | While any known bridge circuit runs. Without bridge circuits, the configuration alone suffices. With `--auto-esi-routes`, a segment with no circuits waits for its first circuit. |
+| `on` | Only while a bridge circuit runs, even during provisioning. |
+| `off` | Whenever configured. Incompatible with `--auto-esi-routes`. |
+
+A point-to-point circuit (BD 0) never counts as a bridge circuit.
+With only point-to-point circuits, `auto` keeps RT4 even when they are down.
+If you delete the last bridge circuit or destroy its interface, `auto` can advertise RT4 again and draw traffic back to a disconnected PE.
+Use `on` if removing the circuit should also remove this PE from the election.
+An operator RT4 advertised by hand without `--rd` on the segment gets no automatic failover.
+
+Vinberod checks Linux `IFF_RUNNING` on the configured device, including a VLAN device if that is the circuit device.
+Tags on the same device share its state.
+An administrative shutdown or loss of carrier clears the running flag. Bridge forwarding state and VLAN membership do not enter the election.
+The one-minute link dump repairs missed notifications in either direction.
+If the initial circuit list or a circuit's link state is unreadable, vinberod falls back to configuration-driven RT4 and reports the reason in the log and `vinbero es list`.
+It retries the list every second.
+Use `TRACKED`, `REASON` and `RUNNING/TOTAL` to check coverage and `RT4_ADVERTISED` and `RT4_PENDING` to check publication.
+
+**Limits**
+
+- One surviving bridge circuit keeps RT4 for the whole segment. If one VLAN or BD loses its only circuit on its DF, remote BUM for that service is lost. Vinbero does not negotiate AC-influenced DF election.
+- A BD can apply one DF verdict to all its bridge ports. If an ESI circuit goes down, a port that still carries traffic can lose remote BUM when this PE stops being DF. This includes bridge members without a registered circuit and ACs whose VLAN does not match the traffic.
+- In `rfc7432` mode, peers cede the returning PE's services as soon as they receive RT4. That PE waits about three seconds after every RT4 return before forwarding, even if it is the segment's only PE. Repeated flaps faster than the wait can keep those services dark. During graceful restart the PE also waits for the restart hold to end.
+- In `legacy` mode, a disconnected PE can still list itself as DF. On recovery, BUM can be duplicated or reflected back to the CE while the new RT4 propagates.
+- A link change that withdraws or restores any member's RT4 can replace a manual `legacy` DF. To keep a manual choice across link changes, set `--df-link-tracking off` on every member or omit `--rd` on every member and manage the segment without RT4. You give up automatic link failover in either case.
+- A v0.2.1 member does not withdraw RT4 on its own link loss. Upgrade each potential DF.
+
 **Automatic routes for an all-active segment**
 
 Enable `bgp.global.evpn_auto_advertise` and create a locally attached segment with a non-reserved ESI and a Type 1 RD (IPv4 address and number).
@@ -784,20 +826,22 @@ Use the same ESI on the attachment circuits (`hl2 create --esi`) and give each e
 The option defaults to off. Omit it on update to keep the current value or pass `--auto-esi-routes=false` to clear it.
 
 The CLI checks that vinberod supports the option before sending either explicit value.
-If the initial circuit dump fails with a saved opt-in, vinberod stops startup.
-Otherwise it logs a warning, starts ordinary export and retries the dump at the first opt-in.
+If vinberod cannot read the circuit list at startup, it logs a warning and starts even with this option enabled.
+Until the list is available, vinberod follows the RT4 configuration and may advertise learned MACs with ESI zero.
+It retries every second and checks the routes again when the list becomes available.
+Enabling the option on a running daemon also triggers a retry and fails if the list is still unavailable.
 For recovery when export is disabled, see [Ethernet Segment persistence](persistence.md#ethernet-segment).
 The initial check rejects duplicate EVI RDs on a segment, more than 256 distinct export targets or a required key held by another producer.
 A later duplicate or overflow causes a segment-wide fallback to zero until the conflict clears.
 
-The first running bridge circuit brings up RT4. A point-to-point circuit (BD zero) keeps RT4 even when down and contributes no RT1.
+A point-to-point circuit (BD 0) contributes no RT1.
 For the exporting domains with running circuits, vinberod sends one per-ES RT1, then one per-EVI RT1 per domain, even before learning a MAC.
 A non-DF also advertises these routes for unicast.
 The PE uses the learned segment on MAC and MAC+IP RT2s once its own RT4 and a per-ES RT1 with the domain's route targets are in its local RIB.
 A missing per-EVI RT1 prevents aliasing through this PE, but the direct RT2 can still carry the segment ESI.
 A domain without per-ES coverage uses ESI zero.
-When publication fails, vinberod warns once, shows the reason in the last column (`AUTO_ESI_ROUTES`) of `vinbero es list` and retries on a circuit change or at the next FDB pass.
-The same retry schedule applies to RT1, RT4 and failed RT2 rewrites, normally every 300 seconds or 30 seconds with zero ageing.
+If automatic publication fails, vinberod warns once and reports the reason in the `AUTO_ESI_ROUTES` column of `vinbero es list`.
+Vinberod retries RT1 and failed RT2 rewrites on circuit changes and at each FDB pass, normally every 300 seconds or 30 seconds with zero ageing.
 The check every five seconds only repairs missing MAC routes and gives way to the other members after a restart (see below).
 The column also reports `no running circuit` until a circuit runs.
 `es create` prints the warning on stderr and succeeds if the segment was created. Failure to advertise RT4 in `rfc7432` mode remains an error.
@@ -838,7 +882,7 @@ In tc mode a silent bridge refresh still cannot trigger takeover on a segment po
 
 Losing or detaching the last running circuit in one domain removes its per-EVI route.
 When the final exporting domain goes away the per-ES route goes first, so peers can remove this PE from all alias groups at once.
-With no point-to-point circuit, RT4 goes away with the last running circuit.
+Even with a point-to-point circuit, the last running bridge circuit stopping triggers RT4 withdrawal.
 Split horizon uses local bias. There is no Arg.FE2 filtering, circuit-specific DF election or single-active backup.
 
 **Rolling upgrade**
@@ -872,7 +916,7 @@ The other members can still advertise A-D routes while their MAC and MAC+IP rout
 If the member that opted out relearns the host, its higher-sequence ESI-zero RT2 can replace the other members' local entries in `fdb_map` with static remote entries.
 Even if the Linux bridge still has the host, the repair pass cannot restore those advertisements.
 If that PE loses its sessions, the host must send a frame that a surviving member learns before it can advertise the host again.
-After opt-out, RT4 stays advertised when the last circuit goes down.
+Disabling automatic Ethernet A-D leaves RT4 link tracking in effect unless you also set `--df-link-tracking off`.
 If a receiver uses an alias to reach a PE with no local entry, End.DT2U can flood the unicast in that domain.
 A live conflicting route can block recovery indefinitely, including during graceful restart or long-lived graceful restart.
 After each pass vinberod waits five seconds before checking local export UUIDs again, including on segments with the option off.
@@ -904,11 +948,11 @@ In `rfc7432` mode, each bridge domain (BD) on the segment elects its own DF. An 
 - Modulo election and V selection: for N candidates, the PE at 0-based rank `V % N` forwards remote BUM after split-horizon under RFC 7432 §8.5 and RFC 8584. With two PEs, V=100 selects the first and V=101 selects the second, even if the segment has only one BD. V defaults to the lowest access VLAN from 1 to 4094 in that BD on that segment. For an untagged circuit, VLAN 4095, or a peer using VNI or EVI 70101, set `vinbero hl2 create --df-id` explicitly to the same value (1 through 4294967294) on every circuit in that pair on every Vinbero PE, or use automatic selection on all of them; `--df-id auto` clears an override, and omission preserves it. A conflicting or missing ID prevents creation or a switch to RFC mode. Because RT4 carries no V, compare the configured values across PEs.
 - Migrating from `legacy` to `rfc7432` and status reporting: upgrade all PEs first, stage any explicit `--df-id` values in legacy mode, and rebuild plugins that call `vinbero_l2_is_df`. Then repeat the existing `es create` arguments with `--df-election rfc7432` on each PE in quick succession; during this transition remote BUM may temporarily duplicate or drop. For example, with V=101 and two PEs, both forward if the lower PE is on legacy, and neither forwards if the higher PE is on legacy.
   A cold attachment stays non-DF during a three-second wait after successful RT4 advertisement.
-  At startup, segments with `auto_esi_routes` begin that wait only after vinberod adds its BGP neighbors.
+  At startup, vinberod begins that wait after adding its BGP neighbors.
   If the RT4 push fails, `es create` returns an error and keeps the saved segment non-DF.
-  With `auto_esi_routes` enabled, vinberod retries on a circuit change or at the next FDB pass (normally 300 seconds, 30 with zero ageing) and starts the wait once RT4 succeeds.
-  Otherwise, correct the error and repeat the command.
-  - In `es list`, `DF_STATUS` shows `RT4 not advertised` until a successful push, `waiting` during the three-second hold, `map write failed` if the first map update fails (retrying every second until it succeeds), `ready` once the PE has installed its rank, and `held` while using the previous rank during graceful restart.
+  Vinberod retries pending RT4 advertisements every second and on each FDB pass.
+  The wait begins when RT4 succeeds.
+  - In `es list`, `DF_STATUS` shows `RT4 not advertised` until a successful push, `waiting` during the three-second wait, `waiting for graceful restart` if the wait has elapsed and the restart hold continues, `map write failed` if the first map update fails (retrying every second until it succeeds), `ready` once the PE has installed its rank, and `held` only while the PE can still use the previous rank during graceful restart.
   - Verify with `vinbero es list` that all PEs agree on origins, N and V and elect exactly one DF per BD. Before downgrading, switch all PEs back to `--df-election legacy` and clear overrides with `--df-id auto`.
 
 Only `legacy` mode accepts manual DF settings.
@@ -916,7 +960,15 @@ Only `legacy` mode accepts manual DF settings.
 - Manual DF settings (`es create --df-pe` or `es df-set`) follow these rules:
   - A manual DF stays in effect only while the election holds no RT4 from another PE for that segment, such as on a PE whose BGP does not carry EVPN where self-election would make every PE a DF. The first RT4 from another PE hands control to the election, and withdrawing all remote RT4s elects this PE because the operator-configured PE may have gone down.
   - The manual DF returns on the next `es create`, `es df-set`, or restart, even if that PE is down. On a graceful restart that preserves the previous run's DF, it returns when the hold ends with no remote RT4 received since startup, or stays immediately if it was already in force during the previous run. When the retained DF is another PE, `vinberod` logs a warning because this PE will not forward BUM if that peer is down.
-  - `es df-set` writes the DF into `esi_map` immediately, though when remote RT4s are present the election overwrites it on the next RT4 and elects this PE if they are withdrawn.
+  - `es df-set` writes the DF into `esi_map` immediately. With remote RT4s present, the next RT4 update or withdrawal triggers a new election. In `legacy` mode, when link tracking withdraws or restores this PE's RT4, this PE also runs the election. RT4 carries no manual DF choice, so recovery elects the lowest address even if every PE previously chose a different DF by hand.
+  - Once an election replaces a manual DF, the manual choice no longer controls forwarding.
+    If a later election picks the same PE, `es list` still shows `replaced <address>` in `DF_STATUS` and the elected PE in `DF_PE`.
+    JSON gives the previous choice in `replaced_df_pe_src_addr`.
+    Use `es df-set` to make a new choice, even for the same address, or `es df-clear` to clear it.
+  - For each manual choice made while `vinberod` is running, the first election that moves the DF away from that address logs the ESI and both addresses once.
+    If the election runs during a write, the command response shows the result and `vinberod` skips the replacement log.
+    The state file retains the configured address.
+    On restart, `vinberod` rebuilds the status from the election without logging a replacement for the restored choice.
   - A segment with an `rd` while EVPN auto-advertise is enabled is always left to the election at `es create`, at startup, and on every RT4, regardless of whether its RT4 actually went out, because peers elect from this PE's RT4. A restored segment with a non-routable `local_pe_src_addr` is not advertised: remote PEs elect without this PE, while this PE includes its own address and picks the lowest it knows, or writes no DF if its address is IPv4-mapped. Leave out `rd` where BGP sessions carry no EVPN so peers do not all elect themselves.
   - Manually advertised RT4s (`bgp advertise-evpn-es`) are not tracked for manual DF precedence, so do not set a manual DF on a segment advertised that way. `es create`, `es df-set`, `es df-clear` and `es list` report the DF currently in `esi_map` after election, while the state file preserves the operator-configured DF.
 - `local_pe_src_addr` and RT4 advertisement validation follow these rules:
@@ -925,7 +977,7 @@ Only `legacy` mode accepts manual DF settings.
   - While the BGP speaker is enabled, `es create` for an attached segment rejects any `local_pe_src_addr` that is not a routable IPv6 address (IPv4, IPv4-mapped, `::`, loopback, link-local or multicast), because peers could not receive an RT4 for it and multiple PEs could become DF. In legacy mode, `--df-pe` and `es df-set` require a routable IPv6 address as well, and `es df-set` also rejects empty and `::`; use `es df-clear` to clear the DF.
   - Without BGP enabled, these checks do not apply and `es df-set` with empty or `::` clears the DF like `es df-clear`. A segment saved with a non-routable address while BGP was off or on an earlier version is still restored at startup, logging a warning if BGP is enabled so you can recreate it with a routable address. No RT4 is advertised for a non-routable `local_pe_src_addr` (and any previously advertised one is withdrawn), and a restored invalid manual DF remains until replaced by `es df-set`, `es df-clear`, or election.
 - If EVPN auto-advertise fails to withdraw an RT4, peers may still elect this PE as DF.
-  `vinberod` retries the withdrawal on each FDB reconciliation pass, even after `es delete`.
+  `vinberod` retries the withdrawal every second and on each FDB pass, even after `es delete`.
   A successful advertisement with the same ESI and RD cancels that retry.
   Withdrawals for older RDs continue.
   The warning identifies the ESI and RD once per pending withdrawal.
@@ -973,7 +1025,7 @@ Membership tracking enforces limits so a flood of crafted RT4s cannot grow state
 
 When graceful restart preserves a reusable entry, the hold rule depends on the election mode:
 
-- `rfc7432` mode: holds the installed N and rank while collecting origins. The first EVPN End-of-RIB or the restart sweep ends the hold and publishes the new result immediately, as does replacing the segment. A ready RFC attachment skips the three-second wait only if it stays attached in RFC mode with the same `local_pe_src_addr`; entering RFC mode, reattaching, or changing that address starts a new three-second wait after a successful RT4 push.
+- In `rfc7432` mode the PE keeps its installed N and rank while collecting origins. The first EVPN End-of-RIB, the restart sweep or a segment replacement ends the hold. A ready segment can skip the three-second wait if it stays attached in RFC mode with the same `local_pe_src_addr`. Entering RFC mode, reattaching or changing that address starts a new wait after a successful RT4 push. If link tracking withdraws RT4 during the hold, the PE clears its rank. It stays non-DF until the hold ends and three seconds have passed since RT4 was advertised again.
 - `legacy` mode (graceful restart with `pin_maps.enabled: true`): `esi_map` and `esi_peer_map` keep the previous run's DF and members until the first EVPN End-of-RIB from a peer, or until the restart sweep if none arrives. During the hold, retained members and the retained DF (unless it is the operator's recorded DF, which follows the normal operator DF rule) act as candidates alongside this PE and newly received RT4s, and retained members remain in `esi_peer_map`; a candidate whose RT4 arrives and is then withdrawn drops out. Ending the hold removes unrefreshed members and elects the DF from received RT4s; see [persistence.md](persistence.md#ethernet-segment). A cold start needs no hold because its DF is either the operator's setting or none, and none forwards just as self-DF does.
 
 ### Data plane responsibilities
