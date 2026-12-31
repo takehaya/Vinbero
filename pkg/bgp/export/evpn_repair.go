@@ -110,7 +110,7 @@ func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
 }
 
 // maxRetries bounds the hosts left to another PE that one run of the repair
-// worker tries again. The map gives them in random order, so each gets its turn.
+// worker tries again, over all domains. The map gives them in no fixed order.
 const maxRetries = 1024
 
 // settleHosts does for silent hosts what cannot wait for the FDB pass, which
@@ -161,13 +161,11 @@ func (e *EVPNExporter) settleTiesLocked(bd uint16, st *bdState) {
 		case !remote || id != (esiID{}):
 			last.tied = time.Time{}
 			st.onSegment[mac] = last
-		case last.tied.IsZero():
-			if e.tiedLocked(st, mac) {
-				last.tied = time.Now()
-				st.onSegment[mac] = last
-			}
-		case !e.tiedLocked(st, mac):
+		case !last.tied.IsZero():
 			e.putAllLocked(bd, st, mac, e.decideLocked(bd, st, mac))
+		case e.tiedLocked(st, mac):
+			last.tied = time.Now()
+			st.onSegment[mac] = last
 		}
 	}
 }

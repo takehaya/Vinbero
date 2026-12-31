@@ -838,6 +838,9 @@ func TestAutoESIRetriesHostElsewhere(t *testing.T) {
 		if len(st.advertisedHosts) != 2 {
 			t.Fatalf("%s: the other PE left: advertised %v", name, st.advertisedHosts)
 		}
+		if again, ok := st.unsettled[adMAC.String()]; again || !ok {
+			t.Fatalf("%s: want the host left to the pass, got %t, %t", name, again, ok)
+		}
 		h.OnLocalNeigh(200, adMAC, h.ip, false)
 		h.OnLocalNeigh(200, adMAC, v6, false)
 		h.WithdrawGoneMACs()
@@ -890,9 +893,13 @@ func TestAutoESIRetriesAreBounded(t *testing.T) {
 	}
 	c := &claimRecorder{h.a, "*", 0}
 	h.evpn = c
-	for i := range maxRetries + 10 {
+	for i := range maxRetries + 20 {
 		mac := net.HardwareAddr{2, 0, 0, 1, byte(i >> 8), byte(i)}
-		h.OnLocalNeigh(100, mac, netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), true)
+		bd := uint16(100)
+		if i < 10 {
+			bd = 200 // the bound is for both domains
+		}
+		h.OnLocalNeigh(bd, mac, netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), true)
 	}
 	asked := c.refusals
 	h.repairMACs(t.Context())
@@ -911,9 +918,9 @@ func TestAutoESIRetriesAreBounded(t *testing.T) {
 		}
 	}
 	c.elsewhere = ""
-	for _, want := range []int{maxRetries, maxRetries + 10} {
+	for _, want := range []int{maxRetries, maxRetries + 20} {
 		h.repairMACs(t.Context())
-		if n := len(h.bds[100].advertisedHosts); n != want {
+		if n := len(h.bds[100].advertisedHosts) + len(h.bds[200].advertisedHosts); n != want {
 			t.Fatalf("%d hosts advertised, want %d", n, want)
 		}
 	}
@@ -1054,12 +1061,73 @@ func TestAutoESITieEnds(t *testing.T) {
 	})
 }
 
+// The time of a tie ends with the row, even if the worker did not see it go.
+func TestAutoESITieStartsAgain(t *testing.T) {
+	for name, between := range map[string]func(tiedHost){
+		"neighbour": func(h tiedHost) { h.OnLocalNeigh(100, adMAC, h.ip, true) },
+		"learned": func(h tiedHost) {
+			h.entries[adMAC.String()] = h.row
+			h.learn()
+			delete(h.entries, adMAC.String())
+			h.OnLocalMAC(100, adMAC, false)
+		},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newTiedHost(t)
+			h.remote(esiID{})
+			h.work(t, name, tieWait)
+			delete(h.entries, adMAC.String())
+			between(h)
+			h.remote(esiID{})
+			h.work(t, name+", another member restarts", tieWait)
+			h.repairMACs(t.Context())
+			h.kept(t, name+", it lasts", false)
+		})
+	}
+}
+
+// After opt-out the remote row of a host is left to the pass, as for any host
+// without the option.
+func TestAutoESITieAfterOptOut(t *testing.T) {
+	h := newTiedHost(t)
+	h.remote(esiID{})
+	h.repairMACs(t.Context())
+	if err := h.EnableES(adID, adRD, testLocalPE); err != nil {
+		t.Fatal(err)
+	}
+	h.repairMACs(t.Context())
+	if o, ok := h.bds[100].advertisedHosts[h.kv]; !ok || o.esi != (esiID{}) {
+		t.Fatalf("after opt-out: %+v (%t)", o, ok)
+	}
+	h.WithdrawGoneMACs()
+	h.kept(t, "pass after opt-out", false)
+}
+
+// The worker reads fdb_map for the hosts without a row of their own only.
+func TestAutoESITieReads(t *testing.T) {
+	h := newTiedHost(t)
+	fdb := &countingFDB{fdbEntrySidOps: h.sidOps.(*fdbEntrySidOps)}
+	h.sidOps = fdb
+	h.settleHosts()
+	if fdb.reads != 1 {
+		t.Fatalf("%d reads for a silent host", fdb.reads)
+	}
+	h.entries[adMAC.String()] = h.row
+	h.learn()
+	fdb.reads = 0
+	h.settleHosts()
+	if fdb.reads != 0 {
+		t.Fatalf("%d reads for a host with a row", fdb.reads)
+	}
+}
+
 // A move with a higher sequence number is no tie. It ends one at once, and is
 // left to the next pass if there was none.
 func TestAutoESITieTurnsIntoMove(t *testing.T) {
 	h := newTiedHost(t)
 	h.remote(esiID{})
 	h.r.live = false
+	h.repairMACs(t.Context())
 	h.repairMACs(t.Context())
 	h.kept(t, "a move", true)
 	h.r.live = true
