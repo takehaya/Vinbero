@@ -1505,3 +1505,83 @@ func TestVPNReplayerCapacityRequestDuringWrite(t *testing.T) {
 		})
 	}
 }
+
+// The pause has expired but its timer has not run yet. A live write
+// failure during the next capacity replay must join its fresh series.
+func TestVPNReplayerCapacityAfterExpiredCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r *vpnReplayer
+		var tracked atomic.Int32
+		failure := &apply.TrackedWriteError{MUP: 1}
+		r = newVPNReplayer(func([]bgp.Family) error {
+			r.requestTrackedAfterFailure()
+			return failure
+		}, func() error {
+			tracked.Add(1)
+			return failure
+		}, nil)
+		defer r.stop()
+		r.maxRetries = 1
+		r.requestTrackedAfterFailure()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		r.mu.Lock()
+		r.now = func() time.Time { return time.Now().Add(vpnReplayFailureCooldown) }
+		r.mu.Unlock()
+		r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN})
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if n := tracked.Load(); n != 3 {
+			t.Fatalf("got %d tracked passes, want two before the pause and one retry after it", n)
+		}
+	})
+}
+
+// The first failure is repaired while another snapshot is queued.
+// The next failed write gets its own retry even though the worker never idled.
+func TestVPNReplayerCleanPassBetweenCapacityFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r *vpnReplayer
+		var tracked atomic.Int32
+		families := []bgp.Family{bgp.FamilyEVPN}
+		r = newVPNReplayer(func([]bgp.Family) error {
+			return &apply.TrackedWriteError{MUP: 1}
+		}, func() error {
+			if tracked.Add(1) == 1 {
+				r.requestAfterFree(families)
+			}
+			return nil
+		}, nil)
+		defer r.stop()
+		r.maxRetries = 1
+		r.requestAfterFree(families)
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if n := tracked.Load(); n != 2 {
+			t.Fatalf("got %d tracked retries, want one for each failure", n)
+		}
+	})
+}
+
+// Unlike a backoff wait, the snapshot read itself cannot be interrupted
+// at the deadline. Its failure must pass straight to the new series.
+func TestVPNReplayerCooldownEndsInsideCapacityRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var replays atomic.Int32
+		r := newVPNReplayer(func([]bgp.Family) error {
+			if replays.Add(1) == 1 {
+				time.Sleep(2 * time.Second)
+				return errors.New("list failed")
+			}
+			return nil
+		}, func() error { return nil }, nil)
+		defer r.stop()
+		r.gaveUpAt = time.Now().Add(-r.cooldown + time.Second)
+		r.requestAfterFree([]bgp.Family{bgp.FamilyEVPN})
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if n := replays.Load(); n != 2 {
+			t.Fatalf("got %d reads when the first returned, want an immediate second read", n)
+		}
+	})
+}

@@ -595,6 +595,14 @@ func TestCapacityRetryMixedFamilyBackoff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// A clean IPv6 snapshot must not reset the shared delay
+			// while the IPv4 refusal is still outstanding.
+			err = a.ReplayFamiliesAndReconcile([]bgp.Family{bgp.FamilyMUPIPv6}, func(scope ReplayScope) error {
+				return scope(func() error { return nil })
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		// Only IPv4 asked for the ISD replay. A different family
 		// sharing its table can hit the limit before the read fails.
@@ -744,4 +752,46 @@ func TestCapacityRetryExpiredBatchDuringReplay(t *testing.T) {
 		time.Sleep(time.Second)
 		requests.check(t, bgp.FamilyMUPIPv4)
 	})
+}
+
+// A replay that first encounters a full table starts no backoff.
+// If it covers a waiting request and still refuses a route, the
+// next slot release must wait twice as long.
+func TestCapacityRetrySnapshotRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		wait    time.Duration
+	}{
+		{"first refusal", false, 10 * time.Second},
+		{"intervening replay", true, 20 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, _ := evpnApplier(t)
+				defer a.Close()
+				var requests capacityRequests
+				a.SetCapacityRetry(requests.record)
+				fillCapacity(a, maxMUPDiscoveryRoutes, capacityISD)
+				extra := capacityISD(maxMUPDiscoveryRoutes)
+				if tc.pending {
+					a.Apply(extra)
+					a.Apply(withdrawn(capacityISD(0)))
+					a.Apply(capacityISD(0))
+					time.Sleep(time.Second)
+				}
+				err := a.ReplayFamiliesAndReconcile([]bgp.Family{bgp.FamilyMUPIPv4}, func(scope ReplayScope) error {
+					return scope(func() error { a.Apply(extra); return nil })
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.Apply(withdrawn(capacityISD(1)))
+				time.Sleep(tc.wait - time.Second)
+				requests.check(t)
+				time.Sleep(time.Second)
+				requests.check(t, bgp.FamilyMUPIPv4)
+			})
+		})
+	}
 }
