@@ -930,6 +930,16 @@ func TestAutoESIRetriesFailedRecovery(t *testing.T) {
 	}
 }
 
+// A circuit change reconciles the domain. That withdraws both routes of a
+// host that is at another PE at once.
+func TestAutoESIReconcileDropsRemoteHost(t *testing.T) {
+	h := newADHost(t, true)
+	h.learn()
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.CircuitChanged(9, 10, 100, esiID{}, true)
+	h.none(t, "remote")
+}
+
 // A reconcile frees the place of a host that is at another PE, without the
 // option too.
 func TestAutoESIOffReconcileDropsRemoteHost(t *testing.T) {
