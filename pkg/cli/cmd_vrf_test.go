@@ -114,7 +114,7 @@ func TestVrfOutput(t *testing.T) {
 	r := newVrfRPCs()
 	bridge := &v1.Bridge{Name: "br100", BdId: 100, Ifindex: 9, Members: []string{"eth1", "veth0"}}
 	r.create.resp = &v1.VrfCreateResponse{Created: []*v1.Vrf{{Name: "vrf100", VrfId: 3, TableId: 100, Ifindex: 12,
-		DroppedMembers: []*v1.DroppedMember{{Device: "vrf100", InterfaceName: "eth2", Reason: "its AC is in VRF other"}}}}}
+		DroppedMembers: []*v1.DroppedMember{{Device: "vrf100", InterfaceName: "eth2", Reason: "it has another master, br-op"}}}}}
 	r.attach.resp = &v1.VrfBridgeAttachResponse{Vrf: &v1.Vrf{Name: "evi-100", Bridge: bridge,
 		DroppedMembers: []*v1.DroppedMember{{Device: "br100", InterfaceName: "eth3", Reason: "its AC is in VRF other"}}}}
 	r.memberAdd.resp = &v1.VrfBridgeMemberAddResponse{Vrf: &v1.Vrf{Name: "evi-100", Bridge: bridge}}
@@ -125,9 +125,9 @@ func TestVrfOutput(t *testing.T) {
 	checkOutputs(t, vinberoCLI(t, r.all()...), []outputCase{
 		// The created line replaces the "VRF created: N" count line.
 		{[]string{"vrf", "create", "--name", "vrf100", "--table-id", "100"}, "vrf vrf100 created (vrf_id=3 table_id=100 ifindex=12)\n" +
-			"vrf vrf100: vinberod dropped eth2 from the members of vrf100: its AC is in VRF other; join it again by command or in the config if it belongs there\n"},
+			"vrf vrf100: vinberod dropped eth2 from the members of vrf100: it has another master, br-op. If it belongs there, rejoin it by command now or check that the config lists it for the next start.\n"},
 		{[]string{"vrf", "bridge-attach", "--vrf", "evi-100", "--name", "br100", "--bd-id", "100"}, "vrf evi-100: bridge br100 attached (bd_id=100 ifindex=9)\n" +
-			"vrf evi-100: vinberod dropped eth3 from the members of br100: its AC is in VRF other; join it again by command or in the config if it belongs there\n"},
+			"vrf evi-100: vinberod dropped eth3 from the members of br100: its AC is in VRF other. If it belongs there, rejoin it by command now or check that the config lists it for the next start.\n"},
 		{[]string{"vrf", "bridge-detach", "--vrf", "evi-100"}, "detached\n"},
 		{[]string{"vrf", "bridge-member-add", "--vrf", "evi-100", "--interface", "veth0"}, "vrf evi-100: veth0 added to bridge br100 (members: eth1,veth0)\n"},
 		{[]string{"vrf", "bridge-member-remove", "--vrf", "evi-100", "--interface", "veth1"}, "vrf evi-100: veth1 removed from bridge br100\n"},
@@ -217,7 +217,7 @@ func TestVrfShow(t *testing.T) {
 	})
 	wantLines(t, strings.Join(lines[6:], "\n"),
 		"vrf vrf100: member ports without an AC, whose encapsulation the VRF table drops: eth2, eth3",
-		"vrf evi-100: vinberod dropped eth7 from the members of br100: its AC is in VRF vrf300; join it again",
+		"vrf evi-100: vinberod dropped eth7 from the members of br100: its AC is in VRF vrf300. If it belongs there, rejoin it",
 		"vrf vrf300: table 300 is open, without the unreachable default, for the End.DT4 SID fc00::4/128")
 	checkJSON(t, run, r.show.resp, "vrf", "show")
 }

@@ -89,6 +89,7 @@ func TestBpfLoadRegInvariants(t *testing.T) {
 		constants map[string]any
 	}{
 		{"default", nil},
+		{"empty plugin slots and stats", emptySlotLoadConstants()},
 		{"native xdp BUM mode and stats", map[string]any{
 			"bum_xdp_enabled":  uint8(1),
 			"bum_mode_default": BumModeXDP,
@@ -149,6 +150,15 @@ func logRegInvariants(t *testing.T, spec *ebpf.CollectionSpec, refused error) {
 	}
 }
 
+func emptySlotLoadConstants() map[string]any {
+	return map[string]any{
+		"enable_stats":           uint8(1),
+		"empty_endpoint_slots":   uint64(1<<62 | 2),
+		"empty_headend_v4_slots": uint64(1<<30 | 2),
+		"empty_headend_v6_slots": uint64(2<<30 | 1),
+	}
+}
+
 // Verify both overrides with counters enabled on every kernel in the load matrix.
 func TestBpfLoadEmptyPluginSlots(t *testing.T) {
 	// The kernel load VMs have the embedded object only.
@@ -157,12 +167,7 @@ func TestBpfLoadEmptyPluginSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkStackChain(t, "vinbero_main", spec.Programs["vinbero_main"].Instructions)
-	objs, err := ReadCollection(map[string]any{
-		"enable_stats":           uint8(1),
-		"empty_endpoint_slots":   uint64(1<<62 | 2),
-		"empty_headend_v4_slots": uint64(1<<30 | 2),
-		"empty_headend_v6_slots": uint64(2<<30 | 1),
-	}, nil)
+	objs, err := ReadCollection(emptySlotLoadConstants(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

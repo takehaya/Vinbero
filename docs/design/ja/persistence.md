@@ -142,6 +142,7 @@ config が宣言する member は、別の master があっても config の dev
 - 規則により外した port があっても、呼び出しは失敗しません。応答の `dropped_members` にその port を示し、`vinbero vrf create` と `vinbero vrf bridge-attach` も表示します。
 - 要求が名指しした port は、AC や master にかかわらず device に入れます。
 - 記録された port を config がその device の member として宣言していれば、AC にかかわらず device に入れます。ただし、別の master から取り戻すのは起動時だけです。
+  `dropped_members` に表示された port も、config にその device の member として残っていれば、次の起動時に `vinberod` が戻します。
 - `VrfBridgeAttach` は bridge の所有者を指定するため、所有者が分からない bridge についての例外は当てはまりません。
 
 #### 外した member を戻す

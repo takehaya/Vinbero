@@ -340,7 +340,7 @@ func vrfCommand() *cli.Command {
 // or bridge any more because they belong elsewhere.
 func printDroppedMembers(v *v1.Vrf) {
 	for _, d := range v.GetDroppedMembers() {
-		fmt.Printf("vrf %s: vinberod dropped %s from the members of %s: %s; join it again by command or in the config if it belongs there\n",
+		fmt.Printf("vrf %s: vinberod dropped %s from the members of %s: %s. If it belongs there, rejoin it by command now or check that the config lists it for the next start.\n",
 			v.GetName(), d.GetInterfaceName(), d.GetDevice(), d.GetReason())
 	}
 }
