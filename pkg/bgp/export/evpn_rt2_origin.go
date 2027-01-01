@@ -142,6 +142,10 @@ type hostDecision struct {
 // but waits for an event to be advertised again, as without the option.
 func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDecision {
 	f, at, clear := e.rt2FactsLocked(bd, st, mac)
+	return e.rememberDecisionLocked(bd, st, mac, f, at, clear)
+}
+
+func (e *EVPNExporter) rememberDecisionLocked(bd uint16, st *bdState, mac string, f rt2Facts, at bpf.HeadendL2Key, clear bool) hostDecision {
 	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
 	elsewhere, unsettled := st.unsettled[mac]
 	if f.row == rowRemote {
@@ -330,20 +334,24 @@ func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d *hostDeci
 	return o, true
 }
 
-// compareMACKeys keeps a MAC's addresses together. Decide once per
-// group so a refusal cannot restart the entire batch at each address.
+// compareMACKeys keeps a MAC's addresses together. A refusal alone must
+// not restart the entire batch for each address. The FDB can change
+// independently of the exporter lock, including on a first learn at zero.
 type rt2Pass struct {
 	mac   string
+	facts rt2Facts
+	at    bpf.HeadendL2Key
 	d     hostDecision
 	force bool
 }
 
 func (e *EVPNExporter) prepareHostLocked(bd uint16, st *bdState, mac string, pass *rt2Pass) *hostDecision {
-	if pass.mac == mac {
+	f, at, clear := e.rt2FactsLocked(bd, st, mac)
+	if pass.mac == mac && pass.facts == f && pass.at == at {
 		return &pass.d
 	}
-	pass.mac = mac
-	pass.d = e.decideLocked(bd, st, mac)
+	pass.mac, pass.facts, pass.at = mac, f, at
+	pass.d = e.rememberDecisionLocked(bd, st, mac, f, at, clear)
 	if pass.d.changed {
 		if pass.force {
 			pass.d.refreshed = make(map[bgp.EVPNMACKey]bool)

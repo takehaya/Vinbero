@@ -2089,6 +2089,28 @@ func TestTakeoverIRBRetryOnRememberedSegment(t *testing.T) {
 	}
 }
 
+type movingHostSpeaker struct {
+	*adRecorder
+	row *bpf.FdbEntry
+}
+
+func (s movingHostSpeaker) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
+	s.row.IsRemote = 1
+	return s.adRecorder.PushEVPNMac(ctx, r)
+}
+
+func TestIRBReconcileRechecksRowBetweenAddresses(t *testing.T) {
+	h := newADHost(t, false)
+	h.SetBDIRB(100, &BDIRBExportConfig{})
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.10"), true)
+	h.evpn = movingHostSpeaker{h.a, h.row}
+	h.SetBDIRB(100, takeoverIRBConfig())
+	if len(h.a.pushed) != 1 {
+		t.Fatalf("sent %d routes after a peer took the first learn", len(h.a.pushed))
+	}
+}
+
 func TestTakeoverBoundsRejectedHostRetries(t *testing.T) {
 	const addresses = 12
 	h, speaker := newIRBRetryHost(t)
