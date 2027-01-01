@@ -1039,6 +1039,8 @@ func (p *PluginOps) watchHeldHeadend(txn *applyTxn, err error) {
 
 // Watch only actual lease conflicts. A map owner alone leaves the lease
 // free, so watching it would wake the worker again on every retry.
+// A shared MUP gate can hit the plugin's own lease if its row disappeared
+// from the map. Watching our own lease would also wake us immediately.
 // Repeated watches share one entry per key until release or retirement.
 func (p *PluginOps) watchHeadend(err error, n *ownership.Notifications) {
 	var conflict *LeaseError

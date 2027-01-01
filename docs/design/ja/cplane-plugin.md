@@ -975,6 +975,8 @@ input policy を持つ plugin を稼働中に同名で再登録すると、host 
 
 同じ VRF で 2 つの plugin が同じ headend prefix を宣言できます。先に lease を取得した plugin が、手放すまでその entry を保持します。宛先を移すには、最初の plugin からその経路を取り下げるか、その宛先を選ばない設定で再登録します。host は転送表の行と owner の記録を削除してから lease を解放し、その lease のために宣言を保留している plugin の worker を起こします。複数の plugin が待っている場合は、解放後に最初に lease を取得した plugin が entry を引き継ぎます。公開後の `HEADEND_V4` または `HEADEND_V6` の宣言を host が拒否して保持しなかった場合は、plugin が宣言し直す必要があります。
 
+input policy を持つ plugin が停止したときや、再登録で出力を消すときは、待っていた plugin が解放直後に headend を取得できるため、新しい instance が replay で同じ prefix を宣言すると、今度はその instance が lease の解放を待つことがあります。
+
 ### daemon の再起動と復元した group
 
 graceful restart が有効なら、pin した `HEADEND_V4` と `HEADEND_V6` のうち scope 内の entry は転送を続けます。input policy を持たない plugin が BGP neighbor 追加前に空集合を宣言しても同様です。host は新 key を即時書き込み、復元 key の変更と削除を保留します。trap や再登録でも lease を維持し、scope 縮小で範囲外は即時削除、登録解除で全削除します。quota には plugin の宣言分だけを数えるため、map の entry 数が一時的に quota を超えることがあります。
@@ -1091,6 +1093,8 @@ graceful restart のためだけに残す entry は `quotas.max_headend_entries`
 全量 apply の所要時間は map の大きさに比例します。reconcile は plugin をまたいで `applyMu` で直列化されますが、他 plugin の reconcile 待ち時間は呼び出し元の call budget に数えません。そのため遅い隣 plugin によって instance を失うことはありません。ただし実時間の応答が `call_timeout_ms` を超えることがあります。自身の全量 apply や共有 headend writer の lock 待ちは budget に数えるため、map が大きい環境では `call_timeout_ms` を適切に引き上げてください。`applyMu` 取得時点で budget が尽きていた commit は適用されず timeout 扱いになります。
 
 古い行を削除してから新しい行を書き込むまで、転送が短時間途切れることがあります。worker が `applyMu` を取得し、宣言を再確認するためです。
+
+最初の lease の解放で worker はすぐに起きます。解放通知を受けて再試行するたびに、worker はその処理にかかった時間の 10 倍だけ待ってから次の解放通知を処理します。この間に headend や BGP 広告の lease が複数解放されても、再試行は 1 回にまとめます。
 
 保留中の宣言は、これまでどおり次の event 前か 15 秒ごとの timer でも再試行します。運用者が RPC で直接書き込んだ行には lease がないため、削除後もこの再試行を待ちます。組み込みの BGP applier が lease を解放すると、待っている plugin の worker が起きます。逆に組み込みの BGP applier が VPN prefix を待つ場合は、間隔を延ばしながら追跡中の経路を再試行します。
 

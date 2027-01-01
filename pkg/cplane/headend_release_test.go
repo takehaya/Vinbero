@@ -98,7 +98,8 @@ func TestHeadendReleaseWatchesEachGroupAndRearms(t *testing.T) {
 		release("a03")
 		wantOwned(t, b, f, "10.0.0.2/32/2", "10.0.0.3/32/2", "10.0.0.4/32/2")
 
-		// The remaining watch has been registered on every retry.
+		// Both the group and accepted forwarding can be waiting on this key.
+		b.leases.WatchRelease(LeaseHeadendV4, "10.0.0.1/32", b.owner, &b.releases, b.routeWake)
 		w.close()
 		b.retire()
 		release("a00")
@@ -180,6 +181,30 @@ func TestHeadendReleaseDoesNotSpinOnRPCOwner(t *testing.T) {
 			t.Errorf("got %d retries and %d pending, want one wake and only RPC pending", retries, b.PendingDeclarations())
 		}
 	})
+}
+
+func TestHeadendReleaseSkipsOwnLease(t *testing.T) {
+	p, f := compositionOps(t)
+	p.routeWake = make(chan struct{}, 1)
+	const prefix = "192.0.2.1/32"
+	if err := p.headend.CreateHeadendV4In(7, prefix, groupEntry(1), p.owner); err != nil {
+		t.Fatal(err)
+	}
+	// The row and owner record disappear outside the reconciler. The
+	// shared MUP gate now needs this prefix under a different owner.
+	if err := f.DeleteHeadendV4In(7, prefix, p.owner); err != nil {
+		t.Fatal(err)
+	}
+	m := desiredComposition(1)
+	m.ForwardingHeadends, m.EvpnForwards = nil, nil
+	err := putComposition(p, m)
+	var conflict *LeaseError
+	if !errors.As(err, &conflict) || conflict.Holder != p.owner || !acceptedWaiting(err) {
+		t.Fatalf("expected forwarding blocked by the plugin's own lease, got %v", err)
+	}
+	if len(p.routeWake) != 0 {
+		t.Fatal("the gate woke the plugin on its own lease")
+	}
 }
 
 // The composition passed preflight but its first write failed. A competing

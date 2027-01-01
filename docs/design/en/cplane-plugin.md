@@ -971,6 +971,8 @@ Rules for timed output retention:
 
 Two plugins can declare the same headend prefix in a VRF. The first to acquire the lease keeps the entry until it gives it up. To move a destination, withdraw the route from the first plugin or re-register it with a configuration that omits the destination. Once the host removes the row and its owner record, it releases the lease and wakes any plugin with a pending declaration blocked by that lease. If several plugins are waiting, the first to acquire the released lease wins. A plugin must resubmit a live `HEADEND_V4` or `HEADEND_V6` declaration that the host rejected without retaining it.
 
+When an input-policy plugin stops or re-registration clears its outputs, a waiting plugin can claim a headend as soon as the host releases it, leaving the new instance waiting if it declares the same prefix during replay.
+
 ### Daemon restart and restored groups
 
 With graceful restart enabled, pinned `HEADEND_V4` and `HEADEND_V6` entries within scope keep forwarding even if a plugin without an input policy declares an empty set before BGP neighbors are added. New keys install immediately while changes and deletions to restored keys wait. Leases survive traps and re-registration; narrowing scope removes out-of-scope entries immediately and `unregister` removes all. Quotas count only declared entries, so maps may temporarily hold more entries than the quota.
@@ -1075,6 +1077,8 @@ Full applies in [Incremental headend apply](#incremental-headend-apply) detect e
 Full apply duration scales with map size. Reconciles serialize across plugins on `applyMu`, but waiting for another plugin's reconcile is excluded from the caller's call budget so a slow neighbor does not kill an instance, though wall time may exceed `call_timeout_ms`. A plugin's own full apply and waits on the shared headend writer lock do count toward budget, so raise `call_timeout_ms` for large maps. Commits whose budget expired before acquiring `applyMu` time out without applying.
 
 A short forwarding gap remains between removal of the old row and installation of the new one. The worker must acquire `applyMu` and recheck the declaration.
+
+The first lease release wakes the worker immediately. After each retry triggered by a release, the worker waits ten times as long as that retry took before handling the next wake. The worker handles all headend and BGP advertisement releases that arrive during this pause in one retry.
 
 Pending declarations still get a retry before the next event or on the 15-second timer. This fallback covers rows written directly by operator RPCs, which have no lease to release. The built-in BGP applier wakes waiting plugins when it releases a lease. When the applier itself is waiting for a VPN prefix, it retries tracked routes with backoff.
 

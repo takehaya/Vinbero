@@ -31,6 +31,8 @@ const deliveryQueueDepth = 256
 // are not worth a busy timer on every plugin.
 const retryInterval = 15 * time.Second
 
+const wakeRest = 10
+
 // maxDrainRounds bounds how long releasing a snapshot's hold will chase
 // events that keep arriving before it forces the hold shut.
 const maxDrainRounds = 8
@@ -429,6 +431,8 @@ func (w *worker) run() {
 
 	// A lookahead item stays ahead of newer queue entries, including barriers.
 	carry := make(chan delivery, 1)
+	wake := w.routeWake
+	var rest <-chan time.Time
 	for {
 		source := w.queue
 		if len(carry) != 0 {
@@ -474,8 +478,14 @@ func (w *worker) run() {
 		case o := <-w.observe:
 			w.deliverObservation(o)
 			w.settle()
-		case <-w.routeWake:
+		case <-wake:
+			start := time.Now()
 			w.beforeBatch()
+			// A wake retries all pending work under the lock the releasing
+			// owner needs. Let releases coalesce while that owner makes progress.
+			wake, rest = nil, time.After(wakeRest*time.Since(start))
+		case <-rest:
+			wake, rest = w.routeWake, nil
 		case <-retries:
 			// Nothing to do in the ordinary case; this exists for the
 			// plugin that is owed work and has no traffic to carry it.
