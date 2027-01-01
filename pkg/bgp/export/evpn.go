@@ -156,8 +156,9 @@ type EVPNExporter struct {
 // MACMobility gives the MAC Mobility sequence number (RFC 7432 Sec. 15.1) an
 // RT2 for a local MAC carries. Takeovers on the same nonzero segment
 // preserve the maximum. A move increments it. GoBGP also checks the
-// current RIB during publication. LocalMACSeq runs under the exporter's
-// lock and must not wait on anything that calls into the exporter.
+// current RIB during publication. LocalMACSeq and the optional PrepareMACSeq
+// run under the exporter's lock and must not wait on anything that calls
+// into the exporter.
 type MACMobility interface {
 	LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32
 }
@@ -1105,26 +1106,34 @@ func (e *EVPNExporter) macPublicationLocked(key bgp.EVPNMACKey) (uint16, *bdStat
 	return id, owner
 }
 
-// A peer on the same segment may have advanced the sequence during
-// suppression. Keep the current local learn in step with the installed
-// RT2, including a takeover that originally had sequence zero.
-func (e *EVPNExporter) restoredOriginLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin, seq uint32) rt2Origin {
-	if seq <= origin.seq {
-		return origin
+// Keep the callback out of the comparable origin stored in the ledger.
+type macAttempt struct {
+	record         func(uint32) bool
+	fresh, blocked bool
+}
+
+// Read the number and capture the claim together. Only putMACLocked
+// consumes the first attempt. Callers hold e.mu.
+func (e *EVPNExporter) prepareMACSeqLocked(bd uint16, key bgp.EVPNMACKey, macOnly bool) (uint32, macAttempt) {
+	source, ok := e.mobility.(interface {
+		PrepareMACSeq(uint16, net.HardwareAddr, bool) (uint32, func(uint32) bool, bool, bool)
+	})
+	if !ok {
+		return e.localMACSeqLocked(bd, key), macAttempt{}
 	}
 	mac, err := net.ParseMAC(key.MAC)
 	if err != nil {
-		return origin
+		return 0, macAttempt{blocked: true}
 	}
-	if recorder, ok := e.mobility.(interface {
-		RecordRestoredMACSeq(uint16, net.HardwareAddr, uint32, uint32)
-	}); ok {
-		recorder.RecordRestoredMACSeq(bd, mac, origin.seq, seq)
-		if e.mobility.LocalMACSeq(bd, mac) == seq {
-			origin.seq = seq
-		}
+	seq, record, fresh, ok := source.PrepareMACSeq(bd, mac, macOnly)
+	return seq, macAttempt{record: record, fresh: fresh, blocked: !ok}
+}
+
+func (o rt2Origin) restoredOriginLocked(record func(uint32) bool, seq uint32) rt2Origin {
+	if seq > o.seq && record != nil && record(seq) {
+		o.seq = seq
 	}
-	return origin
+	return o
 }
 
 func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt2Origin) bgp.EVPNRoute {
@@ -1145,17 +1154,21 @@ func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt
 	}
 }
 
-// Ordinary learns use AddPath. Only the automatic export and its
-// last rewrite to ESI zero have segment-specific sequence semantics.
-func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, segment bool, was, origin rt2Origin) (rt2Origin, error) {
+// A takeover can cross a newer peer route. On a plain port only the
+// first MAC-only attempt may raise the sequence. A replay or refill
+// uses the ordinary add and yields to a newer peer route.
+func (e *EVPNExporter) pushMACLocked(r bgp.EVPNRoute, segment bool, origin rt2Origin, attempt macAttempt) (rt2Origin, error) {
+	if attempt.blocked {
+		return origin, errors.New("remote MAC replacing local FDB entry")
+	}
 	if push, ok := e.evpn.(interface {
 		PushSegmentMAC(bgp.EVPNRoute) (uint32, error)
-	}); ok && (segment || was.esi != (esiID{})) {
+	}); ok && (segment || attempt.fresh) {
 		seq, err := push.PushSegmentMAC(r)
 		if err != nil {
 			return origin, err
 		}
-		return e.restoredOriginLocked(bd, key, origin, seq), nil
+		return origin.restoredOriginLocked(attempt.record, seq), nil
 	}
 	return origin, e.evpn.PushEVPNMac(context.Background(), r)
 }
@@ -1178,7 +1191,9 @@ func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey
 		}
 		return nil
 	}
-	origin := e.originOfLocked(bdID, key, d.rt2Decision)
+	// Even a duplicate or a full BD consumes this learn's first attempt.
+	seq, attempt := e.prepareMACSeqLocked(bdID, key, true)
+	origin := rt2Origin{esi: d.esi, seq: seq}
 	if dup && was == origin {
 		return nil
 	}
@@ -1196,7 +1211,7 @@ func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey
 	if e.reservedMACLocked(key, d.segment) {
 		return nil
 	}
-	origin, err := e.pushMACLocked(bdID, key, r, d.segment, was, origin)
+	origin, err := e.pushMACLocked(r, d.segment || was.esi != (esiID{}), origin, attempt)
 	if err != nil {
 		e.logPushErrorLocked(st, key, "advertise RT2 for local MAC", err,
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC))

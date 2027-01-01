@@ -256,6 +256,16 @@ func (e *EVPNExporter) repairOriginLocked(bd uint16, st *bdState, key bgp.EVPNMA
 	return e.originOfLocked(bd, key, d), c.esi, ok
 }
 
+// Repairs and segment MAC+IP updates already have an origin. Only
+// record their result if the claim still has the requested number.
+func (e *EVPNExporter) prepareRestoreLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin) macAttempt {
+	seq, attempt := e.prepareMACSeqLocked(bd, key, false)
+	if seq != origin.seq {
+		attempt.record = nil
+	}
+	return attempt
+}
+
 func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey, missing uuid.UUID, r macRepairer) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -291,11 +301,15 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	if !ok {
 		return
 	}
+	attempt := e.prepareRestoreLocked(bd, key, origin)
+	if attempt.blocked {
+		return
+	}
 	seq, added, err := r.RestoreMAC(route, physical, missing)
 	if err != nil {
 		e.logPushErrorLocked(st, key, "restore local RT2", err, zap.String("mac", key.MAC))
 	} else if added {
-		sent[key] = e.restoredOriginLocked(bd, key, origin, seq)
+		sent[key] = origin.restoredOriginLocked(attempt.record, seq)
 		delete(st.refused, key)
 	}
 }

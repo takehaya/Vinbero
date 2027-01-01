@@ -1590,6 +1590,9 @@ func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error
 	}
 	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: st.bdID, Esi: st.esi}
 	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+		if overLocal {
+			a.evpn.mobility.cancelDisplacement(st.dpKey())
+		}
 		return err
 	}
 	if overLocal {

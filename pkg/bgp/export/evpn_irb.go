@@ -372,7 +372,12 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	if push, ok := e.evpn.(unclaimedPusher); ok && d.yield && !alreadyAdv {
 		err = push.PushUnclaimedMAC(r)
 	} else {
-		origin, err = e.pushMACLocked(bdID, key, r, d.segment, was, origin)
+		segment := d.segment || was.esi != (esiID{})
+		var attempt macAttempt
+		if segment {
+			attempt = e.prepareRestoreLocked(bdID, key, origin)
+		}
+		origin, err = e.pushMACLocked(r, segment, origin, attempt)
 	}
 	if errors.Is(err, bgp.ErrMACElsewhere) {
 		st.unsettled[key.MAC] = true

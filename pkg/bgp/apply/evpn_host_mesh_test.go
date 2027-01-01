@@ -2,10 +2,13 @@ package apply
 
 import (
 	"fmt"
+	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // segmentMesh is three speakers in a full mesh. PE1 and PE2 attach one
@@ -34,6 +38,10 @@ type segmentMesh struct {
 const meshNH1, meshNH2 = "2001:db8::1", "2001:db8::2"
 
 func newSegmentMesh(t *testing.T) *segmentMesh {
+	return newHostMesh(t, true)
+}
+
+func newHostMesh(t *testing.T, auto bool) *segmentMesh {
 	t.Helper()
 	m := &segmentMesh{t: t, ip: netip.MustParseAddr("10.0.0.1"), v6: netip.MustParseAddr("2001:db8:99::1")}
 	var port [3]int
@@ -52,7 +60,7 @@ func newSegmentMesh(t *testing.T) *segmentMesh {
 	var a *Applier
 	a, m.obs = evpnApplier(t)
 	for i := range m.pe {
-		p := newESISpeakerWith(t, i+1, true, m.s[i].AsEVPNProducer(gobgp.ProducerExport))
+		p := newESISpeakerWith(t, i+1, auto, m.s[i].AsEVPNProducer(gobgp.ProducerExport))
 		p.esis[testESI].RedundancyMode = uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE)
 		p.exp.SetBDIRB(100, &export.BDIRBExportConfig{Asymmetric: true})
 		t.Cleanup(p.exp.StartMACRepair(t.Context()))
@@ -83,8 +91,7 @@ func (m *segmentMesh) do(f func()) {
 }
 
 // quiet waits until no route has arrived for a while. A frame that crosses
-// the routes of the event before it is another case: the applier then gives
-// the MAC a sequence number GoBGP already holds, and GoBGP refuses it.
+// the routes of the event before it is covered by TestEVPNCrossingTakeover.
 func (m *segmentMesh) quiet() {
 	start := time.Now()
 	for idle := time.Duration(0); idle < 300*time.Millisecond; {
@@ -180,6 +187,133 @@ func (m *segmentMesh) routes(i int) []string {
 
 func meshRoute(nh, ip string, esi [bpf.ESILen]byte) string {
 	return fmt.Sprintf("%s %q esi %x", nh, ip, esi)
+}
+
+func (m *segmentMesh) waitFor(desc string, ready func() bool) {
+	m.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			m.t.Fatalf("waiting for %s, PE1 holds %v, PE2 holds %v", desc, m.routes(0), m.routes(1))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// sequences reads the RT2s received from nh, independently of when the
+// subscriber delivers them to the applier.
+func (m *segmentMesh) sequences(i int, nh string) map[string]uint32 {
+	m.t.Helper()
+	out := make(map[string]uint32)
+	if err := m.s[i].ListRoutes(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+		if r := ev.EVPN; r != nil && r.MAC == mobilityMAC && r.NextHop == nh {
+			if r.ESI != ([bpf.ESILen]byte{}) {
+				m.t.Errorf("unexpected ESI %x from %s for %q", r.ESI, nh, r.IPAddr)
+			}
+			out[r.IPAddr] = r.MobilitySeq
+		}
+	}); err != nil {
+		m.t.Fatal(err)
+	}
+	return out
+}
+
+// PE3 raises its sequence after PE2 learned of its first route but before
+// the applier processes the second. PE1 observes PE2's advertisements.
+func TestEVPNCrossingTakeover(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		ipFirst, noIP, mixed bool
+	}{
+		{name: "MAC first"},
+		{name: "neighbours first", ipFirst: true},
+		{name: "no neighbour", noIP: true},
+		{name: "mixed port", mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newHostMesh(t, tc.mixed)
+			p := m.pe[1]
+			if tc.mixed {
+				m.addCircuit(p, [bpf.ESILen]byte{})
+			}
+			m.peer()
+			remote := bgp.EVPNRoute{Type: bgp.EVPNRouteTypeMACIP, RD: "10.0.0.3:100", RTs: []string{"65000:100"},
+				MAC: mobilityMAC, SRv6SID: "fd00:3:1:10::", NextHop: "2001:db8::3"}
+			send := func(seq uint32) {
+				remote.MobilitySeq = seq
+				if err := m.s[2].PushEVPNMac(t.Context(), remote); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remoteRow := func() bool {
+				f, err := p.GetFdb(100, hw(t))
+				return err == nil && f.IsRemote != 0
+			}
+			send(0)
+			m.waitFor("PE3 in PE2's FDB", remoteRow)
+			learn := func() {
+				mac := func() { p.exp.OnLocalMAC(100, hw(t), true) }
+				if !tc.ipFirst {
+					mac()
+				}
+				if !tc.noIP {
+					m.neigh(p, true)
+					p.exp.OnLocalNeigh(100, hw(t), m.v6, true)
+				}
+				if tc.ipFirst {
+					mac()
+				}
+			}
+			m.do(func() {
+				send(1)
+				m.waitFor("advance in PE2's RIB", func() bool {
+					return m.sequences(1, remote.NextHop)[""] == 1
+				})
+				if !claim(t, p.a, p.fakeHeadend) || p.a.LocalMACSeq(100, hw(t)) != 1 {
+					t.Fatal("expected PE2 to take over from its earlier view")
+				}
+				learn()
+			})
+			check := func(seq uint32) {
+				t.Helper()
+				want := map[string]uint32{"": seq}
+				if !tc.noIP {
+					want[m.ip.String()], want[m.v6.String()] = seq, seq
+				}
+				m.waitFor(fmt.Sprintf("PE1 to receive %v from PE2", want), func() bool {
+					return maps.Equal(m.sequences(0, meshNH2), want)
+				})
+				for range 3 {
+					m.pass()
+				}
+				m.quiet()
+				if got := m.sequences(0, meshNH2); !maps.Equal(got, want) || p.a.LocalMACSeq(100, hw(t)) != seq {
+					t.Fatalf("after retries PE1 got %v, PE2 holds %d, want %v", got, p.a.LocalMACSeq(100, hw(t)), want)
+				}
+			}
+			check(2)
+			for _, seq := range []uint32{3, 5} {
+				send(seq)
+				m.waitFor("PE3 to win back the MAC", remoteRow)
+				m.do(func() {
+					p.exp.WithdrawGoneMACs()
+					p.a.ReleaseGoneLocalMACs()
+					if got := claim(t, p.a, p.fakeHeadend); got != (seq == 3) {
+						t.Fatalf("after remote sequence %d, accepted takeover = %t", seq, got)
+					}
+					if seq == 3 {
+						learn()
+					}
+				})
+				if seq == 3 {
+					check(4)
+				}
+			}
+			m.waitFor("fifth move suppressed", func() bool {
+				return len(m.sequences(0, meshNH2)) == 0 && remoteRow()
+			})
+		})
+	}
 }
 
 // host is what a PE advertises for the host: its MAC and its address.
@@ -519,4 +653,188 @@ func (m *segmentMesh) pin(p *esiSpeaker) {
 	p.fdbMu.Lock()
 	defer p.fdbMu.Unlock()
 	p.fdb[fdbKey{100, mobilityMAC}] = &bpf.FdbEntry{Oif: 7, BdId: 100, IsStatic: 1}
+}
+
+// The host moves back to PE1. PE2 learns of a neighbour or an IRB change
+// before its applier sees PE1's new route. Neither event is a local frame.
+func TestEVPNMoveBackBeforeApply(t *testing.T) {
+	for _, event := range []string{"new neighbour", "IRB change"} {
+		t.Run(event, func(t *testing.T) {
+			m := newHostMesh(t, false)
+			m.peer()
+			pe1, pe2 := m.pe[0], m.pe[1]
+			move := func(to, from *esiSpeaker) {
+				t.Helper()
+				m.learn(to)
+				m.waitFor("remote FDB entry", func() bool {
+					f, err := from.GetFdb(100, hw(t))
+					return err == nil && f.IsRemote != 0
+				})
+				m.quiet()
+				m.pass()
+				m.quiet()
+			}
+			move(pe1, pe2)
+			move(pe2, pe1)
+			if !m.local(pe2) || pe2.a.LocalMACSeq(100, hw(t)) != 1 {
+				t.Fatal("PE2 did not take over at 1")
+			}
+			m.do(func() {
+				pe1.frame(t)
+				m.neigh(pe1, true)
+				m.waitFor("PE1's new route in PE2's RIB", func() bool {
+					return m.sequences(1, meshNH1)[""] == 2
+				})
+				if event == "new neighbour" {
+					pe2.exp.OnLocalNeigh(100, hw(t), m.v6, true)
+				} else {
+					pe2.exp.SetBDIRB(100, &export.BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:99"})
+				}
+			})
+			m.quiet()
+			for range 3 {
+				m.pass()
+				m.quiet()
+			}
+			if seq, routes := pe2.a.LocalMACSeq(100, hw(t)), m.sequences(2, meshNH2); m.local(pe2) || seq != 0 || len(routes) != 0 {
+				t.Fatalf("PE2 kept the host without a frame, claim %d, PE3 sees %v", seq, routes)
+			}
+		})
+	}
+}
+
+// PE2 has already advertised the takeover at 1. Replaying that claim
+// while its applier waits for PE1's 2 must not move the host back to PE2.
+func TestEVPNReplayAfterMoveBack(t *testing.T) {
+	for _, event := range []string{"cap_refill", "pass_after_cap_refill", "rebind_replay", "announce_again"} {
+		t.Run(event, func(t *testing.T) {
+			m := newHostMesh(t, false)
+			m.peer()
+			pe1, pe2 := m.pe[0], m.pe[1]
+			m.moveMAC(pe1, pe2)
+			m.moveMAC(pe2, pe1)
+			m.waitFor("PE2's takeover at 1", func() bool {
+				return m.local(pe2) && pe2.a.LocalMACSeq(100, hw(t)) == 1 && m.sequences(2, meshNH2)[""] == 1
+			})
+
+			// A lower MAC keeps the one slot when the cap drops.
+			early := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+			m.do(func() {
+				pe2.fdbMu.Lock()
+				pe2.fdb[fdbKey{100, early.String()}] = &bpf.FdbEntry{Oif: 7, BdId: 100, LastSeen: 1}
+				pe2.fdbMu.Unlock()
+				pe2.exp.OnLocalMAC(100, early, true)
+			})
+			m.quiet()
+			m.do(func() {
+				pe1.frame(t)
+				m.waitFor("PE1's new route in PE2's RIB", func() bool {
+					return m.sequences(1, meshNH1)[""] == 2
+				})
+				switch event {
+				case "cap_refill", "pass_after_cap_refill":
+					pe2.rebindMACs(t, 1, false)
+					pe2.rebindMACs(t, 0, false)
+				case "rebind_replay":
+					pe2.rebindMACs(t, 0, true)
+				case "announce_again":
+					// The exporter lost its route but the claim is still held.
+					pe2.exp.OnLocalMAC(100, hw(t), false)
+				}
+				if event != "cap_refill" {
+					pe2.exp.OnLocalMAC(100, hw(t), true)
+				}
+			})
+			m.wantHostBack(2)
+		})
+	}
+}
+
+func (p *esiSpeaker) rebindMACs(t *testing.T, limit uint32, addRT bool) {
+	t.Helper()
+	rts := []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionExport}}
+	if addRT {
+		rts = append(rts, vrfbgp.RouteTarget{RT: "65000:101", Direction: vrfbgp.DirectionExport})
+	}
+	b := vrfbgp.Binding{VRFName: "evi-100", VRFID: 3, VRFSaved: true, RD: fmt.Sprintf("10.0.0.%d:100", p.n),
+		DefaultLocator: "LOC1", MaxPrefixes: limit, Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: rts},
+		}}
+	if enabled, err := p.exp.ApplyBD(b, 100, 5); err != nil || enabled != addRT {
+		t.Fatalf("rebind with limit %d, extra RT %t returned enabled %t, error %v", limit, addRT, enabled, err)
+	}
+}
+
+func (m *segmentMesh) moveMAC(to, from *esiSpeaker) {
+	m.t.Helper()
+	m.do(func() { to.frame(m.t) })
+	m.waitFor("remote FDB entry", func() bool {
+		f, err := from.GetFdb(100, hw(m.t))
+		return err == nil && f.IsRemote != 0
+	})
+	m.quiet()
+	m.pass()
+	m.quiet()
+}
+
+func (m *segmentMesh) wantHostBack(seq uint32) {
+	m.t.Helper()
+	m.quiet()
+	for range 3 {
+		m.pass()
+		m.quiet()
+	}
+	pe1, pe2 := m.pe[0], m.pe[1]
+	seq1, seq2 := pe1.a.LocalMACSeq(100, hw(m.t)), pe2.a.LocalMACSeq(100, hw(m.t))
+	r1, r2 := m.sequences(2, meshNH1), m.sequences(2, meshNH2)
+	if !m.local(pe1) || seq1 != seq || m.local(pe2) || seq2 != 0 || r1[""] != seq || len(r2) != 0 {
+		m.t.Fatalf("PE1 claim %d, PE2 claim %d, PE3 sees %v from PE1 and %v from PE2", seq1, seq2, r1, r2)
+	}
+	m.want("host back on PE1", []string{"fd00:1:1:10::"}, []string{meshRoute(meshNH1, "", [bpf.ESILen]byte{})})
+}
+
+// PE2's neighbour takes the only slot before the MAC-only attempt.
+// Lifting the cap after the host returns to PE1 is not another learn.
+func TestEVPNMACAfterCappedTakeover(t *testing.T) {
+	m := newHostMesh(t, false)
+	m.peer()
+	pe1, pe2 := m.pe[0], m.pe[1]
+	m.moveMAC(pe2, pe1)
+	pe2.rebindMACs(t, 1, false)
+	m.moveMAC(pe1, pe2)
+	m.do(func() {
+		if !claim(t, pe2.a, pe2.fakeHeadend) || pe2.a.LocalMACSeq(100, hw(t)) != 2 {
+			t.Fatal("expected PE2 to take over at 2")
+		}
+		m.neigh(pe2, true)
+		pe2.exp.OnLocalMAC(100, hw(t), true)
+	})
+	m.waitFor("PE2's MAC+IP alone at 2", func() bool {
+		f, err := pe1.GetFdb(100, hw(t))
+		return err == nil && f.IsRemote != 0 && maps.Equal(m.sequences(2, meshNH2), map[string]uint32{m.ip.String(): 2})
+	})
+	m.quiet()
+
+	// Observe even a short-lived MAC-only advertisement from the old PE.
+	var stale atomic.Bool
+	stop, err := m.s[2].Subscribe(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+		if r := ev.EVPN; !ev.IsWithdraw && r != nil && r.MAC == mobilityMAC && r.NextHop == meshNH2 && r.IPAddr == "" {
+			stale.Store(true)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	m.do(func() {
+		pe1.frame(t)
+		m.waitFor("PE1 at 3 before PE2 applies it", func() bool {
+			return m.sequences(1, meshNH1)[""] == 3 && m.sequences(2, meshNH1)[""] == 3
+		})
+		pe2.rebindMACs(t, 0, false)
+	})
+	m.wantHostBack(3)
+	if stale.Load() {
+		t.Fatal("PE3 received a MAC-only route from PE2 after the host moved back")
+	}
 }

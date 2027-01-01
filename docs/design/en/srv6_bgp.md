@@ -769,6 +769,11 @@ After restarting `vinberod`, register each native plugin again with its original
 - When a live tc bridge learn takes over a remote FDB entry, the applier restores the old entry if the local write fails.
   On a move, the takeover sequence is one above the maximum received or previously used here.
   GoBGP also checks the current routes for this MAC, tag and VPN on publication.
+  On a plain port, GoBGP can raise the sequence only on the first attempt to advertise the MAC-only RT2 after a takeover.
+  The PE keeps any increase for that learn without counting another move.
+  If a temporary error or the bridge domain's `max_prefixes` limit prevents that advertisement, the PE retries with an ordinary add.
+  If a peer has advanced the sequence in the meantime, GoBGP refuses the retry and the MAC-only route waits for the next takeover.
+  Other PEs can still reach the host through its MAC+IP route or by flooding.
   With automatic segment export enabled, members of the same nonzero ESI reuse the highest sequence, leaving the community absent if all paths lack it.
   A peer advertising zero can represent another attachment even when this PE also advertises zero.
   - A replay of the bridge FDB after a resubscribe or bind never triggers a takeover because the bridge may still hold stale entries for hosts that moved away.
@@ -804,6 +809,7 @@ After restarting `vinberod`, register each native plugin again with its original
 [Section 15 of RFC 7432](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) specifies the lowest PE IP address for a tie across different segments and calls for the losing PE to withdraw its route.
 Vinbero does not withdraw its local RT2 on a sequence tie, regardless of the ESIs or PE addresses.
 This holds when both routes omit the MAC Mobility community or both carry the same sequence number.
+When a local route for the same MAC and a peer route tie for the highest sequence, GoBGP always reuses that number for an ordinary advertisement that omits the sequence.
 It is about a MAC that the PE has as a local FDB entry. The MAC+IP route of a silent host, whose entry has aged out, is withdrawn when another PE's route becomes its FDB entry. [Multi-homing](#multi-homing-rt4--df-election--split-horizon) gives the details and an exception.
 When the ESIs differ, GoBGP compares the peer's source address with the local path's unset source address, which sorts before every peer address.
 

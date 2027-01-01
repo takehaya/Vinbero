@@ -755,6 +755,11 @@ GoBGP は MAC の移動を判定するとき、MAC と Ethernet Tag が一致し
 - tc モードで bridge の学習通知を受けて remote FDB entry を引き継ぐとき、local entry の書き込みに失敗すると、applier は元の entry を書き戻します。
   移動時には、受信した値と自 PE が以前に使った値の最大値に 1 を足した sequence number を使います。
   GoBGP も広告時に同じ MAC、tag、VPN の経路を確認します。
+  通常の port では、引き継ぎ後に初めて MAC だけの RT2 を広告しようとしたときに限り、GoBGP が sequence number を引き上げられます。
+  自 PE はその学習が続く間、移動回数を増やさずに引き上げ後の値を使います。
+  一時的なエラーや bridge domain の `max_prefixes` の上限で初回の広告ができなかった場合、自 PE は通常の経路追加として再試行します。
+  再試行までに別の PE が sequence number を引き上げると、GoBGP は経路の追加を拒否するため、自 PE は次の引き継ぎまで MAC だけの RT2 を広告できません。
+  その間も他の PE は MAC+IP 経路または flooding でホストに到達できます。
   segment の自動広告を有効にした PE 同士が同じ 0 以外の ESI を使う場合は最大値を引き継ぎ、どの経路にも community がなければ付けません。
   双方の ESI が 0 でも、別の回線からの広告である可能性があります。
   - resubscribe や bind 後の bridge FDB 再読み込みだけでは、すでに移動済みのエントリが残っている可能性があるため MAC を引き継ぎません。
@@ -791,6 +796,7 @@ GoBGP は MAC の移動を判定するとき、MAC と Ethernet Tag が一致し
 [RFC 7432 §15](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) では、異なる segment で同順位になった場合、IP アドレスが最も小さい PE を選び、選ばれなかった PE は自分の経路を取り下げると定めています。
 Vinbero は、ESI や PE のアドレスにかかわらず、sequence number が並んだだけでは自 PE の RT2 を取り下げません。
 双方に MAC Mobility community がない場合も、双方が同じ sequence number を広告した場合も同様です。
+同じ MAC で自 PE の別の経路と他 PE の経路が最大値で並ぶと、通常の広告で sequence number を省いたときに GoBGP は必ずその値を使います。
 これは、その MAC の local な FDB entry が自 PE にある場合の動作です。通信していないホストの entry が期限切れになった後、ほかの PE の経路が FDB entry になると、自 PE はそのホストの MAC+IP 経路を取り下げます。詳細と例外は [multi-homing](#multi-homing-rt4--df-election--split-horizon) を参照してください。
 ESI が異なるとき、GoBGP は相手の送信元アドレスと local path の送信元アドレスを比較します。
 local path の送信元アドレスは未設定で、どの相手のアドレスよりも小さい値として扱われます。

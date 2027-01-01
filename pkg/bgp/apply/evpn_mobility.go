@@ -68,15 +68,23 @@ type mobilityTable struct {
 	macs    map[macDPKey]*macMobility
 	now     func() time.Time
 	seqMu   sync.Mutex
-	seqs    map[macDPKey]uint32
+	seqs    map[macDPKey]macClaim
+	next    uint64 // claim generation, under seqMu
 	watched map[macDPKey]struct{}
+}
+
+type macClaim struct {
+	seq        uint32
+	displacing bool
+	takeover   bool // the first MAC-only attempt may raise the sequence
+	generation uint64
 }
 
 func newMobilityTable() *mobilityTable {
 	return &mobilityTable{
 		macs:    make(map[macDPKey]*macMobility),
 		now:     time.Now,
-		seqs:    make(map[macDPKey]uint32),
+		seqs:    make(map[macDPKey]macClaim),
 		watched: make(map[macDPKey]struct{}),
 	}
 }
@@ -92,7 +100,7 @@ func (t *mobilityTable) watch(mk macDPKey) {
 func (t *mobilityTable) unwatch(mk macDPKey) {
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	if t.seqs[mk] == 0 {
+	if t.seqs[mk].seq == 0 {
 		delete(t.seqs, mk)
 		delete(t.watched, mk)
 	}
@@ -112,12 +120,17 @@ func (t *mobilityTable) publish(mk macDPKey, seq uint32) {
 	// state, including for a local learn a remote RT2 stood aside for.
 	if m := t.macs[mk]; seq == 0 && (m == nil || !m.claimed) {
 		if m != nil {
-			m.lastSeq = max(m.lastSeq, t.seqs[mk])
+			m.lastSeq = max(m.lastSeq, t.seqs[mk].seq)
 		}
 		delete(t.seqs, mk)
 		return
 	}
-	t.seqs[mk] = seq
+	t.startClaimLocked(mk, seq)
+}
+
+func (t *mobilityTable) startClaimLocked(mk macDPKey, seq uint32) {
+	t.next++
+	t.seqs[mk] = macClaim{seq: seq, takeover: seq > 0, generation: t.next}
 }
 
 // moved records a move of mk now and reports whether that makes it a
@@ -172,8 +185,7 @@ func (t *mobilityTable) tidy(mk macDPKey) {
 
 // LocalMACSeq returns the MAC Mobility sequence number this PE advertises for
 // a local MAC after takeover, including any increase upon restoration, or 0
-// for a MAC it did not take over. The EVPN exporter reads it for
-// each RT2 it pushes.
+// for a MAC it did not take over. This read leaves the claim unchanged.
 func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 	return a.evpn.mobility.sequence(macDPKey{bdID: bdID, mac: mac.String()})
 }
@@ -181,20 +193,45 @@ func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 func (t *mobilityTable) sequence(mk macDPKey) uint32 {
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	return t.seqs[mk]
+	return t.seqs[mk].seq
 }
 
-// RecordRestoredMACSeq advances a still-local MAC, including sequence zero. The exporter
-// holds its lock here, so this must never acquire evpnMu or revive a claim
-// released while the advertisement was in flight.
+// RecordRestoredMACSeq updates the current claim synchronously.
 func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) {
+	if seq, record, _, ok := a.PrepareMACSeq(bdID, mac, false); ok && seq == oldSeq && record != nil {
+		record(newSeq)
+	}
+}
+
+// PrepareMACSeq snapshots the sequence and its learn under seqMu. A MAC-only
+// attempt uses up the right to raise it even if the cap or an error stops
+// publication. Repairs and MAC+IP routes only read the claim. A winning
+// remote FDB write pauses both installation and write-back.
+func (a *Applier) PrepareMACSeq(bdID uint16, mac net.HardwareAddr, macOnly bool) (seq uint32, record func(uint32) bool, fresh, ok bool) {
 	t := a.evpn.mobility
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
 	t.seqMu.Lock()
-	defer t.seqMu.Unlock()
-	if current, held := t.seqs[mk]; held && newSeq > oldSeq && current == oldSeq {
-		t.seqs[mk] = newSeq
+	claim, held := t.seqs[mk]
+	fresh = macOnly && claim.takeover
+	if fresh {
+		claim.takeover = false
+		t.seqs[mk] = claim
 	}
+	t.seqMu.Unlock()
+	if !held || claim.displacing {
+		return claim.seq, nil, false, !claim.displacing
+	}
+	return claim.seq, func(installed uint32) bool {
+		t.seqMu.Lock()
+		defer t.seqMu.Unlock()
+		current := t.seqs[mk]
+		if current != claim || installed <= current.seq {
+			return false
+		}
+		current.seq = installed
+		t.seqs[mk] = current
+		return true
+	}, fresh, true
 }
 
 // ClaimLocalMAC is how a MAC seen on a local port takes the place of the
@@ -300,8 +337,7 @@ func (a *Applier) claimLocalMAC(bdID uint16, mac net.HardwareAddr, peer *uint16,
 	if moves {
 		t.moved(mk, m)
 	}
-	// The legacy AddPath requires a higher sequence even on a local
-	// segment. Only an automatic segment can reuse its peer's number.
+	// Only an automatic segment can reuse its peer's number.
 	if moves || !segment.AutoESIRoutes() || !a.learnedOnSegment(bdID, mac, esi) {
 		seq++
 	}
@@ -493,18 +529,34 @@ func (a *Applier) standsAside(st evpnFdbState) (aside, overLocal bool) {
 	if !a.localEntry(mk) {
 		return false, false
 	}
-	local := t.sequence(mk)
-	if a.localSegment(st.esi) || (!st.sticky && st.seq <= local) {
-		a.evpn.dropFDBSource(mk)
-		t.seqMu.Lock()
+	attached := a.localSegment(st.esi)
+	t.seqMu.Lock()
+	local, held := t.seqs[mk]
+	if attached || (!st.sticky && st.seq <= local.seq) {
 		t.watched[mk] = struct{}{}
-		if _, ok := t.seqs[mk]; !ok {
-			t.seqs[mk] = 0
+		if !held {
+			t.startClaimLocked(mk, 0)
 		}
 		t.seqMu.Unlock()
+		a.evpn.dropFDBSource(mk)
 		return true, false
 	}
+	// Reserve the win before releasing seqMu. Success releases the claim.
+	if held {
+		local.displacing = true
+		t.seqs[mk] = local
+	}
+	t.seqMu.Unlock()
 	return false, true
+}
+
+func (t *mobilityTable) cancelDisplacement(mk macDPKey) {
+	t.seqMu.Lock()
+	defer t.seqMu.Unlock()
+	if claim, held := t.seqs[mk]; held {
+		claim.displacing = false
+		t.seqs[mk] = claim
+	}
 }
 
 // tookLocalMAC records that the RT2 st wrote its entry over a local MAC: the
