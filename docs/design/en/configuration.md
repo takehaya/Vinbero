@@ -129,6 +129,7 @@ settings:
 ```
 
 At startup, `vinberod` reads one action per program array and slot. It applies to every VRF sharing the slot and survives plugin removal. Use slots 32–63 for `endpoint` and 16–31 for each of `headend_v4` and `headend_v6`. The first valid record for each pair wins. The daemon warns with the zero-based index of each invalid or duplicate record and skips it.
+Leaving `empty_plugin_slots:` blank or setting it to `null` or `[]` keeps every slot on `auto` without a warning.
 
 - `auto` (the default) checks the ingress port’s FIB for an initial SID or global L3 headend. It drops traffic the port would forward as received. Other packets continue to the headend stage after a SID or pass to Linux after a headend. Tenant L3 headends pass directly to Linux.
 - `drop` skips the FIB lookup and drops the packet. With statistics enabled it increments `SLOT_EMPTY_DROP`.
