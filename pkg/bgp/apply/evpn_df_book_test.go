@@ -668,20 +668,29 @@ func TestApplier_EVPNDFFailedCreateKeepsTheOperatorDF(t *testing.T) {
 		t.Fatalf("DF = %s before the create, want the operator's fd00:9:9::", got)
 	}
 	prev := *fh.esis[testESI]
-	err := a.WriteOperatorES(testESI, func() error { // es create --local-pe-src-addr fd00:2:2::
-		next := prev
-		next.LocalPeSrcAddr = netip.MustParseAddr("fd00:2:2::").As16()
-		fh.esis[testESI] = &next
-		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
-		restored := prev
-		fh.esis[testESI] = &restored // the save failed: the entry goes back
-		return errors.New("the state file is not written")
-	})
-	if err == nil {
-		t.Fatal("the failed write's error is lost")
-	}
-	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
-		t.Errorf("DF = %s after the failed create, want the operator's fd00:9:9::", got)
+	for _, failRead := range []bool{false, true} {
+		err := a.WriteOperatorES(testESI, func() error { // es create --local-pe-src-addr fd00:2:2::
+			next := prev
+			next.LocalPeSrcAddr = netip.MustParseAddr("fd00:2:2::").As16()
+			fh.esis[testESI] = &next
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
+			restored := prev
+			fh.esis[testESI] = &restored // the save failed: the entry goes back
+			if failRead {
+				fh.esiGetErr = errors.New("read failed")
+			}
+			return errors.New("the state file is not written")
+		})
+		if err == nil {
+			t.Fatal("the failed write's error is lost")
+		}
+		if failRead {
+			fh.esiGetErr = nil
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
+		}
+		if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+			t.Errorf("DF = %s after the failed create, want the operator's fd00:9:9::", got)
+		}
 	}
 }
 
@@ -961,7 +970,7 @@ func testLegacyDFManualRestoration(t *testing.T) {
 // A failed read is not evidence that a segment without an RD has never
 // elected a peer. Otherwise its manual DF can pin the departing peer.
 func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
-	for _, when := range []string{"set", "during save", "create", "reelect", "restore"} {
+	for _, when := range []string{"set", "during save", "rollback", "create", "reelect", "restore"} {
 		t.Run(when, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 			store := &dfSaveStore{}
@@ -978,18 +987,34 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			if err := a.WriteOperatorES(testESI, create); err != nil {
 				t.Fatal(err)
 			}
-			if when != "during save" {
+			during := when == "during save" || when == "rollback"
+			if !during {
 				a.Apply(peer)
 			}
 			store.save = func() error {
-				if when == "during save" {
+				if during {
 					a.Apply(peer)
 				}
 				shared.fail = "replay read"
 				return nil
 			}
+			failure := errors.New("save failed")
 			var err error
 			switch when {
+			case "rollback":
+				store.save = func() error {
+					a.Apply(peer)
+					return failure
+				}
+				err = a.WriteOperatorDF(testESI, func() error {
+					_, err := book.SetDF(testESI, local)
+					shared.fail = "replay read"
+					return err
+				})
+				if !errors.Is(err, failure) {
+					t.Fatalf("expected rollback, got %v", err)
+				}
+				err = nil
 			case "restore":
 				shared.fail = "replay read"
 				a.ElectRestoredDF(testESI)

@@ -1876,17 +1876,10 @@ type esWrite struct {
 	members map[netip.Addr]struct{}
 }
 
-// operatorWrite runs write, an operator's change of esi in esi_map that
-// waits for the state file, without esMu: every EVPN route apply takes esMu
-// to elect, and would wait for the disk. The operator's writes run one at a
-// time (esOpMu), so an election of esi while write runs is noted for this
-// write only. When write fails, esi's attachment is read again, as esi_map
-// holds what write put back, and an election that ran meanwhile is run
-// again, as the put-back undid what it wrote, against the record of an
-// election from another PE's RT4 that the entry put back gives
-// (restoreESElectedLocked); with none, a failed write changes no DF.
-// Otherwise done runs, with whether an election ran. Both run under esMu.
-func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done func(elected bool)) error {
+// operatorWrite serializes commands under esOpMu. Elections continue
+// under esMu while write waits on the state file. Replay uses the
+// attachment that survived the write, including on rollback.
+func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, dfOnly bool) error {
 	a.evpn.esOpMu.Lock()
 	defer a.evpn.esOpMu.Unlock()
 	w := &esWrite{esi: esi}
@@ -1930,15 +1923,22 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 			a.rt4SentLocked(esi, w.rt4Origin, false)
 		}
 		entry := a.syncESAttachmentLocked(esi)
-		if w.elected {
+		// A DF-only change cannot change which PE is local. Keep the
+		// election on a failed lookup. A provisional attachment could
+		// have counted our own reflected RT4 as another PE's.
+		if w.elected && (!dfOnly || entry != nil) {
 			a.restoreESElectedLocked(w, entry)
-			a.electDF(esi, entry)
-		} else if matchesLegacyLink(entry, w.legacyOrigin) {
+		}
+		if w.elected || matchesLegacyLink(entry, w.legacyOrigin) {
 			a.electDF(esi, entry)
 		}
 		return err
 	}
-	done(w.elected)
+	if dfOnly {
+		a.operatorDFWrittenLocked(esi, w.elected)
+	} else {
+		a.reelectDFLocked(esi)
+	}
 	return nil
 }
 
@@ -1991,7 +1991,7 @@ func (a *Applier) restoreESElectedLocked(w *esWrite, entry *bpf.EsiEntry) {
 // succeeded, before the operator's next write: an es df-set that came in
 // between would be elected over.
 func (a *Applier) WriteOperatorES(esi [bpf.ESILen]byte, write func() error) error {
-	return a.operatorWrite(esi, write, func(bool) { a.reelectDFLocked(esi) })
+	return a.operatorWrite(esi, write, false)
 }
 
 // WriteOperatorDF runs write, the operator's change of esi's DF (es df-set,
@@ -2001,28 +2001,30 @@ func (a *Applier) WriteOperatorES(esi [bpf.ESILen]byte, write func() error) erro
 // was written read the DF from the book or the entry in between, so it is
 // run again. When write fails, election goes on as before.
 func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) error {
-	return a.operatorWrite(esi, write, func(elected bool) {
-		// The operator's DF is not to be overridden by the earlier run's.
-		if a.endHoldLocked(esi) {
-			a.syncESPeersOf(esi)
-		}
-		e, err := a.fdbBd.GetEsi(esi)
-		if err != nil {
-			e = nil
-		}
-		// With RT4s of other PEs election still decides: at the next RT4,
-		// or when they are withdrawn, as after es create.
-		if e != nil && e.LocalAttached != 0 &&
-			len(a.otherESMembers(esi, netip.AddrFrom16(e.LocalPeSrcAddr))) > 0 {
-			a.markESElected(esi)
-		} else if err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
-			delete(a.evpn.esElected, esi)
-		}
-		a.checkLegacyRetryLocked(esi, e, err)
-		if elected || a.evpn.linkRetries[esi] != nil {
-			a.electDF(esi, e)
-		}
-	})
+	return a.operatorWrite(esi, write, true)
+}
+
+func (a *Applier) operatorDFWrittenLocked(esi [bpf.ESILen]byte, elected bool) {
+	// The operator's DF is not to be overridden by the earlier run's.
+	if a.endHoldLocked(esi) {
+		a.syncESPeersOf(esi)
+	}
+	e, err := a.fdbBd.GetEsi(esi)
+	if err != nil {
+		e = nil
+	}
+	// With RT4s of other PEs election still decides: at the next RT4,
+	// or when they are withdrawn, as after es create.
+	if e != nil && e.LocalAttached != 0 &&
+		len(a.otherESMembers(esi, netip.AddrFrom16(e.LocalPeSrcAddr))) > 0 {
+		a.markESElected(esi)
+	} else if err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
+		delete(a.evpn.esElected, esi)
+	}
+	a.checkLegacyRetryLocked(esi, e, err)
+	if elected || a.evpn.linkRetries[esi] != nil {
+		a.electDF(esi, e)
+	}
 }
 
 // otherESMembers returns the RT4 member PEs of esi other than local, each
