@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
@@ -68,7 +69,8 @@ type mobilityTable struct {
 	macs    map[macDPKey]*macMobility
 	now     func() time.Time
 	seqMu   sync.Mutex
-	seqs    map[macDPKey]uint32
+	seqs    map[macDPKey]bgp.MACClaim
+	next    uint64 // generation of the last claim, under seqMu
 	watched map[macDPKey]struct{}
 }
 
@@ -76,7 +78,7 @@ func newMobilityTable() *mobilityTable {
 	return &mobilityTable{
 		macs:    make(map[macDPKey]*macMobility),
 		now:     time.Now,
-		seqs:    make(map[macDPKey]uint32),
+		seqs:    make(map[macDPKey]bgp.MACClaim),
 		watched: make(map[macDPKey]struct{}),
 	}
 }
@@ -92,7 +94,7 @@ func (t *mobilityTable) watch(mk macDPKey) {
 func (t *mobilityTable) unwatch(mk macDPKey) {
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	if t.seqs[mk] == 0 {
+	if t.seqs[mk].Sequence == 0 {
 		delete(t.seqs, mk)
 		delete(t.watched, mk)
 	}
@@ -112,12 +114,18 @@ func (t *mobilityTable) publish(mk macDPKey, seq uint32) {
 	// state, including for a local learn a remote RT2 stood aside for.
 	if m := t.macs[mk]; seq == 0 && (m == nil || !m.claimed) {
 		if m != nil {
-			m.lastSeq = max(m.lastSeq, t.seqs[mk])
+			m.lastSeq = max(m.lastSeq, t.seqs[mk].Sequence)
 		}
 		delete(t.seqs, mk)
 		return
 	}
-	t.seqs[mk] = seq
+	t.startClaimLocked(mk, seq)
+}
+
+// A table-wide counter lets us forget a released key entirely.
+func (t *mobilityTable) startClaimLocked(mk macDPKey, seq uint32) {
+	t.next++
+	t.seqs[mk] = bgp.MACClaim{Sequence: seq, Generation: t.next}
 }
 
 // moved records a move of mk now and reports whether that makes it a
@@ -179,21 +187,38 @@ func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 }
 
 func (t *mobilityTable) sequence(mk macDPKey) uint32 {
+	return t.claim(mk).Sequence
+}
+
+func (t *mobilityTable) claim(mk macDPKey) bgp.MACClaim {
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
 	return t.seqs[mk]
 }
 
-// RecordRestoredMACSeq reports whether this install advanced the still-local
-// claim, including one at zero. The exporter holds its lock here, so never
-// acquire evpnMu or revive a claim released while the push was in flight.
-func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) bool {
+// LocalMACClaim snapshots both the sequence and the identity of its owner.
+func (a *Applier) LocalMACClaim(bdID uint16, mac net.HardwareAddr) bgp.MACClaim {
+	return a.evpn.mobility.claim(macDPKey{bdID: bdID, mac: mac.String()})
+}
+
+// RecordRestoredMACSeq updates a sequence by number. For an asynchronous
+// install use AdvanceLocalMACClaim with the claim taken before the install.
+func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) {
+	if claim := a.LocalMACClaim(bdID, mac); claim.Sequence == oldSeq {
+		a.AdvanceLocalMACClaim(bdID, mac, claim, newSeq)
+	}
+}
+
+// AdvanceLocalMACClaim advances only the learn that started the install.
+// The exporter holds its lock here, so never acquire evpnMu.
+func (a *Applier) AdvanceLocalMACClaim(bdID uint16, mac net.HardwareAddr, claim bgp.MACClaim, newSeq uint32) bool {
 	t := a.evpn.mobility
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	if current, held := t.seqs[mk]; held && newSeq > oldSeq && current == oldSeq {
-		t.seqs[mk] = newSeq
+	if current, held := t.seqs[mk]; held && newSeq > claim.Sequence && current == claim {
+		current.Sequence = newSeq
+		t.seqs[mk] = current
 		return true
 	}
 	return false
@@ -501,7 +526,7 @@ func (a *Applier) standsAside(st evpnFdbState) (aside, overLocal bool) {
 		t.seqMu.Lock()
 		t.watched[mk] = struct{}{}
 		if _, ok := t.seqs[mk]; !ok {
-			t.seqs[mk] = 0
+			t.startClaimLocked(mk, 0)
 		}
 		t.seqMu.Unlock()
 		return true, false

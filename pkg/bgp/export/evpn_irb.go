@@ -392,8 +392,9 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	switch {
 	case d.advertise:
 		force = force || retry
-		origin = e.originOfLocked(bdID, key, *d)
-		if !d.accepts(origin.seq) {
+		var current bool
+		origin, current = e.originOfLocked(bdID, key, d)
+		if !current {
 			return nil
 		}
 	case !alreadyAdv:

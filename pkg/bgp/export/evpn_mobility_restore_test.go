@@ -4,10 +4,16 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
-func (m fakeMobility) RecordRestoredMACSeq(_ uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) bool {
-	if seq, held := m[mac.String()]; held && seq == oldSeq && newSeq > oldSeq {
+func (m fakeMobility) LocalMACClaim(bd uint16, mac net.HardwareAddr) bgp.MACClaim {
+	return bgp.MACClaim{Sequence: m.LocalMACSeq(bd, mac)}
+}
+
+func (m fakeMobility) AdvanceLocalMACClaim(_ uint16, mac net.HardwareAddr, old bgp.MACClaim, newSeq uint32) bool {
+	if seq, held := m[mac.String()]; held && seq == old.Sequence && newSeq > seq {
 		m[mac.String()] = newSeq
 		return true
 	}

@@ -165,6 +165,13 @@ type MACMobility interface {
 	LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32
 }
 
+// The applier also identifies the learn that owns the sequence, so an
+// in-flight push cannot advance a later claim that reuses the number.
+type macClaimSource interface {
+	LocalMACClaim(uint16, net.HardwareAddr) bgp.MACClaim
+	AdvanceLocalMACClaim(uint16, net.HardwareAddr, bgp.MACClaim, uint32) bool
+}
+
 // SetMACMobility installs the source of MAC Mobility sequence numbers. Call
 // it before the FDB watcher delivers local MACs.
 func (e *EVPNExporter) SetMACMobility(m MACMobility) {
@@ -173,17 +180,18 @@ func (e *EVPNExporter) SetMACMobility(m MACMobility) {
 	e.mobility = m
 }
 
-// localMACSeqLocked is the sequence number the RT2 of key is to carry. The
-// caller holds e.mu.
-func (e *EVPNExporter) localMACSeqLocked(bdID uint16, key bgp.EVPNMACKey) uint32 {
+func (e *EVPNExporter) localMACClaimLocked(bdID uint16, key bgp.EVPNMACKey) bgp.MACClaim {
 	if e.mobility == nil {
-		return 0
+		return bgp.MACClaim{}
 	}
 	mac, err := net.ParseMAC(key.MAC)
 	if err != nil {
-		return 0
+		return bgp.MACClaim{}
 	}
-	return e.mobility.LocalMACSeq(bdID, mac)
+	if source, ok := e.mobility.(macClaimSource); ok {
+		return source.LocalMACClaim(bdID, mac)
+	}
+	return bgp.MACClaim{Sequence: e.mobility.LocalMACSeq(bdID, mac)}
 }
 
 // SetServiceSIDRecords makes the EVPN exporter record each End.DT2 and
@@ -1122,7 +1130,7 @@ func (e *EVPNExporter) macPublicationLocked(key bgp.EVPNMACKey) (uint16, *bdStat
 // A peer on the same segment may have advanced the sequence during
 // suppression. Keep the current local learn in step with the installed
 // RT2, including a takeover that originally had sequence zero.
-func (e *EVPNExporter) restoredOriginLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin, seq uint32) rt2Origin {
+func (e *EVPNExporter) restoredOriginLocked(bd uint16, key bgp.EVPNMACKey, d *hostDecision, origin rt2Origin, seq uint32) rt2Origin {
 	if seq <= origin.seq {
 		// Import policy can strip the mobility community. Track the
 		// effective route for withdrawal, but keep the higher claim
@@ -1134,9 +1142,12 @@ func (e *EVPNExporter) restoredOriginLocked(bd uint16, key bgp.EVPNMACKey, origi
 	if err != nil {
 		return origin
 	}
-	if recorder, ok := e.mobility.(interface {
-		RecordRestoredMACSeq(uint16, net.HardwareAddr, uint32, uint32) bool
-	}); ok && recorder.RecordRestoredMACSeq(bd, mac, origin.seq, seq) {
+	if source, ok := e.mobility.(macClaimSource); ok && source.AdvanceLocalMACClaim(bd, mac, d.claim, seq) {
+		d.claim.Sequence, d.raised = seq, true
+		origin.seq = seq
+	} else if d.claim.Generation != 0 {
+		// The old learn is gone. Remember what went out so the new
+		// owner can correct it, but do not raise the batch's claim.
 		origin.seq = seq
 	}
 	return origin
@@ -1171,11 +1182,7 @@ func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRo
 		if err != nil {
 			return origin, err
 		}
-		installed := e.restoredOriginLocked(bd, key, origin, seq)
-		if installed.seq > origin.seq {
-			d.claim, d.raised = installed.seq, true
-		}
-		return installed, nil
+		return e.restoredOriginLocked(bd, key, d, origin, seq), nil
 	}
 	return origin, e.evpn.PushEVPNMac(context.Background(), r)
 }
@@ -1198,8 +1205,8 @@ func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey
 		}
 		return nil
 	}
-	origin := e.originOfLocked(bdID, key, *d)
-	if !d.accepts(origin.seq) || dup && was == origin {
+	origin, current := e.originOfLocked(bdID, key, d)
+	if !current || dup && was == origin {
 		return nil
 	}
 	if !dup && !e.bdRT2RoomLocked(st) {

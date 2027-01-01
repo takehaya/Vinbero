@@ -223,12 +223,12 @@ func (e *EVPNExporter) snapshotRepairKeys(bd uint16, buf []repairKey) (*bdState,
 	return st, keys
 }
 
-// repairOriginLocked returns the origin decideRT2 gives a host with a local
+// repairDecisionLocked returns the decision for a host with a local
 // FDB row on a running circuit of an all-active segment, and that segment,
 // which can be without the option. Read only. In particular, do not repair a
 // remote FDB entry here or refresh its age. A remembered neighbour alone is
 // insufficient.
-func (e *EVPNExporter) repairOriginLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (o rt2Origin, physical esiID, ok bool) {
+func (e *EVPNExporter) repairDecisionLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) (o hostDecision, physical esiID, ok bool) {
 	r, ok := e.sidOps.(segmentReader)
 	mac, err := net.ParseMAC(key.MAC)
 	if !ok || err != nil {
@@ -253,7 +253,7 @@ func (e *EVPNExporter) repairOriginLocked(bd uint16, st *bdState, key bgp.EVPNMA
 	}
 	es, err := r.GetEsi(c.esi)
 	ok = err == nil && es != nil && es.IsLocalAttached() && es.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE)
-	return e.originOfLocked(bd, key, hostDecision{rt2Decision: d, row: f.row}), c.esi, ok
+	return hostDecision{rt2Decision: d, row: f.row}, c.esi, ok
 }
 
 func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey, missing uuid.UUID, r macRepairer) {
@@ -283,10 +283,11 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	if o, ok := sent[key]; !ok || o != candidate.origin {
 		return
 	}
-	origin, physical, ok := e.repairOriginLocked(bd, st, key)
-	if !ok || origin.esi != candidate.origin.esi {
+	d, physical, ok := e.repairDecisionLocked(bd, st, key)
+	if !ok || d.esi != candidate.origin.esi {
 		return
 	}
+	origin, _ := e.originOfLocked(bd, key, &d)
 	route, ok := e.repairRouteLocked(bd, st, key, origin)
 	if !ok {
 		return
@@ -297,7 +298,7 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	} else if added {
 		// This is a repair, not a new learn. Each missing sibling
 		// must pass its own UUID and peer checks in repairPass.
-		sent[key] = e.restoredOriginLocked(bd, key, origin, seq)
+		sent[key] = e.restoredOriginLocked(bd, key, &d, origin, seq)
 		delete(st.retryIRB, key)
 		delete(st.refused, key)
 	}

@@ -490,6 +490,34 @@ func TestEVPNRestoredMACSequence(t *testing.T) {
 	}
 }
 
+func TestEVPNRestoredSequenceAfterSameNumberReclaim(t *testing.T) {
+	a, fh := evpnApplier(t)
+	r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)
+	applyRT2(a, r)
+	if !claim(t, a, fh) {
+		t.Fatal("initial takeover failed")
+	}
+	before := a.LocalMACClaim(100, hw(t))
+	r.MobilitySeq = 2
+	applyRT2(a, r)
+	if a.LocalMACSeq(100, hw(t)) != 0 {
+		t.Fatal("peer did not displace the first claim")
+	}
+	fh.esis[testESI] = &bpf.EsiEntry{LocalAttached: 1}
+	fh.esis[testESI].SetAutoESIRoutes(true)
+	other := mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 1)
+	other.ESI = testESI
+	applyRT2(a, other)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: r})
+	if !claim(t, a, fh) || before.Sequence != 1 || a.LocalMACSeq(100, hw(t)) != before.Sequence {
+		t.Fatal("the new segment claim should reuse 1")
+	}
+	a.AdvanceLocalMACClaim(100, hw(t), before, 3)
+	if got := a.LocalMACSeq(100, hw(t)); got != 1 {
+		t.Fatalf("late installation advanced the new claim to %d", got)
+	}
+}
+
 func TestEVPNDuplicateAcrossOptIn(t *testing.T) {
 	a, fh := evpnApplier(t)
 	mk := macDPKey{100, mobilityMAC}

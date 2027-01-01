@@ -12,6 +12,13 @@ var ErrSegmentPolicy = errors.New("local policy rejected or changed EVPN segment
 // A competing route or local import policy can prevent installation.
 var ErrMACElsewhere = errors.New("another PE advertises the MAC")
 
+// MACClaim identifies one local learn. A later learn can reuse the
+// sequence on the same Ethernet segment. Only Sequence goes on the wire.
+type MACClaim struct {
+	Sequence   uint32
+	Generation uint64
+}
+
 // EVPNRouteType enumerates the RFC 7432 / RFC 9252 EVPN NLRI types
 // Vinbero consumes.
 type EVPNRouteType uint8

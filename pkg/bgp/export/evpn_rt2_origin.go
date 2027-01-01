@@ -131,9 +131,9 @@ const maxDeparted = 1 << 14
 type hostDecision struct {
 	rt2Decision
 	row     fdbRow
-	changed bool   // all routes of the MAC need it, not only the one asked for
-	claim   uint32 // positive sequence this batch must still own
-	raised  bool   // a successful install advanced this claim
+	changed bool         // all routes of the MAC need it, not only the one asked for
+	claim   bgp.MACClaim // the learn this batch must still own
+	raised  bool         // a successful install advanced this claim
 }
 
 // decideLocked gathers the facts for mac, decides, and remembers the circuit
@@ -314,26 +314,19 @@ func (d hostDecision) guarded(seq uint32) bool {
 	return d.segment || d.row == rowLearned && seq > 0
 }
 
-// A peer can take the MAC back between two pushes. Once a batch has
-// started with a positive claim, only its own installs may advance it.
-// In particular, never send a later sibling as an ordinary first learn.
-func (d *hostDecision) accepts(seq uint32) bool {
-	if d.row != rowLearned {
-		return true
-	}
-	if d.claim == 0 {
-		d.claim = seq
-	}
-	return d.claim == seq
-}
-
-// originOfLocked is the origin decision d gives the route key.
-func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d hostDecision) rt2Origin {
+// A peer can take the MAC back between two pushes. Stop the batch on
+// release or replacement, even when the next learn reuses the number.
+func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d *hostDecision) (rt2Origin, bool) {
 	o := rt2Origin{esi: d.esi}
 	if key.IPAddr == "" || d.segment || d.row == rowLearned {
-		o.seq = e.localMACSeqLocked(bd, key)
+		claim := e.localMACClaimLocked(bd, key)
+		if d.row == rowLearned && d.claim != (bgp.MACClaim{}) && claim != d.claim {
+			return o, false
+		}
+		d.claim = claim
+		o.seq = claim.Sequence
 	}
-	return o
+	return o, true
 }
 
 // advertiseLocked decides the host of the RT2 key and brings that route in
@@ -388,7 +381,7 @@ func (e *EVPNExporter) catchUpLocked(bd uint16, st *bdState, mac string, d *host
 	}
 	refresh := func(key bgp.EVPNMACKey, sent map[bgp.EVPNMACKey]rt2Origin) {
 		was, ok := sent[key]
-		if ok && was.seq < d.claim && st.isLocal(key) {
+		if ok && was.seq < d.claim.Sequence && st.isLocal(key) {
 			_ = e.putOneLocked(bd, st, key, d, false)
 		}
 	}

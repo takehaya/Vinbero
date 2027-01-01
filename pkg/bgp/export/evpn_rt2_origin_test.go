@@ -1800,6 +1800,37 @@ func TestTakeoverEndsBeforeIRBChange(t *testing.T) {
 	}
 }
 
+type renewedMobility struct {
+	fakeMobility
+	generation uint64
+}
+
+func (m *renewedMobility) LocalMACClaim(bd uint16, mac net.HardwareAddr) bgp.MACClaim {
+	return bgp.MACClaim{Sequence: m.LocalMACSeq(bd, mac), Generation: m.generation}
+}
+
+func (m *renewedMobility) AdvanceLocalMACClaim(bd uint16, mac net.HardwareAddr, before bgp.MACClaim, seq uint32) bool {
+	if before != m.LocalMACClaim(bd, mac) {
+		return false
+	}
+	m.fakeMobility[mac.String()] = seq
+	return true
+}
+
+func TestTakeoverStopsBatchOnSameNumberReclaim(t *testing.T) {
+	h := newADHost(t, false)
+	h.row.IsRemote = 1
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.row.IsRemote = 0
+	m := &renewedMobility{fakeMobility{adMAC.String(): 1}, 1}
+	h.mobility = m
+	h.evpn = &takeoverInstaller{h.a, func() { m.generation++ }}
+	h.OnLocalMAC(100, adMAC, true)
+	if len(h.a.pushed) != 1 || m.LocalMACSeq(100, adMAC) != 1 {
+		t.Fatalf("old claim crossed a relearn: %d pushes, claim %v", len(h.a.pushed), m)
+	}
+}
+
 func TestTakeoverStopsBatchOnClaimChange(t *testing.T) {
 	for _, next := range []uint32{0, 2, 4} {
 		h := newADHost(t, false)
