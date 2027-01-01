@@ -64,11 +64,18 @@ func TestDFLinkRollback(t *testing.T) {
 				p.esis[testESI] = e // the segment book puts the old entry back
 				return saveErr
 			})
+			if p.dfRankSnapshot().DfReady != 0 {
+				t.Fatal("rollback skipped discovery or retained a lost rank")
+			}
 			time.Sleep(3 * time.Second)
 			synctest.Wait()
 			if !errors.Is(err, saveErr) || p.exp.DFLinkStatus(testESI).Advertised != up || e.IsDF(100) != up {
 				t.Fatalf("link up=%t during rollback: err=%v entry=%+v", up, err, e)
 			}
+		}
+		p.exp.CircuitPortChanged(7, true)
+		if p.dfRankSnapshot().DfReady != 0 {
+			t.Fatal("loss during the operator write qualified for immediate return")
 		}
 	})
 }
@@ -674,6 +681,26 @@ func TestDFLinkManualDF(t *testing.T) {
 	}
 }
 
+// Sample the origin table and rank under the same lock as RT4 import.
+// Once PE1 is visible, PE2 must already have handed back service 100.
+func (p dfWirePE) receivedReturn(t *testing.T, k int) bool {
+	t.Helper()
+	id := dfWireID(k)
+	p.applier.evpn.esMu.Lock()
+	defer p.applier.evpn.esMu.Unlock()
+	e, err := p.applier.fdbBd.GetEsi(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.applier.evpn.esOrigins.candidates(id, netip.AddrFrom16(e.LocalPeSrcAddr))) != 2 {
+		return false
+	}
+	if e.IsDF(100) || !e.IsDF(101) {
+		t.Fatalf("PE2 did not cede at RT4 receipt on segment %d: %+v", k, e)
+	}
+	return true
+}
+
 func TestDFLinkWire(t *testing.T) {
 	t.Run("200ms", func(t *testing.T) {
 		const wait = 200 * time.Millisecond
@@ -683,9 +710,17 @@ func TestDFLinkWire(t *testing.T) {
 		waitDFMesh(t, p, "PE2 took over", 2)
 		start := time.Now()
 		p[0].links(true)
+		for _, k := range []int{1, 3} {
+			for !p[1].receivedReturn(t, k) && time.Since(start) < wait {
+				time.Sleep(time.Millisecond)
+			}
+			if time.Since(start) >= wait {
+				t.Fatalf("PE2 did not cede segment %d before the wait ended", k)
+			}
+		}
 		waitDFMesh(t, p, "PE1 returned", 1, 2)
-		if time.Since(start) < wait {
-			t.Fatal("PE1 became ready before the configured wait")
+		if elapsed := time.Since(start); elapsed < wait || elapsed >= 2*time.Second {
+			t.Fatalf("PE1 returned in %s, want at least %s and less than 2s", elapsed, wait)
 		}
 	})
 	t.Run("pair", func(t *testing.T) {
