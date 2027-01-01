@@ -566,3 +566,54 @@ func (fh *fakeHeadend) LearnedOnSegment(bd uint16, mac net.HardwareAddr, esi [bp
 	got, _ := bpf.PortSegment(slices.Values(append(slices.Clone(fh.moreCircuits), esi)))
 	return got == esi
 }
+
+// Interleave the exporter with the remote write after the sequence
+// comparison, while the FDB still contains the local learn.
+type remoteWriteMaps struct {
+	*fakeHeadend
+	during func()
+	fail   bool
+}
+
+func (m *remoteWriteMaps) CreateFdbOwned(bd uint16, mac net.HardwareAddr, entry *bpf.FdbEntry, owner bpf.OwnerTag) error {
+	m.during()
+	if m.fail {
+		return errors.New("write refused")
+	}
+	return m.fakeHeadend.CreateFdbOwned(bd, mac, entry, owner)
+}
+
+func TestEVPNRemoteWriteDuringTakeover(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		a, fh := evpnApplier(t)
+		r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)
+		applyRT2(a, r)
+		if !claim(t, a, fh) {
+			t.Fatal("takeover failed")
+		}
+		before := a.LocalMACClaim(100, hw(t))
+		called := false
+		a.fdbBd = &remoteWriteMaps{fakeHeadend: fh, fail: fail, during: func() {
+			called = true
+			if !a.LocalMACClaim(100, hw(t)).Displacing {
+				t.Error("exporter could still start a push")
+			}
+			if a.AdvanceLocalMACClaim(100, hw(t), before, 3) {
+				t.Error("accepted a raise while remote 2 replaces local 1")
+			}
+		}}
+		r.MobilitySeq = 2
+		applyRT2(a, r)
+		if !called {
+			t.Fatal("no FDB write")
+		}
+		after := a.LocalMACClaim(100, hw(t))
+		if fail {
+			if after != before || !a.AdvanceLocalMACClaim(100, hw(t), before, 3) {
+				t.Fatal("failed remote write lost the local claim")
+			}
+		} else if after.Sequence != 0 || mobilityEntry(t, fh).IsRemote == 0 {
+			t.Fatal("peer did not take over")
+		}
+	}
+}

@@ -16,6 +16,7 @@ var ErrMACElsewhere = errors.New("another PE advertises the MAC")
 // sequence on the same Ethernet segment. Only Sequence goes on the wire.
 type MACClaim struct {
 	Sequence   uint32
+	Displacing bool // a winning remote RT2 is writing the FDB entry
 	Generation uint64
 }
 

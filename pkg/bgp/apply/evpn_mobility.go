@@ -216,7 +216,7 @@ func (a *Applier) AdvanceLocalMACClaim(bdID uint16, mac net.HardwareAddr, claim 
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
-	if current, held := t.seqs[mk]; held && newSeq > claim.Sequence && current == claim {
+	if current, held := t.seqs[mk]; held && !current.Displacing && newSeq > claim.Sequence && current == claim {
 		current.Sequence = newSeq
 		t.seqs[mk] = current
 		return true
@@ -520,18 +520,35 @@ func (a *Applier) standsAside(st evpnFdbState) (aside, overLocal bool) {
 	if !a.localEntry(mk) {
 		return false, false
 	}
-	local := t.sequence(mk)
-	if a.localSegment(st.esi) || (!st.sticky && st.seq <= local) {
-		a.evpn.dropFDBSource(mk)
-		t.seqMu.Lock()
-		t.watched[mk] = struct{}{}
-		if _, ok := t.seqs[mk]; !ok {
-			t.startClaimLocked(mk, 0)
+	// Compare and reserve the remote win together. Do not hold seqMu
+	// across the FDB write. On success tookLocalMAC releases the claim.
+	attached := a.localSegment(st.esi)
+	t.seqMu.Lock()
+	local, held := t.seqs[mk]
+	if !attached && (st.sticky || st.seq > local.Sequence) {
+		if held {
+			local.Displacing = true
+			t.seqs[mk] = local
 		}
 		t.seqMu.Unlock()
-		return true, false
+		return false, true
 	}
-	return false, true
+	t.watched[mk] = struct{}{}
+	if !held {
+		t.startClaimLocked(mk, 0)
+	}
+	t.seqMu.Unlock()
+	a.evpn.dropFDBSource(mk)
+	return true, false
+}
+
+func (t *mobilityTable) cancelDisplacement(mk macDPKey) {
+	t.seqMu.Lock()
+	defer t.seqMu.Unlock()
+	if claim, held := t.seqs[mk]; held {
+		claim.Displacing = false
+		t.seqs[mk] = claim
+	}
 }
 
 // tookLocalMAC records that the RT2 st wrote its entry over a local MAC: the

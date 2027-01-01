@@ -321,7 +321,7 @@ func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d *hostDeci
 	o := rt2Origin{esi: d.esi}
 	if key.IPAddr == "" || d.segment || d.row == rowLearned {
 		claim := e.localMACClaimLocked(bd, key)
-		if d.row == rowLearned && d.claim != (bgp.MACClaim{}) && claim != d.claim {
+		if claim.Displacing || d.row == rowLearned && d.claim != (bgp.MACClaim{}) && claim != d.claim {
 			return o, false
 		}
 		d.claim = claim

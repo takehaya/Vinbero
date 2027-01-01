@@ -1825,6 +1825,25 @@ func (m *expiringMobility) LocalMACClaim(bd uint16, mac net.HardwareAddr) bgp.MA
 	return before
 }
 
+type displacingMobility struct{ fakeMobility }
+
+func (m displacingMobility) LocalMACClaim(bd uint16, mac net.HardwareAddr) bgp.MACClaim {
+	return bgp.MACClaim{Sequence: m.LocalMACSeq(bd, mac), Generation: 1, Displacing: true}
+}
+
+func TestTakeoverWaitsForRemoteWrite(t *testing.T) {
+	h := newADHost(t, false)
+	m := fakeMobility{adMAC.String(): 1}
+	h.mobility = displacingMobility{m}
+	h.learn()
+	if len(h.a.pushed) != 0 {
+		t.Fatal("started a local takeover during a remote write")
+	}
+	h.mobility = m
+	h.OnLocalMAC(100, adMAC, true)
+	h.want(t, "failed remote write", esiID{})
+}
+
 // A peer stands aside for the learn at zero and then withdraws between
 // the batch's initial check and the forced replacement of this address.
 func TestTakeoverRetryIRBOnClaimChange(t *testing.T) {

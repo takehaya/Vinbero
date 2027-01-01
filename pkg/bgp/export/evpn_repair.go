@@ -288,7 +288,10 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	if !ok || d.esi != candidate.origin.esi {
 		return
 	}
-	origin, _ := e.originOfLocked(bd, key, &d)
+	origin, current := e.originOfLocked(bd, key, &d)
+	if !current {
+		return
+	}
 	route, ok := e.repairRouteLocked(bd, st, key, origin)
 	if !ok {
 		return
