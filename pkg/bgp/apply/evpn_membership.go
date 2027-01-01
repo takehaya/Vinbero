@@ -137,7 +137,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 	defer a.evpn.esMu.Unlock()
 	// Read for every event, a duplicate or a withdrawal too, so a replay
 	// brings esLocal back in line after a read that failed.
-	entry, local := a.refreshESLocal(r.ESI)
+	entry, local, _ := a.refreshESLocal(r.ESI)
 	defer func() {
 		a.syncESPeersOf(r.ESI)
 		a.electDF(r.ESI, entry)
@@ -252,22 +252,22 @@ func (a *Applier) esRoomFreedLocked(esi [bpf.ESILen]byte) {
 
 // refreshESLocal reads esi's entry from esi_map, records in esLocal whether
 // this PE attaches the segment, and returns the entry (nil when there is none
-// or the read failed) and that. A failed read other than a missing entry keeps
+// or the read failed), attachment and lookup error. A transient error keeps
 // what was recorded, so a transient error does not take the segment's members
 // out of esi_peer_map; the next RT4 of the segment, a replay or ReelectDF reads
 // again. DF election uses the same entry, so the two cannot disagree. Caller
 // holds esMu.
-func (a *Applier) refreshESLocal(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
+func (a *Applier) refreshESLocal(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool, error) {
 	entry, err := a.fdbBd.GetEsi(esi)
 	a.checkLegacyRetryLocked(esi, entry, err)
 	switch {
 	case err == nil && entry != nil && entry.LocalAttached != 0:
 		a.attachedLocked(esi)
-		return entry, true
+		return entry, true, nil
 	case err != nil && !errors.Is(err, ebpf.ErrKeyNotExist):
 		a.logger.Warn("read EVPN ES attachment; keeping the last one read", zap.Error(err))
 		_, local := a.evpn.esLocal[esi]
-		return nil, local
+		return nil, local, err
 	}
 	if _, was := a.evpn.esLocal[esi]; was {
 		delete(a.evpn.esLocal, esi)
@@ -279,7 +279,7 @@ func (a *Applier) refreshESLocal(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
 		}
 		a.forgetDetachedOverLimitLocked(esi)
 	}
-	return entry, false
+	return entry, false, err
 }
 
 // attachedLocked records that this PE attaches esi. The first time it is seen

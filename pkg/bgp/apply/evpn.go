@@ -1847,9 +1847,6 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 
 // reelectDFLocked is ReelectDF. Caller holds esMu.
 func (a *Applier) reelectDFLocked(esi [bpf.ESILen]byte) {
-	// The operator wrote the segment: its DF holds again until another
-	// PE's RT4 is there to elect from.
-	delete(a.evpn.esElected, esi)
 	a.endHoldLocked(esi)
 	if w := a.evpn.dfTimers[esi]; w != nil && w.reset {
 		// The write may have reused the rank we still need to clear.
@@ -1857,8 +1854,7 @@ func (a *Applier) reelectDFLocked(esi [bpf.ESILen]byte) {
 	} else {
 		a.evpn.dfTimers.cancel(esi)
 	}
-	entry := a.syncESAttachmentLocked(esi)
-	a.electDF(esi, entry)
+	a.electDF(esi, a.syncSegmentLocked(esi, true))
 }
 
 // ElectRestoredDF does what ReelectDF does for a segment restored from the
@@ -1866,11 +1862,7 @@ func (a *Applier) reelectDFLocked(esi [bpf.ESILen]byte) {
 func (a *Applier) ElectRestoredDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
-	// The start wrote the segment from the state file: its DF holds again
-	// until another PE's RT4 is there to elect from, as after es create.
-	delete(a.evpn.esElected, esi)
-	entry := a.syncESAttachmentLocked(esi)
-	a.electDF(esi, entry)
+	a.electDF(esi, a.syncSegmentLocked(esi, true))
 }
 
 // esWrite is the operator's write of one ESI in flight and whether DF
@@ -2044,7 +2036,7 @@ func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) erro
 		if e != nil && e.LocalAttached != 0 &&
 			len(a.otherESMembers(esi, netip.AddrFrom16(e.LocalPeSrcAddr))) > 0 {
 			a.markESElected(esi)
-		} else {
+		} else if err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
 			delete(a.evpn.esElected, esi)
 		}
 		a.checkLegacyRetryLocked(esi, e, err)
@@ -2088,7 +2080,17 @@ func (a *Applier) markESElected(esi [bpf.ESILen]byte) {
 // asks for the replay a newly attached segment is owed (see attachedLocked).
 // It returns the entry for electDF. Caller holds esMu.
 func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
-	entry, _ := a.refreshESLocal(esi)
+	return a.syncSegmentLocked(esi, false)
+}
+
+// A newly written segment starts with the operator's choice. On a transient
+// read error preserve the election history so a withdrawing peer cannot
+// leave itself as the manual DF.
+func (a *Applier) syncSegmentLocked(esi [bpf.ESILen]byte, written bool) *bpf.EsiEntry {
+	entry, _, err := a.refreshESLocal(esi)
+	if written && (err == nil || errors.Is(err, ebpf.ErrKeyNotExist)) {
+		delete(a.evpn.esElected, esi)
+	}
 	a.syncESPeersOf(esi)
 	a.handESReplayOwedLocked()
 	return entry

@@ -922,3 +922,61 @@ func TestLegacyDFManualRestoration(t *testing.T) {
 		})
 	}
 }
+
+// A failed read is not evidence that a segment without an RD has never
+// elected a peer. Otherwise its manual DF can pin the departing peer.
+func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
+	for _, when := range []string{"set", "during save", "create", "reelect", "restore"} {
+		t.Run(when, func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			defer a.Close()
+			a.SetESBook(book)
+			local := netip.MustParseAddr("2001:db8::1").As16()
+			remote := netip.MustParseAddr("2001:db8::2")
+			peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, remote.String())}
+			create := func() error {
+				return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: remote.As16()}, "")
+			}
+			if err := a.WriteOperatorES(testESI, create); err != nil {
+				t.Fatal(err)
+			}
+			if when != "during save" {
+				a.Apply(peer)
+			}
+			store.save = func() error {
+				if when == "during save" {
+					a.Apply(peer)
+				}
+				shared.fail = "replay read"
+				return nil
+			}
+			var err error
+			switch when {
+			case "restore":
+				shared.fail = "replay read"
+				a.ElectRestoredDF(testESI)
+			case "reelect":
+				shared.fail = "replay read"
+				a.ReelectDF(testESI)
+			case "create":
+				err = a.WriteOperatorES(testESI, create)
+			default:
+				err = a.WriteOperatorDF(testESI, func() error {
+					_, err := book.SetDF(testESI, remote.As16())
+					return err
+				})
+			}
+			if err != nil || shared.fail != "" {
+				t.Fatalf("expected the read after the write to fail, got %v, pending fault %q", err, shared.fail)
+			}
+			peer.IsWithdraw = true
+			a.Apply(peer)
+			if e, err := shared.GetEsi(testESI); err != nil || e.DfPeSrcAddr != local {
+				t.Fatalf("want local DF after peer withdrawal, got %+v, %v", e, err)
+			}
+		})
+	}
+}
