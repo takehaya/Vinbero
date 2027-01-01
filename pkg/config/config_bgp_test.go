@@ -542,6 +542,9 @@ func TestValidatePeersAndAuth_DuplicateTrimmedKeychainName(t *testing.T) {
 }
 
 func TestEVPNDFWaitConfig(t *testing.T) {
+	if err := (&Config{}).Validate(); err != nil {
+		t.Fatalf("zero-value configuration: %v", err)
+	}
 	cfg, err := Load("bgp: {}")
 	if err != nil || cfg.BGP.Global.EVPNDFWait != 3*time.Second {
 		t.Fatalf("default DF wait: cfg=%v err=%v", cfg, err)

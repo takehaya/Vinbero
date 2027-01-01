@@ -847,6 +847,11 @@ func Load(s string) (*Config, error) {
 	if err := doc.Decode(&cfg); err != nil {
 		return nil, err
 	}
+	// An omitted wait kept the default above. Only the file can distinguish
+	// an explicit zero from an unset field in a programmatic Config.
+	if cfg.BGP.Global.EVPNDFWait <= 0 {
+		return nil, fmt.Errorf("bgp.global.evpn_df_wait must be a positive duration")
+	}
 	// bgp.peers[] elements do not exist during the pre-unmarshal
 	// SetDefaults call, so their `default:` tags need a targeted second
 	// pass. This is scoped to each peer element on purpose: a blanket
@@ -880,9 +885,6 @@ func Load(s string) (*Config, error) {
 // Validate checks cross-field invariants on a loaded or programmatically
 // constructed Config without touching external secret files or kernel state.
 func (c *Config) Validate() error {
-	if c.BGP.Global.EVPNDFWait <= 0 {
-		return fmt.Errorf("bgp.global.evpn_df_wait must be a positive duration")
-	}
 	rdOpaqueNames := make([]string, 0, len(c.BGP.Global.OpaqueFamilies))
 	allOpaqueNames := make([]string, 0, len(c.BGP.Global.OpaqueFamilies))
 	for _, f := range c.BGP.Global.OpaqueFamilies {
