@@ -3,6 +3,7 @@ package apply
 import (
 	"bytes"
 	"cmp"
+	"container/list"
 	"errors"
 	"fmt"
 	"maps"
@@ -397,15 +398,18 @@ type evpnTable struct {
 	// one given.
 	places    map[evpnRouteKey]macPlace
 	lastPlace uint64
-	// rt2ByES indexes the RT2s that have a path over each {ESI, PE}, whether
-	// it is the installed one or not (macsByES has the installed ones).
-	rt2ByES map[esMemberKey]map[evpnRouteKey]struct{}
+	// rt2ByES counts paths of each RT2 over each {ESI, PE}, including
+	// alternatives that are not installed (macsByES has the installed ones).
+	rt2ByES map[esMemberKey]map[evpnRouteKey]int
 	// esWithdrawn marks a {ESI, PE} whose last per-ES A-D was withdrawn. No MAC
 	// is installed from an RT2 over it, except behind an aliasing group that
-	// covers it (see installableEVPNPaths). Cleared when the PE advertises a
-	// per-ES route again, and not before: RT2s that are still in BGP are
-	// delivered again by a replay or when a plugin releases a claim.
-	esWithdrawn map[esMemberKey]struct{}
+	// covers it (see installableEVPNPaths). Each mark is in one of two
+	// indexes under evpnMu. A nil value means at least one RT2 path still
+	// uses the attachment, so esBacked indexes it for group formation.
+	// Otherwise the value points into esHistory, oldest unbacked mark first.
+	esWithdrawn map[esMemberKey]*list.Element
+	esBacked    map[[bpf.ESILen]byte]map[string]struct{}
+	esHistory   list.List
 	// esPending holds the segments the next ReconcileTracked looks at again:
 	// a write or teardown for them failed, or they could not be formed for
 	// lack of the source locator. esSrc is the source the aliasing groups
@@ -497,7 +501,7 @@ func newEVPNTable() *evpnTable {
 		esApplied:   make(map[esPeerKey]struct{}),
 		esOwed:      make(map[esPeerKey]struct{}),
 		esAD:        make(map[esMemberKey]map[esADPath]esADEntry),
-		rt2ByES:     make(map[esMemberKey]map[evpnRouteKey]struct{}),
+		rt2ByES:     make(map[esMemberKey]map[evpnRouteKey]int),
 		eviAD:       make(map[evpnEviADKey]eviADState),
 		eviADByES:   make(map[[bpf.ESILen]byte]map[uint16]map[evpnEviADKey]struct{}),
 		esDests:     make(map[esDestKey]*esDest),
@@ -506,7 +510,8 @@ func newEVPNTable() *evpnTable {
 		fdbFrom:     make(map[macDPKey]evpnFdbKey),
 		fdbUnknown:  make(map[macDPKey]struct{}),
 		places:      make(map[evpnRouteKey]macPlace),
-		esWithdrawn: make(map[esMemberKey]struct{}),
+		esWithdrawn: make(map[esMemberKey]*list.Element),
+		esBacked:    make(map[[bpf.ESILen]byte]map[string]struct{}),
 		esPending:   make(map[esDestKey]struct{}),
 
 		routePending:     make(map[evpnRouteKey]struct{}),

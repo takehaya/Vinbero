@@ -676,7 +676,7 @@ func TestEVPNDepartedMarksAreBounded(t *testing.T) {
 
 // Marks that RT2s depend on are kept past the bound, and go with the RT2s.
 func TestEVPNDepartedMarksPastTheBoundGoWithTheirRT2s(t *testing.T) {
-	a, _ := evpnApplier(t)
+	a, fh := evpnApplier(t)
 	var hosts []*bgp.EVPNRoute
 	for n := range maxTrackedESADs + 5 {
 		pe := fmt.Sprintf("fd00:f::%x", n)
@@ -689,11 +689,26 @@ func TestEVPNDepartedMarksPastTheBoundGoWithTheirRT2s(t *testing.T) {
 	if n := len(a.evpn.esWithdrawn); n != maxTrackedESADs+5 {
 		t.Fatalf("%d marks, want one for each PE an RT2 is over", n)
 	}
+	// With every mark protected, keep one more departure. Only that
+	// mark can make room for the next one.
+	for _, pe := range []string{"fd00::1", "fd00::2"} {
+		ad := perESAD(pe, evpnTestESI, false)
+		a.Apply(ad)
+		a.Apply(withdrawn(ad))
+		if len(a.evpn.esWithdrawn) != len(hosts)+1 || a.evpn.esHistory.Len() != 1 {
+			t.Fatalf("after %s left: %d marks, %d unbacked", pe, len(a.evpn.esWithdrawn), a.evpn.esHistory.Len())
+		}
+	}
+	// Replaying the sole path above the limit must not demote it first.
+	a.Apply(evpnFrom(evpnPeerA, hosts[0]))
+	if fh.HasFdb(100, hosts[0].MAC) || !a.evpn.departed(hosts[0]) {
+		t.Fatal("replacing the sole RT2 path lost a protected mark")
+	}
 	for _, host := range hosts {
 		a.Apply(evpnWithdrawFrom(evpnPeerA, host))
 	}
-	if n := len(a.evpn.esWithdrawn); n != maxTrackedESADs {
-		t.Errorf("%d marks without an RT2, want the bound %d", n, maxTrackedESADs)
+	if len(a.evpn.esBacked) != 0 || len(a.evpn.esWithdrawn) != maxTrackedESADs || a.evpn.esHistory.Len() != maxTrackedESADs {
+		t.Errorf("after all paths left: %d backed segments, %d marks, %d unbacked", len(a.evpn.esBacked), len(a.evpn.esWithdrawn), a.evpn.esHistory.Len())
 	}
 }
 

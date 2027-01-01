@@ -112,8 +112,10 @@ func (a *Applier) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRou
 		}
 		t.paths[k] = slices.Insert(t.paths[k], i, evpnPath{source: src, route: r, llgrStale: llgrStale})
 	}
-	t.indexRT2(k, r)
-	t.indexRT2(k, old)
+	// Count the replacement first. Replaying the only path must never
+	// leave its mark unprotected, even briefly, above the history limit.
+	t.indexRT2(k, r, 1)
+	t.indexRT2(k, old, -1)
 	return old
 }
 
@@ -146,9 +148,8 @@ func esMemberOf(r *bgp.EVPNRoute) (esMemberKey, bool) {
 	return esMemberKey{esi: r.ESI, pe: r.NextHop}, r.ESI != ([bpf.ESILen]byte{}) && r.NextHop != ""
 }
 
-// indexRT2 brings rt2ByES in line for k after a path with route r was added
-// or removed.
-func (t *evpnTable) indexRT2(k evpnRouteKey, r *bgp.EVPNRoute) {
+// indexRT2 counts the path without walking the other sources of k.
+func (t *evpnTable) indexRT2(k evpnRouteKey, r *bgp.EVPNRoute, delta int) {
 	if r == nil || k.typ != bgp.EVPNRouteTypeMACIP {
 		return
 	}
@@ -156,18 +157,28 @@ func (t *evpnTable) indexRT2(k evpnRouteKey, r *bgp.EVPNRoute) {
 	if !ok {
 		return
 	}
-	if slices.ContainsFunc(t.paths[k], func(p evpnPath) bool { return p.route.ESI == m.esi && p.route.NextHop == m.pe }) {
+	if delta > 0 {
 		if t.rt2ByES[m] == nil {
-			t.rt2ByES[m] = make(map[evpnRouteKey]struct{})
+			t.rt2ByES[m] = make(map[evpnRouteKey]int)
+			if e := t.esWithdrawn[m]; e != nil {
+				t.esHistory.Remove(e)
+				t.protectDeparture(m)
+			}
 		}
-		t.rt2ByES[m][k] = struct{}{}
+		t.rt2ByES[m][k]++
+		return
+	}
+	if t.rt2ByES[m][k] > 1 {
+		t.rt2ByES[m][k]--
 		return
 	}
 	delete(t.rt2ByES[m], k)
 	if len(t.rt2ByES[m]) == 0 {
 		delete(t.rt2ByES, m)
-		if len(t.esWithdrawn) > maxTrackedESADs {
-			delete(t.esWithdrawn, m)
+		// After the last path, keep the mark for a late RT2 or a
+		// plugin release only if it fits in the history budget.
+		if t.clearDeparture(m) && len(t.esWithdrawn) < maxTrackedESADs {
+			t.esWithdrawn[m] = t.esHistory.PushBack(m)
 		}
 	}
 }
@@ -473,12 +484,15 @@ func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.
 		a.evpn.dropESAD(was, id)
 	}
 	leaves := was.pe != "" && k.esi != [bpf.ESILen]byte{} && len(a.evpn.esAD[was]) == 0 && (r == nil || r.NextHop != was.pe)
-	_, marked := a.evpn.esWithdrawn[was]
+	temporary := false
 	if leaves {
 		// Marked before anything is reconciled, so a group that dissolves
 		// meanwhile does not point its MACs back at the PE.
 		delete(a.evpn.esAD, was)
-		a.markDeparted(was)
+		if _, marked := a.evpn.esWithdrawn[was]; !marked {
+			temporary = old == nil
+			a.evpn.markDeparted(was, temporary)
+		}
 	}
 	if r != nil {
 		a.attachES(esMemberKey{esi: k.esi, pe: r.NextHop}, id, r.SingleActive, llgrStale)
@@ -486,10 +500,10 @@ func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.
 	switch {
 	case leaves:
 		a.detachES(was)
-		if old == nil && !marked {
+		if temporary {
 			// The route was never accepted here (a plugin claimed it, say), so
 			// its PE is not waited for.
-			delete(a.evpn.esWithdrawn, was)
+			a.evpn.clearDeparture(was)
 		}
 	case old != nil && r == nil:
 		// The Single-Active or LLGR_STALE bit may have gone with the path.
@@ -497,18 +511,45 @@ func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.
 	}
 }
 
-// markDeparted marks m. The marks are bounded like the routes they come from:
-// past that, only the ones an RT2 depends on are kept (see indexRT2).
-func (a *Applier) markDeparted(m esMemberKey) {
-	for old := range a.evpn.esWithdrawn {
-		if len(a.evpn.esWithdrawn) < maxTrackedESADs {
-			break
-		}
-		if len(a.evpn.rt2ByES[old]) == 0 {
-			delete(a.evpn.esWithdrawn, old)
+// markDeparted records a new departure. Only real departures displace
+// history. When all marks still protect RT2s, keep the new mark too.
+// Caller holds evpnMu, as for protectDeparture and clearDeparture.
+func (t *evpnTable) markDeparted(m esMemberKey, temporary bool) {
+	if !temporary && len(t.esWithdrawn) >= maxTrackedESADs {
+		if oldest := t.esHistory.Front(); oldest != nil {
+			t.clearDeparture(oldest.Value.(esMemberKey))
 		}
 	}
-	a.evpn.esWithdrawn[m] = struct{}{}
+	if len(t.rt2ByES[m]) != 0 {
+		t.protectDeparture(m)
+		return
+	}
+	t.esWithdrawn[m] = t.esHistory.PushBack(m)
+}
+
+func (t *evpnTable) protectDeparture(m esMemberKey) {
+	if t.esBacked[m.esi] == nil {
+		t.esBacked[m.esi] = make(map[string]struct{})
+	}
+	t.esBacked[m.esi][m.pe] = struct{}{}
+	t.esWithdrawn[m] = nil
+}
+
+func (t *evpnTable) clearDeparture(m esMemberKey) bool {
+	e, marked := t.esWithdrawn[m]
+	if !marked {
+		return false
+	}
+	delete(t.esWithdrawn, m)
+	if e != nil {
+		t.esHistory.Remove(e)
+		return true
+	}
+	delete(t.esBacked[m.esi], m.pe)
+	if len(t.esBacked[m.esi]) == 0 {
+		delete(t.esBacked, m.esi)
+	}
+	return true
 }
 
 // attachES records path id's statement that m's PE is attached. The MACs its
@@ -516,8 +557,7 @@ func (a *Applier) markDeparted(m esMemberKey) {
 // unchanged RT2s again.
 func (a *Applier) attachES(m esMemberKey, id esADPath, singleActive, llgrStale bool) {
 	a.evpn.putESAD(m, id, esADEntry{singleActive: singleActive, llgrStale: llgrStale})
-	_, returned := a.evpn.esWithdrawn[m]
-	delete(a.evpn.esWithdrawn, m)
+	returned := a.evpn.clearDeparture(m)
 	a.reconcileESDestsForESI(m.esi)
 	if returned {
 		a.syncRT2sOver(m)

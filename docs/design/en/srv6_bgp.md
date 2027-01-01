@@ -749,7 +749,7 @@ Selection, failover and resource cleanup follow these rules:
   A route whose last advertisement targeted another bridge domain ranks behind all routes advertised for the domain where it remained via another path. Among those routes the lowest `{RD, Ethernet Tag, IP}` wins.
   A change to an unselected neighbor's RT leaves the order and bridge domain unchanged.
   Its sequence number and sticky flag still count across all neighbors (see MAC Mobility below).
-- Per-ES A-D mass withdraw: takes effect when no per-ES route pointing at that PE and segment remains across any RD and neighbor. Until the PE returns, Vinbero skips RT2 paths through that attachment unless an active aliasing group covers the BD and segment. In that case the paths rank after those through active attachments and forward via the surviving PEs. See the mass withdraw section of [ecmp.md](./ecmp.md).
+- Per-ES A-D mass withdraw: takes effect when no per-ES route pointing at that PE and segment remains across any RD and neighbor. While the mass withdraw mark remains, Vinbero skips RT2 paths through that attachment unless an active aliasing group covers the BD and segment. In that case the paths rank after those through active attachments and forward via the surviving PEs. See the mass withdraw section of [ecmp.md](./ecmp.md).
 
 ### MAC Mobility
 
@@ -1040,7 +1040,7 @@ Vinbero v0.2.1 and earlier cannot detect this withdrawal.
 If the other PE loses its link, the older PE can leave a connected host without a MAC route.
 Upgrading the other PE alone cannot restore that missing advertisement.
 A Vinbero receiver, including v0.2.1, can forward directly to the RT2 advertiser before either RT1 arrives.
-After a recorded mass withdrawal for that PE and segment, direct forwarding resumes when the per-ES RT1 returns.
+While the mass withdraw mark for that PE and segment remains, direct forwarding waits for the per-ES RT1 to return.
 Aliasing also requires the per-EVI RT1.
 Keep the DF election settings consistent across PEs.
 
