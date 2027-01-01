@@ -1,5 +1,90 @@
 # Changelog
 
+## [0.2.2](https://github.com/takehaya/Vinbero/compare/v0.2.1...v0.2.2) (2027-01-01)
+
+A customer attached to two PEs now keeps receiving broadcasts when one of its links fails: the designated forwarder moves to the other PE.
+Upgrade if you run EVPN on more than one PE, reuse a MAC across bridge domains or restore tenant ports after a restart.
+This release also stops packets from bouncing straight back to the sender at End.M.GTP6.D and at the end of a segment list.
+
+### Before you upgrade from 0.2.1
+
+#### Restart and plugins
+
+- **Build control-plane plugins first.** Building from source now requires Go 1.26.0 or later. The BGP path codec changed. Rebuild WASM plugins that use an input policy or read `BGPPath` with the 0.2.2 SDK. Other WASM plugins and native plugins need no build.
+  If a plugin uses `gobgppath`, even indirectly, copy the GoBGP `replace` from Vinbero's `go.mod` into its `go.mod`. Without it, registration fails with `incompatible GoBGP`.
+  Test the rebuilt module if you set `limits.max_module_bytes` below 4.1 MiB or `limits.call_timeout_ms` to 200 or less. ([Upgrade steps](https://github.com/takehaya/Vinbero/blob/v0.2.2/docs/design/en/cplane-plugin.md#upgrading-to-a-version-with-another-codec), [#772](https://github.com/takehaya/Vinbero/pull/772))
+- **Keep the pins and the state file.** Version 0.2.2 reads the 0.2.1 state file and reuses the pinned control maps without migration if you keep the same capacities.
+  Stop `vinberod`, [back up the state file and plugin directories](https://github.com/takehaya/Vinbero/blob/v0.2.2/docs/design/en/persistence.md#upgrading) and start the new binary with the original options.
+  XDP plugins still use SDK 8 and register unchanged. Rebuild those that call `vinbero_l2_is_df` before switching to per-domain DF election. ([#755](https://github.com/takehaya/Vinbero/pull/755))
+- **Register every control-plane plugin again right after the restart.** Native plugins stay unrestored because the GoBGP update changed their identity. Repeat the original command, for example `vinbero plugin cplane register --name bgp-observer`.
+  Register rebuilt WASM modules with the same names, input policies, grants and configuration. Until then an unrestored plugin's pinned entries are not updated and its routes are not advertised. An old module that still starts but cannot read paths can remove routes it installed.
+  Check `vinbero plugin cplane stats` for unrestored plugins and wait for `DELIVERY_IDLE` to read `true`. ([#772](https://github.com/takehaya/Vinbero/pull/772), [#800](https://github.com/takehaya/Vinbero/pull/800))
+- **Check startup warnings.** `vinberod` keeps an L3 headend or flood peer that 0.2.1 left without an owner record and warns about it. BGP and plugins cannot replace such a headend. Check the VRF and prefix and delete it if it is obsolete. ([#770](https://github.com/takehaya/Vinbero/pull/770))
+
+#### Tenant ports
+
+- **Check `vinbero vrf show` after startup.** Startup no longer joins a saved port to its VRF or bridge if the port has another master, or has no master and an access circuit in another VRF. A repeated `vrf create` or `vrf bridge-attach` applies the same rule to saved members it does not name.
+  The port is also removed from the saved members, so it stays out after later restarts and after a rollback. The warning gives the command to rejoin. `vrf show` lists the port until the next restart. ([#779](https://github.com/takehaya/Vinbero/pull/779), [#781](https://github.com/takehaya/Vinbero/pull/781))
+- **Check access circuits after a port is renamed or replaced.** `device attach` restores VRF mappings before attaching XDP and can refuse a reused ifindex with a stale tenant mapping. It leaves the master alone and warns if a saved member has none. ([#773](https://github.com/takehaya/Vinbero/pull/773))
+
+#### EVPN and BGP
+
+- **RT4 now follows the link.** On a locally attached Ethernet Segment with an RD, EVPN auto-advertise and bridge circuits that carry its ESI, losing the last running bridge circuit withdraws the Type 4 route (RT4), also in `legacy` mode, so that peers elect another designated forwarder (DF). A 0.2.1 PE keeps advertising RT4 on link loss. Upgrade every PE that can become DF.
+  A link change can replace a DF set by hand. Look for `replaced` under `DF_STATUS` in `es list`. To keep a manual choice across link changes, set `--df-link-tracking off` on every member. ([#782](https://github.com/takehaya/Vinbero/pull/782), [#790](https://github.com/takehaya/Vinbero/pull/790), [#799](https://github.com/takehaya/Vinbero/pull/799))
+- **Separate L2 and L3 route targets.** To reuse a MAC across bridge domains of one L3 VRF, give each domain its own L2 targets, distinct from the L3 targets. A move in one domain then leaves the other's route and sequence number alone.
+  A 0.2.1 PE can still withdraw its own MAC+IP route on a match through the shared L3 target. ([#800](https://github.com/takehaya/Vinbero/pull/800))
+- **Import policy.** Global import policy now leaves locally originated routes alone, even with `default_action: reject`. Use export policy to keep them from neighbors. ([#773](https://github.com/takehaya/Vinbero/pull/773))
+- **Extended communities.** Non-transitive extended communities are no longer sent to eBGP neighbors, including those an export policy adds. An `lb:` addition or replacement now sends transitive link bandwidth, which peers expecting only the non-transitive form ignore. `lb:` entries in sets and removals now match that form.
+  Relayed routes now retain Color and EVPN flags. GoBGP sets Partial on unknown transitive attributes and clears host bits in EVPN Type 5 and MUP prefixes. ([#772](https://github.com/takehaya/Vinbero/pull/772))
+- **Graceful restart alerts.** `vinbero_bgp_peer_received_paths` now includes stale paths retained during GR and LLGR while the peer is down. When a peer returns with a different router ID or ASN, GoBGP withdraws its old paths as soon as the session reaches Established. ([#772](https://github.com/takehaya/Vinbero/pull/772))
+
+#### Forwarding and counters
+
+- **End.M.GTP6.D with Segments Left above zero.** A packet that the SID does not convert is now dropped as `SEGMENTS_LEFT_DROP` when it would go straight back: it is untagged, and the route on the ingress port sends it back to the node it came from.
+  This includes GTP-U behind an SRH longer than 160 bytes. End.M.GTP6.D.Di applies the rule to every payload except UDP. ([#776](https://github.com/takehaya/Vinbero/pull/776), [#778](https://github.com/takehaya/Vinbero/pull/778))
+- **Segments Left zero.** A transit SID such as End now drops an IPv4, IPv6 or Ethernet tunnel payload that it leaves encapsulated as `DECAP_PROTO_DROP` when the packet would go straight back.
+  Without an SRH, 0.2.1 dropped every such packet that had a next hop. Those that go elsewhere now reach Linux. Tagged packets and loops through another interface can still run to the Hop Limit. ([#771](https://github.com/takehaya/Vinbero/pull/771), [#780](https://github.com/takehaya/Vinbero/pull/780))
+- **Segment lists and decapsulation.** End can advance through a received list longer than ten segments. An SRH extending past the frame or IPv6 payload now fails validation. ([#771](https://github.com/takehaya/Vinbero/pull/771))
+- **Update drop alerts.** End.DT2M checks Segments Left, Next Header and SRH length before the split-horizon and DF filters and counts a failure as `SEGMENTS_LEFT_DROP`, `DECAP_PROTO_DROP` or `PKT_PARSE_DROP`. Without an SRH it filters only Ethernet.
+  A wrong SRH Next Header at End.DT4, End.DT6, End.DX4 or End.DX6 now always counts as `DECAP_PROTO_DROP`, not `PKT_PARSE_DROP`. Empty L2 and IRB headend slots move from `PKT_PARSE_DROP` to `SLOT_EMPTY_DROP`. ([#771](https://github.com/takehaya/Vinbero/pull/771), [#784](https://github.com/takehaya/Vinbero/pull/784), [#796](https://github.com/takehaya/Vinbero/pull/796))
+
+#### Commands and rollback
+
+- **Check scripts that parse output.** With `--json`, `plugin list`, `plugin aux list` and `plugin cplane list` now print arrays. `plugin cplane stats` prints an object with `plugins` and `unrestored`. `--json device list` keeps the `devices` wrapper. Use `device list --json-array` for the array alone.
+  `es list` adds DF, link and RT4 columns and prints one row per bridge domain in `rfc7432` mode. `hl2 list` adds `DF_ID`. `vrf show` adds `dropped_members` in JSON. `mup list` adds four columns and prints `-` for a missing SID. ([#759](https://github.com/takehaya/Vinbero/pull/759), [#787](https://github.com/takehaya/Vinbero/pull/787), [#755](https://github.com/takehaya/Vinbero/pull/755), [#779](https://github.com/takehaya/Vinbero/pull/779), [#782](https://github.com/takehaya/Vinbero/pull/782))
+- **Use `plugin cplane unregister` to remove forwarding state.** `plugin cplane forget` now refuses an unrestored plugin that still owns headends. If cleanup fails, `--force` bypasses only that check. The headends can still forward traffic. ([#787](https://github.com/takehaya/Vinbero/pull/787))
+- **Before going back to 0.2.1.** Version 0.2.1 refuses to start if the state file holds `df_election`, `df_link_tracking`, `auto_esi_routes` or `df_id`, or the configuration holds `bgp.global.evpn_df_wait` or `settings.empty_plugin_slots`.
+  While 0.2.2 still runs, repeat `vinbero es create` with `--df-election legacy --df-link-tracking auto --auto-esi-routes=false` and `vinbero hl2 create` with `--df-id auto`, keeping the other arguments. Remove the two keys.
+  After the restart register every control-plane plugin again, WASM plugins with modules built for 0.2.1. ([#755](https://github.com/takehaya/Vinbero/pull/755), [#777](https://github.com/takehaya/Vinbero/pull/777), [#782](https://github.com/takehaya/Vinbero/pull/782), [#794](https://github.com/takehaya/Vinbero/pull/794), [#792](https://github.com/takehaya/Vinbero/pull/792), [#772](https://github.com/takehaya/Vinbero/pull/772))
+
+### What is new
+
+- **DF failover on link loss.** `vinbero es create --df-link-tracking` sets the policy per segment. `auto`, the default, tracks `IFF_RUNNING` on the bridge circuits that carry the segment's ESI. The first bridge link back restores RT4.
+  Deleting the last bridge circuit can bring RT4 back under `auto`. Use `on` to require a running bridge circuit. Point-to-point circuits do not count.
+  One running circuit keeps RT4 for the whole segment, so another VLAN can still lose traffic. Check `TRACKED` in `es list`. ([#782](https://github.com/takehaya/Vinbero/pull/782), [#793](https://github.com/takehaya/Vinbero/pull/793), [#790](https://github.com/takehaya/Vinbero/pull/790))
+- **A DF per bridge domain.** `vinbero es create --df-election rfc7432` elects a DF for each bridge domain. The default `legacy` rule picks the lowest IPv6 RT4 next hop for the whole segment.
+  With `N` distinct RT4 origins in ascending address order, the PE at rank `V % N` (counting from zero) forwards remote broadcast, unknown unicast and multicast traffic. The service ID `V` defaults to the lowest access VLAN from 1 to 4094 on that segment in the domain. For untagged service, set the same `hl2 create --df-id` on all its circuits on every PE before switching.
+  Upgrade all PEs first. Mixed rules or IDs can duplicate or suppress traffic. An attached segment needs a local IPv6 address and an RD, and `vinberod` refuses to start with it saved unless BGP and `bgp.global.evpn_auto_advertise` are enabled. Check `es list` for one DF per domain. ([#755](https://github.com/takehaya/Vinbero/pull/755))
+- **DF wait.** `bgp.global.evpn_df_wait` (default `3s`) is how long an `rfc7432` PE stays non-DF after it advertises RT4. Set the same positive duration on all members. Values below `100ms` trigger a warning.
+  A short wait risks duplicate delivery while RT4 propagates. A long wait leaves services without a DF on recovery. A PE that was alone in the last election can skip the wait on link return if it successfully withdrew RT4 and still sees no other origin. ([#794](https://github.com/takehaya/Vinbero/pull/794))
+- **Automatic Ethernet A-D routes.** `vinbero es create --auto-esi-routes` advertises per-ES and per-EVI Type 1 routes and puts the learned circuit's ESI on eligible Type 2 routes. It defaults to off.
+  Use a locally attached `ALL_ACTIVE` segment with a distinct IPv4-based RD per PE and matching circuit ESIs. Give each exporting domain its own RD and keep link tracking enabled. `vinberod` refuses to start with the option saved unless BGP and EVPN auto-advertise are enabled.
+  Match `--local-pe` to the encapsulation source and set `bgp.global.next_hop` to a reachable IPv6 loopback outside the locator. Use at most 256 distinct export targets per segment.
+  [Upgrade all members](https://github.com/takehaya/Vinbero/blob/v0.2.2/docs/design/en/srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) and withdraw overlapping manual routes first. Check `es list` for errors under `AUTO_ESI_ROUTES`. ([#777](https://github.com/takehaya/Vinbero/pull/777), [#789](https://github.com/takehaya/Vinbero/pull/789), [#783](https://github.com/takehaya/Vinbero/pull/783), [#796](https://github.com/takehaya/Vinbero/pull/796), [#804](https://github.com/takehaya/Vinbero/pull/804))
+- **Empty XDP plugin slots.** `settings.empty_plugin_slots` sets what happens to a packet when its plugin slot has no program, per slot: `endpoint` 32–63, `headend_v4` and `headend_v6` 16–31. It applies to every VRF that uses the slot.
+  The default `auto` keeps the ingress FIB check for SIDs and global L3 headends. Empty tenant L3 slots still pass to Linux. Use `drop` to require the plugin or `linux` to pass directly to Linux, which may forward without the tunnel. Empty L2, IRB and local SID handoff slots still drop packets. ([#792](https://github.com/takehaya/Vinbero/pull/792), [#798](https://github.com/takehaya/Vinbero/pull/798))
+
+### Fixes worth knowing
+
+- **MAC moves.** In tc mode a host returning to the same live bridge port can reclaim its MAC even when Linux sends no new learn notification. A sticky Type 2 route still prevents takeover.
+  On a port outside an Ethernet Segment, the MAC-only route of a returning host is no longer refused when the other PE raised its sequence number during the move. ([#753](https://github.com/takehaya/Vinbero/pull/753), [#803](https://github.com/takehaya/Vinbero/pull/803))
+- **Missing MAC routes.** The daemon now looks for missing Type 2 advertisements on locally attached all-active segments and restores them, even with automatic Ethernet A-D off. A conflicting route can block the repair. A 0.2.1 member can leave a connected host without a route. ([#777](https://github.com/takehaya/Vinbero/pull/777), [#783](https://github.com/takehaya/Vinbero/pull/783))
+- **Bridge replacement.** A late delete can no longer remove a host learned on a replacement bridge in the same domain. A port's own MAC stops being advertised after it leaves the bridge. ([#768](https://github.com/takehaya/Vinbero/pull/768), [#775](https://github.com/takehaya/Vinbero/pull/775), [#788](https://github.com/takehaya/Vinbero/pull/788), [#797](https://github.com/takehaya/Vinbero/pull/797))
+- **RT4 withdrawal.** The daemon retries failed withdrawals even after `es delete`. Check `vinbero_bgp_evpn_export_rt4_pending_withdrawals` and, for existing segments, `RT4_PENDING` in `es list`. ([#769](https://github.com/takehaya/Vinbero/pull/769), [#782](https://github.com/takehaya/Vinbero/pull/782))
+- **Kernel warning.** Loading XDP avoids a verifier warning that could halt a host with `kernel.panic_on_warn=1` on Linux 6.17, 6.18 before 6.18.17 and 6.19 before 6.19.7. ([#757](https://github.com/takehaya/Vinbero/pull/757))
+- **Also fixed.** Unicast changes reach the kernel during VPN replay. EVPN A-D and MUP routes refused at a tracking limit are requested again when space opens. A failed SR Policy update keeps the previous candidate and its route targets together.
+  The CNI checks the host veth's recorded ifindex before it removes an L2 circuit. ([#762](https://github.com/takehaya/Vinbero/pull/762), [#785](https://github.com/takehaya/Vinbero/pull/785), [#764](https://github.com/takehaya/Vinbero/pull/764), [#756](https://github.com/takehaya/Vinbero/pull/756))
+
 ## [0.2.1](https://github.com/takehaya/Vinbero/compare/v0.2.0...v0.2.1) (2026-12-28)
 
 Upgrade if your EVPN peers run FRR before 10.7: 0.2.0 sends them a route that closes the BGP session.
