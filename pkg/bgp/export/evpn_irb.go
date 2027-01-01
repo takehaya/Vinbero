@@ -366,7 +366,7 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	case force && was.esi == (esiID{}):
 		// An IRB change can follow a failed withdrawal. The old
 		// takeover no longer applies to this remote row.
-		origin.seq = 0
+		origin = rt2Origin{}
 	}
 	// A neighbour can outlive its learned row. Losing the claim alone
 	// never calls for rewriting an ordinary route with sequence zero.
@@ -402,6 +402,12 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		return nil
 	}
 	if err != nil {
+		// A guarded replacement can leave the old SID and targets
+		// live. Retry even if the ESI and sequence still match.
+		if force && alreadyAdv && d.row == rowLearned && origin.seq > 0 {
+			was.retryIRB = true
+			st.advertisedHosts[key] = was
+		}
 		e.logPushErrorLocked(st, key, "advertise RT2 MAC+IP for local IRB host", err,
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr))
 		return err

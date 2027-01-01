@@ -21,8 +21,9 @@ import (
 
 type esiID = [bpf.ESILen]byte
 type rt2Origin struct {
-	esi esiID
-	seq uint32
+	esi      esiID
+	retryIRB bool // the previous route survived a rejected IRB change
+	seq      uint32
 }
 
 type adSpeaker interface {

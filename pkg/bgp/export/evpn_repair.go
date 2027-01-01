@@ -295,13 +295,10 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	if err != nil {
 		e.logPushErrorLocked(st, key, "restore local RT2", err, zap.String("mac", key.MAC))
 	} else if added {
+		// This is a repair, not a new learn. Each missing sibling
+		// must pass its own UUID and peer checks in repairPass.
 		sent[key] = e.restoredOriginLocked(bd, key, origin, seq)
 		delete(st.refused, key)
-		if sent[key].seq > origin.seq {
-			f, _, _ := e.rt2FactsLocked(bd, st, key.MAC)
-			d := hostDecision{rt2Decision: decideRT2(f), row: f.row, claim: sent[key].seq, raised: true}
-			e.catchUpLocked(bd, st, key.MAC, &d)
-		}
 	}
 }
 

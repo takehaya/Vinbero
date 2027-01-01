@@ -1823,3 +1823,36 @@ func TestTakeoverStopsBatchOnClaimChange(t *testing.T) {
 		}
 	}
 }
+
+// Policy can refuse a replacement while leaving the old local route
+// live. The next FDB announcement must retry the new IRB attributes
+// even though neither the takeover sequence nor the ESI changed.
+func TestTakeoverRetriesIRBReplacement(t *testing.T) {
+	h := newADHost(t, false)
+	h.mobility = fakeMobility{adMAC.String(): 2}
+	h.evpn = &installedSeq{h.a, 2}
+	cfg := &BDIRBExportConfig{
+		RouterMAC: "02:00:00:00:01:00",
+		L3Info: L3IRBExportInfo{
+			V4SID:       netip.MustParseAddr("fd00:1:1:100::"),
+			L3ExportRTs: []string{"65000:200"}, Ready: true,
+		},
+	}
+	h.SetBDIRB(100, cfg)
+	h.learn()
+	h.a.macErr = errors.New("policy refused replacement")
+	cfg.L3Info.V4SID = netip.MustParseAddr("fd00:1:1:101::")
+	h.SetBDIRB(100, cfg)
+	if len(h.a.pushed) != 2 || h.bds[100].advertisedHosts[h.kv].seq != 2 {
+		t.Fatal("failed replacement lost the previous advertisement")
+	}
+	h.a.macErr = nil
+	h.OnLocalMAC(100, adMAC, true)
+	h.OnLocalMAC(100, adMAC, true)
+	if len(h.a.pushed) != 3 {
+		t.Fatalf("got %d successful pushes, want MAC, host and one replacement", len(h.a.pushed))
+	}
+	if r := h.a.pushed[2]; r.L3SRv6SID != cfg.L3Info.V4SID.String() || r.MobilitySeq != 2 {
+		t.Fatalf("replacement SID %q, sequence %d", r.L3SRv6SID, r.MobilitySeq)
+	}
+}

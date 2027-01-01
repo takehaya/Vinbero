@@ -375,3 +375,30 @@ func TestAutoESIDownAfterOptOutSweep(t *testing.T) {
 		t.Fatalf("kept a lost origin: %v", a.withdrawn)
 	}
 }
+
+type crossingRepair struct {
+	*repairRecorder
+}
+
+func (r crossingRepair) RestoreMAC(_ bgp.EVPNRoute, _ esiID, _ uuid.UUID) (uint32, bool, error) {
+	r.attempts++
+	if r.attempts == 1 {
+		return 2, true, nil
+	}
+	return 0, false, nil
+}
+
+// Both publications are missing. A peer blocks the second restore
+// after the first raises the claim. Only a fresh learn may take over.
+func TestTakeoverRepairStillGuardsEveryKey(t *testing.T) {
+	e, recorder, _ := repairSetup(t)
+	e.evpn = crossingRepair{recorder}
+	e.mobility = fakeMobility{adMAC.String(): 1}
+	e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
+	e.OnLocalMAC(100, adMAC, true)
+	e.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.9"), true)
+	e.repairMACs(t.Context())
+	if recorder.attempts != 2 || len(recorder.pushed) != 2 {
+		t.Fatalf("got %d guarded restores and %d pushes, want two of each", recorder.attempts, len(recorder.pushed))
+	}
+}
