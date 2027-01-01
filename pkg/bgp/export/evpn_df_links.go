@@ -22,7 +22,7 @@ type dfLink struct {
 	policy     string
 	lastReason string
 	early      *list.Element
-	resume     bool // lost a ready RFC attachment, awaiting its return
+	resume     bool // lost a sole member's rank, awaiting link recovery
 }
 
 type bridgeCount struct{ total, running, unknown uint32 }
@@ -124,9 +124,9 @@ func (e *EVPNExporter) reconcileRT4Locked(id esiID, configured bool) (bool, erro
 		if df != nil && want.rfc {
 			// The applier retries the reset and reports its current state.
 			// Keep the automatic A-D retry limited to failed withdrawals.
-			ready, reset := df.RT4Lost(id)
+			sole, reset := df.RT4Lost(id)
 			if installed {
-				d.resume = ready && prev == want && !configured && !e.ad.deferDF
+				d.resume = sole && prev == want && !configured && !e.ad.deferDF
 			}
 			if e.ad.segments[id] == nil {
 				err = reset
@@ -152,7 +152,9 @@ func (e *EVPNExporter) reconcileRT4Locked(id esiID, configured bool) (bool, erro
 	// An operator write cancels the wait even when the same automatic RT4
 	// stays installed. Rearm it without sending a redundant update.
 	if (push || configured) && df != nil && want.rfc && !e.ad.deferDF {
-		df.RT4SentFrom(id, want.localPE, returning && d.resume)
+		// Only a tracked segment has a confirmed running circuit here.
+		// Deleting the last circuit can restore RT4 by configuration alone.
+		df.RT4SentFrom(id, want.localPE, returning && d.resume && status.Tracked)
 	}
 	d.resume = false
 	return true, nil

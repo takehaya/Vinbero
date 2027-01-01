@@ -499,11 +499,20 @@ func TestAutoESIOperatorRestore(t *testing.T) {
 type recordingADDF struct {
 	fakeMobility
 	sent, failed, legacy int
+	sole, returning      bool
 }
 
-func (d *recordingADDF) LegacyRT4Changed(esiID, netip.Addr)  { d.legacy++ }
-func (d *recordingADDF) RT4SentFrom(esiID, netip.Addr, bool) { d.sent++ }
-func (d *recordingADDF) RT4Lost(esiID) (bool, error)         { d.failed++; return false, nil }
+func (d *recordingADDF) LegacyRT4Changed(esiID, netip.Addr) { d.legacy++ }
+func (d *recordingADDF) RT4SentFrom(_ esiID, _ netip.Addr, returning bool) {
+	d.sent++
+	d.returning = returning
+}
+func (d *recordingADDF) RT4Lost(esiID) (bool, error) {
+	d.failed++
+	sole := d.sole
+	d.sole = false
+	return sole, nil
+}
 
 func TestAutoESIRetiringRT4Failure(t *testing.T) {
 	e, a, _ := newADExporter(t)
