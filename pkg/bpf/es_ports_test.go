@@ -400,6 +400,62 @@ func TestXDPProgEndDT2MLearnsNotFromAPEOnTheSegment(t *testing.T) {
 	}
 }
 
+// Nine segments exceed the port table. ES-1 decides forwarding, but the
+// local source belongs to ES-2. Only a member of ES-2 should keep it local.
+func TestXDPProgEndDT2MSharedSourceBeyondPortTable(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	c := newEsPortCase(t, h)
+	m := h.mapOps
+	for i := 0; i <= bdEsMaxESIs; i++ {
+		id := [ESILen]byte{0, byte(i + 1)}
+		es := NewEsiEntry(EsiConfig{LocalAttached: true, LocalPeSrcAddr: c.local, DfPeSrcAddr: c.local})
+		es.SetAutoESIRoutes(true)
+		must(t, "automatic segment", m.CreateEsi(id, es))
+		must(t, "circuit", m.CreateHeadendL2(uint32(11+i), 100, headendL2TestEntry(100), id))
+	}
+	peer := headendL2TestEntry(0)
+	peer.SrcAddr = c.local
+	must(t, "remote peer", m.CreateBdPeer(100, 0, peer, [ESILen]byte{}, c.sender, true))
+	second := [ESILen]byte{0, 2}
+	must(t, "member of ES-2", m.CreateEsiPeer(second, c.sender))
+	h.createFdbEntry(100, net.HardwareAddr{0, 0, 0, 0, 0, 2}, 11)
+	key := buildFdbKey(100, net.HardwareAddr{0, 0, 0, 0, 0, 1})
+	for _, member := range []bool{true, false} {
+		if !member {
+			must(t, "withdraw RT4", m.DeleteEsiPeer(second, c.sender))
+		}
+		for _, noSRH := range []bool{false, true} {
+			before := FdbEntry{Oif: 12, PeerIndex: 100, BdId: 100, LastSeen: CurrentKtimeNs()}
+			must(t, "learn on ES-2", h.objs.FdbMap.Put(key, &before))
+			if ret, _ := h.run(c.frame(t, noSRH)); ret != XDP_REDIRECT {
+				t.Fatalf("noSRH %t, member %t: action %d, want redirect", noSRH, member, ret)
+			}
+			// When both MACs match, the previous remote learn made
+			// this a flood. Keeping the row must not redirect it.
+			if member {
+				pkt := c.frame(t, noSRH)
+				inner := ethHeaderLen + ipv6HeaderLen
+				if !noSRH {
+					inner += srhBaseLen + ipv6AddrLen
+				}
+				copy(pkt[inner:inner+6], pkt[inner+6:inner+12])
+				delta := statDelta(t, h)
+				if ret, _ := h.run(pkt); ret != XDP_DROP || delta("L2_NO_FLOOD_DROP") != 1 {
+					t.Errorf("noSRH %t: matching MACs: action %d, want flood without a target", noSRH, ret)
+				}
+			}
+			var got FdbEntry
+			must(t, "read source", h.objs.FdbMap.Lookup(key, &got))
+			if member && got != before {
+				t.Errorf("noSRH %t: member changed local row from %+v to %+v", noSRH, before, got)
+			}
+			if !member && (got.IsRemote != 1 || got.PeerIndex != 0) {
+				t.Errorf("noSRH %t: missed move after RT4 withdrawal: %+v", noSRH, got)
+			}
+		}
+	}
+}
+
 // The sender's reverse entry names ES-1, which it shares with this PE. In a
 // BD with per-port verdicts, once RT4 lists it on ES-1, RT4 alone decides:
 // ES-2, which it does not share, keeps its ports. Without RT4 the reverse
