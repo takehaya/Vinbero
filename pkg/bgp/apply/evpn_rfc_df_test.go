@@ -413,6 +413,61 @@ func peerOrigin(n int) bgp.RouteEvent {
 	return ev
 }
 
+func TestRFCDFJointOutage(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withdrawalBeforeSecondLoss=%t", early), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const wait = 200 * time.Millisecond
+				left, right := rfcLink(t, 1, false, false, wait), rfcLink(t, 2, true, false, wait)
+				left.a.Apply(peerOrigin(2))
+				right.a.Apply(peerOrigin(1))
+				time.Sleep(wait)
+				synctest.Wait()
+				if left.dfRankSnapshot().DfCount != 2 || right.dfRankSnapshot().DfCount != 2 {
+					t.Fatal("expected both PEs in the initial election")
+				}
+
+				gone1, gone2 := peerOrigin(1), peerOrigin(2)
+				gone1.IsWithdraw, gone2.IsWithdraw = true, true
+				left.exp.CircuitPortChanged(7, false)
+				if early {
+					right.a.Apply(gone1)
+				}
+				right.exp.CircuitPortChanged(7, false)
+				if !early {
+					right.a.Apply(gone1)
+				}
+				left.a.Apply(gone2)
+
+				// Both links recover before either new RT4 reaches its peer.
+				// Only the PE already alone at loss can forward immediately.
+				left.exp.CircuitPortChanged(7, true)
+				right.exp.CircuitPortChanged(7, true)
+				l, r := left.dfRankSnapshot(), right.dfRankSnapshot()
+				for _, v := range []uint32{100, 101} {
+					if l.IsDF(v) || r.IsDF(v) != early {
+						t.Fatalf("before RT4 delivery, V=%d: left=%+v right=%+v", v, l, r)
+					}
+				}
+				right.a.Apply(peerOrigin(1))
+				left.a.Apply(peerOrigin(2))
+				time.Sleep(wait - time.Millisecond)
+				synctest.Wait()
+				l, r = left.dfRankSnapshot(), right.dfRankSnapshot()
+				if l.DfReady != 0 || r.IsDF(100) || r.IsDF(101) != early {
+					t.Fatalf("during discovery: left=%+v right=%+v", l, r)
+				}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				l, r = left.dfRankSnapshot(), right.dfRankSnapshot()
+				if !l.IsDF(100) || l.IsDF(101) || r.IsDF(100) || !r.IsDF(101) {
+					t.Fatalf("after discovery: left=%+v right=%+v", l, r)
+				}
+			})
+		})
+	}
+}
+
 func TestRFCDFReturnPeerTiming(t *testing.T) {
 	for _, wait := range []time.Duration{0, 200 * time.Millisecond} {
 		t.Run(wait.String(), func(t *testing.T) {

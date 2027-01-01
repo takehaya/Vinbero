@@ -874,8 +874,12 @@ If the wait is W and propagation takes d, a longer wait leaves those services wi
 Repeated flaps faster than W can keep those services without a forwarder. Vinbero does not implement Service Carving Time (RFC 9722).
 BGP provides no acknowledgment that a peer has applied RT4. In `legacy` mode, both PEs can forward while RT4 propagates. A broadcast can reach the CE twice, and a broadcast the CE sends through the returning PE can come back once.
 
-A PE that lost a ready rank and successfully withdrew RT4 resumes immediately on re-advertisement if it sees no other RT4 origin for that segment.
-A reflected copy of its own origin counts only once. If a peer RT4 arrives just afterwards, the PE immediately recomputes the rank, even within W.
+On link recovery, a PE can skip the wait if it was the sole member in the last completed election when the link failed.
+It must also have successfully withdrawn RT4 and still see no other RT4 origin for the segment when it re-advertises.
+A reflected copy of its own origin counts only once.
+If each PE lost its link while the other was already down, both can meet these conditions.
+If they recover together, both can forward until they receive each other's RT4 and immediately recompute their ranks.
+
 A new election at creation, startup, operator replacement or graceful restart still waits the full interval for discovery. The restart hold must also end.
 
 **Limits**

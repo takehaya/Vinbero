@@ -91,7 +91,7 @@ func (a *Applier) startDFWaitLocked(esi [bpf.ESILen]byte, origin netip.Addr, ret
 		return
 	}
 	wait, delay := &dfWait{origin: origin}, a.dfWait
-	// The previous rank proves discovery completed. Under esMu, a peer
+	// The previous rank had just one member. Under esMu, a peer
 	// origin either participates now or triggers an immediate new election
 	// after publication. Reflected copies of our own origin count once.
 	if returning && err == nil && a.evpn.esHeld[esi] == nil && len(a.evpn.esOrigins.candidates(esi, origin)) == 1 {
@@ -152,9 +152,9 @@ func (a *Applier) RT4Failed(esi [bpf.ESILen]byte) error {
 	return err
 }
 
-// RT4Lost reports whether the loss cleared an elected rank outside a
-// restart hold. A cold start, unfinished wait or failed reset cannot prove
-// that discovery has completed.
+// RT4Lost reports whether the loss cleared a sole member's elected rank
+// outside a restart hold. After a joint outage, all peers may have
+// withdrawn by the time the link returns.
 func (a *Applier) RT4Lost(esi [bpf.ESILen]byte) (bool, error) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
@@ -171,12 +171,12 @@ func (a *Applier) rt4FailedLocked(esi [bpf.ESILen]byte) (bool, error) {
 		return false, nil
 	}
 	a.evpn.dfTimers.cancel(esi)
-	ready, err := a.clearRankLocked(esi)
+	sole, err := a.clearRankLocked(esi)
 	if err != nil {
 		a.logger.Warn("clear EVPN DF rank, will retry", zap.String("esi", bpf.FormatESI(esi)), zap.Error(err))
 		a.scheduleDFLocked(esi, &dfWait{reset: true}, time.Second)
 	}
-	return ready && err == nil && a.evpn.esHeld[esi] == nil, err
+	return sole && err == nil && a.evpn.esHeld[esi] == nil, err
 }
 
 func (a *Applier) clearRankLocked(esi [bpf.ESILen]byte) (bool, error) {
@@ -187,9 +187,10 @@ func (a *Applier) clearRankLocked(esi [bpf.ESILen]byte) (bool, error) {
 	if err != nil || entry == nil || entry.DfMode != bpf.DFRFC7432 || entry.DfReady == 0 {
 		return false, err
 	}
+	sole := entry.DfCount == 1
 	next := *entry
 	next.DfReady, next.DfCount, next.DfRank = 0, 0, 0
-	return true, a.writeRankLocked(esi, &next)
+	return sole, a.writeRankLocked(esi, &next)
 }
 
 // DFOrigins returns the live candidate list. During graceful restart the
