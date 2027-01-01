@@ -145,7 +145,16 @@ func (e *evpnProducerSession) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 				return uuid.Nil, err
 			}
 		}
-		added, err := srv.RestoreEVPNMacPath(path)
+		// A remembered, covered segment can have another member at
+		// the maximum. An ordinary restore would increment it. With
+		// ESI zero we still need the ordinary veto on every peer.
+		var added *gobgpsrv.RestoreEVPNMacResponse
+		var err error
+		if r.ESI != ([10]byte{}) {
+			added, err = srv.RestoreEVPNMacPathOnSegment(path, r.ESI)
+		} else {
+			added, err = srv.RestoreEVPNMacPath(path)
+		}
 		if err != nil {
 			return uuid.Nil, err
 		}

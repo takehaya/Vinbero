@@ -314,6 +314,26 @@ func TestPushUnclaimedMAC(t *testing.T) {
 		mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
 		waitUntil(t, "its withdrawal at the peer", func() bool { return mobilityTestCount(b) == 0 })
 	}
+	// A surviving neighbour still has its remembered ESI. Restoring
+	// it beside another member of that segment is not a move.
+	other := autoESITestRoute(2, mobilityTestMAC, "", autoESITestID)
+	other.MobilitySeq = 7
+	mobilityTestCheck(t, peer.PushEVPNMac(t.Context(), other))
+	waitUntil(t, "the same-segment peer", func() bool { return mobilityTestCount(a) == 1 })
+	own := autoESITestRoute(1, mobilityTestMAC, "10.0.0.9", autoESITestID)
+	mobilityTestCheck(t, exp.PushUnclaimedMAC(own))
+	waitUntil(t, "the restored neighbour at the peer", func() bool {
+		var found bool
+		mobilityTestCheck(t, b.ListRoutes(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+			if r := ev.EVPN; r != nil && r.RD == own.RD && r.IPAddr == own.IPAddr {
+				found = true
+				if r.MobilitySeq != other.MobilitySeq {
+					t.Errorf("same segment restored at %d, want %d", r.MobilitySeq, other.MobilitySeq)
+				}
+			}
+		}))
+		return found
+	})
 }
 
 // Sharing the L3 VRF target alone never transfers ownership of a MAC,
