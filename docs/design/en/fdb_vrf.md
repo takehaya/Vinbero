@@ -56,13 +56,17 @@ End.DT2 receiver
     ① SID match → sid_aux_entry.l2.bd_id, bridge_ifindex
     ② decapsulate → inner L2 frame
     ③ learn the inner src MAC as a remote entry
+       At End.DT2M, if split horizon excluded some ports, skip learning and go to ④
        bd_peer_reverse_map resolves outer src → peer_index in O(1)
        skip plugin peers and preserve static entries and entries pointing at an ES peer (32 to 63)
-       End.DT2U keeps a local learn under 30 s old from the same automatic segment when the sender matches an RT4 member
+       End.DT2U and End.DT2M keep a local learn under 30 s old from the same automatic segment when the sender matches an RT4 member
+       If End.DT2M keeps that entry and src_MAC equals dst_MAC, flood and skip step ④
     ④ fdb_map[(bd_id, dst_MAC)] lookup
-       ├─ hit, local → redirect to oif (fast path)
-       ├─ hit, remote → flood: devmap (xdp mode) or bridge_ifindex; drop if neither
-       └─ miss (or group dst) → flood: devmap (xdp mode) or bridge_ifindex; drop if neither
+       ├─ local hit → redirect to oif, or drop if End.DT2M excluded that port
+       └─ remote hit, miss or group destination → flood
+       End.DT2M with partial exclusions sends floods to tc for the remaining ports.
+       A local hit outside the port table also goes to tc. If metadata cannot fit, the first segment decides for the BD.
+       With no exclusions, floods use the devmap (xdp mode) or bridge_ifindex and drop without either.
 
 FDB watcher (auxiliary)
   registered dynamically with FDBWatcher when the VrfBridgeAttach API is called
@@ -130,7 +134,7 @@ In tc mode XDP can report a returning MAC held by an RT2 even if the bridge sile
 The AC port must belong to the BD's bridge.
 On an Ethernet Segment the report also requires `--auto-esi-routes` and an RT2 with the same nonzero ESI.
 With this option, a local frame can also reclaim a dynamic remote entry learned from the core in either mode.
-In both modes End.DT2U preserves a dynamic local entry for 30 seconds after the last local learn if the circuit has this option and the outer source matches a member's RT4 next hop.
+In both modes End.DT2U and End.DT2M preserve a dynamic local entry for 30 seconds after the last local learn if the circuit has this option and the outer source matches a member's RT4 next hop.
 
 ### BPF maps
 

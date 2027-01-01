@@ -961,6 +961,7 @@ A Vinbero receiver choosing between remote segments prefers the lower next hop.
 
 In either mode a unicast frame from the host can cross the core from one member to another.
 End.DT2U keeps the receiving PE's dynamic local entry if the recorded port and VLAN identify a circuit on a segment with `--auto-esi-routes`, the outer source matches a member's RT4 next hop on that segment and the local entry is less than 30 seconds old.
+End.DT2M applies the same rule when its BUM filter allows learning.
 The frame leaves the timestamp unchanged, so both PEs can keep their RT2s without counting a move.
 
 If the host moves to another circuit of that member, the first crossing frame at least 30 seconds after the last local learn can replace the entry.
@@ -974,7 +975,7 @@ With the option off, a local frame whose source was learned from the core took 1
 On a segment the time rose from 143 to 190 ns in tc mode and from 288 to 316 ns in XDP mode.
 These are the lowest mean times in five runs of 20,000 frames with `BPF_PROG_TEST_RUN` on one machine. On a segment in tc mode, repeated crossing traffic can keep a shared host on this path.
 
-With VLAN zero, End.DT2U checks the untagged circuit in the same BD, if any.
+With VLAN zero, both endpoints check the untagged circuit in the same BD, if any.
 A circuit on the same port in a different BD cannot keep the entry local.
 Vinberod rebuilds the unpinned `headend_l2_ext_map` from circuits in `state.json` at every start.
 A circuit kept only in the pinned `headend_l2_map` loses its segment association on restart. Recreate it with its ESI.
@@ -1000,8 +1001,8 @@ When `--local-pe` differs from the base of `bgp.global.source_locator`, `es crea
 Vinberod logs it once per segment until the mismatch clears. A separate loopback for RT1 and RT2 does not trigger this warning.
 While the mismatch lasts, crossing traffic can keep turning local entries remote. Local frames can then trigger repeated reports within the limits above.
 
-End.DT2U checks the RT4 next hop alone for segment membership.
-If it differs from the outer source, End.DT2U can learn the host as remote even when another member sent the frame.
+When learning a remote MAC, End.DT2U and End.DT2M check only the RT4 next hop for segment membership.
+If it differs from the outer source, either endpoint can learn the host as remote even when another member sent the frame.
 Only the split-horizon check can fall back to `bd_peer_reverse_map`, which can identify only one shared segment per sender in a domain.
 Qualify both traffic directions with other vendors first. This implementation relies on local bias.
 During maintenance, drain overlapping manual advertisements, enable all members including backups and verify RT4, per-ES coverage, aliases and MAC routes at the receivers before restoring traffic.

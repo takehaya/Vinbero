@@ -225,11 +225,14 @@ The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to P
 
 End.DT2 can learn a remote MAC only if the frame's outer source matches a reverse key in the BD. For an EVPN peer, RT2 writes the key using the locator base derived from the advertised SRv6 SID. Without a SID Structure, the receiver assumes a `/48` locator. RT3 supplies a flood slot without writing a reverse key.
 
-End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with this PE, because the frame may come from a host on that segment, which is local here. If such an operator peer sends no RT2 for a single-homed host, End.DT2 can still learn the host's unicast source MAC from a frame it receives. Frames to that host are flooded until then. End.DT2M can learn from BUM frames sent by peers that share no segment with this PE.
+End.DT2M skips learning when split horizon excludes any port, because the frame may come from a host on that segment, which is local here. If an operator peer on the shared segment sends no RT2 for a single-homed host, End.DT2 can still learn the host's unicast source MAC from a frame it receives. Frames to that host are flooded until then. End.DT2M can learn from BUM frames sent by peers that share no segment with this PE.
 
-End.DT2U can also receive a shared host's frame from another member.
-It keeps a dynamic local entry less than 30 seconds old when the recorded circuit has `--auto-esi-routes` and the outer source matches an RT4 member of that segment.
+When the ACs of a BD span several segments and cannot fit in the port table, the first segment decides forwarding for the whole BD.
+This happens with more than 32 ACs, more than 8 segments or different VLAN IDs on the ACs.
+A BUM frame from a member of another segment can therefore reach the learner.
+End.DT2M and End.DT2U both keep a dynamic local entry less than 30 seconds old if the recorded circuit has `--auto-esi-routes` and the outer source matches an RT4 member of that circuit's segment.
 Only a local learn renews this interval, including a replay of the bridge FDB in tc mode.
+If the two inner MAC addresses match, End.DT2M still floods the frame that would have replaced the entry.
 
 For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base. If they differ, vinberod can warn and still advertise the route. The receiver can install the RT2 MAC in the FDB even when the frame's source misses the reverse key.
 

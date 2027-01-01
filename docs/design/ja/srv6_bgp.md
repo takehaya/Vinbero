@@ -954,6 +954,7 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 どちらのモードでも、ホストが送った unicast フレームが core を通って同じ segment の別の PE に届くことがあります。
 End.DT2U は、受信側で最後に学習してから 30 秒未満の動的な local entry を次の条件で残します。
 entry に記録した port と VLAN が `--auto-esi-routes` を有効にした segment の回線を指し、外側の送信元がその segment のメンバーの RT4 の next hop と一致する場合です。
+End.DT2M でも、BUM フィルタが学習を許す場合は同じ条件を使います。
 core から届いたフレームでは学習時刻を更新しません。両方の PE がホストの移動とみなさずに RT2 を維持できます。
 
 ホストが送信側 PE の別の回線へ移動すると、受信側 PE がローカルで最後に学習してから 30 秒以上経った後、最初に core から届くフレームで entry を置き換えられます。
@@ -967,7 +968,7 @@ RT4 の next hop とカプセル化の送信元が異なる場合や、回線が
 segment に属する回線では、tc モードで 143 ns から 190 ns、XDP モードで 288 ns から 316 ns になりました。
 同じマシンで `BPF_PROG_TEST_RUN` を使い、2 万フレームずつ 5 回測った平均値のうち最小の値です。tc モードの segment では、同じホストのフレームがほかの PE からも届き続けると、この処理が繰り返されることがあります。
 
-VLAN が 0 のとき、End.DT2U は同じ BD のタグなし回線があればその回線で判定します。
+VLAN が 0 のとき、どちらも同じ BD のタグなし回線があればその回線で判定します。
 同じ port に別の BD の回線があっても、その回線を理由に local entry を残すことはありません。
 vinberod は起動のたびに `state.json` に記録した回線から `headend_l2_ext_map` を作り直します。この map は pin しません。
 pin した `headend_l2_map` にしか残っていない回線は再起動で segment との対応が失われます。ESI を指定して回線を作り直してください。
@@ -993,7 +994,7 @@ route reflector で next hop を書き換えないでください。
 vinberod は不一致が解消するまで、segment ごとに 1 回だけ警告を記録します。RT1 と RT2 に別の loopback アドレスを使っても、この警告は出ません。
 不一致が続くと、ほかの PE からフレームが届くたびに local entry が remote に変わり、回線側からも前述の上限まで通知が繰り返されることがあります。
 
-End.DT2U が segment のメンバーを判定する際に使うのは RT4 の next hop だけです。
+リモート MAC の学習時、End.DT2U と End.DT2M は RT4 の next hop だけで segment のメンバーかどうかを判定します。
 これが外側の送信元と異なると、同じ segment の別の PE が送ったフレームでも送信元 MAC を remote として学習することがあります。
 この場合に `bd_peer_reverse_map` で代わりに判定できるのは split horizon だけです。同じ domain 内で送信元ごとに識別できる共有 segment は 1 つだけです。
 Vinbero は local bias を使うので、他社製品と接続する前に双方向の転送を検証してください。

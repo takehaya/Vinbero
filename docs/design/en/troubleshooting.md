@@ -83,6 +83,8 @@ See [C-SID packet counters](usid.md#c-sid-packet-counters) for zero NEXT argumen
 
 When an SRH is longer than the frame or the IPv6 Payload Length, or `Last Entry` puts the segment list past `Hdr Ext Len`, the counter depends on the decapsulation path.
 Check `PKT_PARSE_DROP` for End.DT4/DT6/DT46, End.DX4/DX6 and End.DX2/DX2V/DT2/DT2M.
+End.DT2M checks `Segments Left`, `Next Header` and the SRH length in that order, before split horizon and the DF check.
+Even if every port would be excluded, the first failed check counts as `SEGMENTS_LEFT_DROP`, `DECAP_PROTO_DROP` or `PKT_PARSE_DROP`, respectively.
 A SID with the USD flavor and End.DX4/DX6 with an adjacency count `SRH_INVALID_DROP`, End.M.GTP4.E and End.M.GTP6.E count `GTP_DROP`, and End.AS, End.AD and End.AM count `SERVICE_PROXY_DROP`.
 End.M.GTP6.E with `Segments Left` 1 reads the gNB address from `SRH[0]` first, so there a segment list past `Hdr Ext Len`, or a frame that ends before `SRH[0]` does, counts `SRH_INVALID_DROP`.
 
