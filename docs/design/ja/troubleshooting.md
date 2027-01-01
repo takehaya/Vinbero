@@ -89,6 +89,9 @@ C-SID 固有のパケット数計測については、[C-SID のパケット数]
 
 SRH がフレームや IPv6 の Payload Length より長いとき、または `Last Entry` が示す segment list が `Hdr Ext Len` に収まらないときは、処理経路によって増えるカウンタが異なります。
 End.DT4/DT6/DT46、End.DX4/DX6、End.DX2/DX2V/DT2/DT2M では `PKT_PARSE_DROP` を確認します。
+End.DT2M は、split horizon と DF の判定に先立ち、`Segments Left`、`Next Header`、SRH の長さをこの順に確認します。
+全 port が除外対象でも、最初に見つかった異常を数えます。
+`Segments Left` が 0 以外なら `SEGMENTS_LEFT_DROP`、Ethernet 以外なら `DECAP_PROTO_DROP`、SRH の長さが不正なら `PKT_PARSE_DROP` です。
 ただし USD 付きの SID と adjacency を指定した End.DX4/DX6 では `SRH_INVALID_DROP`、End.M.GTP4.E と End.M.GTP6.E では `GTP_DROP`、End.AS、End.AD、End.AM では `SERVICE_PROXY_DROP` が増えます。
 `Segments Left` が 1 の End.M.GTP6.E は先に `SRH[0]` から gNB のアドレスを読みます。このため、segment list が `Hdr Ext Len` に収まらないときと、フレームが `SRH[0]` の途中で切れているときは `SRH_INVALID_DROP` が増えます。
 

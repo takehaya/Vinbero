@@ -333,6 +333,11 @@ static __always_inline int fdb_forward_l2(
 // End.DT2 Implementations
 // ========================================================================
 
+#define DT2M_FILTER_CONTINUE (-1)
+
+static __always_inline int dt2m_bum_filter(
+    struct xdp_md *ctx, __u16 bd_id, struct in6_addr *outer_src, struct dt2m_es *es);
+
 // End.DT2: Decapsulation with L2 table lookup (FDB) + remote MAC learning
 // RFC 8986 Section 4.11
 // Strips outer headers (Eth + IPv6 + SRH), learns inner src MAC as remote,
@@ -344,7 +349,7 @@ static __always_inline int end_dt2_srh(
     struct ipv6_sr_hdr *srh,
     struct sid_aux_entry *aux,
     __u16 l3_offset,
-    const struct dt2m_es *es)
+    struct dt2m_es *es)
 {
     if (!aux) return XDP_DROP;
 
@@ -365,8 +370,18 @@ static __always_inline int end_dt2_srh(
     struct in6_addr outer_src;
     __builtin_memcpy(&outer_src, &ip6h->saddr, sizeof(struct in6_addr));
 
+    // Check the SRH before the ES filter can charge a drop to a segment.
+    int len = srv6_outer_len(ctx, srh, l3_offset);
+    if (!len)
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    if (es) {
+        int act = dt2m_bum_filter(ctx, bd_id, &outer_src, es);
+        if (act != DT2M_FILTER_CONTINUE)
+            return act;
+    }
+
     // 4. Strip outer headers (Eth + IPv6 + SRH)
-    if (srv6_strip_outer(ctx, srh, l3_offset)) {
+    if (bpf_xdp_adjust_head(ctx, len)) {
         DEBUG_PRINT("End.DT2: failed to strip outer headers\n");
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
@@ -408,7 +423,7 @@ static __always_inline int end_dt2_nosrh(
     __u8 nexthdr,
     struct sid_aux_entry *aux,
     __u16 l3_offset,
-    const struct dt2m_es *es)
+    struct dt2m_es *es)
 {
     if (!aux) return XDP_DROP;
 
@@ -418,6 +433,12 @@ static __always_inline int end_dt2_nosrh(
 
     __u16 bd_id = aux->l2.bd_id;
     __u32 bridge_ifindex = aux->l2.bridge_ifindex;
+
+    if (es) {
+        int act = dt2m_bum_filter(ctx, bd_id, &ip6h->saddr, es);
+        if (act != DT2M_FILTER_CONTINUE)
+            return act;
+    }
 
     // 2. Resolve peer index BEFORE decap (ip6h->saddr is lost after adjust_head)
     struct bd_peer_reverse_key rk;
@@ -470,11 +491,11 @@ static __always_inline int process_end_dt2_nosrh(
 // the per-port verdicts. A BD whose ports are all on one segment takes that
 // segment's verdict for the whole frame.
 // Shared by the SRH and noSRH DT2M entrypoints.
-#define DT2M_FILTER_CONTINUE (-1)
-
 static __always_inline int dt2m_bum_filter(
     struct xdp_md *ctx, __u16 bd_id, struct in6_addr *outer_src, struct dt2m_es *es)
 {
+    // Only a partial exclusion needs the masks, sender and fallback ESI
+    // after decapsulation. Initialize those fields before returning a table.
     es->t = NULL;
     if (bd_id == 0)
         return DT2M_FILTER_CONTINUE;
@@ -491,6 +512,8 @@ static __always_inline int dt2m_bum_filter(
     }
     __builtin_memcpy(es->sender.addr, outer_src, IPV6_ADDR_LEN);
 
+    // The ESI starts at the aligned map value even though its type is packed.
+    const __u8 *esi = __builtin_assume_aligned(lv->esi, 8);
     if (lv->flags & BD_LOCAL_ESI_MIXED) {
         struct bd_es_ports *t = bpf_map_lookup_elem(&bd_es_port_map, &bd_id32);
         if (t) {
@@ -503,14 +526,15 @@ static __always_inline int dt2m_bum_filter(
             }
             es->t = t;
             es->masks = m;
-            __builtin_memcpy(es->bd_esi.esi, lv->esi, ESI_LEN);
+            es->bd_esi = (struct bd_es_esi){};
+            __builtin_memcpy(es->bd_esi.esi, esi, ESI_LEN);
             es->bd_esi.df_id = lv->df_id;
             return DT2M_FILTER_CONTINUE;
         }
         // The table is being replaced: the first segment's verdict.
     }
 
-    int v = es_rx_verdict(lv->esi, -1, bd_id, lv->df_id, es->sender.addr);
+    int v = es_rx_verdict(esi, -1, bd_id, lv->df_id, es->sender.addr);
     if (v == ES_RX_SPLIT_HORIZON) {
         STATS_INC(STATS_SPLIT_HORIZON_RX, pkt_len);
         return XDP_DROP;
@@ -530,12 +554,7 @@ static __always_inline int process_end_dt2m(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    struct dt2m_es es = {};
-    if (aux) {
-        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr, &es);
-        if (act != DT2M_FILTER_CONTINUE)
-            return act;
-    }
+    struct dt2m_es es;
     return end_dt2_srh(ctx, ip6h, srh, aux, l3_offset, &es);
 }
 
@@ -547,14 +566,7 @@ static __always_inline int process_end_dt2m_nosrh(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    struct dt2m_es es = {};
-    // Only Ethernet frames are subject to split horizon and DF filtering.
-    // end_dt2_nosrh handles an IP payload with l2_nosrh_not_a_frame.
-    if (aux && nexthdr == IPPROTO_ETHERNET) {
-        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr, &es);
-        if (act != DT2M_FILTER_CONTINUE)
-            return act;
-    }
+    struct dt2m_es es;
     return end_dt2_nosrh(ctx, ip6h, nexthdr, aux, l3_offset, &es);
 }
 

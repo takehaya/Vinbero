@@ -36,19 +36,29 @@ static __always_inline int srh_packet_fits(const struct ipv6hdr *ip6h,
     return srh_list_fits(srh) && srh_fits_packet(ip6h, srh, data_end);
 }
 
-// Strip the outer Ethernet (including tags), IPv6 and SRH headers.
+// Length of Ethernet (including tags), IPv6 and SRH, or zero on error.
+// The caller has checked the fixed part of the SRH against data_end.
 // At SL=0 no segment was read. Check Last Entry before using Hdr Ext
 // Len as the payload offset, or the inner packet could start in the list.
-static __always_inline int srv6_strip_outer(struct xdp_md *ctx,
-                                            const struct ipv6_sr_hdr *srh,
-                                            __u16 l3_offset)
+static __always_inline int srv6_outer_len(struct xdp_md *ctx,
+                                         const struct ipv6_sr_hdr *srh,
+                                         __u16 l3_offset)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ipv6hdr *ip6h = data + l3_offset;
     if ((void *)(ip6h + 1) > data_end || !srh_packet_fits(ip6h, srh, data_end))
+        return 0;
+    return l3_offset + sizeof(*ip6h) + sizeof(*srh) + (srh->hdrlen * 8);
+}
+
+static __always_inline int srv6_strip_outer(struct xdp_md *ctx,
+                                            const struct ipv6_sr_hdr *srh,
+                                            __u16 l3_offset)
+{
+    int len = srv6_outer_len(ctx, srh, l3_offset);
+    if (!len)
         return 1;
-    int len = l3_offset + sizeof(struct ipv6hdr) + sizeof(*srh) + (srh->hdrlen * 8);
     return bpf_xdp_adjust_head(ctx, len) ? 1 : 0;
 }
 

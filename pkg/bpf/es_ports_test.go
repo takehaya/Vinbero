@@ -426,6 +426,60 @@ func TestXDPProgEndDT2MReverseEntryDefersToRT4(t *testing.T) {
 	}
 }
 
+// The same malformed SRH must have the same drop reason even if split
+// horizon or the DF check would have excluded every port.
+func TestXDPProgEndDT2MSRHFilter(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	c := newEsPortCase(t, h, [ESILen]byte{0, 0xe1, 1})
+	c.df(t, c.es1, c.other)
+	const srh = ethHeaderLen + ipv6HeaderLen
+	for _, esDrop := range []string{"NON_DF_DROP", "SPLIT_HORIZON_RX"} {
+		if esDrop == "SPLIT_HORIZON_RX" {
+			must(t, "sender on ES-1", h.mapOps.CreateEsiPeer(c.es1, c.sender))
+		}
+		for _, tc := range []struct {
+			name, reason string
+			nh, sl, last byte
+			shortPayload bool
+			shortFrame   bool
+		}{
+			{name: "Segments Left", reason: "SEGMENTS_LEFT_DROP", nh: 143, sl: 1},
+			{name: "SL before protocol", reason: "SEGMENTS_LEFT_DROP", nh: 41, sl: 1},
+			{name: "Next Header", reason: "DECAP_PROTO_DROP", nh: 41},
+			{name: "protocol before length", reason: "DECAP_PROTO_DROP", nh: 41, last: 1},
+			{name: "Last Entry", reason: "PKT_PARSE_DROP", nh: 143, last: 1},
+			{name: "Payload Length", reason: "PKT_PARSE_DROP", nh: 143, shortPayload: true},
+			{name: "truncated list", reason: "PKT_PARSE_DROP", nh: 143, shortFrame: true},
+			{name: "valid Ethernet", reason: esDrop, nh: 143},
+		} {
+			t.Run(esDrop+"/"+tc.name, func(t *testing.T) {
+				pkt := c.frame(t, false)
+				pkt[srh], pkt[srh+3], pkt[srh+4] = tc.nh, tc.sl, tc.last
+				const short = srhBaseLen + ipv6AddrLen - 1
+				if tc.shortPayload {
+					pkt[ethHeaderLen+5] = short
+				}
+				if tc.shortFrame {
+					pkt = pkt[:srh+short]
+				}
+				delta := statDelta(t, h)
+				if ret, out := h.run(pkt); ret != XDP_DROP || !bytes.Equal(pkt, out) {
+					t.Fatalf("action %d, changed %v, want DROP before decap", ret, !bytes.Equal(pkt, out))
+				}
+				for _, name := range []string{"DROP", "SEGMENTS_LEFT_DROP", "DECAP_PROTO_DROP", "PKT_PARSE_DROP", "NON_DF_DROP", "SPLIT_HORIZON_RX"} {
+					var want uint64
+					if name == "DROP" || name == tc.reason {
+						want = 1
+					}
+					if got := delta(name); got != want {
+						t.Errorf("%s +%d, want +%d", name, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
 // A BD whose ports are all on segments takes the verdict for the whole frame
 // when every segment is left out, and it costs no hand-over.
 func TestXDPProgEndDT2MDropsWhenEveryPortIsLeftOut(t *testing.T) {
