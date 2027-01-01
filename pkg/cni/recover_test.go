@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -626,12 +625,9 @@ func TestSweepInterval(t *testing.T) {
 // The real client reports a closed port and a timeout as an unreachable
 // vinberod, and vinberod's own errors as answers.
 func TestDaemonUnreachable(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := "http://" + l.Addr().String()
-	_ = l.Close()
+	// Binding TCP port zero assigns a different port, so no listener
+	// can take this destination before the client dials it.
+	const closed = "http://127.0.0.1:0"
 	if err := NewDaemon(closed).DetachDevice(context.Background(), "vb0"); !daemonUnreachable(err) {
 		t.Errorf("closed port: %v, want unreachable", err)
 	}
