@@ -1855,6 +1855,48 @@ func (s *irbRetrySpeaker) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 	return s.PushEVPNMac(context.Background(), r)
 }
 
+func TestTakeoverRejectedHostFreesSlot(t *testing.T) {
+	h := newADHost(t, false)
+	st := h.bds[100]
+	st.binding.MaxPrefixes = 1
+	h.mobility = fakeMobility{adMAC.String(): 2}
+	speaker := &irbRetrySpeaker{adRecorder: h.a}
+	h.evpn = speaker
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	other := net.HardwareAddr{2, 0, 0, 0, 0, 10}
+	h.entries[other.String()] = h.row
+	h.OnLocalMAC(100, other, true)
+	speaker.reject = true
+	h.SetBDIRB(100, &BDIRBExportConfig{
+		RouterMAC: "02:00:00:00:01:00",
+		L3Info: L3IRBExportInfo{
+			V4SID: netip.MustParseAddr("fd00:1:1:101::"), L3ExportRTs: []string{"65000:200"}, Ready: true,
+		},
+	})
+	if _, ok := st.advertisedHosts[h.kv]; !ok || st.waiting.Len() != 1 {
+		t.Fatal("the old route must keep its slot while the learned row remains")
+	}
+	delete(h.entries, adMAC.String())
+	h.mobility = fakeMobility{}
+	h.WithdrawGoneMACs()
+	h.a.hostErr = errors.New("withdrawal failed")
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	if _, ok := st.advertisedHosts[h.kv]; !ok || st.waiting.Len() != 1 || speaker.unclaimed != 0 {
+		t.Fatal("a failed withdrawal must keep the slot and defer the restore")
+	}
+	h.a.hostErr = nil
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	if _, ok := st.advertised[st.macKey(other.String())]; !ok || len(st.advertisedHosts) != 0 {
+		t.Fatalf("rejected restore blocked the waiting MAC: %v, hosts %v", st.advertised, st.advertisedHosts)
+	}
+	h.settleHosts()
+	speaker.reject = false
+	h.OnLocalMAC(100, other, false)
+	if _, ok := st.advertisedHosts[h.kv]; !ok || speaker.unclaimed != 2 {
+		t.Fatalf("lost the guarded retry: hosts %v, checks %d", st.advertisedHosts, speaker.unclaimed)
+	}
+}
+
 func retryIRBReplacement(t *testing.T, aged bool) {
 	h := newADHost(t, false)
 	h.mobility = fakeMobility{adMAC.String(): 2}
@@ -1881,8 +1923,8 @@ func retryIRBReplacement(t *testing.T, aged bool) {
 		h.mobility = fakeMobility{}
 		h.WithdrawGoneMACs()
 		h.OnLocalNeigh(100, adMAC, h.ip, true)
-		if o := h.bds[100].advertisedHosts[h.kv]; !o.retryIRB || o.seq != 0 {
-			t.Fatalf("second refusal lost the retry or restored a claim: %+v", o)
+		if _, held := h.bds[100].advertisedHosts[h.kv]; held || !h.bds[100].retryIRB[h.kv] {
+			t.Fatal("second refusal lost the retry or retained the old publication")
 		}
 		speaker.reject = false
 		h.OnLocalNeigh(100, adMAC, h.ip, true)

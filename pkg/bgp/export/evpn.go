@@ -92,6 +92,9 @@ type bdState struct {
 	localHosts      map[bgp.EVPNMACKey]struct{}
 	advertisedHosts map[bgp.EVPNMACKey]rt2Origin
 	waitingHosts    *waitingSet[bgp.EVPNMACKey]
+	// A rejected IRB change follows the neighbour, even if a later
+	// guarded retry has to withdraw the previous publication first.
+	retryIRB map[bgp.EVPNMACKey]bool
 	// hostsByMAC holds the keys of localHosts by MAC, so a MAC that is
 	// local again finds its hosts without walking localHosts.
 	hostsByMAC map[string]map[bgp.EVPNMACKey]struct{}
@@ -662,6 +665,7 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		refused:         make(map[bgp.EVPNMACKey]struct{}),
 		localHosts:      make(map[bgp.EVPNMACKey]struct{}),
 		advertisedHosts: make(map[bgp.EVPNMACKey]rt2Origin),
+		retryIRB:        make(map[bgp.EVPNMACKey]bool),
 		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 		onSegment:       onSegment,
@@ -1152,7 +1156,7 @@ func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt
 func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, d *hostDecision, was, origin rt2Origin) (rt2Origin, error) {
 	if push, ok := e.evpn.(interface {
 		PushSegmentMAC(bgp.EVPNRoute) (uint32, error)
-	}); ok && (d.guarded(origin.seq) || was.esi != (esiID{}) || was.retryIRB) {
+	}); ok && (d.guarded(origin.seq) || was.esi != (esiID{}) || e.bds[bd].retryIRB[key]) {
 		seq, err := push.PushSegmentMAC(r)
 		if err != nil {
 			return origin, err

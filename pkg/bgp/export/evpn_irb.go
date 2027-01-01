@@ -84,6 +84,7 @@ func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
 	}
 	if cloned == nil {
 		clear(st.localHosts)
+		clear(st.retryIRB)
 		clear(st.hostsByMAC)
 		maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
 		e.withdrawAllHostsLocked(bdID, st)
@@ -112,6 +113,7 @@ func (e *EVPNExporter) ClearBDIRB(bdID uint16) {
 		return
 	}
 	clear(st.localHosts)
+	clear(st.retryIRB)
 	clear(st.hostsByMAC)
 	maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
 	e.withdrawAllHostsLocked(bdID, st)
@@ -148,6 +150,7 @@ func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.
 		return
 	}
 	delete(st.localHosts, key)
+	delete(st.retryIRB, key)
 	removeHostOfMAC(st.hostsByMAC, key)
 	st.waitingHosts.remove(key)
 	delete(st.refused, key)
@@ -330,9 +333,19 @@ func (e *EVPNExporter) pushUnclaimedLocked(bdID uint16, push unclaimedPusher, ke
 			continue
 		}
 		st := e.bds[bd]
-		key.RD = st.binding.RD
-		if _, held := st.advertisedHosts[key]; held {
+		other := key
+		other.RD = st.binding.RD
+		if _, held := st.advertisedHosts[other]; held {
 			return bgp.ErrMACElsewhere
+		}
+	}
+	// A rejected IRB change may still have its old route. A guarded
+	// restore removes that route even when it refuses the new one.
+	// Withdraw it here so the cap counts exactly the routes we keep.
+	st := e.bds[bdID]
+	if _, held := st.advertisedHosts[key]; held {
+		if err := e.withdrawHostLocked(bdID, st, key); err != nil {
+			return err
 		}
 	}
 	return push.PushUnclaimedMAC(r)
@@ -344,7 +357,7 @@ func (was rt2Origin) matchesHost(origin rt2Origin, segment bool) bool {
 	if was == origin {
 		return true
 	}
-	return !was.retryIRB && !segment && was.esi == (esiID{}) && origin == (rt2Origin{})
+	return !segment && was.esi == (esiID{}) && origin == (rt2Origin{})
 }
 
 // putHostLocked makes the MAC+IP RT2 key of a neighbour follow decision d.
@@ -362,10 +375,12 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		return nil
 	}
 	was, alreadyAdv := st.advertisedHosts[key]
+	retry := st.retryIRB[key]
 	origin := was
 	_, onSegment := st.onSegment[key.MAC]
 	switch {
 	case d.advertise:
+		force = force || retry
 		origin = e.originOfLocked(bdID, key, *d)
 		if !d.accepts(origin.seq) {
 			return nil
@@ -403,7 +418,7 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	}
 	// A rejected IRB replacement can outlive the claim. Keep checking
 	// policy on retries, but never use the departed row to take over.
-	unclaimed := d.yield && !alreadyAdv || was.retryIRB && !d.row.local() && !d.segment
+	unclaimed := d.yield && !alreadyAdv || retry && !d.row.local() && !d.segment
 	if push, ok := e.evpn.(unclaimedPusher); ok && unclaimed {
 		err = e.pushUnclaimedLocked(bdID, push, key, r)
 	} else {
@@ -417,14 +432,14 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		// A guarded replacement can leave the old SID and targets
 		// live. Retry even if the ESI and sequence still match.
 		if force && alreadyAdv && d.row == rowLearned && origin.seq > 0 {
-			was.retryIRB = true
-			st.advertisedHosts[key] = was
+			st.retryIRB[key] = true
 		}
 		e.logPushErrorLocked(st, key, "advertise RT2 MAC+IP for local IRB host", err,
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr))
 		return err
 	}
 	st.advertisedHosts[key] = origin
+	delete(st.retryIRB, key)
 	st.waitingHosts.remove(key)
 	delete(st.refused, key)
 	e.logger.Info("auto-advertised local IRB host as EVPN RT2 MAC+IP",

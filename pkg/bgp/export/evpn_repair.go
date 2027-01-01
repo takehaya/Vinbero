@@ -298,6 +298,7 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 		// This is a repair, not a new learn. Each missing sibling
 		// must pass its own UUID and peer checks in repairPass.
 		sent[key] = e.restoredOriginLocked(bd, key, origin, seq)
+		delete(st.retryIRB, key)
 		delete(st.refused, key)
 	}
 }
