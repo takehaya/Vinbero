@@ -1152,7 +1152,7 @@ func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt
 func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, d *hostDecision, was, origin rt2Origin) (rt2Origin, error) {
 	if push, ok := e.evpn.(interface {
 		PushSegmentMAC(bgp.EVPNRoute) (uint32, error)
-	}); ok && (d.guarded(origin.seq) || was.esi != (esiID{})) {
+	}); ok && (d.guarded(origin.seq) || was.esi != (esiID{}) || was.retryIRB) {
 		seq, err := push.PushSegmentMAC(r)
 		if err != nil {
 			return origin, err

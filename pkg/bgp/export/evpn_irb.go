@@ -315,18 +315,20 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 	return r, true
 }
 
-// unclaimedPusher guards a new RT2 against taking a MAC from another PE.
-// A peer or policy refusal returns bgp.ErrMACElsewhere. A route that is
-// advertised already is replaced as usual, because the reconcile that forces
-// that has withdrawn the hosts fdb_map holds behind another PE.
+// unclaimedPusher lets a neighbour without a learned row advertise
+// without taking the MAC from another PE. A peer or policy refusal
+// returns bgp.ErrMACElsewhere.
 type unclaimedPusher interface {
 	PushUnclaimedMAC(bgp.EVPNRoute) error
 }
 
-// All bridge domains share the exporter producer. Only replace a route
-// left behind in the session if no live domain still tracks that NLRI.
-func (e *EVPNExporter) pushUnclaimedLocked(push unclaimedPusher, key bgp.EVPNMACKey, r bgp.EVPNRoute) error {
+// All domains share the exporter producer. A different domain that
+// tracks this NLRI must keep its publication.
+func (e *EVPNExporter) pushUnclaimedLocked(bdID uint16, push unclaimedPusher, key bgp.EVPNMACKey, r bgp.EVPNRoute) error {
 	for bd := range e.bdsByRD[vpnid.Canonical(key.RD)] {
+		if bd == bdID {
+			continue
+		}
 		st := e.bds[bd]
 		key.RD = st.binding.RD
 		if _, held := st.advertisedHosts[key]; held {
@@ -334,6 +336,15 @@ func (e *EVPNExporter) pushUnclaimedLocked(push unclaimedPusher, key bgp.EVPNMAC
 		}
 	}
 	return push.PushUnclaimedMAC(r)
+}
+
+// A neighbour can outlive its learned row. Losing the claim alone
+// never calls for rewriting an ordinary route with sequence zero.
+func (was rt2Origin) matchesHost(origin rt2Origin, segment bool) bool {
+	if was == origin {
+		return true
+	}
+	return !was.retryIRB && !segment && was.esi == (esiID{}) && origin == (rt2Origin{})
 }
 
 // putHostLocked makes the MAC+IP RT2 key of a neighbour follow decision d.
@@ -368,10 +379,7 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		// takeover no longer applies to this remote row.
 		origin = rt2Origin{}
 	}
-	// A neighbour can outlive its learned row. Losing the claim alone
-	// never calls for rewriting an ordinary route with sequence zero.
-	keepSequence := !was.retryIRB && !d.segment && was.esi == (esiID{}) && origin == (rt2Origin{})
-	if alreadyAdv && !force && (was == origin || keepSequence) {
+	if alreadyAdv && !force && was.matchesHost(origin, d.segment) {
 		return nil
 	}
 	ip, err := netip.ParseAddr(key.IPAddr)
@@ -393,8 +401,11 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	if e.reservedMACLocked(key, d.guarded(origin.seq)) {
 		return nil
 	}
-	if push, ok := e.evpn.(unclaimedPusher); ok && d.yield && !alreadyAdv {
-		err = e.pushUnclaimedLocked(push, key, r)
+	// A rejected IRB replacement can outlive the claim. Keep checking
+	// policy on retries, but never use the departed row to take over.
+	unclaimed := d.yield && !alreadyAdv || was.retryIRB && !d.row.local() && !d.segment
+	if push, ok := e.evpn.(unclaimedPusher); ok && unclaimed {
+		err = e.pushUnclaimedLocked(bdID, push, key, r)
 	} else {
 		origin, err = e.pushMACLocked(bdID, key, r, d, was, origin)
 	}

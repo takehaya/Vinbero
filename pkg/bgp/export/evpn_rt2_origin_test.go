@@ -1832,10 +1832,34 @@ func TestTakeoverRetriesIRBReplacement(t *testing.T) {
 	t.Run("neighbour outlives row", func(t *testing.T) { retryIRBReplacement(t, true) })
 }
 
+// AddPath can report success on a policy withdrawal. Only the
+// guarded methods report a refusal to the exporter.
+type irbRetrySpeaker struct {
+	*adRecorder
+	reject    bool
+	unclaimed int
+}
+
+func (s *irbRetrySpeaker) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
+	if s.reject {
+		return 0, errors.New("policy refused replacement")
+	}
+	return r.MobilitySeq, s.PushEVPNMac(context.Background(), r)
+}
+
+func (s *irbRetrySpeaker) PushUnclaimedMAC(r bgp.EVPNRoute) error {
+	s.unclaimed++
+	if s.reject {
+		return bgp.ErrMACElsewhere
+	}
+	return s.PushEVPNMac(context.Background(), r)
+}
+
 func retryIRBReplacement(t *testing.T, aged bool) {
 	h := newADHost(t, false)
 	h.mobility = fakeMobility{adMAC.String(): 2}
-	h.evpn = &installedSeq{h.a, 2}
+	speaker := &irbRetrySpeaker{adRecorder: h.a}
+	h.evpn = speaker
 	cfg := &BDIRBExportConfig{
 		RouterMAC: "02:00:00:00:01:00",
 		L3Info: L3IRBExportInfo{
@@ -1845,24 +1869,32 @@ func retryIRBReplacement(t *testing.T, aged bool) {
 	}
 	h.SetBDIRB(100, cfg)
 	h.learn()
-	h.a.macErr = errors.New("policy refused replacement")
+	speaker.reject = true
 	cfg.L3Info.V4SID = netip.MustParseAddr("fd00:1:1:101::")
 	h.SetBDIRB(100, cfg)
 	if len(h.a.pushed) != 2 || h.bds[100].advertisedHosts[h.kv].seq != 2 {
 		t.Fatal("failed replacement lost the previous advertisement")
 	}
-	h.a.macErr = nil
 	want := uint32(2)
 	if aged {
 		delete(h.entries, adMAC.String())
 		h.mobility = fakeMobility{}
 		h.WithdrawGoneMACs()
 		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		if o := h.bds[100].advertisedHosts[h.kv]; !o.retryIRB || o.seq != 0 {
+			t.Fatalf("second refusal lost the retry or restored a claim: %+v", o)
+		}
+		speaker.reject = false
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
 		h.OnLocalNeigh(100, adMAC, h.ip, true)
 		want = 0
 	} else {
+		speaker.reject = false
 		h.OnLocalMAC(100, adMAC, true)
 		h.OnLocalMAC(100, adMAC, true)
+	}
+	if aged && speaker.unclaimed != 2 {
+		t.Fatalf("got %d peer checks after aging, want two", speaker.unclaimed)
 	}
 	if len(h.a.pushed) != 3 {
 		t.Fatalf("got %d successful pushes, want MAC, host and one replacement", len(h.a.pushed))
