@@ -249,6 +249,46 @@ func TestRestoreVRFs_DropsUndeclaredConfigVRFs(t *testing.T) {
 	}
 }
 
+func TestSeedVrfBridgesWarnsOncePerSkippedFacet(t *testing.T) {
+	res := resourceManagerWith(t, `{"bridges":[
+		{"name":"br0","bd_id":0,"ifindex":10},
+		{"name":"br1","bd_id":100,"ifindex":11},
+		{"name":"br2","bd_id":200,"ifindex":12},
+		{"name":"br3","bd_id":100,"ifindex":13}
+	]}`)
+	core, logs := observer.New(zap.WarnLevel)
+	mgr := vrf.NewManager()
+	if err := seedVrfBridges(res, mgr, config.VRFsConfig{}, zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.List(); len(got) != 1 || got[0].Bridge == nil || got[0].Bridge.Name != "br2" {
+		t.Fatalf("want only br2 restored as a VRF bridge facet, got %v", got)
+	}
+	if logs.Len() != 3 {
+		t.Fatalf("want one warning per skipped bridge, got %v", logs.All())
+	}
+	for _, name := range []string{"br0", "br1", "br3"} {
+		entries := logs.FilterField(zap.String("bridge", name)).All()
+		if len(entries) != 1 {
+			t.Errorf("want one warning for %s, got %v", name, entries)
+			continue
+		}
+		entry := entries[0]
+		want := []string{"VRF", "EVPN", "MAC", "state file"}
+		if name != "br0" {
+			if entry.ContextMap()["bd_id"] != uint16(100) {
+				t.Errorf("warning for %s missing bd_id 100: %v", name, entry.ContextMap())
+			}
+			want = append(want, "watched", "one link lookup")
+		}
+		for _, part := range want {
+			if !strings.Contains(entry.Message, part) {
+				t.Errorf("warning for %s missing %q: %s", name, part, entry.Message)
+			}
+		}
+	}
+}
+
 type registrar map[int]uint16
 
 func (r registrar) RegisterBridge(ifindex int, bdID uint16) { r[ifindex] = bdID }

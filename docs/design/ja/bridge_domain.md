@@ -261,11 +261,18 @@ Ethernet Segment 上では `--auto-esi-routes` を有効にしてください。
 
 ### bridge の local エントリーと ageing
 
-起動時に FDB watcher は、状態ファイルから bridge を登録する際に `bd_id` が 0 のレコードを読み飛ばします。
-同じ `bd_id` のレコードが複数ある場合も、該当するレコードをすべて読み飛ばします。
-その場合でも、vinberod は設定から復元した bridge facet を別途登録します。
+tc モードの BD では、FDB watcher がカーネルの bridge の FDB からエントリを `fdb_map` に写します。
+その BD で EVPN 自動広告が有効なら、vinberod は学習した MAC を RT2 として広告します。
 
-tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写し、EVPN 自動広告では RT2 として広告します。
+BD 0 では MAC を学習できないため、FDB watcher は起動時に `bd_id` が 0 の bridge を登録しません。
+状態ファイルで 0 以外の `bd_id` が重複していても、該当する bridge はすべて登録します。
+tc モードでは、bridge を指定していない静的な End.DT2 SID でも、いずれかの bridge だけが MAC を学習したホストへ転送できます。
+この BD で学習した MAC を削除する前に、FDB watcher はカーネルに 1 回問い合わせて、port がどの bridge に属するかを確認します。
+
+`bd_id` が 0 か重複している場合、vinberod は該当する bridge ごとに 1 回警告を出し、状態ファイルから VRF の bridge facet を復元しません。
+その BD に bridge facet がなければ、EVPN で MAC を広告できません。
+設定に記述した bridge facet は引き続き登録します。
+状態ファイルの該当レコードを修正してください。
 
 - bridge のポート自身の MAC と bridge 自身の MAC は `fdb_map` に写しますが、RT2 にはしません。decap したフレームは bridge の送信経路へ redirect されるため、ホストには届かないからです。一方、`bridge fdb add MAC dev tap0 master` のように運用者がポートへ設定した MAC は RT2 にします。
 - bridge が port の MAC を自身のアドレスに使うと、Linux はその permanent エントリの削除を bridge 側でしか通知しないことがあります。

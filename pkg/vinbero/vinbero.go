@@ -759,7 +759,7 @@ func (v *Vinbero) EthernetSegments() *EthernetSegments {
 	return v.es
 }
 
-// StartFDBWatcher registers persisted bridges with unique nonzero BD IDs
+// StartFDBWatcher registers persisted bridges with nonzero BD IDs
 // and the bridges register adds before the watcher's initial FDB dump.
 func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwatch.FDBWatcher) error) error {
 	v.fdbWatcher = netlinkwatch.NewFDBWatcher(v.mapOps, v.logger)
@@ -801,20 +801,14 @@ func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwat
 	return nil
 }
 
-// Match seedVrfBridges in vinberod, which warns and skips every claimant
-// of a duplicate BD. Registering both here would leave the watcher treating
-// them as a bridge replacement for the lifetime of the daemon.
+// Even when a shared BD cannot seed a VRF bridge facet, End.DT2 can
+// forward to MACs learned from either bridge. LearnFdb rejects BD zero.
 func (v *Vinbero) registerPersistedBridges() {
 	if v.resMgr == nil {
 		return
 	}
-	bridges := v.resMgr.ListBridges()
-	counts := make(map[uint16]int, len(bridges))
-	for _, br := range bridges {
-		counts[br.BdID]++
-	}
-	for _, br := range bridges {
-		if br.BdID != 0 && counts[br.BdID] == 1 {
+	for _, br := range v.resMgr.ListBridges() {
+		if br.BdID != 0 {
 			v.fdbWatcher.RegisterBridge(int(br.Ifindex), br.BdID)
 		}
 	}

@@ -263,11 +263,18 @@ On an Ethernet Segment this requires `--auto-esi-routes`. A static remote entry 
 
 ### Local entries of the bridge and ageing
 
-When the FDB watcher reads the state file at startup, it skips records with `bd_id` zero.
-If several records share a `bd_id`, it skips all of them.
-Vinberod separately registers bridge facets restored from the configuration, even if the watcher skipped their state records.
+In a tc-mode BD, the FDB watcher copies entries from the kernel bridge's FDB into `fdb_map`.
+With EVPN auto-advertisement enabled for the BD, vinberod advertises learned MACs as RT2 routes.
 
-In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto-advertisement turns it into RT2 routes.
+At startup, the watcher skips bridges with `bd_id` zero because Vinbero cannot learn MACs in BD zero.
+If several bridges in the state file share a nonzero `bd_id`, the watcher registers all of them.
+In tc mode, this lets a static End.DT2 SID with no bridge forward to a host known only to one of those bridges.
+Before deleting a learned MAC in that BD, the watcher makes one link lookup to check which bridge owns the port.
+
+Vinberod warns once per bridge with a zero or duplicate `bd_id` and skips restoring its VRF bridge facet from the state file.
+Without a bridge facet for the BD, EVPN cannot advertise those MACs.
+Vinberod still registers bridge facets declared in the configuration.
+Correct the affected records in the state file.
 
 - The MACs of the bridge's ports and the bridge's own MAC are copied into `fdb_map` but are not advertised as RT2. Decapsulated frames are redirected to the bridge's transmit path, so they never reach the host. A MAC that the operator placed on a port, as with `bridge fdb add MAC dev tap0 master`, is advertised as RT2.
 - When a bridge adopts a port's MAC, Linux may report the deletion of the permanent entry only on the bridge.

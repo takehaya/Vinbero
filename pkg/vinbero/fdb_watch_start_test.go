@@ -12,7 +12,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func TestStartFDBWatcherSkipsAmbiguousBridges(t *testing.T) {
+func TestStartFDBWatcherRegistersSharedBridgeDomains(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	state := `{"bridges":[
 		{"name":"br0","bd_id":0,"ifindex":10},
@@ -32,10 +32,12 @@ func TestStartFDBWatcherSkipsAmbiguousBridges(t *testing.T) {
 	stop := errors.New("stop before opening the FDB event reader")
 	err = v.StartFDBWatcher(t.Context(), func(w *netlinkwatch.FDBWatcher) error {
 		// With no sinks, DumpBridge checks registration without netlink.
-		for _, idx := range []int{10, 11, 13} {
-			if w.DumpBridge(idx) == nil {
-				t.Errorf("registered invalid persisted bridge %d", idx)
-			}
+		if w.DumpBridge(10) == nil {
+			t.Error("registered bridge with bd_id zero")
+		}
+		// Both bridges in BD 100 can hold MACs missing from fdb_map.
+		if err := w.DumpBridge(11, 13); err != nil {
+			t.Errorf("missing bridge in shared domain: %v", err)
 		}
 		w.RegisterBridge(14, 300)
 		if err := w.DumpBridge(12, 14); err != nil {
