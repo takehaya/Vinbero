@@ -424,31 +424,7 @@ func TestAdjacencyHandOverTCPWithGRO(t *testing.T) {
 	data := make([]byte, 16<<20)
 	_, _ = rand.Read(data)
 	handed0, tc0 := e.stat("ADJ_HANDED"), e.stat("ADJ_TC_NEIGH")
-	deadline := time.Now().Add(60 * time.Second)
-	must(t, "write deadline", conn.SetWriteDeadline(deadline))
-	must(t, "read deadline", peer.SetReadDeadline(deadline))
-	got := make([]byte, len(data))
-	// Under RTNL contention a timed deletion can finish after the entire
-	// transfer. Make each burst wait for deletion on the same connection.
-	const burst = 1 << 20
-	for off := 0; off < len(data); off += burst {
-		e.forgetAdjacency()
-		written := make(chan error, 1)
-		go func() {
-			n, err := conn.Write(data[off : off+burst])
-			if err == nil && n != burst {
-				err = io.ErrShortWrite
-			}
-			written <- err
-		}()
-		_, readErr := io.ReadFull(peer, got[off:off+burst])
-		if readErr != nil {
-			_ = conn.Close()
-		}
-		if writeErr := <-written; readErr != nil || writeErr != nil {
-			t.Fatalf("burst at %d: read %v, write %v\n%s", off, readErr, writeErr, e.dump())
-		}
-	}
+	got := transferGROBursts(t, conn, peer, data, e.forgetAdjacency, e.dump)
 	if !bytes.Equal(got, data) {
 		t.Fatalf("the far end read different bytes\n%s", e.dump())
 	}
@@ -460,6 +436,38 @@ func TestAdjacencyHandOverTCPWithGRO(t *testing.T) {
 	if tc >= handed {
 		t.Fatalf("GRO merged no handed-over segments\n%s", e.dump())
 	}
+}
+
+// Under RTNL contention a timed deletion can finish after the entire transfer.
+// On the same connection, wait for forget to verify the neighbour is unresolved
+// before each burst and drain that burst before deleting the entry again.
+func transferGROBursts(t *testing.T, conn, peer net.Conn, data []byte, forget func(), dump func() string) []byte {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	must(t, "write deadline", conn.SetWriteDeadline(deadline))
+	must(t, "read deadline", peer.SetReadDeadline(deadline))
+	got := make([]byte, len(data))
+	const burst = 1 << 20
+	for off := 0; off < len(data); off += burst {
+		forget()
+		end := min(off+burst, len(data))
+		written := make(chan error, 1)
+		go func() {
+			n, err := conn.Write(data[off:end])
+			if err == nil && n != end-off {
+				err = io.ErrShortWrite
+			}
+			written <- err
+		}()
+		_, readErr := io.ReadFull(peer, got[off:end])
+		if readErr != nil {
+			_ = conn.Close()
+		}
+		if writeErr := <-written; readErr != nil || writeErr != nil {
+			t.Fatalf("burst at %d: read %v, write %v\n%s", off, readErr, writeErr, dump())
+		}
+	}
+	return got
 }
 
 // dump describes the fixture for a failure message: the non-zero counters
