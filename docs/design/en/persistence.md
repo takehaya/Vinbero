@@ -141,6 +141,7 @@ They go by the ACs in effect at that time, including changes made by command sin
 - A port that the rules leave out does not fail the call. The response lists it in `dropped_members`, and `vinbero vrf create` and `vinbero vrf bridge-attach` print it.
 - A port that the request names is joined whatever its ACs and its master.
 - A recorded port that the config declares as a member of the device is joined whatever its ACs, but only the start takes it from another master.
+  Even if the port appears in `dropped_members`, `vinberod` rejoins it at the next start if the config still lists it for that device.
 - `VrfBridgeAttach` names the bridge's owner, so the exception for a bridge recorded without one does not apply.
 
 #### Joining a dropped member again
