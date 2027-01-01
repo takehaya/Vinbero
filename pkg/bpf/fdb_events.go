@@ -16,7 +16,7 @@ import (
 // the core, and has the route applier give up a route's entry (MAC
 // Mobility) first. The data plane sends it at most once a second per MAC
 // (fdb_held_event_map) and 64 times a second per CPU, and for an entry
-// learned from the core only on a port on no segment. FdbEventMove, a local
+// learned from the core only on a plain or automatic circuit. FdbEventMove, a local
 // MAC that moved to another port, is sent at most 64 times a second per CPU
 // (fdb_move_budget_map); the entry moves all the same, and the
 // reconciliation re-announces a MAC whose move was not sent.
@@ -29,7 +29,11 @@ const (
 	FdbEventTCHeld uint8 = 4
 )
 
-const fdbEventSize = 16
+const (
+	fdbEventSize = 16
+	fdbCoreHeld  = 1 << 14
+	fdbDot1AD    = 1 << 15
+)
 
 // FdbEvent is an observation from the XDP learner in either BUM mode (struct fdb_event).
 type FdbEvent struct {
@@ -37,9 +41,10 @@ type FdbEvent struct {
 	MAC       net.HardwareAddr
 	Oif       uint32
 	Kind      uint8
-	PeerIndex uint8  // TC held only
-	VLAN      uint16 // TC held only
+	PeerIndex uint8  // TC or CoreHeld
+	VLAN      uint16 // TC or CoreHeld
 	Dot1AD    bool   // TC held only
+	CoreHeld  bool   // automatic segment, dynamic remote entry in either mode
 }
 
 // ErrInvalidFdbEvent means the reader consumed an unrecognized record.
@@ -62,7 +67,8 @@ func ParseFdbEvent(raw []byte) (FdbEvent, error) {
 		Kind:      raw[12],
 		PeerIndex: raw[13],
 		VLAN:      vlan & 0xfff,
-		Dot1AD:    vlan&0x8000 != 0,
+		Dot1AD:    vlan&fdbDot1AD != 0,
+		CoreHeld:  vlan&fdbCoreHeld != 0,
 	}, nil
 }
 

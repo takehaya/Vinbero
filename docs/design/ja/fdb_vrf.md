@@ -36,7 +36,7 @@ H.Encaps.L2 送信側（customer port）
   XDP:
     ① headend_l2_map[(ifindex, vlan_id)] → headend_entry（bd_id含む）
     ② src MAC学習: fdb_map[(bd_id, src_MAC)] = {oif=ingress_ifindex}
-       read-before-writeにより既存エントリと同じなら書き込みをスキップする
+       同じ回線の動的な local entry では last_seen だけを更新する
        リモートエントリと静的エントリは上書きしない
     ③ dst MACチェック
        ├─ broadcast/multicast → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
@@ -56,6 +56,7 @@ End.DT2 受信側
     ③ inner src MACをリモートエントリとして学習する
        bd_peer_reverse_map で outer src → peer_index を O(1) 解決
        plugin peer からは学習せず、静的エントリと ES peer（32〜63）を指すエントリは保持する
+       End.DT2U では自動広告が有効な segment の RT4 のメンバーから届いた場合、その segment で学習してから 30 秒未満の local entry を残す
     ④ fdb_map[(bd_id, dst_MAC)] lookup
        ├─ hit, local → oif へ redirect（fast-path）
        ├─ hit, remote → flood: devmap（xdp mode）または bridge_ifindex（どちらも無ければ drop）
@@ -122,7 +123,11 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 
 broadcast や multicast など group bit が立った送信元 MAC は学習しません。group MAC 宛てのフレームは FDB を引かずに flood します。kernel の bridge が port で学習したと通知した MAC はリモートエントリを置き換え、受信した RT2 も MAC Mobility で更新されます。詳細は [MAC Mobility](srv6_bgp.md#mac-mobility) を参照してください。
 
-tc モードでは、ホストが元の port に戻って bridge が通知を出さずにエントリを更新した場合でも、XDP の通知により受信済み RT2 から MAC を引き継げます。ただし AC の port 自体がその BD の bridge に属し、AC が自 PE のどの Ethernet Segment にも属していないことが条件です。Ethernet Segment 上では、bridge が MAC を学習したときの通知でのみ引き継ぎます。
+tc モードでは bridge が通知なしで entry を更新しても、XDP が受信 RT2 の持つ MAC の復帰を通知できます。
+AC の port を BD の bridge に所属させてください。
+Ethernet Segment 上では、`--auto-esi-routes` が有効で、受信 RT2 の ESI が回線の 0 以外の ESI と一致することも必要です。
+この設定が有効なら、どちらのモードでも、core から動的に学習した remote entry をホストからのフレームで local entry に戻せます。
+どちらのモードでも、この設定が有効な回線で外側の送信元が同じ segment のメンバーの RT4 の next hop と一致すると、End.DT2U は最後にローカルで学習してから 30 秒間、動的な local entry を残します。
 
 ### BPF map
 

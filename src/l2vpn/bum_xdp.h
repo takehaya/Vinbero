@@ -139,6 +139,9 @@ struct {
 // The bridge can silently refresh the same port in tc mode. The watcher
 // checks that the bridge could learn this source before claiming an RT2.
 #define FDB_EVENT_TC_HELD 4
+// Keep a queued segment return tied to the core learn it saw. It
+// cannot claim an RT2 that took the learn's place before delivery.
+#define FDB_EVENT_CORE_HELD (1U << 14)
 #define FDB_EVENT_8021AD (1U << 15)
 _Static_assert(BD_PEER_UNICAST_BASE + BD_PEER_UNICAST_COUNT <= 256,
                "a held peer index must fit in fdb_event");
@@ -148,8 +151,8 @@ struct fdb_event {
     __u8 mac[ETH_ALEN];
     __u32 oif;
     __u8 kind;                // FDB_EVENT_*
-    __u8 peer_index;          // FDB_EVENT_TC_HELD
-    __u16 vlan_id;            // TC held: AC VID and FDB_EVENT_8021AD
+    __u8 peer_index;          // tc and core reports
+    __u16 vlan_id;            // AC VID, FDB_EVENT_CORE_HELD and FDB_EVENT_8021AD
 } __attribute__((packed));
 
 _Static_assert(sizeof(struct fdb_event) == 16, "fdb_event ABI must remain 16 bytes");

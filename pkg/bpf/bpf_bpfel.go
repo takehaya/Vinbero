@@ -255,7 +255,7 @@ type BpfHeadendEntry struct {
 type BpfHeadendL2ExtVal struct {
 	_    structs.HostLayout
 	Esi  [10]uint8
-	Pad  [2]uint8
+	BdId uint16
 	DfId uint32
 }
 
