@@ -197,9 +197,10 @@ func (e *EVPNExporter) yieldSegmentHostsLocked(bd uint16, st *bdState) {
 		if id, remote := e.remoteRowLocked(bd, mac); !remote || e.ad.segments[id] == nil {
 			continue
 		}
+		var pass rt2Pass
 		for _, key := range slices.SortedFunc(maps.Keys(st.hostsByMAC[mac]), compareMACKeys) {
 			if _, sent := st.advertisedHosts[key]; sent {
-				e.recheckLocked(bd, st, key)
+				e.recheckLocked(bd, st, key, &pass)
 			}
 		}
 	}

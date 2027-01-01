@@ -993,10 +993,11 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 		}
 		before := st.rt2Count()
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
-			e.recheckLocked(bdID, st, key)
+			e.recheckLocked(bdID, st, key, &rt2Pass{})
 		}
+		var pass rt2Pass
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
-			e.recheckLocked(bdID, st, key)
+			e.recheckLocked(bdID, st, key, &pass)
 		}
 		e.recheckUnsettledLocked(bdID, st)
 		st.trimDeparted()
@@ -1020,7 +1021,7 @@ func (e *EVPNExporter) bdRT2RoomLocked(st *bdState) bool {
 // through the rest. The caller holds e.mu.
 func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	room := func() bool { return e.bdRT2RoomLocked(st) }
-	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseLocked(bdID, st, key, nil) != nil }
+	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseLocked(bdID, st, key, &rt2Pass{}) != nil }
 	if refillWaiting(st.waiting, room, advertise) {
 		return
 	}
@@ -1082,14 +1083,11 @@ func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 // Report slots freed while visiting keys. Comparing only the totals
 // before and after the pass would miss a withdrawal after an addition.
 func (e *EVPNExporter) reconcileKeysLocked(bdID uint16, st *bdState, keys map[bgp.EVPNMACKey]struct{}, force bool) bool {
-	var refreshed map[bgp.EVPNMACKey]bool
-	if force {
-		refreshed = make(map[bgp.EVPNMACKey]bool)
-	}
+	pass := rt2Pass{force: force}
 	freed := false
 	for _, key := range slices.SortedFunc(maps.Keys(keys), compareMACKeys) {
 		before := st.rt2Count()
-		_ = e.advertiseLocked(bdID, st, key, refreshed)
+		_ = e.advertiseLocked(bdID, st, key, &pass)
 		freed = freed || st.rt2Count() < before
 	}
 	return freed

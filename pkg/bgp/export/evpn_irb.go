@@ -149,7 +149,7 @@ func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.
 		st.localHosts[key] = struct{}{}
 		addHostOfMAC(st.hostsByMAC, key)
 		before := st.rt2Count()
-		_ = e.advertiseLocked(bdID, st, key, nil)
+		_ = e.advertiseLocked(bdID, st, key, &rt2Pass{})
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)
 		}
@@ -212,7 +212,8 @@ func (e *EVPNExporter) refillHostsLocked(bdID uint16, st *bdState) {
 		return
 	}
 	room := func() bool { return e.bdRT2RoomLocked(st) }
-	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseLocked(bdID, st, key, nil) != nil }
+	var pass rt2Pass
+	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseLocked(bdID, st, key, &pass) != nil }
 	if refillWaiting(st.waitingHosts, room, advertise) {
 		return
 	}

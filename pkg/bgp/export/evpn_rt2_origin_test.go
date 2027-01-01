@@ -714,7 +714,7 @@ func TestAutoESIReportsFailedChange(t *testing.T) {
 	h.row.Oif, h.a.pushErr = 8, errors.New("busy")
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.advertiseLocked(100, h.bds[100], h.kv, nil); err == nil {
+	if err := h.advertiseLocked(100, h.bds[100], h.kv, &rt2Pass{}); err == nil {
 		t.Fatal("no error")
 	}
 }
@@ -2067,6 +2067,36 @@ func TestTakeoverIRBRetryOnRememberedSegment(t *testing.T) {
 		if r := h.a.pushed[2]; r.MobilitySeq != 0 || (r.ESI == adID) != covered {
 			t.Fatalf("covered=%v: replacement with sequence %d, ESI %x", covered, r.MobilitySeq, r.ESI)
 		}
+	}
+}
+
+func TestTakeoverBoundsRejectedHostRetries(t *testing.T) {
+	const addresses = 12
+	h, speaker := newIRBRetryHost(t)
+	for i := range addresses {
+		h.OnLocalNeigh(100, adMAC, netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), true)
+	}
+	cfg := takeoverIRBConfig()
+	speaker.reject = true
+	h.SetBDIRB(100, cfg)
+	delete(h.entries, adMAC.String())
+	h.mobility = fakeMobility{}
+	check := func(pass string) {
+		t.Helper()
+		if n := speaker.unclaimed; n < addresses || n > 2*addresses {
+			t.Errorf("%s: %d guarded attempts for %d addresses", pass, n, addresses)
+		}
+		speaker.unclaimed = 0
+	}
+	h.WithdrawGoneMACs()
+	check("FDB pass")
+	cfg.L3Info.L3ExportRTs = []string{"65000:201"}
+	h.SetBDIRB(100, cfg)
+	check("new IRB config")
+	speaker.reject = false
+	h.settleHosts()
+	if len(h.bds[100].advertisedHosts) != addresses || speaker.unclaimed != addresses {
+		t.Fatal("lost a retry after the refusal ended")
 	}
 }
 

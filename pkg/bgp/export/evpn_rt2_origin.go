@@ -330,17 +330,33 @@ func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d *hostDeci
 	return o, true
 }
 
-// advertiseLocked decides the host of the RT2 key and brings that route in
-// line, together with the host's other routes when the decision changed.
-// A non-nil refreshed forces the new IRB attributes, except on routes
-// already restored with them by this or an earlier sibling's batch.
-func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, refreshed map[bgp.EVPNMACKey]bool) error {
-	d := e.decideLocked(bd, st, key.MAC)
-	d.refreshed = refreshed
-	if d.changed {
-		d = e.putAllLocked(bd, st, key.MAC, d)
+// compareMACKeys keeps a MAC's addresses together. Decide once per
+// group so a refusal cannot restart the entire batch at each address.
+type rt2Pass struct {
+	mac   string
+	d     hostDecision
+	force bool
+}
+
+func (e *EVPNExporter) prepareHostLocked(bd uint16, st *bdState, mac string, pass *rt2Pass) *hostDecision {
+	if pass.mac == mac {
+		return &pass.d
 	}
-	return e.putLocked(bd, st, key, d, refreshed != nil && !refreshed[key])
+	pass.mac = mac
+	pass.d = e.decideLocked(bd, st, mac)
+	if pass.d.changed {
+		if pass.force {
+			pass.d.refreshed = make(map[bgp.EVPNMACKey]bool)
+		}
+		pass.d = e.putAllLocked(bd, st, mac, pass.d)
+	}
+	return &pass.d
+}
+
+// Force new IRB attributes except on routes already restored with them.
+func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, pass *rt2Pass) error {
+	d := e.prepareHostLocked(bd, st, key.MAC, pass)
+	return e.putLocked(bd, st, key, d, pass.force && !d.refreshed[key])
 }
 
 // putAllLocked gives every route of mac the decision d. When that fails for a
@@ -367,9 +383,10 @@ func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDe
 	return d
 }
 
-func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision, force bool) error {
-	err := e.putOneLocked(bd, st, key, &d, force)
-	e.catchUpLocked(bd, st, key.MAC, &d)
+func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d *hostDecision, force bool) error {
+	err := e.putOneLocked(bd, st, key, d, force)
+	e.catchUpLocked(bd, st, key.MAC, d)
+	d.raised = false
 	return err
 }
 
@@ -407,11 +424,8 @@ func (e *EVPNExporter) putOneLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, 
 // the event that announces it. With it, the pass also withdraws a route whose
 // MAC, neighbour or IRB left, or that is held back, and rewrites one with
 // another ESI than decided, if that failed before. The caller holds e.mu.
-func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey) {
-	d := e.decideLocked(bd, st, key.MAC)
-	if d.changed {
-		e.putAllLocked(bd, st, key.MAC, d)
-	}
+func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, pass *rt2Pass) {
+	d := e.prepareHostLocked(bd, st, key.MAC, pass)
 	host, stale := key.IPAddr != "", st.sentESI(key) != d.esi
 	left := !st.isLocal(key) || host && !irbExportReady(e.irbCfg[bd])
 	gone := d.row == rowRemote || !host && !d.row.local() || left && (stale || e.usesSegmentsLocked(bd, st))
