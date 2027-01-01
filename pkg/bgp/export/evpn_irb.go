@@ -413,6 +413,11 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		var current bool
 		origin, current = e.originOfLocked(bdID, key, d)
 		if !current {
+			// An earlier sibling can have observed the old claim
+			// without publishing this address's new IRB attributes.
+			if force && alreadyAdv {
+				st.retryIRB[key] = true
+			}
 			return nil
 		}
 		// The applier releases the old sequence after the FDB pass.

@@ -1817,6 +1817,33 @@ func (m *renewedMobility) AdvanceLocalMACClaim(bd uint16, mac net.HardwareAddr, 
 	return true
 }
 
+type expiringMobility struct{ renewedMobility }
+
+func (m *expiringMobility) LocalMACClaim(bd uint16, mac net.HardwareAddr) bgp.MACClaim {
+	before := m.renewedMobility.LocalMACClaim(bd, mac)
+	m.generation = 0
+	return before
+}
+
+// A peer stands aside for the learn at zero and then withdraws between
+// the batch's initial check and the forced replacement of this address.
+func TestTakeoverRetryIRBOnClaimChange(t *testing.T) {
+	h := newADHost(t, false)
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.mobility = &expiringMobility{renewedMobility{fakeMobility{adMAC.String(): 0}, 1}}
+	h.bds[100].unsettled[adMAC.String()] = false
+	cfg := takeoverIRBConfig()
+	h.SetBDIRB(100, cfg)
+	if len(h.a.pushed) != 1 {
+		t.Fatal("the old batch continued after release")
+	}
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	if len(h.a.pushed) != 2 || h.a.pushed[1].L3SRv6SID != cfg.L3Info.V4SID.String() {
+		t.Fatalf("lost IRB change across claim release: %d pushes", len(h.a.pushed))
+	}
+}
+
 func TestTakeoverStopsBatchOnSameNumberReclaim(t *testing.T) {
 	h := newADHost(t, false)
 	h.row.IsRemote = 1
