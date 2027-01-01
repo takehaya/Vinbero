@@ -74,6 +74,37 @@ func TestTCHeldChecksBeforeAndAfterNetlink(t *testing.T) {
 	}
 }
 
+func checkCoreHeldAdmission(t *testing.T, master int, ev bpf.FdbEvent) {
+	t.Helper()
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	w.UnregisterBridge(10)
+	ev.CoreHeld = true
+	check := func(reason string, want int) {
+		t.Helper()
+		w.handleXDPEvent(ev)
+		if len(ops.created) != want || len(sink.events) != want {
+			t.Fatalf("%s: got writes %v, advertisements %v, want %d each", reason, ops.created, sink.events, want)
+		}
+	}
+	check("detached bridge", 0)
+	w.RegisterBridge(master, 101)
+	check("rebound bridge", 0)
+	w.RegisterBridge(master, 100)
+	ev.VLAN = 103
+	check("tc excluded VLAN", 0)
+	ev.VLAN = 100
+	w.SetXDPLearnedBDs(xdpBD100)
+	check("tc report in XDP mode", 0)
+	w.SetXDPLearnedBDs(nil)
+	check("tc admitted", 1)
+	ev.Kind = bpf.FdbEventRemoteHeld
+	check("XDP report in tc mode", 1)
+	w.SetXDPLearnedBDs(xdpBD100)
+	ev.VLAN = 103
+	check("XDP does not need bridge admission", 2)
+}
+
 // Make a real VLAN-aware bridge in the watcher's namespace. No forwarding
 // or test traffic is needed to check which reports it would admit.
 func TestTCHeldBridgeKernel(t *testing.T) {
@@ -111,6 +142,7 @@ func TestTCHeldBridgeKernel(t *testing.T) {
 	}
 	admitted("tag in range", mac, 100, true)
 	admitted("tag excluded", mac, 103, false)
+	checkCoreHeldAdmission(t, br.Index, ev)
 	admitted("PVID", mac, 0, true)
 	check(netlink.BridgeVlanDel(ac, 1, true, true, false, true))
 	admitted("no PVID", mac, 0, false)

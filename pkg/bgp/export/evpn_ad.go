@@ -44,6 +44,7 @@ type circuit struct {
 }
 
 type adSegment struct {
+	warnedSource bool
 	// covered identifies the live services whose per-ES route was installed.
 	// Keep sent independently while dependent MACs are being rewritten.
 	covered   map[uint16]bool
@@ -396,14 +397,34 @@ func (e *EVPNExporter) CheckAutoESI(id esiID, rd string) error {
 	return nil
 }
 
-// AutoESIError describes the last failed publication until it recovers.
+// Peers identify a crossing frame by its outer source and our RT4 next
+// hop. The next hop of RT1 and RT2 can be a separate loopback.
+func (e *EVPNExporter) segmentSourceWarningLocked(id esiID, s *adSegment) string {
+	if e.srcLocator == "" {
+		return ""
+	}
+	src, ok := e.locators.Get(e.srcLocator)
+	local := e.links[id].want.localPE
+	if !ok || src.Prefix.Masked().Addr() == local {
+		s.warnedSource = false
+		return ""
+	}
+	msg := fmt.Sprintf("--local-pe (%s) differs from the base of bgp.global.source_locator (%s). Peers cannot identify crossing frames from this segment", local, src.Prefix.Masked().Addr())
+	if !s.warnedSource {
+		e.logger.Warn(msg, zap.String("esi", bpf.FormatESI(id)))
+		s.warnedSource = true
+	}
+	return msg
+}
+
+// AutoESIError reports source mismatches and publication failures until they recover.
 func (e *EVPNExporter) AutoESIError(id esiID) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var reasons []string
 	if s := e.ad.segments[id]; s != nil {
-		if nh, err := netip.ParseAddr(e.nextHop); err != nil || nh != e.links[id].want.localPE {
-			reasons = append(reasons, fmt.Sprintf("bgp.global.next_hop (%s) differs from --local-pe (%s), shared hosts may be treated as moves", e.nextHop, e.links[id].want.localPE))
+		if msg := e.segmentSourceWarningLocked(id, s); msg != "" {
+			reasons = append(reasons, msg)
 		}
 	}
 	if err := e.ad.retry[id]; err != nil {
@@ -454,6 +475,7 @@ func (e *EVPNExporter) stopADLocked(id esiID) {
 			e.ad.adjust(bd, -n)
 		}
 		delete(e.ad.segments, id)
+		s.warnedSource = false
 		delete(e.ad.retry, id)
 		s.covered = nil
 		s.rewriting = true
@@ -494,6 +516,7 @@ func (e *EVPNExporter) removeADLocked(id esiID) {
 			e.ad.adjust(bd, -n)
 		}
 		delete(e.ad.segments, id)
+		s.warnedSource = false
 	}
 }
 
@@ -550,6 +573,7 @@ func (e *EVPNExporter) syncADLocked(id esiID) {
 }
 
 func (e *EVPNExporter) syncActiveADLocked(id esiID, s *adSegment, configured bool) {
+	e.segmentSourceWarningLocked(id, s)
 	// A failure (such as an oversized RT union) and its recovery can
 	// affect existing domains other than the one that changed.
 	retrying := e.ad.retry[id] != nil

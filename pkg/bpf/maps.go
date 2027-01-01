@@ -3850,7 +3850,7 @@ func (m *MapOperations) CreateHeadendL2WithDF(ifindex uint32, vlanID uint16, ent
 	var zero [ESILen]byte
 	var errs []error
 	if esi != zero {
-		if err := m.objs.HeadendL2ExtMap.Put(key, &BpfHeadendL2ExtVal{Esi: esi, DfId: id}); err != nil {
+		if err := m.objs.HeadendL2ExtMap.Put(key, &BpfHeadendL2ExtVal{Esi: esi, BdId: entry.BdId, DfId: id}); err != nil {
 			errs = append(errs, fmt.Errorf("failed to put headend L2 ESI ext: %w", err))
 		}
 	} else if err := deleteMapKey(m.objs.HeadendL2ExtMap, key); err != nil {

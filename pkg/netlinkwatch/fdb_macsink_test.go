@@ -34,6 +34,10 @@ type fakeFdbMapOps struct {
 	full       []uint16 // returned by RecountLearnedFdb
 }
 
+func (f *fakeFdbMapOps) LearnHeldFdb(ev bpf.FdbEvent) (bool, error) {
+	return f.LearnFdb(ev.BdID, ev.MAC, ev.Oif, true)
+}
+
 func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
 	if errors.Is(f.createErr, unix.E2BIG) && f.entries >= 0 {
 		f.rejectSeq++

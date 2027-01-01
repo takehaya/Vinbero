@@ -24,10 +24,80 @@ import (
 // to BPF learners. The observation identifies only the port. Use its
 // circuit VLAN in this BD when unambiguous, including on replay and moves.
 func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error) {
-	if bdID == 0 || len(mac) != 6 || mac[0]&1 != 0 || oif == 0 {
-		return false, errors.New("FDB learning requires a bridge domain, unicast MAC and output interface")
+	if err := validateLearn(bdID, mac, oif); err != nil {
+		return false, err
 	}
-	vlan := m.circuitVlan(bdID, oif)
+	return m.learnFdb(bdID, mac, oif, m.circuitVlan(bdID, oif), moved)
+}
+
+// LearnHeldFdb records a guarded takeover. A report on an automatic
+// segment identifies the circuit even when several share the port. Plain
+// ports keep the same VLAN as a bridge learn. Recheck the circuit after
+// any bridge query or RT2 release and keep it stable through the write.
+func (m *MapOperations) LearnHeldFdb(ev FdbEvent) (bool, error) {
+	if err := validateLearn(ev.BdID, ev.MAC, ev.Oif); err != nil {
+		return false, err
+	}
+	m.headendL2Lifecycle.Lock()
+	defer m.headendL2Lifecycle.Unlock()
+	ac, err := m.GetHeadendL2(ev.Oif, ev.VLAN)
+	if err != nil || ac.BdId != ev.BdID {
+		return false, err
+	}
+	if ev.CoreHeld {
+		return m.reclaimCoreLocked(ev)
+	}
+	vlan := m.circuitVlanLocked(ev.BdID, ev.Oif)
+	if vlan != ev.VLAN {
+		esi, err := m.GetHeadendL2Esi(ev.Oif, ev.VLAN)
+		if err != nil {
+			return false, err
+		}
+		if esi != [ESILen]byte{} {
+			vlan = ev.VLAN
+		}
+	}
+	return m.learnFdb(ev.BdID, ev.MAC, ev.Oif, vlan, true)
+}
+
+// A later crossing frame can refresh the same peer before the watcher
+// handles the report. Accept the return while that peer still holds an
+// unowned dynamic entry. The caller holds headendL2Lifecycle.
+func (m *MapOperations) reclaimCoreLocked(ev FdbEvent) (bool, error) {
+	ext, err := m.GetHeadendL2Ext(ev.Oif, ev.VLAN)
+	if err != nil || ext.BdId != ev.BdID || ext.Esi == [ESILen]byte{} {
+		return false, err
+	}
+	es, err := m.GetEsi(ext.Esi)
+	if err != nil || es.LocalAttached == 0 || !es.AutoESIRoutes() {
+		return false, err
+	}
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	key := buildFdbKey(ev.BdID, ev.MAC)
+	if _, owned, err := m.fdbOwners.Lookup(key); err != nil || owned {
+		return false, err
+	}
+	var row FdbEntry
+	if err := m.objs.FdbMap.Lookup(key, &row); err != nil {
+		return false, err
+	}
+	if row.IsStatic != 0 || row.IsRemote == 0 || row.PeerIndex != uint16(ev.PeerIndex) {
+		return false, nil
+	}
+	local := FdbEntry{Oif: ev.Oif, BdId: ev.BdID, PeerIndex: ev.VLAN, LastSeen: CurrentKtimeNs()}
+	err = m.objs.FdbMap.Update(key, &local, ebpf.UpdateExist)
+	return err == nil, err
+}
+
+func validateLearn(bdID uint16, mac net.HardwareAddr, oif uint32) error {
+	if bdID == 0 || len(mac) != 6 || mac[0]&1 != 0 || oif == 0 {
+		return errors.New("FDB learning requires a bridge domain, unicast MAC and output interface")
+	}
+	return nil
+}
+
+func (m *MapOperations) learnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, vlan uint16, moved bool) (bool, error) {
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
 	key := buildFdbKey(bdID, mac)

@@ -471,3 +471,148 @@ func TestLearnedOnSegment(t *testing.T) {
 		t.Fatal("a row that names its circuit follows the others of the port")
 	}
 }
+
+// A tc report names a tagged AC even on a mixed port. A local row that
+// lost that tag would both advertise zero and take the next core learn.
+func TestTCHeldSegmentCircuit(t *testing.T) {
+	f := newFdbAtomicFixture(t)
+	m := f.h.mapOps
+	es := &EsiEntry{LocalAttached: 1}
+	es.SetAutoESIRoutes(true)
+	id := [ESILen]byte{0, 1}
+	must(t, "segment", m.CreateEsi(id, es))
+	must(t, "other circuit", m.CreateHeadendL2(1, 200, headendL2TestEntry(100), [ESILen]byte{}))
+	must(t, "segment circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
+	peer, _ := ParseIPv6("fd00:1:1::1")
+	must(t, "member", m.CreateEsiPeer(id, peer))
+	ev := FdbEvent{Kind: FdbEventTCHeld, BdID: 100, Oif: 1, VLAN: 100, MAC: f.mac}
+	if ok, err := m.LearnHeldFdb(ev); err != nil || !ok || !m.LearnedOnSegment(100, f.mac, id) {
+		t.Fatalf("circuit learn: %t %v", ok, err)
+	}
+	before, err := m.GetFdb(100, f.mac)
+	must(t, "local", err)
+	f.h.run(f.remote[0]) // End.DT2U with an SRH
+	if got, err := m.GetFdb(100, f.mac); err != nil || *got != *before || got.PeerIndex != 100 {
+		t.Fatalf("changed local row: %+v %v", got, err)
+	}
+	f.h.run(f.remote[1])
+	if got, err := m.GetFdb(100, f.mac); err != nil || got.IsRemote == 0 || got.PeerIndex != 1 {
+		t.Fatalf("missed move: %+v %v", got, err)
+	}
+	ev.VLAN = 200
+	if ok, err := m.LearnHeldFdb(ev); err != nil || !ok {
+		t.Fatalf("plain: %t %v", ok, err)
+	}
+	if _, vlan := fdbVlan(t, f.h, 100, f.mac); vlan != 0 {
+		t.Fatalf("plain multi-AC VLAN %d", vlan)
+	}
+	ev.BdID = 101
+	if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
+		t.Fatalf("changed domain: %t %v", ok, err)
+	}
+}
+
+// A bridge learn on a port with two tagged circuits records VLAN zero.
+// The untagged circuit can belong to a different domain and segment.
+func TestDT2SharedSourceDomain(t *testing.T) {
+	f := newFdbAtomicFixture(t)
+	m := f.h.mapOps
+	// Port 1 receives the tunnel packet in BPF_PROG_TEST_RUN.
+	const port = 7
+	auto, legacy := [ESILen]byte{0, 1}, [ESILen]byte{0, 2}
+	es := &EsiEntry{LocalAttached: 1}
+	es.SetAutoESIRoutes(true)
+	must(t, "automatic segment", m.CreateEsi(auto, es))
+	must(t, "legacy segment", m.CreateEsi(legacy, &EsiEntry{LocalAttached: 1}))
+	for _, vlan := range []uint16{100, 101} {
+		must(t, "tagged", m.CreateHeadendL2(port, vlan, headendL2TestEntry(100), legacy))
+	}
+	must(t, "untagged", m.CreateHeadendL2(port, 0, headendL2TestEntry(200), auto))
+	peer, _ := ParseIPv6("fd00:1:1::1")
+	must(t, "member", m.CreateEsiPeer(auto, peer))
+	if ok, err := m.LearnFdb(100, f.mac, port, true); err != nil || !ok {
+		t.Fatalf("port learn: %t %v", ok, err)
+	}
+	if _, vlan := fdbVlan(t, f.h, 100, f.mac); vlan != 0 {
+		t.Fatalf("ambiguous learn recorded VLAN %d", vlan)
+	}
+	f.h.run(f.remote[0])
+	if got, err := m.GetFdb(100, f.mac); err != nil || got.IsRemote == 0 {
+		t.Fatalf("another domain kept a local entry: %+v %v", got, err)
+	}
+}
+
+// A crossing frame can refresh the same peer while the return waits
+// in the ring. A different peer or a managed row still wins.
+func TestCoreHeldSegmentReturn(t *testing.T) {
+	for _, tc := range []struct {
+		mode, kind uint8
+	}{
+		{BumModeTC, FdbEventTCHeld},
+		{BumModeXDP, FdbEventRemoteHeld},
+	} {
+		h := newXDPBumHelper(t)
+		m := h.mapOps
+		rd := drainFdbEvents(t, h.objs)
+		id := [ESILen]byte{0, 1}
+		es := &EsiEntry{LocalAttached: 1}
+		es.SetAutoESIRoutes(true)
+		must(t, "mode", m.SetBdBumMode(100, tc.mode))
+		must(t, "segment", m.CreateEsi(id, es))
+		must(t, "segment circuit", m.CreateHeadendL2(1, 100, headendL2TestEntry(100), id))
+		must(t, "second circuit", m.CreateHeadendL2(1, 200, headendL2TestEntry(100), [ESILen]byte{}))
+		frame := vlanFrame(t, bcast)
+		mac := net.HardwareAddr(frame[6:12])
+		key := buildFdbKey(100, mac)
+		remote := FdbEntry{IsRemote: 1, PeerIndex: 70, BdId: 100, LastSeen: 1}
+		must(t, "core learn", h.objs.FdbMap.Put(key, &remote))
+		h.run(frame)
+		h.run(frame)
+		ev, ok := nextFdbEvent(t, rd)
+		if !ok || ev.Kind != tc.kind || !ev.CoreHeld || uint16(ev.PeerIndex) != remote.PeerIndex ||
+			ev.VLAN != 100 || ev.Oif != 1 || ev.BdID != 100 || !bytes.Equal(ev.MAC, mac) {
+			t.Fatalf("mode %d: missing or wrong segment return: %+v", tc.mode, ev)
+		}
+		if extra, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("unthrottled report: %+v", extra)
+		}
+		reject := func(why string, row FdbEntry) {
+			t.Helper()
+			must(t, why, h.objs.FdbMap.Put(key, &row))
+			if ok, err := m.LearnHeldFdb(ev); err != nil || ok {
+				t.Fatalf("%s: stale return accepted=%t err=%v", why, ok, err)
+			}
+			if got, err := m.GetFdb(100, mac); err != nil || *got != row {
+				t.Fatalf("%s: changed forwarding: %+v %v", why, got, err)
+			}
+		}
+		reject("another peer", FdbEntry{BdId: 100, IsRemote: 1, PeerIndex: 71})
+		reject("another segment's RT2", FdbEntry{BdId: 100, IsRemote: 1, IsStatic: 1, PeerIndex: 70, Esi: [ESILen]byte{0, 2}})
+		reject("local VLAN equals peer", FdbEntry{BdId: 100, Oif: 2, PeerIndex: 70})
+		must(t, "claim", m.fdbOwners.Put(key, OwnerRPC))
+		reject("owned dynamic", remote)
+		must(t, "release", m.fdbOwners.Delete(key))
+		es.SetAutoESIRoutes(false)
+		must(t, "opt out", m.CreateEsi(id, es))
+		reject("opted out", remote)
+		es.SetAutoESIRoutes(true)
+		es.LocalAttached = 0
+		must(t, "detach", m.CreateEsi(id, es))
+		reject("detached segment", remote)
+		es.LocalAttached = 1
+		must(t, "reattach", m.CreateEsi(id, es))
+		ext := BpfHeadendL2ExtVal{Esi: id, BdId: 101}
+		must(t, "wrong domain", h.objs.HeadendL2ExtMap.Put(buildHeadendL2Key(1, 100), &ext))
+		reject("different circuit domain", remote)
+		ext.BdId = 100
+		must(t, "restore domain", h.objs.HeadendL2ExtMap.Put(buildHeadendL2Key(1, 100), &ext))
+		remote.LastSeen = CurrentKtimeNs()
+		must(t, "same peer refreshed", h.objs.FdbMap.Put(key, &remote))
+		if ok, err := m.LearnHeldFdb(ev); err != nil || !ok {
+			t.Fatalf("mode %d: matching return: %t %v", tc.mode, ok, err)
+		}
+		if _, vlan := fdbVlan(t, h, 100, mac); vlan != ev.VLAN {
+			t.Fatalf("return VLAN %d, want %d", vlan, ev.VLAN)
+		}
+	}
+}

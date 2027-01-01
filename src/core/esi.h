@@ -37,6 +37,17 @@ static __always_inline bool esi_is_local_attached(const __u8 esi[ESI_LEN])
     return e && e->local_attached;
 }
 
+// The first reserved byte in the pinned layout is zero on older entries.
+static __always_inline bool esi_auto_routes(const struct headend_l2_ext_val *x)
+{
+    // The ESI begins at the aligned start of the map value. Copy it
+    // in two loads even though the key and value are packed.
+    struct esi_key k __attribute__((aligned(8))) = {};
+    __builtin_memcpy(k.esi, __builtin_assume_aligned(x->esi, 8), ESI_LEN);
+    struct esi_entry *e = bpf_map_lookup_elem(&esi_map, &k);
+    return e && e->local_attached && e->_pad[ESI_AUTO_ROUTES] == 1;
+}
+
 // IPv6 byte-level helpers. Verifier-friendly 8+8 split; DF check on
 // df_pe_src_addr / local_pe_src_addr uses these.
 
