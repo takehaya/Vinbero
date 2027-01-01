@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -710,19 +711,8 @@ func TestEVPNReplayAfterMoveBack(t *testing.T) {
 			m := newHostMesh(t, false)
 			m.peer()
 			pe1, pe2 := m.pe[0], m.pe[1]
-			move := func(to, from *esiSpeaker) {
-				t.Helper()
-				m.do(func() { to.frame(t) })
-				m.waitFor("remote FDB entry", func() bool {
-					f, err := from.GetFdb(100, hw(t))
-					return err == nil && f.IsRemote != 0
-				})
-				m.quiet()
-				m.pass()
-				m.quiet()
-			}
-			move(pe1, pe2)
-			move(pe2, pe1)
+			m.moveMAC(pe1, pe2)
+			m.moveMAC(pe2, pe1)
 			m.waitFor("PE2's takeover at 1", func() bool {
 				return m.local(pe2) && pe2.a.LocalMACSeq(100, hw(t)) == 1 && m.sequences(2, meshNH2)[""] == 1
 			})
@@ -755,17 +745,7 @@ func TestEVPNReplayAfterMoveBack(t *testing.T) {
 					pe2.exp.OnLocalMAC(100, hw(t), true)
 				}
 			})
-			m.quiet()
-			for range 3 {
-				m.pass()
-				m.quiet()
-			}
-			seq1, seq2 := pe1.a.LocalMACSeq(100, hw(t)), pe2.a.LocalMACSeq(100, hw(t))
-			r1, r2 := m.sequences(2, meshNH1), m.sequences(2, meshNH2)
-			if !m.local(pe1) || seq1 != 2 || m.local(pe2) || seq2 != 0 || r1[""] != 2 || len(r2) != 0 {
-				t.Fatalf("PE1 claim %d, PE2 claim %d, PE3 sees %v from PE1 and %v from PE2", seq1, seq2, r1, r2)
-			}
-			m.want("host back on PE1", []string{"fd00:1:1:10::"}, []string{meshRoute(meshNH1, "", [bpf.ESILen]byte{})})
+			m.wantHostBack(2)
 		})
 	}
 }
@@ -782,5 +762,79 @@ func (p *esiSpeaker) rebindMACs(t *testing.T, limit uint32, addRT bool) {
 		}}
 	if enabled, err := p.exp.ApplyBD(b, 100, 5); err != nil || enabled != addRT {
 		t.Fatalf("rebind with limit %d, extra RT %t returned enabled %t, error %v", limit, addRT, enabled, err)
+	}
+}
+
+func (m *segmentMesh) moveMAC(to, from *esiSpeaker) {
+	m.t.Helper()
+	m.do(func() { to.frame(m.t) })
+	m.waitFor("remote FDB entry", func() bool {
+		f, err := from.GetFdb(100, hw(m.t))
+		return err == nil && f.IsRemote != 0
+	})
+	m.quiet()
+	m.pass()
+	m.quiet()
+}
+
+func (m *segmentMesh) wantHostBack(seq uint32) {
+	m.t.Helper()
+	m.quiet()
+	for range 3 {
+		m.pass()
+		m.quiet()
+	}
+	pe1, pe2 := m.pe[0], m.pe[1]
+	seq1, seq2 := pe1.a.LocalMACSeq(100, hw(m.t)), pe2.a.LocalMACSeq(100, hw(m.t))
+	r1, r2 := m.sequences(2, meshNH1), m.sequences(2, meshNH2)
+	if !m.local(pe1) || seq1 != seq || m.local(pe2) || seq2 != 0 || r1[""] != seq || len(r2) != 0 {
+		m.t.Fatalf("PE1 claim %d, PE2 claim %d, PE3 sees %v from PE1 and %v from PE2", seq1, seq2, r1, r2)
+	}
+	m.want("host back on PE1", []string{"fd00:1:1:10::"}, []string{meshRoute(meshNH1, "", [bpf.ESILen]byte{})})
+}
+
+// PE2's neighbour takes the only slot before the MAC-only attempt.
+// Lifting the cap after the host returns to PE1 is not another learn.
+func TestEVPNMACAfterCappedTakeover(t *testing.T) {
+	m := newHostMesh(t, false)
+	m.peer()
+	pe1, pe2 := m.pe[0], m.pe[1]
+	m.moveMAC(pe2, pe1)
+	pe2.rebindMACs(t, 1, false)
+	m.moveMAC(pe1, pe2)
+	m.do(func() {
+		if !claim(t, pe2.a, pe2.fakeHeadend) || pe2.a.LocalMACSeq(100, hw(t)) != 2 {
+			t.Fatal("expected PE2 to take over at 2")
+		}
+		m.neigh(pe2, true)
+		pe2.exp.OnLocalMAC(100, hw(t), true)
+	})
+	m.waitFor("PE2's MAC+IP alone at 2", func() bool {
+		f, err := pe1.GetFdb(100, hw(t))
+		return err == nil && f.IsRemote != 0 && maps.Equal(m.sequences(2, meshNH2), map[string]uint32{m.ip.String(): 2})
+	})
+	m.quiet()
+
+	// Observe even a short-lived MAC-only advertisement from the old PE.
+	var stale atomic.Bool
+	stop, err := m.s[2].Subscribe(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+		if r := ev.EVPN; !ev.IsWithdraw && r != nil && r.MAC == mobilityMAC && r.NextHop == meshNH2 && r.IPAddr == "" {
+			stale.Store(true)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	m.do(func() {
+		pe1.frame(t)
+		m.waitFor("PE1 at 3 before PE2 applies it", func() bool {
+			return m.sequences(1, meshNH1)[""] == 3 && m.sequences(2, meshNH1)[""] == 3
+		})
+		pe2.rebindMACs(t, 0, false)
+	})
+	m.wantHostBack(3)
+	if stale.Load() {
+		t.Fatal("PE3 received a MAC-only route from PE2 after the host moved back")
 	}
 }

@@ -319,3 +319,41 @@ func TestAutoESIPETie(t *testing.T) {
 		t.Fatal("stale peer beat fresh route")
 	}
 }
+
+// The first install fails. By the refill a peer is ahead, so only a
+// guarded install could take the MAC back.
+type failedTakeover struct {
+	*esiSpeaker
+	guarded  int
+	ordinary []uint32
+}
+
+func (w *failedTakeover) PushSegmentMAC(bgp.EVPNRoute) (uint32, error) {
+	w.guarded++
+	if w.guarded == 1 {
+		return 0, fmt.Errorf("temporary install failure")
+	}
+	return 3, nil
+}
+
+func (w *failedTakeover) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
+	w.ordinary = append(w.ordinary, r.MobilitySeq)
+	if r.MobilitySeq < 2 {
+		return fmt.Errorf("peer already advertises 2")
+	}
+	return w.queue(r, false)
+}
+
+func TestEVPNRefillAfterFailedTakeover(t *testing.T) {
+	wire := &failedTakeover{esiSpeaker: &esiSpeaker{}}
+	p := newESISpeakerWith(t, 2, false, wire)
+	applyRT2(p.a, mobilityRT2("65000:1", "fd00:1:1:d2::", meshNH1, 0))
+	p.frame(t)
+	if wire.guarded != 1 || len(wire.ordinary) != 0 {
+		t.Fatalf("first attempt used %d guarded adds and ordinary sequences %v", wire.guarded, wire.ordinary)
+	}
+	p.rebindMACs(t, 0, false)
+	if seq := p.a.LocalMACSeq(100, hw(t)); seq != 1 || wire.guarded != 1 || len(wire.ordinary) != 1 || wire.ordinary[0] != 1 {
+		t.Fatalf("after refill claim %d, %d guarded adds and ordinary sequences %v", seq, wire.guarded, wire.ordinary)
+	}
+}

@@ -76,7 +76,7 @@ type mobilityTable struct {
 type macClaim struct {
 	seq        uint32
 	displacing bool
-	installed  bool // a route has carried this claim's number
+	takeover   bool // the first MAC-only attempt may raise the sequence
 	generation uint64
 }
 
@@ -130,7 +130,7 @@ func (t *mobilityTable) publish(mk macDPKey, seq uint32) {
 
 func (t *mobilityTable) startClaimLocked(mk macDPKey, seq uint32) {
 	t.next++
-	t.seqs[mk] = macClaim{seq: seq, generation: t.next}
+	t.seqs[mk] = macClaim{seq: seq, takeover: seq > 0, generation: t.next}
 }
 
 // moved records a move of mk now and reports whether that makes it a
@@ -185,8 +185,7 @@ func (t *mobilityTable) tidy(mk macDPKey) {
 
 // LocalMACSeq returns the MAC Mobility sequence number this PE advertises for
 // a local MAC after takeover, including any increase upon restoration, or 0
-// for a MAC it did not take over. The EVPN exporter reads it for
-// each RT2 it pushes.
+// for a MAC it did not take over. This read leaves the claim unchanged.
 func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 	return a.evpn.mobility.sequence(macDPKey{bdID: bdID, mac: mac.String()})
 }
@@ -199,38 +198,40 @@ func (t *mobilityTable) sequence(mk macDPKey) uint32 {
 
 // RecordRestoredMACSeq updates the current claim synchronously.
 func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) {
-	if record, _, ok := a.PrepareMACSeq(bdID, mac, oldSeq); ok && record != nil {
+	if seq, record, _, ok := a.PrepareMACSeq(bdID, mac, false); ok && seq == oldSeq && record != nil {
 		record(newSeq)
 	}
 }
 
-// PrepareMACSeq pauses installation while a winning remote route writes
-// the FDB. A claim is fresh until a route carries its number. Call record
-// on each successful install, even if the number stayed the same. It can
-// advance only this learn. Neither call takes evpnMu.
-func (a *Applier) PrepareMACSeq(bdID uint16, mac net.HardwareAddr, seq uint32) (record func(uint32) bool, fresh, ok bool) {
+// PrepareMACSeq snapshots the sequence and its learn under seqMu. A MAC-only
+// attempt uses up the right to raise it even if the cap or an error stops
+// publication. Repairs and MAC+IP routes only read the claim. A winning
+// remote FDB write pauses both installation and write-back.
+func (a *Applier) PrepareMACSeq(bdID uint16, mac net.HardwareAddr, macOnly bool) (seq uint32, record func(uint32) bool, fresh, ok bool) {
 	t := a.evpn.mobility
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
 	t.seqMu.Lock()
 	claim, held := t.seqs[mk]
-	t.seqMu.Unlock()
-	if !held || claim.seq != seq || claim.displacing {
-		return nil, false, !claim.displacing
+	fresh = macOnly && claim.takeover
+	if fresh {
+		claim.takeover = false
+		t.seqs[mk] = claim
 	}
-	return func(installed uint32) bool {
+	t.seqMu.Unlock()
+	if !held || claim.displacing {
+		return claim.seq, nil, false, !claim.displacing
+	}
+	return claim.seq, func(installed uint32) bool {
 		t.seqMu.Lock()
 		defer t.seqMu.Unlock()
-		if t.seqs[mk] != claim {
+		current := t.seqs[mk]
+		if current != claim || installed <= current.seq {
 			return false
 		}
-		raised := installed > seq
-		if raised {
-			claim.seq = installed
-		}
-		claim.installed = true
-		t.seqs[mk] = claim
-		return raised
-	}, !claim.installed, true
+		current.seq = installed
+		t.seqs[mk] = current
+		return true
+	}, fresh, true
 }
 
 // ClaimLocalMAC is how a MAC seen on a local port takes the place of the

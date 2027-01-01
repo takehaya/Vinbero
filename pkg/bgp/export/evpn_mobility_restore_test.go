@@ -6,14 +6,15 @@ import (
 	"testing"
 )
 
-func (m fakeMobility) PrepareMACSeq(_ uint16, mac net.HardwareAddr, oldSeq uint32) (func(uint32) bool, bool, bool) {
-	return func(newSeq uint32) bool {
+func (m fakeMobility) PrepareMACSeq(_ uint16, mac net.HardwareAddr, macOnly bool) (uint32, func(uint32) bool, bool, bool) {
+	oldSeq := m[mac.String()]
+	return oldSeq, func(newSeq uint32) bool {
 		if m[mac.String()] != oldSeq || newSeq <= oldSeq {
 			return false
 		}
 		m[mac.String()] = newSeq
 		return true
-	}, true, true
+	}, macOnly && oldSeq > 0, true
 }
 
 func TestAutoESIRestoredSequence(t *testing.T) {

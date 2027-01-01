@@ -755,8 +755,11 @@ GoBGP は MAC の移動を判定するとき、MAC と Ethernet Tag が一致し
 - tc モードで bridge の学習通知を受けて remote FDB entry を引き継ぐとき、local entry の書き込みに失敗すると、applier は元の entry を書き戻します。
   移動時には、受信した値と自 PE が以前に使った値の最大値に 1 を足した sequence number を使います。
   GoBGP も広告時に同じ MAC、tag、VPN の経路を確認します。
-  通常の port で GoBGP が MAC だけの RT2 の sequence number を引き上げられるのは、引き継いだ経路を最初に登録するときの 1 回だけです。
-  自 PE はその学習が続く間、移動回数を増やさずに新しい値を使います。
+  通常の port では、引き継ぎ後に初めて MAC だけの RT2 を広告しようとしたときに限り、GoBGP が sequence number を引き上げられます。
+  自 PE はその学習が続く間、移動回数を増やさずに引き上げ後の値を使います。
+  一時的なエラーや bridge domain の `max_prefixes` の上限で初回の広告ができなかった場合、自 PE は通常の経路追加として再試行します。
+  再試行までに別の PE が sequence number を引き上げると、GoBGP は経路の追加を拒否するため、自 PE は次の引き継ぎまで MAC だけの RT2 を広告できません。
+  その間も他の PE は MAC+IP 経路または flooding でホストに到達できます。
   segment の自動広告を有効にした PE 同士が同じ 0 以外の ESI を使う場合は最大値を引き継ぎ、どの経路にも community がなければ付けません。
   双方の ESI が 0 でも、別の回線からの広告である可能性があります。
   - resubscribe や bind 後の bridge FDB 再読み込みだけでは、すでに移動済みのエントリが残っている可能性があるため MAC を引き継ぎません。
