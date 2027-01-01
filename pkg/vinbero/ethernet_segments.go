@@ -306,8 +306,14 @@ func (s *EthernetSegments) displaceLocked(esi [bpf.ESILen]byte, r dfResult, prev
 		// the same address again does not.
 		if r.manual {
 			c.displaced = [16]byte{}
-			s.operatorDF[esi] = c
 		}
+		// The election may have overwritten an uncommitted DF left
+		// behind when both saving and undoing a command failed.
+		if c.armed != nil && *c.armed != c.recorded {
+			df := c.recorded
+			c.armed = &df
+		}
+		s.operatorDF[esi] = c
 		return [16]byte{}
 	}
 	armed := c.armed

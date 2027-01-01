@@ -1069,6 +1069,9 @@ func TestLegacyDFProvenance(t *testing.T) {
 			}
 		}
 	}
+	t.Run("same address after undo failure", func(t *testing.T) {
+		checkDFProvenance(t, "armed", false, false, "undo failed", "ok", "same address")
+	})
 	t.Run("hold", testLegacyDFManualRestoration)
 }
 
@@ -1198,6 +1201,18 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 		}
 	}
 	check()
+	if op == "same address" {
+		// The first election restores the recorded address, so the
+		// replacement is owed only when that peer withdraws.
+		route := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, netip.AddrFrom16(old).String())}
+		a.Apply(route)
+		want = old
+		check()
+		route.IsWithdraw = true
+		a.Apply(route)
+		want, mark, wantLogs = local.As16(), old, 1
+		check()
+	}
 	// Even after both save and undo failed, the next real election
 	// must report the original choice once. A replay cannot log twice.
 	if mark == ([16]byte{}) && recorded != ([16]byte{}) {
