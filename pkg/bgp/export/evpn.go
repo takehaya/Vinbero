@@ -363,6 +363,7 @@ func (e *EVPNExporter) ConfigureESLinks(esi esiID, rd string, localPE [16]byte, 
 		e.links[esi] = d
 	}
 	e.cancelEarlyLocked(esi)
+	d.resume = false
 	d.want = esAdvert{rd: rd, localPE: src, rfc: rfc}
 	d.policy = policy
 	if auto {

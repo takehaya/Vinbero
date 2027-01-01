@@ -14,6 +14,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
@@ -162,6 +163,12 @@ func testResumeLinkDF(t *testing.T, automatic bool) {
 		t.Fatal("restored automatic segment routes with export disabled")
 	}
 	records[0].DFElection = "rfc7432"
+	cfg := &config.Config{}
+	wait := 3 * time.Second
+	if automatic {
+		wait = 200 * time.Millisecond
+		cfg.BGP.Global.EVPNDFWait = wait
+	}
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
 		t.Skipf("BPF collection load failed (needs sudo): %v", err)
@@ -178,7 +185,7 @@ func testResumeLinkDF(t *testing.T, automatic bool) {
 	synctest.Test(t, func(t *testing.T) {
 		adv, loc, lg := new(resumedRT4s), locator.NewManager(), zap.NewNop()
 		bc := bgpComponents{
-			applier:      apply.NewApplier(ops, loc, vrfbgp.NewManager(), resumeFIB{}, "LOC1", 65000, lg),
+			applier:      apply.NewApplier(ops, loc, vrfbgp.NewManager(), resumeFIB{}, "LOC1", 65000, lg, applierOptions(cfg, nil, nil)...),
 			evpnExporter: export.NewEVPNExporter(adv, ops, loc, "fc00:1::1", lg),
 		}
 		defer bc.applier.Close()
@@ -205,16 +212,21 @@ func testResumeLinkDF(t *testing.T, automatic bool) {
 		check(0, false)
 		for i := 1; i <= 2; i++ {
 			e.CircuitPortChanged(7, true)
-			check(i, false)
+			// The first advertisement at boot still needs discovery.
+			// After losing its ready rank, the sole PE resumes at once.
+			check(i, i == 2)
 			if i == 1 {
 				time.Sleep(4 * time.Second)
 				synctest.Wait()
 				check(i, false)
 				start()
+				time.Sleep(wait - time.Millisecond)
+				synctest.Wait()
+				check(i, false)
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				check(i, true)
 			}
-			time.Sleep(3 * time.Second)
-			synctest.Wait()
-			check(i, true)
 			e.CircuitPortChanged(7, false)
 			check(i, false)
 		}

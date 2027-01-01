@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mcuadros/go-defaults"
 	"gopkg.in/yaml.v3"
@@ -455,6 +456,9 @@ type BGPGlobalConfig struct {
 	// bridge domain is advertised as an EVPN RT2 (MAC/IP) without an explicit
 	// BgpRouteService call. Shares NextHop with the L3VPN path. Defaults to false.
 	EVPNAutoAdvertise bool `yaml:"evpn_auto_advertise,omitempty" default:"false"`
+	// EVPNDFWait overrides the three-second RFC 7432 election wait.
+	// Omission and an explicitly invalid zero must remain distinct.
+	EVPNDFWait time.Duration `yaml:"evpn_df_wait,omitempty" default:"3s"`
 	// NextHop is the BGP next hop the auto-advertise path stamps on routes it
 	// originates: this PE's own reachable IPv6 address (its loopback). Required
 	// when auto_advertise is on. It must NOT be a locator base -- a locator
@@ -842,6 +846,11 @@ func Load(s string) (*Config, error) {
 	}
 	if err := doc.Decode(&cfg); err != nil {
 		return nil, err
+	}
+	// An omitted wait kept the default above. Only the file can distinguish
+	// an explicit zero from an unset field in a programmatic Config.
+	if cfg.BGP.Global.EVPNDFWait <= 0 {
+		return nil, fmt.Errorf("bgp.global.evpn_df_wait must be a positive duration")
 	}
 	// bgp.peers[] elements do not exist during the pre-unmarshal
 	// SetDefaults call, so their `default:` tags need a targeted second
