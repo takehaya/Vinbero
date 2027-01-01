@@ -1,12 +1,30 @@
 package vinbero
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/config"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestEmptyPluginSlotList(t *testing.T) {
+	for _, value := range []string{"", "null", "~", "[]", `"null"`, "{}"} {
+		cfg, err := config.Load("settings:\n  empty_plugin_slots: " + value + "\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		core, logs := observer.New(zap.WarnLevel)
+		if got := dataPlaneConstants(cfg, zap.New(core)); !maps.Equal(got, cfg.BpfConstants()) {
+			t.Errorf("empty_plugin_slots %q changed the defaults", value)
+		}
+		wantWarning := value == `"null"` || value == "{}"
+		if (logs.Len() != 0) != wantWarning {
+			t.Errorf("empty_plugin_slots %q: got %v, want warning=%t", value, logs.All(), wantWarning)
+		}
+	}
+}
 
 func TestEmptyPluginSlots(t *testing.T) {
 	cfg, err := config.Load(`

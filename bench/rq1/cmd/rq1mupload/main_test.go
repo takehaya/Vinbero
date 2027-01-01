@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -166,21 +167,58 @@ func TestExpectedStateAndStartBarrier(t *testing.T) {
 	}
 }
 
+func sourcePort(t *testing.T) int32 {
+	t.Helper()
+	listener, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := int32(listener.Addr().(*net.TCPAddr).Port)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+// GoBGP opens its own listener. If another process took the port in
+// between, start a fresh speaker before configuring the receiving peer.
+func startTestSource(t *testing.T, ctx context.Context, port int32) (*gobgp.Session, int32) {
+	t.Helper()
+	for attempt := 1; ; attempt++ {
+		if port == 0 {
+			port = sourcePort(t)
+		}
+		source := gobgp.NewSession(zap.NewNop())
+		err := source.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.2", ListenPort: port})
+		if err == nil {
+			t.Cleanup(func() { _ = source.Stop(ctx) })
+			return source, port
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || attempt == 10 {
+			t.Fatalf("source listen attempt %d: %v", attempt, err)
+		}
+		port = 0
+	}
+}
+
+func TestSourceRetriesBusyPort(t *testing.T) {
+	held, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	busy := int32(held.Addr().(*net.TCPAddr).Port)
+	_, port := startTestSource(t, context.Background(), busy)
+	if port == busy {
+		t.Fatalf("source used occupied port %d", port)
+	}
+}
+
 // A real TCP peer checks the instrument's replacement semantics independently
 // of the controller: one received path per prefix, new TEID, and intact VPN SID.
 func TestLiveRouteReplacements(t *testing.T) {
 	ctx := context.Background()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
-	source := gobgp.NewSession(zap.NewNop())
-	if err := source.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.2", ListenPort: int32(port)}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = source.Stop(ctx) })
+	source, port := startTestSource(t, ctx, 0)
 	if err := source.AddPeer(ctx, bgp.PeerConfig{Neighbor: "127.0.0.1", PeerASN: 65100, Passive: true, Families: []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyVPNv4}}); err != nil {
 		t.Fatal(err)
 	}
@@ -446,17 +484,7 @@ func TestFixedAndTriggerRouteBounds(t *testing.T) {
 
 func TestVPNv4LoadOverRealSession(t *testing.T) {
 	ctx := context.Background()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
-	source := gobgp.NewSession(zap.NewNop())
-	if err := source.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.2", ListenPort: int32(port)}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = source.Stop(ctx) })
+	source, port := startTestSource(t, ctx, 0)
 	if err := source.AddPeer(ctx, bgp.PeerConfig{Neighbor: "127.0.0.1", PeerASN: 65100, Passive: true, Families: []bgp.Family{bgp.FamilyVPNv4}}); err != nil {
 		t.Fatal(err)
 	}

@@ -24,27 +24,37 @@ func pendingLiveSpeaker(t *testing.T, cfg *config.Config, res *netresource.Resou
 	t.Helper()
 	ctx := context.Background()
 	lg := zap.NewNop()
-	pol, err := prepareBootBGPPolicies(cfg, res, lg)
-	if err != nil {
-		t.Fatalf("prepareBootBGPPolicies: %v", err)
-	}
-	plan, err := prepareBootBGPPeers(cfg, false, res, pol, fakeBootProber{}, lg)
-	if err != nil {
-		t.Fatalf("prepareBootBGPPeers: %v", err)
-	}
-	port := freeLoopbackPort(t)
-	hub := gobgp.NewSession(lg)
-	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: port, DeferListen: true}); err != nil {
-		t.Fatalf("speaker Start: %v", err)
-	}
-	t.Cleanup(func() { _ = hub.Stop(context.Background()) })
-	peerSrv := server.NewBgpPeerServer(hub, res, lg)
-	if err := applyBootBGPPolicies(ctx, hub, pol); err != nil {
-		t.Fatalf("applyBootBGPPolicies: %v", err)
-	}
-	if err := applyBootBGPPeersThenListen(ctx, hub, plan, peerSrv, nil, lg); err != nil {
-		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
-	}
+	var hub *gobgp.Session
+	var peerSrv *server.BgpPeerServer
+	var pol *bootBGPPolicyPlan
+	port := withBGPListenPort(t, 0, func(port int32) error {
+		// Applying a plan records which peers and ranges must wait. Rebuild
+		// it with the session if another listener took the port.
+		var err error
+		pol, err = prepareBootBGPPolicies(cfg, res, lg)
+		if err != nil {
+			t.Fatalf("prepareBootBGPPolicies: %v", err)
+		}
+		plan, err := prepareBootBGPPeers(cfg, false, res, pol, fakeBootProber{}, lg)
+		if err != nil {
+			t.Fatalf("prepareBootBGPPeers: %v", err)
+		}
+		hub = gobgp.NewSession(lg)
+		if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: port, DeferListen: true}); err != nil {
+			t.Fatalf("speaker Start: %v", err)
+		}
+		peerSrv = server.NewBgpPeerServer(hub, res, lg)
+		if err := applyBootBGPPolicies(ctx, hub, pol); err != nil {
+			_ = hub.Stop(ctx)
+			t.Fatalf("applyBootBGPPolicies: %v", err)
+		}
+		if err := applyBootBGPPeersThenListen(ctx, hub, plan, peerSrv, nil, lg); err != nil {
+			_ = hub.Stop(ctx)
+			return err
+		}
+		return nil
+	})
+	t.Cleanup(func() { _ = hub.Stop(ctx) })
 	return hub, peerSrv, pol, port
 }
 

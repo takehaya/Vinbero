@@ -129,6 +129,7 @@ settings:
 ```
 
 `vinberod` は起動時に、空の plugin slot ごとにパケットの扱いを決めます。同じ `map_type` と `slot` を使う全 VRF の entry に適用し、plugin の登録を解除しても設定は残ります。`endpoint` は 32〜63、`headend_v4` と `headend_v6` はそれぞれ 16〜31 を指定できます。組ごとに最初の有効な設定を使い、重複や不正な項目は 0 から数えた位置を警告に出して読み飛ばします。
+`empty_plugin_slots:` の値を空欄にするか、`null` または `[]` を指定すると、警告は出ず、すべての slot で `auto` を使います。
 
 - `auto`（省略時）は、入口の SID と global VRF の L3 headend で受信ポートの FIB を引きます。そのまま転送されそうなパケットは drop し、それ以外は SID なら後続の headend 判定へ、headend なら Linux へ渡します。tenant VRF の L3 headend では FIB を引かず Linux へ渡します。
 - `drop` は FIB を引かずに破棄します。統計が有効なら `SLOT_EMPTY_DROP` に数えます。

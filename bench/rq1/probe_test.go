@@ -8,6 +8,7 @@ package benchrq1
 // sampling density and recover a route change injected at a known instant.
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func loopback(port uint16) netip.AddrPort {
@@ -34,15 +37,7 @@ func TestSenderRejectsUnrepresentableRate(t *testing.T) {
 }
 
 func TestSenderDoesNotWaitForSampleOutsideDuration(t *testing.T) {
-	r, err := NewReceiver("test", loopback(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Stop()
-	port, err := r.LocalPort()
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, port := loopbackReceiver(t, "test")
 	s, err := NewSender(SenderConfig{Target: loopback(port), Rate: 1, Duration: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -56,20 +51,36 @@ func TestSenderDoesNotWaitForSampleOutsideDuration(t *testing.T) {
 	}
 }
 
-// freePort asks the kernel for an unused UDP port by binding one and closing it.
-func freePort(t *testing.T) uint16 {
+// Keep the socket that the kernel chose the port for until the test stops it.
+func loopbackReceiver(t *testing.T, name string) (*Receiver, uint16) {
 	t.Helper()
-	r, err := NewReceiver("probe", loopback(0))
+	r, err := NewReceiver(name, loopback(0))
 	if err != nil {
 		t.Fatalf("NewReceiver: %v", err)
 	}
+	t.Cleanup(r.Stop)
+	// NewReceiver enables reuse. Keep the old and new endpoints on
+	// distinct ports even when the other socket also allows reuse.
+	if err := unix.SetsockoptInt(r.fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 0); err != nil {
+		t.Fatal(err)
+	}
 	port, err := r.LocalPort()
 	if err != nil {
-		r.Stop()
 		t.Fatalf("LocalPort: %v", err)
 	}
-	r.Stop()
-	return port
+	return r, port
+}
+
+func TestProbeReceiverKeepsPort(t *testing.T) {
+	_, port := loopbackReceiver(t, "probe")
+	other, err := NewReceiver("other", loopback(port))
+	if err == nil {
+		other.Stop()
+		t.Fatalf("another receiver claimed probe port %d", port)
+	}
+	if !errors.Is(err, unix.EADDRINUSE) {
+		t.Fatalf("bind probe port %d: %v", port, err)
+	}
 }
 
 // TestRQ1ProbeRate measures the sample density the instrument reaches on this
@@ -78,11 +89,7 @@ func freePort(t *testing.T) uint16 {
 func TestRQ1ProbeRate(t *testing.T) {
 	for _, rate := range []int{10_000, 50_000, 100_000, 200_000} {
 		t.Run(fmt.Sprintf("rate-%d", rate), func(t *testing.T) {
-			port := freePort(t)
-			recv, err := NewReceiver("a", loopback(port))
-			if err != nil {
-				t.Fatalf("NewReceiver: %v", err)
-			}
+			recv, port := loopbackReceiver(t, "a")
 			var wg sync.WaitGroup
 			wg.Add(1)
 			go func() {
@@ -145,11 +152,7 @@ func TestRQ1ProbeRate(t *testing.T) {
 // must be monotonic in arrival order and close to the send instant on loopback,
 // where the true one-way delay is microseconds.
 func TestRQ1ProbeTimestamps(t *testing.T) {
-	port := freePort(t)
-	recv, err := NewReceiver("a", loopback(port))
-	if err != nil {
-		t.Fatalf("NewReceiver: %v", err)
-	}
+	recv, port := loopbackReceiver(t, "a")
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -227,18 +230,8 @@ func TestRQ1ProbeTimestamps(t *testing.T) {
 // is retargeted mid-run, which is what a converged route change looks like from
 // the traffic's point of view.
 func TestRQ1ProbeAnalyze(t *testing.T) {
-	portOld := freePort(t)
-	portNew := freePort(t)
-
-	oldRecv, err := NewReceiver("pe-old", loopback(portOld))
-	if err != nil {
-		t.Fatalf("NewReceiver old: %v", err)
-	}
-	newRecv, err := NewReceiver("pe-new", loopback(portNew))
-	if err != nil {
-		oldRecv.Stop()
-		t.Fatalf("NewReceiver new: %v", err)
-	}
+	oldRecv, portOld := loopbackReceiver(t, "pe-old")
+	newRecv, portNew := loopbackReceiver(t, "pe-new")
 
 	var wg sync.WaitGroup
 	wg.Add(2)

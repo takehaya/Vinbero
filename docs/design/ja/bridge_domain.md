@@ -221,11 +221,15 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 End.DT2 がリモート MAC を学習するには、フレームの外側送信元がその BD の逆引きキーと一致する必要があります。EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きキーとして書き込みます。SID Structure がない場合は `/48` の locator とみなします。RT3 は flood slot だけを用意し、逆引きキーは書き込みません。
 
-End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは MAC を学習しません。そのフレームは segment 上のホストから届いた可能性があり、この PE にとってローカルなホストだからです。このような運用者 peer が配下の single-homed ホストの RT2 を送らなくても、End.DT2 が受信フレームの送信元 unicast MAC を学習できます。それまではそのホスト宛てのフレームを flood します。segment を共有しない peer からの BUM フレームなら End.DT2M も学習できます。
+End.DT2M は、split horizon で除外する port が 1 つでもあれば送信元 MAC を学習しません。そのフレームは segment 上のホストから届いた可能性があり、この PE にとってローカルなホストだからです。segment を共有する運用者 peer は、配下の single-homed ホストの RT2 を送らないことがあります。その場合も End.DT2 は受信フレームの送信元 unicast MAC を学習できます。それまではそのホスト宛てのフレームを flood します。segment を共有しない peer からの BUM フレームなら End.DT2M も学習できます。
 
-End.DT2U でも同じ segment の別の PE からホストのフレームが届くことがあります。
-動的な local entry に記録した回線で `--auto-esi-routes` が有効で、外側の送信元がその segment の RT4 で分かるメンバーと一致すれば、ローカルで学習してから 30 秒未満の entry を残します。
+複数の segment を持つ BD でポート表を作れないときは、先頭の segment の判定を BD 全体に適用します。
+AC が 32 個を超える場合、segment が 8 個を超える場合、または AC の VLAN ID が不揃いな場合がこれに当たります。
+そのため、別の segment のメンバーから届いた BUM フレームが学習の対象になることがあります。
+End.DT2M と End.DT2U は、最後にローカルで学習してから 30 秒未満の動的な local entry を次の条件で残します。
+記録した回線で `--auto-esi-routes` が有効で、外側の送信元がその回線の segment の RT4 メンバーと一致する場合です。
 この期間を延ばすのは、tc モードで bridge の FDB を読み直したときも含め、ローカルで学習したときだけです。
+この条件で entry を残した場合も、内側の送信元 MAC と宛先 MAC が同じなら End.DT2M はそのフレームを flood します。
 
 End.DT2 で MAC を学習させるには、送信側 PE で `source_locator` と `default_locator` の base を揃えてください。値が異なっていても、vinberod は警告を出したうえで経路を広告できます。受信側では、フレームの送信元が逆引きキーと一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 

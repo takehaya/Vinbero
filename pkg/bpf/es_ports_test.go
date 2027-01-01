@@ -400,6 +400,62 @@ func TestXDPProgEndDT2MLearnsNotFromAPEOnTheSegment(t *testing.T) {
 	}
 }
 
+// Nine segments exceed the port table. ES-1 decides forwarding, but the
+// local source belongs to ES-2. Only a member of ES-2 should keep it local.
+func TestXDPProgEndDT2MSharedSourceBeyondPortTable(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	c := newEsPortCase(t, h)
+	m := h.mapOps
+	for i := 0; i <= bdEsMaxESIs; i++ {
+		id := [ESILen]byte{0, byte(i + 1)}
+		es := NewEsiEntry(EsiConfig{LocalAttached: true, LocalPeSrcAddr: c.local, DfPeSrcAddr: c.local})
+		es.SetAutoESIRoutes(true)
+		must(t, "automatic segment", m.CreateEsi(id, es))
+		must(t, "circuit", m.CreateHeadendL2(uint32(11+i), 100, headendL2TestEntry(100), id))
+	}
+	peer := headendL2TestEntry(0)
+	peer.SrcAddr = c.local
+	must(t, "remote peer", m.CreateBdPeer(100, 0, peer, [ESILen]byte{}, c.sender, true))
+	second := [ESILen]byte{0, 2}
+	must(t, "member of ES-2", m.CreateEsiPeer(second, c.sender))
+	h.createFdbEntry(100, net.HardwareAddr{0, 0, 0, 0, 0, 2}, 11)
+	key := buildFdbKey(100, net.HardwareAddr{0, 0, 0, 0, 0, 1})
+	for _, member := range []bool{true, false} {
+		if !member {
+			must(t, "withdraw RT4", m.DeleteEsiPeer(second, c.sender))
+		}
+		for _, noSRH := range []bool{false, true} {
+			before := FdbEntry{Oif: 12, PeerIndex: 100, BdId: 100, LastSeen: CurrentKtimeNs()}
+			must(t, "learn on ES-2", h.objs.FdbMap.Put(key, &before))
+			if ret, _ := h.run(c.frame(t, noSRH)); ret != XDP_REDIRECT {
+				t.Fatalf("noSRH %t, member %t: action %d, want redirect", noSRH, member, ret)
+			}
+			// When both MACs match, the previous remote learn made
+			// this a flood. Keeping the row must not redirect it.
+			if member {
+				pkt := c.frame(t, noSRH)
+				inner := ethHeaderLen + ipv6HeaderLen
+				if !noSRH {
+					inner += srhBaseLen + ipv6AddrLen
+				}
+				copy(pkt[inner:inner+6], pkt[inner+6:inner+12])
+				delta := statDelta(t, h)
+				if ret, _ := h.run(pkt); ret != XDP_DROP || delta("L2_NO_FLOOD_DROP") != 1 {
+					t.Errorf("noSRH %t: matching MACs: action %d, want flood without a target", noSRH, ret)
+				}
+			}
+			var got FdbEntry
+			must(t, "read source", h.objs.FdbMap.Lookup(key, &got))
+			if member && got != before {
+				t.Errorf("noSRH %t: member changed local row from %+v to %+v", noSRH, before, got)
+			}
+			if !member && (got.IsRemote != 1 || got.PeerIndex != 0) {
+				t.Errorf("noSRH %t: missed move after RT4 withdrawal: %+v", noSRH, got)
+			}
+		}
+	}
+}
+
 // The sender's reverse entry names ES-1, which it shares with this PE. In a
 // BD with per-port verdicts, once RT4 lists it on ES-1, RT4 alone decides:
 // ES-2, which it does not share, keeps its ports. Without RT4 the reverse
@@ -422,6 +478,60 @@ func TestXDPProgEndDT2MReverseEntryDefersToRT4(t *testing.T) {
 		}
 		if ret != want {
 			t.Fatalf("RT4 %v: unicast to ES-2's port: action %d, want %d", rt4, ret, want)
+		}
+	}
+}
+
+// The same malformed SRH must have the same drop reason even if split
+// horizon or the DF check would have excluded every port.
+func TestXDPProgEndDT2MSRHFilter(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	c := newEsPortCase(t, h, [ESILen]byte{0, 0xe1, 1})
+	c.df(t, c.es1, c.other)
+	const srh = ethHeaderLen + ipv6HeaderLen
+	for _, esDrop := range []string{"NON_DF_DROP", "SPLIT_HORIZON_RX"} {
+		if esDrop == "SPLIT_HORIZON_RX" {
+			must(t, "sender on ES-1", h.mapOps.CreateEsiPeer(c.es1, c.sender))
+		}
+		for _, tc := range []struct {
+			name, reason string
+			nh, sl, last byte
+			shortPayload bool
+			shortFrame   bool
+		}{
+			{name: "Segments Left", reason: "SEGMENTS_LEFT_DROP", nh: 143, sl: 1},
+			{name: "SL before protocol", reason: "SEGMENTS_LEFT_DROP", nh: 41, sl: 1},
+			{name: "Next Header", reason: "DECAP_PROTO_DROP", nh: 41},
+			{name: "protocol before length", reason: "DECAP_PROTO_DROP", nh: 41, last: 1},
+			{name: "Last Entry", reason: "PKT_PARSE_DROP", nh: 143, last: 1},
+			{name: "Payload Length", reason: "PKT_PARSE_DROP", nh: 143, shortPayload: true},
+			{name: "truncated list", reason: "PKT_PARSE_DROP", nh: 143, shortFrame: true},
+			{name: "valid Ethernet", reason: esDrop, nh: 143},
+		} {
+			t.Run(esDrop+"/"+tc.name, func(t *testing.T) {
+				pkt := c.frame(t, false)
+				pkt[srh], pkt[srh+3], pkt[srh+4] = tc.nh, tc.sl, tc.last
+				const short = srhBaseLen + ipv6AddrLen - 1
+				if tc.shortPayload {
+					pkt[ethHeaderLen+5] = short
+				}
+				if tc.shortFrame {
+					pkt = pkt[:srh+short]
+				}
+				delta := statDelta(t, h)
+				if ret, out := h.run(pkt); ret != XDP_DROP || !bytes.Equal(pkt, out) {
+					t.Fatalf("action %d, changed %v, want DROP before decap", ret, !bytes.Equal(pkt, out))
+				}
+				for _, name := range []string{"DROP", "SEGMENTS_LEFT_DROP", "DECAP_PROTO_DROP", "PKT_PARSE_DROP", "NON_DF_DROP", "SPLIT_HORIZON_RX"} {
+					var want uint64
+					if name == "DROP" || name == tc.reason {
+						want = 1
+					}
+					if got := delta(name); got != want {
+						t.Errorf("%s +%d, want +%d", name, got, want)
+					}
+				}
+			})
 		}
 	}
 }

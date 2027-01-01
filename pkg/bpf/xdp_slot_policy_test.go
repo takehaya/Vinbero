@@ -122,12 +122,15 @@ func checkEmptyPacket(t *testing.T, h *xdpTestHelper, port uint32, name string, 
 	}
 }
 
-// The same local SID selects two slots in turn. Only linux bypasses the
-// covering headend. The headend's drop policy survives registration and removal.
+// Only linux bypasses the covering headend. A registered program runs
+// before the empty-slot policy, which applies again after removal.
 func TestXDPProgEmptySlotCoverAndReuse(t *testing.T) {
 	port := slotEmptyEnv(t)
 	h := newXDPTestHelperWithConstants(t, map[string]any{
-		"enable_stats": uint8(1), "empty_endpoint_slots": uint64(2), "empty_headend_v6_slots": uint64(1),
+		"enable_stats":           uint8(1),
+		"empty_endpoint_slots":   uint64(2 | 1<<4),
+		"empty_headend_v4_slots": uint64(1),
+		"empty_headend_v6_slots": uint64(1),
 	})
 	dst := net.ParseIP("fd00:5e::1")
 	pkt, err := buildSRv6Packet(net.ParseIP("2001:db8:1::1"), dst, []net.IP{net.ParseIP("fd00:1::9"), dst}, 1)
@@ -139,17 +142,30 @@ func TestXDPProgEmptySlotCoverAndReuse(t *testing.T) {
 	must(t, "remove SID", h.mapOps.DeleteSidFunction(sid, OwnerRPC))
 	h.createSidFunction(sid, EndpointPluginBase)
 	checkEmptyPacket(t, h, port, "linux skips headend", pkt, false, true)
-	// Exercise a real program in the headend slot, whose empty action is drop.
 	must(t, "remove SID", h.mapOps.DeleteSidFunction(sid, OwnerRPC))
 	pass := newSlotFloorProgram(t)
-	for range 2 {
-		must(t, "register", h.mapOps.RegisterPlugin(MapTypeHeadendV6, HeadendPluginBase, pass.FD()))
-		if ret, _ := h.runOnIfindex(pkt, port); ret != XDP_PASS {
-			t.Fatalf("occupied slot: action %d", ret)
+	checkReuse := func(kind string, slot uint32, pkt []byte) {
+		t.Helper()
+		for range 2 {
+			must(t, "register", h.mapOps.RegisterPlugin(kind, slot, pass.FD()))
+			if ret, _ := h.runOnIfindex(pkt, port); ret != XDP_PASS {
+				t.Fatalf("occupied %s slot %d: action %d", kind, slot, ret)
+			}
+			must(t, "unregister", h.mapOps.UnregisterPlugin(kind, slot))
+			checkEmptyPacket(t, h, port, kind+" empty again", pkt, true, true)
 		}
-		must(t, "unregister", h.mapOps.UnregisterPlugin(MapTypeHeadendV6, HeadendPluginBase))
-		checkEmptyPacket(t, h, port, "empty again", pkt, true, true)
 	}
+	checkReuse(MapTypeHeadendV6, HeadendPluginBase, pkt)
+	must(t, "remove covering entry", h.mapOps.DeleteHeadendV6In(0, "fd00:5e::/64", OwnerRPC))
+	h.createSidFunction(sid, EndpointPluginBase+2)
+	checkReuse(MapTypeEndpoint, EndpointPluginBase+2, pkt)
+	noSRH, err := buildEncapsulatedPacketNoSRH(net.ParseIP("2001:db8:1::1"), dst, net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), innerTypeIPv4)
+	must(t, "build no SRH", err)
+	checkReuse(MapTypeEndpoint, EndpointPluginBase+2, noSRH)
+	must(t, "install IPv4", h.mapOps.CreateHeadendV4In(0, "10.95.0.1/32", &HeadendEntry{Mode: HeadendPluginBase}, OwnerRPC))
+	v4, err := buildSimpleIPv4Packet(net.ParseIP("10.1.1.1"), net.ParseIP("10.95.0.1"))
+	must(t, "build IPv4", err)
+	checkReuse(MapTypeHeadendV4, HeadendPluginBase, v4)
 }
 
 // The ingress port belongs to a bridge. Only the bridge is in the VRF.
@@ -228,12 +244,24 @@ func TestXDPProgEmptySlotStackedVRF(t *testing.T) {
 // Exercise the error edge of all four context writers. A missing key in a
 // hash stands in for a failed lookup of the per-CPU array's single element.
 func TestXDPProgEmptySlotMissingContext(t *testing.T) {
+	// With linux, even an erroneous fallthrough to the policy would
+	// re-read the missing context and count the same parse drop.
+	for _, policy := range []string{"auto", "linux"} {
+		t.Run(policy, func(t *testing.T) {
+			checkMissingSlotContext(t, policy)
+		})
+	}
+}
+
+func checkMissingSlotContext(t *testing.T, policy string) {
 	spec, err := LoadBpf()
 	must(t, "load spec", err)
 	spec.Maps["tailcall_ctx_map"].Type = ebpf.PerCPUHash
 	must(t, "stats", spec.Variables["enable_stats"].Set(uint8(1)))
-	for _, name := range []string{"empty_endpoint_slots", "empty_headend_v4_slots", "empty_headend_v6_slots"} {
-		must(t, "set linux", spec.Variables[name].Set(uint64(2)))
+	if policy == "linux" {
+		for _, name := range []string{"empty_endpoint_slots", "empty_headend_v4_slots", "empty_headend_v6_slots"} {
+			must(t, "set linux", spec.Variables[name].Set(uint64(2)))
+		}
 	}
 	objs := &BpfObjects{}
 	must(t, "load dispatcher", spec.LoadAndAssign(objs, nil))
