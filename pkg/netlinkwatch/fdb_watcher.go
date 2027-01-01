@@ -1046,11 +1046,13 @@ func (w *FDBWatcher) applyNeighUpdate(update netlink.NeighUpdate, live bool) {
 // claim while a dynamic local entry is left.
 func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netlink.Neigh) {
 	mac := neigh.HardwareAddr
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	// A tc report can reclaim the MAC on this same port. Keep the
+	// freshness check and deletion together under learnTCHeld's lock.
 	if neigh.State&netlink.NUD_STALE != 0 && w.mapOps.LocalFdbSeen(bdID, mac, recentlySeen) {
 		return
 	}
-	w.localMu.Lock()
-	defer w.localMu.Unlock()
 	w.mu.RLock()
 	registered, ok := w.allowed[neigh.MasterIndex]
 	overlap := w.bridgeCount[bdID] > 1
