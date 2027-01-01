@@ -1110,6 +1110,10 @@ func (e *EVPNExporter) macPublicationLocked(key bgp.EVPNMACKey) (uint16, *bdStat
 // RT2, including a takeover that originally had sequence zero.
 func (e *EVPNExporter) restoredOriginLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin, seq uint32) rt2Origin {
 	if seq <= origin.seq {
+		// Import policy can strip the mobility community. Track the
+		// effective route for withdrawal, but keep the higher claim
+		// so the next announcement retries the requested sequence.
+		origin.seq = seq
 		return origin
 	}
 	mac, err := net.ParseMAC(key.MAC)

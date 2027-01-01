@@ -1828,6 +1828,11 @@ func TestTakeoverStopsBatchOnClaimChange(t *testing.T) {
 // live. The next FDB announcement must retry the new IRB attributes
 // even though neither the takeover sequence nor the ESI changed.
 func TestTakeoverRetriesIRBReplacement(t *testing.T) {
+	t.Run("learned", func(t *testing.T) { retryIRBReplacement(t, false) })
+	t.Run("neighbour outlives row", func(t *testing.T) { retryIRBReplacement(t, true) })
+}
+
+func retryIRBReplacement(t *testing.T, aged bool) {
 	h := newADHost(t, false)
 	h.mobility = fakeMobility{adMAC.String(): 2}
 	h.evpn = &installedSeq{h.a, 2}
@@ -1847,12 +1852,42 @@ func TestTakeoverRetriesIRBReplacement(t *testing.T) {
 		t.Fatal("failed replacement lost the previous advertisement")
 	}
 	h.a.macErr = nil
-	h.OnLocalMAC(100, adMAC, true)
-	h.OnLocalMAC(100, adMAC, true)
+	want := uint32(2)
+	if aged {
+		delete(h.entries, adMAC.String())
+		h.mobility = fakeMobility{}
+		h.WithdrawGoneMACs()
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		want = 0
+	} else {
+		h.OnLocalMAC(100, adMAC, true)
+		h.OnLocalMAC(100, adMAC, true)
+	}
 	if len(h.a.pushed) != 3 {
 		t.Fatalf("got %d successful pushes, want MAC, host and one replacement", len(h.a.pushed))
 	}
-	if r := h.a.pushed[2]; r.L3SRv6SID != cfg.L3Info.V4SID.String() || r.MobilitySeq != 2 {
+	if r := h.a.pushed[2]; r.L3SRv6SID != cfg.L3Info.V4SID.String() || r.MobilitySeq != want {
 		t.Fatalf("replacement SID %q, sequence %d", r.L3SRv6SID, r.MobilitySeq)
+	}
+}
+
+// A policy that replaces all extended communities can retain the
+// route targets but remove the requested mobility number.
+func TestTakeoverRetriesLowerInstalledSequence(t *testing.T) {
+	h := newADHost(t, false)
+	seqs := fakeMobility{adMAC.String(): 1}
+	h.mobility = seqs
+	installer := &installedSeq{h.a, 0}
+	h.evpn = installer
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	if got, ok := h.bds[100].advertisedHosts[h.kv]; !ok || got.seq != 0 || seqs[adMAC.String()] != 1 {
+		t.Fatalf("publication %+v, present %t, claims %v", got, ok, seqs)
+	}
+	installer.seq = 1
+	h.OnLocalMAC(100, adMAC, true)
+	h.OnLocalMAC(100, adMAC, true)
+	if len(h.a.pushed) != 3 || h.a.pushed[2].IPAddr != h.kv.IPAddr || h.bds[100].advertisedHosts[h.kv].seq != 1 {
+		t.Fatalf("expected one correction, got %d pushes and hosts %v", len(h.a.pushed), h.bds[100].advertisedHosts)
 	}
 }

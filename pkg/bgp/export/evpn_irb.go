@@ -370,7 +370,8 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	}
 	// A neighbour can outlive its learned row. Losing the claim alone
 	// never calls for rewriting an ordinary route with sequence zero.
-	if alreadyAdv && !force && (was == origin || !d.segment && was.esi == (esiID{}) && origin == (rt2Origin{})) {
+	keepSequence := !was.retryIRB && !d.segment && was.esi == (esiID{}) && origin == (rt2Origin{})
+	if alreadyAdv && !force && (was == origin || keepSequence) {
 		return nil
 	}
 	ip, err := netip.ParseAddr(key.IPAddr)

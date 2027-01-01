@@ -431,9 +431,10 @@ func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey)
 	case host && !d.segment && d.row != rowLearned:
 		// A plain neighbour can outlive the learned row. Retire the
 		// takeover used for deduplication without sending an UPDATE.
-		// The next claim must stand on its own.
+		// A pending IRB change belongs to the surviving neighbour.
 		if was, ok := st.advertisedHosts[key]; ok && was.esi == (esiID{}) && was.seq != 0 {
-			st.advertisedHosts[key] = rt2Origin{}
+			was.seq = 0
+			st.advertisedHosts[key] = was
 		}
 	}
 }

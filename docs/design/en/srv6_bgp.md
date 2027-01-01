@@ -774,6 +774,7 @@ After restarting `vinberod`, register each native plugin again with its original
   While the same local claim still holds, the PE records the new number and readvertises earlier routes for that MAC with it.
   This correction does not count as another move.
   If import policy rejects the route or the move would exceed 4,294,967,295, installation fails. The next FDB pass retries if the MAC still has a locally learned entry.
+  If policy removes the MAC Mobility community and GoBGP installs a lower sequence, the PE keeps the higher claim and retries it. A rejected IRB change is retried on the next announcement of the address, even if only the neighbour remains.
   With automatic segment export enabled, members of the same nonzero ESI reuse the highest sequence, leaving the community absent if all paths lack it.
   A peer advertising zero can represent another attachment even when this PE also advertises zero.
   - A replay of the bridge FDB after a resubscribe or bind never triggers a takeover because the bridge may still hold stale entries for hosts that moved away.
