@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.3](https://github.com/takehaya/Vinbero/compare/v0.2.2...v0.2.3) (2027-01-01)
+
+
+### 🐛 Bug Fixes
+
+* **cplane:** cap the pause between lease wakeups at one second ([c84c786](https://github.com/takehaya/Vinbero/commit/c84c786c46f29ebb5cc35b090cd42b438a1108c8))
+* **cplane:** pace lease wakeups by the cost of the last retry ([079c6c0](https://github.com/takehaya/Vinbero/commit/079c6c0da78f4d45d03545b7a529c93631b34632))
+* **cplane:** retry inherited declarations and watch shared MUP gate leases ([a443e9d](https://github.com/takehaya/Vinbero/commit/a443e9d3250b48d90aeeb10621c85d3c014fbe80))
+* **cplane:** wake waiting plugins when a headend lease is released ([d484ebf](https://github.com/takehaya/Vinbero/commit/d484ebf5f060447261558e0d9e27496f55eb5a40))
+* **cplane:** wake waiting plugins when a headend lease is released ([756dc65](https://github.com/takehaya/Vinbero/commit/756dc65635ecf20b358b8f65f83625e34cf16984))
+* **netlinkwatch:** keep a returning MAC through a late bridge expiry ([26eb8e2](https://github.com/takehaya/Vinbero/commit/26eb8e2f76776c86db5abe556a5cec3b6e5a9f5b))
+* **netlinkwatch:** keep a returning MAC through a late bridge expiry ([6a35ffd](https://github.com/takehaya/Vinbero/commit/6a35ffd16d1b8ae19cb3604d2e58551bd759ab6f))
+
 ## [0.2.2](https://github.com/takehaya/Vinbero/compare/v0.2.1...v0.2.2) (2027-01-01)
 
 A customer attached to two PEs now keeps receiving broadcasts when one of its links fails: the designated forwarder moves to the other PE.
