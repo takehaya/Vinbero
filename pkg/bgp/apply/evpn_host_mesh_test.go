@@ -325,8 +325,13 @@ func (m *segmentMesh) host(nh string, esi [bpf.ESILen]byte) []string {
 // the host's frames to via.
 func (m *segmentMesh) want(when string, via []string, routes ...[]string) {
 	m.t.Helper()
+	m.wantWithin(15*time.Second, when, via, routes...)
+}
+
+func (m *segmentMesh) wantWithin(timeout time.Duration, when string, via []string, routes ...[]string) {
+	m.t.Helper()
 	want := slices.Sorted(slices.Values(slices.Concat(routes...)))
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for {
 		got := m.routes(2)
 		var paths []string
@@ -376,10 +381,65 @@ func TestAutoESIHostMesh(t *testing.T) {
 	one, two := []string{sid1}, []string{sid2}
 	zero := [bpf.ESILen]byte{}
 
+	ageOnPE1 := func(m *segmentMesh, pe1 *esiSpeaker) {
+		m.t.Helper()
+		m.age(pe1)
+		if f, err := pe1.GetFdb(100, hw(m.t)); err != nil || f.IsRemote == 0 || f.Esi != testESI {
+			m.t.Fatalf("want PE2's row on PE1, got %+v, %v", f, err)
+		}
+		m.pass()
+		m.want("only PE2 advertises", both, m.host(meshNH2, testESI))
+	}
+	// Once PE1 leaves the segment, it must stay silent through PE2's
+	// link flap. An ESI-zero route from PE1 would look like a move.
+	checkRecovery := func(m *segmentMesh, pe2 *esiSpeaker, flush bool) {
+		m.t.Helper()
+		want := m.host(meshNH2, testESI)
+		m.want("PE1 left the segment", two, want)
+		if flush {
+			m.age(pe2)
+			want = want[1:] // only the neighbour survives the flap
+		}
+		m.do(func() { pe2.exp.CircuitPortChanged(7, false) })
+		m.want("PE2 withdrew", nil)
+		time.Sleep(5500 * time.Millisecond) // let PE1's repair worker run
+		if got := m.routes(2); len(got) != 0 {
+			m.t.Errorf("while PE2's link was down, PE3 received %v", got)
+		}
+		m.do(func() { pe2.exp.CircuitPortChanged(7, true) })
+		m.want("PE2 recovered", two, want)
+	}
+
 	for _, tc := range []struct {
 		name string
 		run  func(m *segmentMesh, pe1, pe2 *esiSpeaker)
 	}{
+		// PE1 still has the neighbour when PE2 loses its link. Give the
+		// repair worker two runs, with no frame or neighbour refresh.
+		{"quiet neighbour after peer link failure", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			ageOnPE1(m, pe1)
+			m.do(func() { pe2.exp.CircuitPortChanged(7, false) })
+			m.wantWithin(10*time.Second, "PE2 withdrew", one, m.host(meshNH1, testESI)[1:])
+		}},
+		{"quiet neighbour after circuit leaves segment", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			ageOnPE1(m, pe1)
+			m.do(func() { pe1.exp.CircuitChanged(7, 0, 100, zero, true) })
+			checkRecovery(m, pe2, true)
+		}},
+		{"quiet neighbour after circuit leaves segment, peer keeps row", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			ageOnPE1(m, pe1)
+			m.do(func() { pe1.exp.CircuitChanged(7, 0, 100, zero, true) })
+			checkRecovery(m, pe2, false)
+		}},
+		{"quiet neighbour after opt-out", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			ageOnPE1(m, pe1)
+			m.do(func() {
+				if err := pe1.exp.ConfigureES(testESI, "10.0.0.1:1", netip.MustParseAddr(meshNH1).As16(), false, false); err != nil {
+					m.t.Fatal(err)
+				}
+			})
+			checkRecovery(m, pe2, true)
+		}},
 		// The neighbour comes back alone, before the applier takes PE2's
 		// route. PE1's link is down, so only PE2 can deliver.
 		{"neighbour again on a lost circuit", func(m *segmentMesh, pe1, _ *esiSpeaker) {

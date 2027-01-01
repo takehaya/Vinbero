@@ -194,6 +194,9 @@ func (e *EVPNExporter) remoteRowLocked(bd uint16, mac string) (id esiID, ok bool
 // enough.
 func (e *EVPNExporter) yieldSegmentHostsLocked(bd uint16, st *bdState) {
 	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
+		if !st.hostAdvertised(mac) {
+			continue
+		}
 		if id, remote := e.remoteRowLocked(bd, mac); !remote || e.ad.segments[id] == nil {
 			continue
 		}
