@@ -300,8 +300,8 @@ func (a *Applier) claimLocalMAC(bdID uint16, mac net.HardwareAddr, peer *uint16,
 	if moves {
 		t.moved(mk, m)
 	}
-	// The legacy AddPath requires a higher sequence even on a local
-	// segment. Only an automatic segment can reuse its peer's number.
+	// Only an automatic segment with a matching learned circuit
+	// advertises the same nonzero ESI and can reuse the peer's number.
 	if moves || !segment.AutoESIRoutes() || !a.learnedOnSegment(bdID, mac, esi) {
 		seq++
 	}

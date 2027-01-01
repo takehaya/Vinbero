@@ -140,13 +140,13 @@ func (e *EVPNExporter) ReserveSegmentRoutes(saved *netresource.ManagedBgpRoutes)
 	}
 }
 
-func (e *EVPNExporter) reservedMACLocked(key bgp.EVPNMACKey, segment bool) bool {
+func (e *EVPNExporter) reservedMACLocked(key bgp.EVPNMACKey, guarded bool) bool {
 	if len(e.ad.bootMAC) == 0 {
 		return false
 	}
 	// Until the first complete snapshot, a learn on an automatic segment
 	// can look like an ordinary learn. Protect saved keys through replay.
-	if !segment && !(e.unreadable && len(e.ad.segments) > 0) {
+	if !guarded && !(e.unreadable && len(e.ad.segments) > 0) {
 		return false
 	}
 	key.RD = vpnid.Canonical(key.RD)

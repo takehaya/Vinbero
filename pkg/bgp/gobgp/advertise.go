@@ -349,8 +349,8 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 	return s.addTrackedPath(srv, path, key, producer, addLocalPath)
 }
 
-// A non-nil segmentSeq selects the opt-in MAC operation. Keep every other
-// producer on AddPath, including manual routes with a nonzero ESI.
+// addTrackedPath runs add under advMu, between the ownership check and
+// recording the installed UUID. Manual routes always use AddPath.
 func (s *Session) addTrackedPath(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey, producer string, add pathAdder) error {
 	var err error
 	key, err = s.canonicalRouteKey(key)
@@ -481,10 +481,16 @@ func (s *Session) withdrawReplacedLocked(srv *gobgpsrv.BgpServer, key bgp.RouteK
 	if !ok || path == nil || path.Nlri == nil || pathIDOf(old) == pathIDOf(path) {
 		return nil
 	}
+	return s.removeForReplacementLocked(srv, key)
+}
+
+// removeForReplacementLocked removes the previous publication but keeps
+// the producer's claim until addTrackedPath commits or releases it.
+func (s *Session) removeForReplacementLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey) error {
+	old := s.withdrawals[key]
 	if err := srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{old}}); err != nil {
 		return fmt.Errorf("withdraw the route it replaces, %s: %w", old.Nlri, err)
 	}
-	// The producer keeps its claim on the key for the path to come.
 	if pid := pathIDOf(old); s.paths[pid] == key {
 		delete(s.paths, pid)
 	}

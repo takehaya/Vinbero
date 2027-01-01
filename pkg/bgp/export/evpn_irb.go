@@ -314,8 +314,8 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 	return r, true
 }
 
-// unclaimedPusher advertises an RT2 unless that takes its MAC over from another
-// PE. The error is bgp.ErrMACElsewhere then. It is for new routes. One that is
+// unclaimedPusher guards a new RT2 against taking a MAC from another PE.
+// A peer or policy refusal returns bgp.ErrMACElsewhere. A route that is
 // advertised already is replaced as usual, because the reconcile that forces
 // that has withdrawn the hosts fdb_map holds behind another PE.
 type unclaimedPusher interface {
@@ -331,7 +331,7 @@ type unclaimedPusher interface {
 // that is advertised already goes at once if the host was on a segment with
 // the option, and with the next periodic pass or reconcile if it was not. The
 // caller holds e.mu.
-func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision, force bool) error {
+func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, d *hostDecision, force bool) error {
 	cfg := e.irbCfg[bdID]
 	if !irbExportReady(cfg) {
 		return nil
@@ -341,13 +341,19 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	_, onSegment := st.onSegment[key.MAC]
 	switch {
 	case d.advertise:
-		origin = e.originOfLocked(bdID, key, d.rt2Decision)
+		origin = e.originOfLocked(bdID, key, *d)
 	case !alreadyAdv:
 		return nil
 	case d.row != rowRemote || onSegment:
 		return e.withdrawHostLocked(bdID, st, key)
+	case force && was.esi == (esiID{}):
+		// An IRB change can follow a failed withdrawal. The old
+		// takeover no longer applies to this remote row.
+		origin.seq = 0
 	}
-	if alreadyAdv && !force && was == origin {
+	// A neighbour can outlive its learned row. Losing the claim alone
+	// never calls for rewriting an ordinary route with sequence zero.
+	if alreadyAdv && !force && (was == origin || !d.segment && was.esi == (esiID{}) && origin == (rt2Origin{})) {
 		return nil
 	}
 	ip, err := netip.ParseAddr(key.IPAddr)
@@ -366,13 +372,13 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	}
 	r.ESI, r.MobilitySeq = origin.esi, origin.seq
 	r.AutoESIRoutes = origin.esi != (esiID{})
-	if e.reservedMACLocked(key, d.segment) {
+	if e.reservedMACLocked(key, d.guarded(origin.seq)) {
 		return nil
 	}
 	if push, ok := e.evpn.(unclaimedPusher); ok && d.yield && !alreadyAdv {
 		err = push.PushUnclaimedMAC(r)
 	} else {
-		origin, err = e.pushMACLocked(bdID, key, r, d.segment, was, origin)
+		origin, err = e.pushMACLocked(bdID, key, r, d, was, origin)
 	}
 	if errors.Is(err, bgp.ErrMACElsewhere) {
 		st.unsettled[key.MAC] = true

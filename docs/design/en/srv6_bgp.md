@@ -768,7 +768,12 @@ After restarting `vinberod`, register each native plugin again with its original
 
 - When a live tc bridge learn takes over a remote FDB entry, the applier restores the old entry if the local write fails.
   On a move, the takeover sequence is one above the maximum received or previously used here.
-  GoBGP also checks the current routes for this MAC, tag and VPN on publication.
+  The PE requests that sequence for the MAC-only route and every MAC+IP route of the learned entry, even with ESI zero.
+  GoBGP checks the current routes for this MAC, tag and VPN as it installs each route.
+  If a peer advances its sequence during the takeover, GoBGP raises the sequence as needed.
+  While the same local claim still holds, the PE records the new number and readvertises earlier routes for that MAC with it.
+  This correction does not count as another move.
+  If import policy rejects the route or the move would exceed 4,294,967,295, installation fails. The next FDB pass retries if the MAC still has a locally learned entry.
   With automatic segment export enabled, members of the same nonzero ESI reuse the highest sequence, leaving the community absent if all paths lack it.
   A peer advertising zero can represent another attachment even when this PE also advertises zero.
   - A replay of the bridge FDB after a resubscribe or bind never triggers a takeover because the bridge may still hold stale entries for hosts that moved away.
@@ -804,6 +809,7 @@ After restarting `vinberod`, register each native plugin again with its original
 [Section 15 of RFC 7432](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) specifies the lowest PE IP address for a tie across different segments and calls for the losing PE to withdraw its route.
 Vinbero does not withdraw its local RT2 on a sequence tie, regardless of the ESIs or PE addresses.
 This holds when both routes omit the MAC Mobility community or both carry the same sequence number.
+When a local route for the same MAC and a peer route tie for the highest sequence, GoBGP always reuses that number for an ordinary advertisement that omits the sequence.
 It is about a MAC that the PE has as a local FDB entry. The MAC+IP route of a silent host, whose entry has aged out, is withdrawn when another PE's route becomes its FDB entry. [Multi-homing](#multi-homing-rt4--df-election--split-horizon) gives the details and an exception.
 When the ESIs differ, GoBGP compares the peer's source address with the local path's unset source address, which sorts before every peer address.
 
@@ -961,6 +967,7 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 - A static entry (`fdb create`) follows the table too, so a host pinned on the segment keeps the segment ESI. Once its circuit is deleted or moved to another domain, the pinned host counts as being on no segment. `fdb create` and `fdb delete` take effect at the next FDB pass.
 - An SVI neighbour is unknown when its FDB entry aged out before a restart, before the binding was removed and added again or before the option was enabled, and when `fdb_map` had no room for its MAC. It is advertised as without the option, because it may be a silent single-homed host. It may also be on the segment, so a PE with such a segment does not take it over from another PE that advertises it. Every five seconds it checks whether that PE still does, for at most 1,024 such hosts per run and in no fixed order. The first frame settles where the host is.
 - GoBGP checks for a competing advertisement in the bridge domain and installs the unknown host’s route in one operation.
+  If a previous withdrawal failed when the domain was rebound, the exporter removes its own old route from the session first. The same check applies to the replacement.
   A route that carries none of the local bridge domain's L2 targets cannot block this advertisement, even if it shares the L3 target and carries a segment ESI.
 - After a restart, the PE reads the SVI neighbours before its BGP sessions are up, so it cannot know yet that another member advertises an unknown host. The other PEs can then choose the restarted PE for that host. It floods the frames to its circuits, and they are lost if its link to the segment is down. The PE withdraws the route within about five seconds of installing the other member's route.
 - If both members restart at once, neither knows where a silent host is. Both advertise it with ESI zero until the first FDB pass on either of them, which withdraws the route there. If the passes coincide, both routes go, and the host has no route until its next frame or neighbour event. This is the same without the option.

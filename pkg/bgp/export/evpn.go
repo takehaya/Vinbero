@@ -1145,17 +1145,22 @@ func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt
 	}
 }
 
-// Ordinary learns use AddPath. Only the automatic export and its
-// last rewrite to ESI zero have segment-specific sequence semantics.
-func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, segment bool, was, origin rt2Origin) (rt2Origin, error) {
+// A learned takeover can cross a newer peer advertisement. Let GoBGP
+// raise the requested sequence under its MAC lock, even for ESI zero.
+// First learns off a segment and ordinary pins keep using AddPath.
+func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, d *hostDecision, was, origin rt2Origin) (rt2Origin, error) {
 	if push, ok := e.evpn.(interface {
 		PushSegmentMAC(bgp.EVPNRoute) (uint32, error)
-	}); ok && (segment || was.esi != (esiID{})) {
+	}); ok && (d.guarded(origin.seq) || was.esi != (esiID{})) {
 		seq, err := push.PushSegmentMAC(r)
 		if err != nil {
 			return origin, err
 		}
-		return e.restoredOriginLocked(bd, key, origin, seq), nil
+		installed := e.restoredOriginLocked(bd, key, origin, seq)
+		if installed.seq > origin.seq {
+			d.raised = installed.seq
+		}
+		return installed, nil
 	}
 	return origin, e.evpn.PushEVPNMac(context.Background(), r)
 }
@@ -1166,7 +1171,7 @@ func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRo
 // advertised MAC whose sequence number changed (this PE took it over from
 // another PE) is pushed again in its place. A MAC whose push fails stays in
 // local for the next reconcile. The caller holds e.mu.
-func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision) error {
+func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, d *hostDecision) error {
 	if !d.row.local() {
 		st.forgetMAC(key)
 		return nil
@@ -1178,7 +1183,7 @@ func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey
 		}
 		return nil
 	}
-	origin := e.originOfLocked(bdID, key, d.rt2Decision)
+	origin := e.originOfLocked(bdID, key, *d)
 	if dup && was == origin {
 		return nil
 	}
@@ -1193,10 +1198,10 @@ func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey
 		return nil
 	}
 	r := e.macRouteLocked(st, key, origin)
-	if e.reservedMACLocked(key, d.segment) {
+	if e.reservedMACLocked(key, d.guarded(origin.seq)) {
 		return nil
 	}
-	origin, err := e.pushMACLocked(bdID, key, r, d.segment, was, origin)
+	origin, err := e.pushMACLocked(bdID, key, r, d, was, origin)
 	if err != nil {
 		e.logPushErrorLocked(st, key, "advertise RT2 for local MAC", err,
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC))

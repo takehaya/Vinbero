@@ -139,6 +139,16 @@ func TestAutoESISegmentPolicy(t *testing.T) {
 	p := s.AsEVPNProducer(ProducerExport).(*evpnProducerSession)
 	assign := &api.PolicyAssignment{Name: "global", Direction: api.PolicyDirection_POLICY_DIRECTION_IMPORT, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT}
 	mobilityTestCheck(t, s.bgpServer().SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: assign}))
+	for _, ip := range []string{"", "10.0.0.9"} {
+		mac := autoESITestRoute(1, mobilityTestMAC, ip, [10]byte{})
+		if err := p.PushUnclaimedMAC(mac); !errors.Is(err, bgp.ErrMACElsewhere) {
+			t.Fatalf("filtered unclaimed RT2 %q: %v", ip, err)
+		}
+		mac.MobilitySeq = 1
+		if seq, err := p.PushSegmentMAC(mac); err == nil || seq != 0 {
+			t.Fatalf("filtered takeover %q: sequence %d, err %v", ip, seq, err)
+		}
+	}
 	r := bgp.EVPNRoute{RD: "10.0.0.1:7", ESI: autoESITestID, NextHop: "2001:db8::1", ESImportRT: "01:02:03:04:05:06", IPAddr: "2001:db8::1", Type: bgp.EVPNRouteTypeEthernetSegment}
 	if err := p.PushEVPNEthernetSegment(ctx, r); !errors.Is(err, bgp.ErrSegmentPolicy) {
 		t.Fatalf("filtered RT4: %v", err)

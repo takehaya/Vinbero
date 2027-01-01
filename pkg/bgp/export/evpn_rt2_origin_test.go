@@ -454,8 +454,8 @@ func TestAutoESIPassSkipsForgottenKeys(t *testing.T) {
 	h.none(t, "the segment's ESI stayed on a departed host")
 }
 
-// A MAC+IP route carries the MAC's mobility sequence only while the host has
-// a circuit on a segment with the option. The MAC-only route always does.
+// On a segment even a pin shares the MAC's sequence with its MAC+IP
+// routes. Off the segment only learned takeovers do that.
 func TestAutoESISequence(t *testing.T) {
 	h := newADHost(t, true)
 	seqs := fakeMobility{adMAC.String(): 4}
@@ -1693,5 +1693,109 @@ func TestAutoESINoWarningWhenWithheld(t *testing.T) {
 	h.OnLocalMAC(100, adMAC, true)
 	if st := h.bds[100]; st.rt2Count() != 0 || st.warnedAC {
 		t.Fatalf("%d routes, warned %t", st.rt2Count(), st.warnedAC)
+	}
+}
+
+// The peer advances while a second IP is being added to an existing
+// takeover. The MAC and the first IP need one replacement each, even
+// when no further MAC event follows.
+func TestTakeoverRaisesEarlierRoutes(t *testing.T) {
+	h := newADHost(t, false)
+	seqs := fakeMobility{adMAC.String(): 1}
+	h.mobility = seqs
+	installer := &installedSeq{h.a, 1}
+	h.evpn = installer
+	h.learn()
+	st := h.bds[100]
+	v6 := netip.MustParseAddr("2001:db8::9")
+	k6 := h.kv
+	k6.IPAddr = v6.String()
+	installer.seq = 2
+	h.OnLocalNeigh(100, adMAC, v6, true)
+	if len(h.a.pushed) != 5 || seqs[adMAC.String()] != 2 {
+		t.Fatalf("got %d pushes, claims %v", len(h.a.pushed), seqs)
+	}
+	for i, r := range h.a.pushed {
+		if r.ESI != (esiID{}) || r.AutoESIRoutes || r.MobilitySeq != []uint32{1, 1, 1, 2, 2}[i] {
+			t.Fatalf("push %d: ESI %x, sequence %d", i, r.ESI, r.MobilitySeq)
+		}
+	}
+	if st.advertised[h.mac].seq != 2 || st.advertisedHosts[h.kv].seq != 2 || st.advertisedHosts[k6].seq != 2 {
+		t.Fatalf("stale RT2s: MAC %v, hosts %v", st.advertised, st.advertisedHosts)
+	}
+	h.learn()
+	h.OnLocalNeigh(100, adMAC, v6, false)
+	delete(seqs, adMAC.String())
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.WithdrawGoneMACs()
+	if o, ok := st.advertisedHosts[h.kv]; !ok || o.seq != 0 {
+		t.Fatalf("surviving neighbour after release: %v, present %t", o, ok)
+	}
+	if len(h.a.pushed) != 5 || !slices.Equal(h.a.withdrawn, []bgp.EVPNMACKey{k6, h.mac}) {
+		t.Fatalf("unexpected updates: %v, withdrawals %v", h.a.events, h.a.withdrawn)
+	}
+}
+
+func TestTakeoverRetry(t *testing.T) {
+	h := newADHost(t, false)
+	seqs := fakeMobility{adMAC.String(): 1}
+	h.mobility = seqs
+	h.evpn = &installedSeq{h.a, 2}
+	h.a.macErr = errors.New("install refused")
+	h.learn()
+	st := h.bds[100]
+	if seqs[adMAC.String()] != 1 || st.rt2Count() != 0 {
+		t.Fatalf("failed push advanced claim %v or recorded %d keys", seqs, st.rt2Count())
+	}
+	h.a.macErr = nil
+	h.OnLocalMAC(100, adMAC, true)
+	if len(h.a.pushed) != 2 || h.a.pushed[0].MobilitySeq != 1 || h.a.pushed[1].MobilitySeq != 2 ||
+		st.advertised[h.mac].seq != 2 || st.advertisedHosts[h.kv].seq != 2 {
+		t.Fatalf("retry: %v, %v", st.advertised, st.advertisedHosts)
+	}
+}
+
+type takeoverInstaller struct {
+	*adRecorder
+	during func()
+}
+
+func (s *takeoverInstaller) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
+	s.during()
+	return 2, s.PushEVPNMac(context.Background(), r)
+}
+
+func TestTakeoverClaimChangedDuringInstall(t *testing.T) {
+	for _, next := range []uint32{0, 4} {
+		h := newADHost(t, false)
+		seqs := fakeMobility{adMAC.String(): 1}
+		h.mobility = seqs
+		h.OnLocalMAC(100, adMAC, true)
+		h.evpn = &takeoverInstaller{h.a, func() {
+			if next == 0 {
+				delete(seqs, adMAC.String())
+			} else {
+				seqs[adMAC.String()] = next
+			}
+		}}
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		if got := seqs[adMAC.String()]; got != next || len(h.a.pushed) != 2 {
+			t.Fatalf("claim changed to %d during install: got %d, pushes %d", next, got, len(h.a.pushed))
+		}
+	}
+}
+
+// A failed withdrawal can leave a host in the ledger through an IRB
+// change. Rebuilding its attributes must not reuse a past takeover.
+func TestTakeoverEndsBeforeIRBChange(t *testing.T) {
+	h := newADHost(t, false)
+	h.mobility = fakeMobility{adMAC.String(): 2}
+	h.learn()
+	h.row.IsRemote = 1
+	h.a.stuckMAC = adMAC.String()
+	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:78"})
+	if len(h.a.failedWithdraws) == 0 || len(h.a.pushed) != 3 || h.a.pushed[2].MobilitySeq != 0 {
+		t.Fatalf("withdrawals %v, pushes %v", h.a.failedWithdraws, h.a.pushed)
 	}
 }

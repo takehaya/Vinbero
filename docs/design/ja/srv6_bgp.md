@@ -754,7 +754,12 @@ GoBGP は MAC の移動を判定するとき、MAC と Ethernet Tag が一致し
 
 - tc モードで bridge の学習通知を受けて remote FDB entry を引き継ぐとき、local entry の書き込みに失敗すると、applier は元の entry を書き戻します。
   移動時には、受信した値と自 PE が以前に使った値の最大値に 1 を足した sequence number を使います。
-  GoBGP も広告時に同じ MAC、tag、VPN の経路を確認します。
+  自 PE は ESI が 0 でも、MAC 単独の経路と、その MAC に IP アドレスを付けたすべての経路にこの値を指定します。
+  GoBGP は経路を 1 本ずつ登録する際に、同じ MAC、tag、VPN の経路を確認します。
+  引き継ぎの途中でほかの PE が sequence number を上げた場合、GoBGP は必要に応じて値を引き上げます。
+  自 PE では、同じ MAC の引き継ぎが有効な間だけ新しい値を記録します。すでに広告した同じ MAC の経路も、この値で広告し直します。
+  この補正で移動回数は増えません。
+  import policy が経路を拒否した場合や、移動後の値が 4,294,967,295 を超える場合は登録に失敗します。次の FDB 走査時にその MAC がまだ自 PE の学習 entry にあれば、登録を再試行します。
   segment の自動広告を有効にした PE 同士が同じ 0 以外の ESI を使う場合は最大値を引き継ぎ、どの経路にも community がなければ付けません。
   双方の ESI が 0 でも、別の回線からの広告である可能性があります。
   - resubscribe や bind 後の bridge FDB 再読み込みだけでは、すでに移動済みのエントリが残っている可能性があるため MAC を引き継ぎません。
@@ -791,6 +796,7 @@ GoBGP は MAC の移動を判定するとき、MAC と Ethernet Tag が一致し
 [RFC 7432 §15](https://www.rfc-editor.org/rfc/rfc7432.html#section-15) では、異なる segment で同順位になった場合、IP アドレスが最も小さい PE を選び、選ばれなかった PE は自分の経路を取り下げると定めています。
 Vinbero は、ESI や PE のアドレスにかかわらず、sequence number が並んだだけでは自 PE の RT2 を取り下げません。
 双方に MAC Mobility community がない場合も、双方が同じ sequence number を広告した場合も同様です。
+同じ MAC で自 PE の別の経路と他 PE の経路が最大値で並ぶと、通常の広告で sequence number を省いたときに GoBGP は必ずその値を使います。
 これは、その MAC の local な FDB entry が自 PE にある場合の動作です。通信していないホストの entry が期限切れになった後、ほかの PE の経路が FDB entry になると、自 PE はそのホストの MAC+IP 経路を取り下げます。詳細と例外は [multi-homing](#multi-homing-rt4--df-election--split-horizon) を参照してください。
 ESI が異なるとき、GoBGP は相手の送信元アドレスと local path の送信元アドレスを比較します。
 local path の送信元アドレスは未設定で、どの相手のアドレスよりも小さい値として扱われます。
@@ -953,6 +959,7 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 - static entry (`fdb create`) も表に従うので、segment の回線に固定したホストは segment の ESI を保ちます。回線を削除したり別の domain に移したりすると、固定したホストは segment にいないものとして扱います。`fdb create` と `fdb delete` は次の FDB 照合で反映されます。
 - SVI の neighbour の位置が不明になるのは、再起動、binding の付け直し、この設定の有効化より前に FDB entry が期限切れになっていた場合と、`fdb_map` に空きがなく MAC を登録できなかった場合です。通信していない single-homed のホストかもしれないので、この設定がない場合と同じように広告します。segment にいる可能性もあるため、そのような segment を持つ PE は、ほかの PE が広告しているホストを引き取りません。その PE がまだ広告しているかどうかは、5 秒おきに、1 回につき最大 1,024 ホストまで、順不同で確認します。最初のフレームが届くと、ホストの位置が決まります。
 - 位置が不明なホストについて、GoBGP は bridge domain 内での競合の確認と経路の登録を一度の処理で行います。
+  bridge domain を紐付け直した際に経路の取り下げに失敗していた場合、exporter はまず session に残った自 PE の古い経路を取り下げます。新しい経路の登録時にも同じ確認を行います。
   自 PE の bridge domain の L2 RT を含まない経路は、L3 RT を共有し、segment の ESI を持っていても、このホストの広告を妨げません。
 - 再起動した PE は、BGP セッションが確立する前に SVI の neighbour を読み込みます。そのため、位置が不明なホストを同じ segment のほかの PE が広告していても、この時点ではわかりません。その間、ほかの PE がこのホスト宛ての転送先に、再起動した PE を選ぶことがあります。再起動した PE はフレームを自分の回線に flooding するので、segment へのリンクが停止していればフレームは失われます。ほかの PE の経路を書き込んでから約 5 秒以内に、自分の経路を取り下げます。
 - 同じ segment の PE が同時に再起動すると、通信していないホストの位置はどちらの PE にもわかりません。両方が ESI 0 で広告し、どちらかの PE で最初の FDB 照合が行われると、その PE の経路を取り下げます。照合が重なると両方の経路がなくなり、次のフレームか neighbour の通知まで経路がありません。この設定がない場合も同じです。

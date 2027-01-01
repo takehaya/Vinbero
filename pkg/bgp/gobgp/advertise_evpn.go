@@ -101,8 +101,8 @@ func (s *Session) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
 	return s.pushMAC(r, "", addLocalPath)
 }
 
-// PushSegmentMAC reports the sequence actually installed on a new learn
-// or rewrite, including a rewrite to zero while retiring a segment.
+// PushSegmentMAC reports the sequence installed on a segment or on a
+// learned takeover, including a move to a port with ESI zero.
 func (e *evpnProducerSession) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
 	if e.producer != ProducerExport {
 		return 0, fmt.Errorf("segment MAC requires the EVPN exporter")
@@ -120,7 +120,7 @@ func addSegmentMAC(seq *uint32) pathAdder {
 			return uuid.Nil, err
 		}
 		if added == nil {
-			return uuid.Nil, errors.New("segment MAC not installed (policy or exhausted sequence)")
+			return uuid.Nil, errors.New("MAC not installed (policy or exhausted sequence)")
 		}
 		*seq = added.Sequence
 		return added.UUID, nil
@@ -131,7 +131,20 @@ func addSegmentMAC(seq *uint32) pathAdder {
 // advertises its MAC in the bridge domain. GoBGP checks and installs the
 // route under one MAC lock. A refusal leaves the host for a later retry.
 func (e *evpnProducerSession) PushUnclaimedMAC(r bgp.EVPNRoute) error {
+	if e.producer != ProducerExport {
+		return errors.New("unclaimed MAC requires the EVPN exporter")
+	}
 	return e.session.pushMAC(r, e.producer, func(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
+		// A failed withdrawal on rebind can leave the exporter's old
+		// NLRI in the session with a different SID or targets. Restore
+		// refuses even our own NLRI. Remove it under advMu first so a
+		// peer that arrives in between still vetoes the new route.
+		s := e.session
+		if key, ok := s.paths[pathIDOf(path)]; ok && s.producers[key] == ProducerExport {
+			if err := s.removeForReplacementLocked(srv, key); err != nil {
+				return uuid.Nil, err
+			}
+		}
 		added, err := srv.RestoreEVPNMacPath(path)
 		if err != nil {
 			return uuid.Nil, err

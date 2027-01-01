@@ -253,7 +253,7 @@ func (e *EVPNExporter) repairOriginLocked(bd uint16, st *bdState, key bgp.EVPNMA
 	}
 	es, err := r.GetEsi(c.esi)
 	ok = err == nil && es != nil && es.IsLocalAttached() && es.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE)
-	return e.originOfLocked(bd, key, d), c.esi, ok
+	return e.originOfLocked(bd, key, hostDecision{rt2Decision: d, row: f.row}), c.esi, ok
 }
 
 func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey, missing uuid.UUID, r macRepairer) {
@@ -297,6 +297,11 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	} else if added {
 		sent[key] = e.restoredOriginLocked(bd, key, origin, seq)
 		delete(st.refused, key)
+		if sent[key].seq > origin.seq {
+			f, _, _ := e.rt2FactsLocked(bd, st, key.MAC)
+			d := hostDecision{rt2Decision: decideRT2(f), row: f.row, raised: sent[key].seq}
+			e.catchUpLocked(bd, st, key.MAC, d)
+		}
 	}
 }
 

@@ -371,3 +371,30 @@ func (*fdbEntrySidOps) GetFdbOwner(uint16, net.HardwareAddr) (bpf.OwnerTag, bool
 func (*fdbEntrySidOps) GetEsi(esiID) (*bpf.EsiEntry, error) {
 	return &bpf.EsiEntry{LocalAttached: 1, RedundancyMode: uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE)}, nil
 }
+
+// A failed withdrawal on rebind can leave a neighbour in the BGP
+// session after its domain's old exporter ledger is gone.
+func TestUnclaimedHostRecoversSessionRoute(t *testing.T) {
+	h := newADHost(t, true)
+	delete(h.entries, adMAC.String())
+	s, _ := sessionSpeaker(t, 0, 1, false)
+	t.Cleanup(func() { _ = s.Stop(context.Background()) })
+	h.evpn = s.AsEVPNProducer(gobgp.ProducerExport)
+	h.nextHop = "2001:db8::1"
+	st := h.bds[100]
+	check := func(want bool) {
+		t.Helper()
+		_, recorded := st.advertisedHosts[h.kv]
+		_, live := h.evpn.(macRepairer).MACPublication(h.kv, esiID{})
+		if recorded != want || live != want || st.unsettled[h.kv.MAC] {
+			t.Fatalf("recorded %t, live %t, pending %v, want %t", recorded, live, st.unsettled, want)
+		}
+	}
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	check(true)
+	delete(st.advertisedHosts, h.kv)
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	check(true)
+	h.OnLocalNeigh(100, adMAC, h.ip, false)
+	check(false)
+}

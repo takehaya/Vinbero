@@ -290,14 +290,23 @@ func TestPushUnclaimedMAC(t *testing.T) {
 		if !live {
 			t.Fatalf("ESI %x: not advertised", esi)
 		}
-		// An exact local path also stops a restore. Falling back to
-		// AddPath here would replace it despite the guard's refusal.
-		if err := exp.PushUnclaimedMAC(own); !errors.Is(err, bgp.ErrMACElsewhere) {
-			t.Fatalf("ESI %x: repeated push = %v", esi, err)
+		// The exporter lost its ledger on a rebind, but its previous
+		// withdrawal failed. The session still owns this exact NLRI.
+		rebound := own
+		rebound.SRv6SID = "fd00:1:2:10::"
+		mobilityTestCheck(t, exp.PushUnclaimedMAC(rebound))
+		if current, live := exp.MACPublication(key, own.ESI); !live || current == id {
+			t.Fatalf("ESI %x: missing replacement for %s", esi, id)
 		}
-		if current, live := exp.MACPublication(key, own.ESI); !live || current != id {
-			t.Fatalf("ESI %x: refused push replaced %s with %s", esi, id, current)
-		}
+		waitUntil(t, "the replacement at the peer", func() bool {
+			var found bool
+			mobilityTestCheck(t, b.ListRoutes(bgp.FamilyEVPN, func(ev bgp.RouteEvent) {
+				if r := ev.EVPN; r != nil && r.MAC == own.MAC && r.SRv6SID == rebound.SRv6SID {
+					found = true
+				}
+			}))
+			return found
+		})
 		waitUntil(t, "the route at the peer", func() bool { return mobilityTestCount(b) == 1 })
 		mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
 		waitUntil(t, "its withdrawal at the peer", func() bool { return mobilityTestCount(b) == 0 })
@@ -364,5 +373,27 @@ func TestPushUnclaimedMACInOtherDomain(t *testing.T) {
 		}
 		mobilityTestCheck(t, peer.WithdrawEVPNMac(t.Context(), bgp.EVPNMACKey{RD: other.RD, MAC: other.MAC, IPAddr: other.IPAddr}))
 		waitUntil(t, "the peer's withdrawal", func() bool { return mobilityTestCount(a) == 0 && mobilityTestCount(b) == 0 })
+	}
+}
+
+func TestTakeoverSequenceExhausted(t *testing.T) {
+	a, port := startAutoESISpeaker(t, 1, true)
+	b, _ := startAutoESISpeaker(t, 2, false)
+	mobilityTestHub(t, a, nil, 2)
+	mobilityTestConnect(t, b, 2, port, nil)
+	exp := a.AsEVPNProducer(ProducerExport).(*evpnProducerSession)
+	other := autoESITestRoute(2, mobilityTestMAC, "", [10]byte{})
+	other.MobilitySeq = ^uint32(0)
+	mobilityTestCheck(t, b.PushEVPNMac(t.Context(), other))
+	waitUntil(t, "the peer's maximum sequence", func() bool { return mobilityTestCount(a) == 1 })
+	for _, ip := range []string{"", "10.0.0.9", "2001:db8::9"} {
+		r := autoESITestRoute(1, mobilityTestMAC, ip, [10]byte{})
+		r.MobilitySeq = 1
+		if seq, err := exp.PushSegmentMAC(r); err == nil || seq != 0 {
+			t.Fatalf("exhausted takeover %q: sequence %d, err %v", ip, seq, err)
+		}
+	}
+	if localEVPNMacCount(t, a) != 0 || len(a.producers) != 0 || len(a.advertised) != 0 {
+		t.Fatal("exhausted sequence left a path or ownership behind")
 	}
 }
