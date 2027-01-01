@@ -387,3 +387,26 @@ func TestFDBWatcherLearnedDeleteAfterRefusedClaim(t *testing.T) {
 		t.Fatalf("claims %v, releases %v, deletes %v", claims, releases, ops.deleted)
 	}
 }
+
+func TestFDBWatcherPreloadedBridgeCounts(t *testing.T) {
+	for _, op := range []string{"unregister", "rebind"} {
+		t.Run(op, func(t *testing.T) {
+			w := &FDBWatcher{logger: zap.NewNop(), allowed: map[int]uint16{5: 10, 6: 10}}
+			if op == "rebind" {
+				w.RegisterBridge(5, 20)
+				if w.bridgeCount[20] != 1 {
+					t.Fatal("missed new domain on rebind")
+				}
+			} else {
+				w.UnregisterBridge(5)
+			}
+			if w.bridgeCount[10] != 1 {
+				t.Fatal("lost the other bridge in the original domain")
+			}
+			w.UnregisterBridge(6)
+			if _, ok := w.bridgeCount[10]; ok {
+				t.Fatal("empty domain retained a bridge count")
+			}
+		})
+	}
+}

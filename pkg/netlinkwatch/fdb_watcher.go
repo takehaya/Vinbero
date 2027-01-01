@@ -140,13 +140,14 @@ type FDBWatcher struct {
 // NewFDBWatcher creates a new FDB watcher
 func NewFDBWatcher(mapOps *bpf.MapOperations, logger *zap.Logger) *FDBWatcher {
 	return &FDBWatcher{
-		mapOps:    mapOps,
-		logger:    logger,
-		allowed:   make(map[int]uint16),
-		neighList: netlink.NeighList,
-		subscribe: netlink.NeighSubscribeWithOptions,
-		subSt:     netlinksub.New(logger, "FDB"),
-		done:      make(chan struct{}),
+		mapOps:      mapOps,
+		logger:      logger,
+		allowed:     make(map[int]uint16),
+		bridgeCount: make(map[uint16]int),
+		neighList:   netlink.NeighList,
+		subscribe:   netlink.NeighSubscribeWithOptions,
+		subSt:       netlinksub.New(logger, "FDB"),
+		done:        make(chan struct{}),
 	}
 }
 
@@ -156,13 +157,11 @@ func NewFDBWatcher(mapOps *bpf.MapOperations, logger *zap.Logger) *FDBWatcher {
 // to fdb_map here instead (the EVPN coordinator advertises it, DumpBridge).
 func (w *FDBWatcher) RegisterBridge(ifindex int, bdID uint16) {
 	w.mu.Lock()
+	w.initBridgeCountsLocked()
 	prev, had := w.allowed[ifindex]
 	changed := !had || prev != bdID
 	if changed {
 		w.unregisterBridgeLocked(ifindex)
-		if w.bridgeCount == nil {
-			w.bridgeCount = make(map[uint16]int)
-		}
 		w.allowed[ifindex] = bdID
 		w.bridgeCount[bdID]++
 	}
@@ -202,11 +201,25 @@ func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 	w.unregisterBridgeLocked(ifindex)
 }
 
+// A watcher constructed with a preloaded allowed map needs its counts
+// before the first registration change. NewFDBWatcher starts with both
+// maps initialized and never needs this walk.
+func (w *FDBWatcher) initBridgeCountsLocked() {
+	if w.bridgeCount != nil {
+		return
+	}
+	w.bridgeCount = make(map[uint16]int)
+	for _, bdID := range w.allowed {
+		w.bridgeCount[bdID]++
+	}
+}
+
 func (w *FDBWatcher) unregisterBridgeLocked(ifindex int) {
 	bdID, ok := w.allowed[ifindex]
 	if !ok {
 		return
 	}
+	w.initBridgeCountsLocked()
 	delete(w.allowed, ifindex)
 	w.bridgeCount[bdID]--
 	if w.bridgeCount[bdID] == 0 {
