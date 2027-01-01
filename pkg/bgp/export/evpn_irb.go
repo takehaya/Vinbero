@@ -215,7 +215,7 @@ func (e *EVPNExporter) pruneStaleHostsLocked(bdID uint16, st *bdState) []bgp.EVP
 	var held []bgp.EVPNMACKey
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
 		if st.isLocal(key) && irbExportReady(cfg) && hostEligibleForIRB(key.IPAddr, cfg) {
-			if row, _ := e.fdbRowLocked(bdID, st, key.MAC); row != rowRemote {
+			if row, _, _ := e.fdbRowLocked(bdID, st, key.MAC); row != rowRemote {
 				held = append(held, key)
 				continue
 			}

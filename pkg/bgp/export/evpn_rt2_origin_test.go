@@ -228,8 +228,8 @@ func TestRT2Facts(t *testing.T) {
 func TestRT2FactsNilRow(t *testing.T) {
 	e, _, _ := newADExporter(t)
 	e.sidOps.(*fdbEntrySidOps).entries[adMAC.String()] = nil
-	if row, at := e.fdbRowLocked(100, e.bds[100], adMAC.String()); row != rowAbsent || at != (bpf.HeadendL2Key{}) {
-		t.Fatalf("row %d on %+v", row, at)
+	if row, at, id := e.fdbRowLocked(100, e.bds[100], adMAC.String()); row != rowAbsent || at != (bpf.HeadendL2Key{}) || id != (esiID{}) {
+		t.Fatalf("row %d on %+v, ESI %x", row, at, id)
 	}
 }
 
@@ -1400,6 +1400,69 @@ func TestAutoESINextRowEndsMemory(t *testing.T) {
 		h.CircuitPortChanged(7, false)
 		h.want(t, "new row, circuit down", esiID{})
 	})
+}
+
+// Only a neighbour still behind the same segment's other member should
+// come back when the remote row goes.
+func TestAutoESIQuietNeighbour(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		remote    esiID
+		neighbour bool
+		restore   bool
+	}{
+		{"same segment", adID, true, true},
+		{"moved to a plain port", esiID{}, true, false},
+		{"moved to another segment", esiID{0, 7}, true, false},
+		{"neighbour gone", adID, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newADHost(t, true)
+			h.learn()
+			mac := adMAC.String()
+			h.entries[mac] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+			h.OnLocalMAC(100, adMAC, false)
+			h.WithdrawGoneMACs()
+			h.none(t, "behind the other member")
+			st := h.bds[100]
+			if !st.unsettled[mac] {
+				t.Fatal("worker will miss the other member's withdrawal")
+			}
+
+			h.entries[mac].Esi = tc.remote
+			if !tc.neighbour {
+				h.OnLocalNeigh(100, adMAC, h.ip, false)
+			}
+			fdb := &countingFDB{fdbEntrySidOps: h.sidOps.(*fdbEntrySidOps)}
+			h.sidOps = fdb
+			h.settleHosts()
+			// One read to check for a competing advertisement and one
+			// to decide. The ESI comes from that same decision's read.
+			if fdb.reads > 2 {
+				t.Fatalf("worker read the remote row %d times, want at most 2", fdb.reads)
+			}
+			h.WithdrawGoneMACs()
+			h.none(t, "still remote")
+			if retry, marked := st.unsettled[mac]; marked != tc.restore || retry != tc.restore {
+				t.Fatalf("marked %t, retry %t, want both %t", marked, retry, tc.restore)
+			}
+
+			delete(h.entries, mac)
+			fdb.reads = 0
+			h.settleHosts()
+			if !tc.restore {
+				h.none(t, "remote row gone")
+				if fdb.reads != 0 {
+					t.Fatalf("%d reads for an unmarked host", fdb.reads)
+				}
+			} else if len(st.advertised) != 0 || st.advertisedHosts[h.kv].esi != adID {
+				t.Fatalf("want only MAC+IP on the segment, got %v and %v", st.advertised, st.advertisedHosts)
+			}
+			if _, marked := st.unsettled[mac]; marked {
+				t.Fatal("still marked after the remote row went")
+			}
+		})
+	}
 }
 
 // The host was withdrawn for a circuit that is down, and then moved to

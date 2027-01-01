@@ -325,8 +325,13 @@ func (m *segmentMesh) host(nh string, esi [bpf.ESILen]byte) []string {
 // the host's frames to via.
 func (m *segmentMesh) want(when string, via []string, routes ...[]string) {
 	m.t.Helper()
+	m.wantWithin(15*time.Second, when, via, routes...)
+}
+
+func (m *segmentMesh) wantWithin(timeout time.Duration, when string, via []string, routes ...[]string) {
+	m.t.Helper()
 	want := slices.Sorted(slices.Values(slices.Concat(routes...)))
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for {
 		got := m.routes(2)
 		var paths []string
@@ -380,6 +385,18 @@ func TestAutoESIHostMesh(t *testing.T) {
 		name string
 		run  func(m *segmentMesh, pe1, pe2 *esiSpeaker)
 	}{
+		// PE1 still has the neighbour when PE2 loses its link. Give the
+		// repair worker two runs, with no frame or neighbour refresh.
+		{"quiet neighbour after peer link failure", func(m *segmentMesh, pe1, pe2 *esiSpeaker) {
+			m.age(pe1)
+			if f, err := pe1.GetFdb(100, hw(m.t)); err != nil || f.IsRemote == 0 || f.Esi != testESI {
+				m.t.Fatalf("want PE2's row on PE1, got %+v, %v", f, err)
+			}
+			m.pass()
+			m.want("only PE2 advertises", both, m.host(meshNH2, testESI))
+			m.do(func() { pe2.exp.CircuitPortChanged(7, false) })
+			m.wantWithin(10*time.Second, "PE2 withdrew", one, m.host(meshNH1, testESI)[1:])
+		}},
 		// The neighbour comes back alone, before the applier takes PE2's
 		// route. PE1's link is down, so only PE2 can deliver.
 		{"neighbour again on a lost circuit", func(m *segmentMesh, pe1, _ *esiSpeaker) {

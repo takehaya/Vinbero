@@ -39,9 +39,10 @@ const (
 	atLost                      // as atDown, but the circuit left the domain
 )
 
-// rt2Facts are the present facts decideRT2 depends on.
+// rt2Facts are the present facts about a MAC and its circuit.
 type rt2Facts struct {
-	row fdbRow
+	row       fdbRow
+	remoteESI esiID // with rowRemote
 	// at describes the circuit a local row names, and for any other row the
 	// one the host's last local row named.
 	at      attachment
@@ -135,15 +136,17 @@ type hostDecision struct {
 }
 
 // decideLocked gathers the facts for mac, decides, and remembers the circuit
-// a local row names. After a remote row the host stays on its last circuit,
-// but waits for an event to be advertised again, as without the option.
+// a local row names. Keep checking a neighbour behind another member of
+// that segment so it can be advertised when the member withdraws.
 func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDecision {
 	f, at, clear := e.rt2FactsLocked(bd, st, mac)
 	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
 	elsewhere, unsettled := st.unsettled[mac]
 	if f.row == rowRemote {
 		st.lostRow(mac)
-		if !elsewhere {
+		if last := st.onSegment[mac].esi; last != (esiID{}) && last == f.remoteESI && len(st.hostsByMAC[mac]) != 0 {
+			st.unsettled[mac] = true
+		} else if !elsewhere || last != (esiID{}) {
 			delete(st.unsettled, mac)
 		}
 		return d
@@ -173,7 +176,7 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 // rt2FactsLocked also returns the circuit the facts are about, and whether it
 // is one of the domain's and beyond doubt.
 func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2Facts, at bpf.HeadendL2Key, clear bool) {
-	f.row, at = e.fdbRowLocked(bd, st, mac)
+	f.row, at, f.remoteESI = e.fdbRowLocked(bd, st, mac)
 	last, known := st.onSegment[mac]
 	if at.Ifindex == 0 {
 		at = last.at
@@ -254,32 +257,31 @@ type fdbEntryReader interface {
 	GetFdb(bdID uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error)
 }
 
-// fdbRowLocked reads the FDB row of mac, and the circuit a local row names,
-// zero for a row without a port.
-func (e *EVPNExporter) fdbRowLocked(bd uint16, st *bdState, mac string) (fdbRow, bpf.HeadendL2Key) {
+// fdbRowLocked returns the row kind, a local row's circuit and a remote row's ESI.
+func (e *EVPNExporter) fdbRowLocked(bd uint16, st *bdState, mac string) (fdbRow, bpf.HeadendL2Key, esiID) {
 	r, ok := e.sidOps.(fdbEntryReader)
 	if !ok {
-		return rowLearned, bpf.HeadendL2Key{}
+		return rowLearned, bpf.HeadendL2Key{}, esiID{}
 	}
 	hw, err := net.ParseMAC(mac)
 	if err != nil {
-		return rowAbsent, bpf.HeadendL2Key{}
+		return rowAbsent, bpf.HeadendL2Key{}, esiID{}
 	}
 	f, err := r.GetFdb(bd, hw)
 	if err != nil || f == nil {
-		return rowAbsent, bpf.HeadendL2Key{}
+		return rowAbsent, bpf.HeadendL2Key{}, esiID{}
 	}
 	if f.IsRemote != 0 {
 		if f.Esi == (esiID{}) && e.tiedLocked(st, mac) {
-			return rowTied, bpf.HeadendL2Key{}
+			return rowTied, bpf.HeadendL2Key{}, esiID{}
 		}
-		return rowRemote, bpf.HeadendL2Key{}
+		return rowRemote, bpf.HeadendL2Key{}, f.Esi
 	}
 	k := bpf.HeadendL2Key{Ifindex: f.Oif, VlanId: f.PeerIndex}
 	if f.IsStatic != 0 {
-		return rowStatic, k
+		return rowStatic, k, esiID{}
 	}
-	return rowLearned, k
+	return rowLearned, k, esiID{}
 }
 
 // tieWait bounds how long a remote row counts as a tie, from when the repair
