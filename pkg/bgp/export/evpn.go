@@ -1107,22 +1107,22 @@ func (e *EVPNExporter) macPublicationLocked(key bgp.EVPNMACKey) (uint16, *bdStat
 
 // Capture the write-back before entering GoBGP. A first learn can be
 // advertised without a claim to update.
-func (e *EVPNExporter) prepareMACSeqLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin) (func(uint32) bool, bool) {
+func (e *EVPNExporter) prepareMACSeqLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin) (record func(uint32) bool, fresh, ok bool) {
 	source, ok := e.mobility.(interface {
-		PrepareMACSeq(uint16, net.HardwareAddr, uint32) (func(uint32) bool, bool)
+		PrepareMACSeq(uint16, net.HardwareAddr, uint32) (func(uint32) bool, bool, bool)
 	})
 	if !ok {
-		return nil, true
+		return nil, false, true
 	}
 	mac, err := net.ParseMAC(key.MAC)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	return source.PrepareMACSeq(bd, mac, origin.seq)
 }
 
 func (o rt2Origin) restoredOriginLocked(record func(uint32) bool, seq uint32) rt2Origin {
-	if seq > o.seq && record != nil && record(seq) {
+	if record != nil && record(seq) {
 		o.seq = seq
 	}
 	return o
@@ -1146,15 +1146,19 @@ func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt
 	}
 }
 
-// A takeover can cross a newer peer route. Let GoBGP raise the
-// MAC-only sequence under its MAC lock, even on a plain port.
+// A takeover can cross a newer peer route. On a plain port only the
+// first installation of the claim may raise the MAC-only sequence.
 func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, segment bool, was, origin rt2Origin) (rt2Origin, error) {
 	if push, ok := e.evpn.(interface {
 		PushSegmentMAC(bgp.EVPNRoute) (uint32, error)
 	}); ok && (segment || was.esi != (esiID{}) || key.IPAddr == "" && origin.seq > 0) {
-		record, ok := e.prepareMACSeqLocked(bd, key, origin)
+		record, fresh, ok := e.prepareMACSeqLocked(bd, key, origin)
 		if !ok {
 			return origin, errors.New("remote MAC replacing local FDB entry")
+		}
+		if !segment && was.esi == (esiID{}) && !fresh {
+			// A replay or refill must yield to a newer peer route.
+			return origin, e.evpn.PushEVPNMac(context.Background(), r)
 		}
 		seq, err := push.PushSegmentMAC(r)
 		if err != nil {

@@ -76,6 +76,7 @@ type mobilityTable struct {
 type macClaim struct {
 	seq        uint32
 	displacing bool
+	installed  bool // a route has carried this claim's number
 	generation uint64
 }
 
@@ -198,33 +199,38 @@ func (t *mobilityTable) sequence(mk macDPKey) uint32 {
 
 // RecordRestoredMACSeq updates the current claim synchronously.
 func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) {
-	if record, ok := a.PrepareMACSeq(bdID, mac, oldSeq); ok && record != nil {
+	if record, _, ok := a.PrepareMACSeq(bdID, mac, oldSeq); ok && record != nil {
 		record(newSeq)
 	}
 }
 
 // PrepareMACSeq pauses installation while a winning remote route writes
-// the FDB. The returned function can advance only this learn, even when
-// another learn reuses its sequence. Neither call takes evpnMu.
-func (a *Applier) PrepareMACSeq(bdID uint16, mac net.HardwareAddr, seq uint32) (record func(uint32) bool, ok bool) {
+// the FDB. A claim is fresh until a route carries its number. Call record
+// on each successful install, even if the number stayed the same. It can
+// advance only this learn. Neither call takes evpnMu.
+func (a *Applier) PrepareMACSeq(bdID uint16, mac net.HardwareAddr, seq uint32) (record func(uint32) bool, fresh, ok bool) {
 	t := a.evpn.mobility
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
 	t.seqMu.Lock()
 	claim, held := t.seqs[mk]
 	t.seqMu.Unlock()
 	if !held || claim.seq != seq || claim.displacing {
-		return nil, !claim.displacing
+		return nil, false, !claim.displacing
 	}
 	return func(installed uint32) bool {
 		t.seqMu.Lock()
 		defer t.seqMu.Unlock()
-		if t.seqs[mk] != claim || installed <= seq {
+		if t.seqs[mk] != claim {
 			return false
 		}
-		claim.seq = installed
+		raised := installed > seq
+		if raised {
+			claim.seq = installed
+		}
+		claim.installed = true
 		t.seqs[mk] = claim
-		return true
-	}, true
+		return raised
+	}, !claim.installed, true
 }
 
 // ClaimLocalMAC is how a MAC seen on a local port takes the place of the

@@ -291,7 +291,7 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	if !ok {
 		return
 	}
-	record, ok := e.prepareMACSeqLocked(bd, key, origin)
+	record, _, ok := e.prepareMACSeqLocked(bd, key, origin)
 	if !ok {
 		return
 	}

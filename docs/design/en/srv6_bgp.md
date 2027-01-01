@@ -769,7 +769,8 @@ After restarting `vinberod`, register each native plugin again with its original
 - When a live tc bridge learn takes over a remote FDB entry, the applier restores the old entry if the local write fails.
   On a move, the takeover sequence is one above the maximum received or previously used here.
   GoBGP also checks the current routes for this MAC, tag and VPN on publication.
-  If GoBGP raises the sequence when it installs the MAC-only RT2 during takeover, the PE keeps the higher number for that learn without counting another move.
+  On a plain port, GoBGP can raise the MAC-only RT2 sequence only once, when it first installs the route for that takeover.
+  The PE keeps the higher number for that learn without counting another move.
   With automatic segment export enabled, members of the same nonzero ESI reuse the highest sequence, leaving the community absent if all paths lack it.
   A peer advertising zero can represent another attachment even when this PE also advertises zero.
   - A replay of the bridge FDB after a resubscribe or bind never triggers a takeover because the bridge may still hold stale entries for hosts that moved away.

@@ -3,6 +3,7 @@ package apply
 import (
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // segmentMesh is three speakers in a full mesh. PE1 and PE2 attach one
@@ -697,5 +699,88 @@ func TestEVPNMoveBackBeforeApply(t *testing.T) {
 				t.Fatalf("PE2 kept the host without a frame, claim %d, PE3 sees %v", seq, routes)
 			}
 		})
+	}
+}
+
+// PE2 has already advertised the takeover at 1. Replaying that claim
+// while its applier waits for PE1's 2 must not move the host back to PE2.
+func TestEVPNReplayAfterMoveBack(t *testing.T) {
+	for _, event := range []string{"cap_refill", "pass_after_cap_refill", "rebind_replay", "announce_again"} {
+		t.Run(event, func(t *testing.T) {
+			m := newHostMesh(t, false)
+			m.peer()
+			pe1, pe2 := m.pe[0], m.pe[1]
+			move := func(to, from *esiSpeaker) {
+				t.Helper()
+				m.do(func() { to.frame(t) })
+				m.waitFor("remote FDB entry", func() bool {
+					f, err := from.GetFdb(100, hw(t))
+					return err == nil && f.IsRemote != 0
+				})
+				m.quiet()
+				m.pass()
+				m.quiet()
+			}
+			move(pe1, pe2)
+			move(pe2, pe1)
+			m.waitFor("PE2's takeover at 1", func() bool {
+				return m.local(pe2) && pe2.a.LocalMACSeq(100, hw(t)) == 1 && m.sequences(2, meshNH2)[""] == 1
+			})
+
+			// A lower MAC keeps the one slot when the cap drops.
+			early := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+			m.do(func() {
+				pe2.fdbMu.Lock()
+				pe2.fdb[fdbKey{100, early.String()}] = &bpf.FdbEntry{Oif: 7, BdId: 100, LastSeen: 1}
+				pe2.fdbMu.Unlock()
+				pe2.exp.OnLocalMAC(100, early, true)
+			})
+			m.quiet()
+			m.do(func() {
+				pe1.frame(t)
+				m.waitFor("PE1's new route in PE2's RIB", func() bool {
+					return m.sequences(1, meshNH1)[""] == 2
+				})
+				switch event {
+				case "cap_refill", "pass_after_cap_refill":
+					pe2.rebindMACs(t, 1, false)
+					pe2.rebindMACs(t, 0, false)
+				case "rebind_replay":
+					pe2.rebindMACs(t, 0, true)
+				case "announce_again":
+					// The exporter lost its route but the claim is still held.
+					pe2.exp.OnLocalMAC(100, hw(t), false)
+				}
+				if event != "cap_refill" {
+					pe2.exp.OnLocalMAC(100, hw(t), true)
+				}
+			})
+			m.quiet()
+			for range 3 {
+				m.pass()
+				m.quiet()
+			}
+			seq1, seq2 := pe1.a.LocalMACSeq(100, hw(t)), pe2.a.LocalMACSeq(100, hw(t))
+			r1, r2 := m.sequences(2, meshNH1), m.sequences(2, meshNH2)
+			if !m.local(pe1) || seq1 != 2 || m.local(pe2) || seq2 != 0 || r1[""] != 2 || len(r2) != 0 {
+				t.Fatalf("PE1 claim %d, PE2 claim %d, PE3 sees %v from PE1 and %v from PE2", seq1, seq2, r1, r2)
+			}
+			m.want("host back on PE1", []string{"fd00:1:1:10::"}, []string{meshRoute(meshNH1, "", [bpf.ESILen]byte{})})
+		})
+	}
+}
+
+func (p *esiSpeaker) rebindMACs(t *testing.T, limit uint32, addRT bool) {
+	t.Helper()
+	rts := []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionExport}}
+	if addRT {
+		rts = append(rts, vrfbgp.RouteTarget{RT: "65000:101", Direction: vrfbgp.DirectionExport})
+	}
+	b := vrfbgp.Binding{VRFName: "evi-100", VRFID: 3, VRFSaved: true, RD: fmt.Sprintf("10.0.0.%d:100", p.n),
+		DefaultLocator: "LOC1", MaxPrefixes: limit, Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: rts},
+		}}
+	if enabled, err := p.exp.ApplyBD(b, 100, 5); err != nil || enabled != addRT {
+		t.Fatalf("rebind with limit %d, extra RT %t returned enabled %t, error %v", limit, addRT, enabled, err)
 	}
 }

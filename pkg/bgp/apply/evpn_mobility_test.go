@@ -547,8 +547,8 @@ func TestEVPNRestoredSequenceAfterSameNumberReclaim(t *testing.T) {
 		t.Fatal("initial takeover failed")
 	}
 	before := a.LocalMACSeq(100, hw(t))
-	record, ok := a.PrepareMACSeq(100, hw(t), before)
-	if !ok || record == nil {
+	record, fresh, ok := a.PrepareMACSeq(100, hw(t), before)
+	if !ok || !fresh || record == nil {
 		t.Fatal("no write-back for the initial claim")
 	}
 	r.MobilitySeq = 2
@@ -596,14 +596,14 @@ func TestEVPNRemoteWriteDuringTakeover(t *testing.T) {
 			t.Fatal("takeover failed")
 		}
 		before := a.LocalMACSeq(100, hw(t))
-		record, ok := a.PrepareMACSeq(100, hw(t), before)
-		if !ok || record == nil {
+		record, fresh, ok := a.PrepareMACSeq(100, hw(t), before)
+		if !ok || !fresh || record == nil {
 			t.Fatal("no write-back for the initial claim")
 		}
 		called := false
 		a.fdbBd = &remoteWriteMaps{fakeHeadend: fh, fail: fail, during: func() {
 			called = true
-			if _, ok := a.PrepareMACSeq(100, hw(t), before); ok {
+			if _, _, ok := a.PrepareMACSeq(100, hw(t), before); ok {
 				t.Error("exporter could still start a push")
 			}
 			if record(3) {
