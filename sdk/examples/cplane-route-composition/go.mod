@@ -9,4 +9,4 @@ require github.com/osrg/gobgp/v4 v4.12.0 // indirect
 replace github.com/takehaya/vinbero => ../../..
 
 // Dependency-module replacements are not inherited by this guest module.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.12.1-mup-draft01.2.g463bc5ff
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.12.1-mup-draft01.3.g463bc5ff

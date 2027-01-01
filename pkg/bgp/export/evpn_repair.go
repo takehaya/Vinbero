@@ -146,9 +146,8 @@ func (e *EVPNExporter) settleHosts() {
 }
 
 // settleTiesLocked times the remote rows that count as absent (tiedLocked), and
-// withdraws a host whose row stays one. Each such row gets its own time: the
-// member that restarted withdraws within seconds, and the next one may restart
-// before an event or an FDB pass looks at the host. It reads the rows of the
+// withdraws a host whose row stays one. A new row gets a fresh wait only
+// if the worker, an event or an FDB pass saw the gap. It reads the rows of the
 // advertised hosts whose own row is known to be gone. One that went unseen is
 // known from the next event or pass.
 func (e *EVPNExporter) settleTiesLocked(bd uint16, st *bdState) {
