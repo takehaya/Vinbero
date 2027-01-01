@@ -353,7 +353,13 @@ func (e *EVPNExporter) pushUnclaimedLocked(bdID uint16, push unclaimedPusher, ke
 			return err
 		}
 	}
-	return push.PushUnclaimedMAC(r)
+	err := push.PushUnclaimedMAC(r)
+	if err != nil && st.retryIRB[key] && !st.unsettled[key.MAC] {
+		// After withdrawal there is no advertised key for the
+		// periodic pass to visit. Retry transient errors there too.
+		st.unsettled[key.MAC] = false
+	}
+	return err
 }
 
 // A neighbour can outlive its learned row. Losing the claim alone

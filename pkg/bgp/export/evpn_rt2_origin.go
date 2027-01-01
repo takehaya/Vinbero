@@ -420,18 +420,20 @@ func (e *EVPNExporter) recheckLocked(bd uint16, st *bdState, key bgp.EVPNMACKey)
 	host, stale := key.IPAddr != "", st.sentESI(key) != d.esi
 	left := !st.isLocal(key) || host && !irbExportReady(e.irbCfg[bd])
 	gone := d.row == rowRemote || !host && !d.row.local() || left && (stale || e.usesSegmentsLocked(bd, st))
+	// Once the learn is gone there may be no further announcement
+	// of this neighbour to replace the old SID.
+	retry := host && !left && d.row != rowLearned && st.retryIRB[key]
 	switch {
 	case gone && host:
 		_ = e.withdrawHostLocked(bd, st, key)
 	case gone:
 		st.forgetMAC(key)
 		_ = e.withdrawMACLocked(bd, st, key)
-	case !d.changed && (d.segment || stale):
+	case !d.changed && (d.segment || stale || retry):
 		_ = e.putLocked(bd, st, key, d, false)
 	case host && !d.segment && d.row != rowLearned:
 		// A plain neighbour can outlive the learned row. Retire the
 		// takeover used for deduplication without sending an UPDATE.
-		// A pending IRB change belongs to the surviving neighbour.
 		if was, ok := st.advertisedHosts[key]; ok && was.esi == (esiID{}) && was.seq != 0 {
 			was.seq = 0
 			st.advertisedHosts[key] = was

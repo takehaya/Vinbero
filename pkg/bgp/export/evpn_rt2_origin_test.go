@@ -1842,8 +1842,9 @@ func TestTakeoverRetriesIRBReplacement(t *testing.T) {
 // guarded methods report a refusal to the exporter.
 type irbRetrySpeaker struct {
 	*adRecorder
-	reject    bool
-	unclaimed int
+	reject     bool
+	unclaimed  int
+	restoreErr error
 }
 
 func (s *irbRetrySpeaker) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
@@ -1855,6 +1856,9 @@ func (s *irbRetrySpeaker) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
 
 func (s *irbRetrySpeaker) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 	s.unclaimed++
+	if s.restoreErr != nil {
+		return s.restoreErr
+	}
 	if s.reject {
 		return bgp.ErrMACElsewhere
 	}
@@ -1894,7 +1898,6 @@ func TestTakeoverRejectedHostFreesSlot(t *testing.T) {
 	}
 	delete(h.entries, adMAC.String())
 	h.mobility = fakeMobility{}
-	h.WithdrawGoneMACs()
 	h.a.hostErr = errors.New("withdrawal failed")
 	h.OnLocalNeigh(100, adMAC, h.ip, true)
 	if _, ok := st.advertisedHosts[h.kv]; !ok || st.waiting.Len() != 1 || speaker.unclaimed != 0 {
@@ -1928,12 +1931,52 @@ func TestTakeoverRefillAfterIRBReconcile(t *testing.T) {
 	h.SetBDIRB(100, cfg)
 	delete(h.entries, adMAC.String())
 	h.mobility = fakeMobility{}
-	h.WithdrawGoneMACs()
 	h.SetBDIRB(100, cfg)
 	key := st.macKey(first.String())
 	key.IPAddr = ip.String()
 	if _, ok := st.advertisedHosts[key]; !ok || st.waitingHosts.Len() != 0 || speaker.unclaimed != 1 {
 		t.Fatalf("waiting neighbour missed its slot: hosts %v, checks %d", st.advertisedHosts, speaker.unclaimed)
+	}
+}
+
+// NeighWatcher suppresses a refresh of the same binding. A surviving
+// neighbour can have no more events after its learned row expires.
+func TestTakeoverRetryWithoutNeighbourEvent(t *testing.T) {
+	h, speaker := newIRBRetryHost(t)
+	h.learn()
+	speaker.reject = true
+	cfg := takeoverIRBConfig()
+	h.SetBDIRB(100, cfg)
+	delete(h.entries, adMAC.String())
+	h.mobility = fakeMobility{}
+	speaker.reject = false
+	h.WithdrawGoneMACs()
+	h.WithdrawGoneMACs()
+	if speaker.unclaimed != 1 || len(h.a.pushed) != 3 {
+		t.Fatalf("expected one guarded retry, got %d checks and %d pushes", speaker.unclaimed, len(h.a.pushed))
+	}
+	if r := h.a.pushed[2]; r.L3SRv6SID != cfg.L3Info.V4SID.String() || r.MobilitySeq != 0 {
+		t.Fatalf("replacement SID %q, sequence %d", r.L3SRv6SID, r.MobilitySeq)
+	}
+}
+
+func TestTakeoverRetryAfterRestoreError(t *testing.T) {
+	h, speaker := newIRBRetryHost(t)
+	h.learn()
+	speaker.reject = true
+	h.SetBDIRB(100, takeoverIRBConfig())
+	delete(h.entries, adMAC.String())
+	h.mobility = fakeMobility{}
+	speaker.reject = false
+	speaker.restoreErr = errors.New("session unavailable")
+	h.WithdrawGoneMACs()
+	if _, held := h.bds[100].advertisedHosts[h.kv]; held {
+		t.Fatal("claimed a failed restore")
+	}
+	speaker.restoreErr = nil
+	h.WithdrawGoneMACs()
+	if _, held := h.bds[100].advertisedHosts[h.kv]; !held || len(h.a.pushed) != 3 {
+		t.Fatal("lost the retry after withdrawing the previous publication")
 	}
 }
 
@@ -1953,7 +1996,6 @@ func retryIRBReplacement(t *testing.T, aged bool, remove func(*adHost)) {
 	if aged {
 		delete(h.entries, adMAC.String())
 		h.mobility = fakeMobility{}
-		h.WithdrawGoneMACs()
 		h.OnLocalNeigh(100, adMAC, h.ip, true)
 		if _, held := h.bds[100].advertisedHosts[h.kv]; held || !h.bds[100].retryIRB[h.kv] {
 			t.Fatal("second refusal lost the retry or retained the old publication")
