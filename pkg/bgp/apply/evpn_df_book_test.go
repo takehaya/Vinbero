@@ -157,8 +157,11 @@ func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, _, df [16]byte, _ bool) ([16]
 
 func (*fakeDFBook) BeginOperatorWrite([bpf.ESILen]byte) func() ([16]byte, [16]byte) { return nil }
 
-func (b *fakeDFBook) CommandAttachment(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
-	return b.fh.esis[esi], true
+func (b *fakeDFBook) DFLocalPE(esi [bpf.ESILen]byte) (netip.Addr, bool) {
+	if e := b.fh.esis[esi]; e != nil && e.IsLocalAttached() && e.DfMode != bpf.DFRFC7432 {
+		return netip.AddrFrom16(e.LocalPeSrcAddr), true
+	}
+	return netip.Addr{}, true
 }
 
 type dfBookMaps struct{ *fakeHeadend }
@@ -978,11 +981,90 @@ func testLegacyDFManualRestoration(t *testing.T) {
 	}
 }
 
-// A failed read is not evidence that a segment without an RD has never
-// elected a peer. Otherwise its manual DF can pin the departing peer.
+// A new choice on a segment without an RD starts with the peers present
+// at commit. A duplicate withdrawal must not undo that choice.
+func TestLegacyDFWithdrawnBeforeCommit(t *testing.T) {
+	local := netip.MustParseAddr("2001:db8::9")
+	peer := netip.MustParseAddr("2001:db8::2")
+	other := netip.MustParseAddr("2001:db8::6")
+	for _, tc := range []struct {
+		name, op        string
+		choice          netip.Addr
+		during, reflect bool
+	}{
+		{"set peer", "set", peer, false, false},
+		{"create", "create", peer, false, false},
+		{"reelect", "reelect", peer, false, false},
+		{"set another DF", "set", other, false, false},
+		{"withdraw during save", "set", other, true, false},
+		{"reflected RT4", "set", other, false, true},
+		{"reflected RT4 at restore", "restore", other, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			core, logs := observer.New(zap.InfoLevel)
+			a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+			defer a.Close()
+			a.SetESBook(book)
+			create := func(df netip.Addr) error {
+				return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local.As16(), DfPeSrcAddr: df.As16()}, "")
+			}
+			if err := create(netip.MustParseAddr("2001:db8::5")); err != nil {
+				t.Fatal(err)
+			}
+			route := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, peer.String())}
+			a.Apply(route)
+			route.IsWithdraw = true
+			if !tc.during {
+				a.Apply(route)
+			}
+			if tc.reflect {
+				a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, local.String())})
+			}
+			logs.TakeAll()
+			store.save = func() error {
+				if tc.during {
+					a.Apply(route)
+				}
+				shared.fail = "replay read"
+				return nil
+			}
+			set := func() error {
+				_, err := book.SetDF(testESI, tc.choice.As16())
+				return err
+			}
+			var err error
+			switch tc.op {
+			case "create":
+				err = a.WriteOperatorES(testESI, func() error { return create(tc.choice) })
+			case "reelect":
+				err = set()
+				a.ReelectDF(testESI)
+			case "restore":
+				err = set()
+				a.ElectRestoredDF(testESI)
+			default:
+				err = a.WriteOperatorDF(testESI, set)
+			}
+			if err != nil || shared.fail != "" {
+				t.Fatalf("write failed or missed lookup fault: %v %q", err, shared.fail)
+			}
+			a.Apply(route)
+			e, err := shared.GetEsi(testESI)
+			n := logs.FilterMessage("EVPN election replaced manual DF").Len()
+			if err != nil || e.DfPeSrcAddr != tc.choice.As16() || n != 0 || displaced(book) != ([16]byte{}) {
+				t.Fatalf("want manual DF %s and no replacement, got %+v, %v, %d logs", tc.choice, e, err, n)
+			}
+		})
+	}
+}
+
+// A peer still present at commit must not remain DF after it withdraws.
 func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 	for _, when := range []string{
-		"set", "during save", "rollback", "create", "reelect", "restore",
+		"set", "during save", "rollback", "create", "first create", "reelect", "restore",
 		"rejected create", "unknown attachment", "create rollback", "create undo failed", "delete rollback",
 	} {
 		t.Run(when, func(t *testing.T) {
@@ -995,14 +1077,22 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			local := netip.MustParseAddr("2001:db8::1").As16()
 			remote := netip.MustParseAddr("2001:db8::2")
 			peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, remote.String())}
-			create := func() error {
-				return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: remote.As16()}, "")
+			attach := func(addr [16]byte) error {
+				return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: addr, DfPeSrcAddr: remote.As16()}, "")
 			}
-			if err := a.WriteOperatorES(testESI, create); err != nil {
-				t.Fatal(err)
+			create := func() error { return attach(local) }
+			if when != "first create" {
+				initial := create
+				if when == "create undo failed" {
+					// The old local address becomes a peer of the surviving attachment.
+					initial = func() error { return attach(remote.As16()) }
+				}
+				if err := a.WriteOperatorES(testESI, initial); err != nil {
+					t.Fatal(err)
+				}
 			}
 			switch when {
-			case "set", "create", "reelect", "restore":
+			case "set", "create", "first create", "reelect", "restore":
 				a.Apply(peer)
 			}
 			store.save = func() error {
@@ -1036,8 +1126,16 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 				err, shared.fail = nil, ""
 			case "rollback", "create rollback", "create undo failed", "delete rollback":
 				store.save = func() error {
+					if when == "create undo failed" {
+						// Only the upsert can supply the attachment when the
+						// election write, undo and subsequent read all fail.
+						shared.fail = "replay write"
+					}
 					a.Apply(peer)
 					if when == "create undo failed" {
+						if shared.fail != "" {
+							t.Fatal("election missed the write failure")
+						}
 						shared.fail = "replay write"
 					}
 					return failure
@@ -1072,7 +1170,7 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			case "reelect":
 				shared.fail = "replay read"
 				a.ReelectDF(testESI)
-			case "create":
+			case "create", "first create":
 				err = a.WriteOperatorES(testESI, create)
 			default:
 				err = a.WriteOperatorDF(testESI, func() error {
@@ -1087,6 +1185,41 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			a.Apply(peer)
 			if e, err := shared.GetEsi(testESI); err != nil || e.DfPeSrcAddr != local {
 				t.Fatalf("want local DF after peer withdrawal, got %+v, %v", e, err)
+			}
+		})
+	}
+}
+
+// A legacy election can read the old attachment before an upsert and
+// reach the book after it. If the upsert survives a failed save and undo,
+// that write cannot displace a manual choice on a different kind of segment.
+func TestLegacyDFStaleElectionAfterUpsert(t *testing.T) {
+	for name, next := range map[string]*bpf.EsiEntry{
+		"detached": {},
+		"RFC":      {LocalAttached: 1, DfMode: bpf.DFRFC7432, LocalPeSrcAddr: netip.MustParseAddr("2001:db8::1").As16()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			local := netip.MustParseAddr("2001:db8::1").As16()
+			manual := netip.MustParseAddr("2001:db8::2").As16()
+			if err := book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: manual}, ""); err != nil {
+				t.Fatal(err)
+			}
+			failure := errors.New("save failed")
+			store.save = func() error {
+				if _, err := book.WriteDF(testESI, manual, local, false); err != nil {
+					t.Fatal(err)
+				}
+				shared.fail = "replay write"
+				return failure
+			}
+			finish := book.BeginOperatorWrite(testESI)
+			err := book.Create(testESI, next, "")
+			finish()
+			if !errors.Is(err, failure) || shared.fail != "" || displaced(book) != ([16]byte{}) {
+				t.Fatalf("unexpected displacement after failed undo: %v, fault %q, mark %x", err, shared.fail, displaced(book))
 			}
 		})
 	}

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
@@ -125,7 +126,10 @@ func (s *EthernetSegments) warnAddrElectionCannotUse(esi, field, addr string) {
 	}
 }
 
-type segmentExport struct{ rd, policy string }
+type segmentExport struct {
+	rd, policy string
+	local      netip.Addr // for re-election and startup outside an operator command
+}
 
 // SegmentSettings are the control-plane fields of an entry in a list.
 type SegmentSettings struct {
@@ -227,9 +231,9 @@ func (s *EthernetSegments) ExportSettings(esi [bpf.ESILen]byte) (rd, policy stri
 	return cfg.rd, cmp.Or(cfg.policy, "auto")
 }
 
-func (s *EthernetSegments) recordLocked(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte, rd, policy string) {
+func (s *EthernetSegments) recordLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, df [bpf.IPv6AddrLen]byte, rd, policy string) {
 	s.recordDFLocked(esi, df)
-	s.export[esi] = segmentExport{rd, policy}
+	s.export[esi] = segmentExport{rd, policy, legacyLocalPE(entry)}
 }
 
 // recordDFLocked keeps df as the designated forwarder the operator gave esi;
@@ -463,15 +467,23 @@ func (s *EthernetSegments) restoreLocked(esi [bpf.ESILen]byte, prev *segmentUndo
 	}
 }
 
-// CommandAttachment identifies the local PE after a failed command
-// if the next lookup fails. Never replay its possibly stale DF.
-func (s *EthernetSegments) CommandAttachment(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
+func legacyLocalPE(entry *bpf.EsiEntry) netip.Addr {
+	if entry == nil || !entry.IsLocalAttached() || entry.DfMode == bpf.DFRFC7432 {
+		return netip.Addr{}
+	}
+	return netip.AddrFrom16(entry.LocalPeSrcAddr)
+}
+
+// DFLocalPE identifies the local PE for legacy election history when a
+// lookup fails. An invalid address with known=true means no legacy attachment.
+func (s *EthernetSegments) DFLocalPE(esi [bpf.ESILen]byte) (local netip.Addr, known bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if w := s.command; w != nil && !w.finished && w.esi == esi {
-		return w.attachment, w.known
+		return legacyLocalPE(w.attachment), w.known
 	}
-	return nil, false
+	cfg, ok := s.export[esi]
+	return cfg.local, ok
 }
 
 // replace writes entry for esi (nil removes it) and returns the entry it
@@ -557,7 +569,7 @@ func (s *EthernetSegments) CreateWithTracking(esi [bpf.ESILen]byte, entry *bpf.E
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recordLocked(esi, entry.DfPeSrcAddr, rd, policy)
+	s.recordLocked(esi, entry, entry.DfPeSrcAddr, rd, policy)
 	return nil
 }
 
@@ -700,7 +712,7 @@ func (s *EthernetSegments) restore() error {
 		if err := s.maps.CreateEsi(esi, entry); err != nil {
 			return fmt.Errorf("restore the Ethernet Segment %s: %w", r.ESI, err)
 		}
-		s.recordLocked(esi, operatorDF, r.RD, r.DFLinkTracking)
+		s.recordLocked(esi, entry, operatorDF, r.RD, r.DFLinkTracking)
 		if entry.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE) {
 			s.logger.Warn(SingleActiveWarning, zap.String("esi", r.ESI))
 		}

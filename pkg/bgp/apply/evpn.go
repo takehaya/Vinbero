@@ -1974,20 +1974,14 @@ func (a *Applier) restoreESElectedLocked(w *esWrite, entry *bpf.EsiEntry) {
 		a.markESElected(w.esi)
 		return
 	}
-	if entry == nil {
-		var known bool
-		if a.evpn.esBook != nil {
-			entry, known = a.evpn.esBook.CommandAttachment(w.esi)
-		}
-		if !known {
-			return // A failed lookup cannot invalidate an election.
-		}
+	local, known := a.dfLocalPELocked(w.esi, entry)
+	if !known {
+		return // A failed lookup cannot invalidate an election.
 	}
 	delete(a.evpn.esElected, w.esi)
-	if entry == nil || entry.LocalAttached == 0 {
+	if !local.IsValid() {
 		return
 	}
-	local := netip.AddrFrom16(entry.LocalPeSrcAddr)
 	for p := range w.members {
 		if p != local {
 			a.markESElected(w.esi)
@@ -2024,17 +2018,45 @@ func (a *Applier) operatorDFWrittenLocked(esi [bpf.ESILen]byte, elected bool) {
 	if err != nil {
 		e = nil
 	}
-	// With RT4s of other PEs election still decides: at the next RT4,
-	// or when they are withdrawn, as after es create.
-	if e != nil && e.LocalAttached != 0 &&
-		len(a.otherESMembers(esi, netip.AddrFrom16(e.LocalPeSrcAddr))) > 0 {
-		a.markESElected(esi)
-	} else if err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
-		delete(a.evpn.esElected, esi)
-	}
+	a.resetDFHistoryLocked(esi, e, err)
 	a.checkLegacyRetryLocked(esi, e, err)
 	if elected || a.evpn.linkRetries[esi] != nil {
 		a.electDF(esi, e)
+	}
+}
+
+// Only the local identity can be recovered from the book. An election
+// still needs a live map entry before it can write the DF.
+func (a *Applier) dfLocalPELocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) (netip.Addr, bool) {
+	if entry == nil {
+		if a.evpn.esBook != nil {
+			return a.evpn.esBook.DFLocalPE(esi)
+		}
+		return netip.Addr{}, false
+	}
+	if !entry.IsLocalAttached() || entry.DfMode == bpf.DFRFC7432 {
+		return netip.Addr{}, true
+	}
+	return netip.AddrFrom16(entry.LocalPeSrcAddr), true
+}
+
+// A new manual choice starts with the RT4s still present at commit.
+// A reflected RT4 from the local PE does not count as a peer.
+func (a *Applier) resetDFHistoryLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, err error) {
+	members := a.evpn.esMembers[esi]
+	if len(members) == 0 || errors.Is(err, ebpf.ErrKeyNotExist) || err == nil && entry == nil {
+		delete(a.evpn.esElected, esi)
+		return
+	}
+	local, known := a.dfLocalPELocked(esi, entry)
+	if !known {
+		return
+	}
+	_, reflected := members[local.String()]
+	if local.IsValid() && (len(members) > 1 || !reflected) {
+		a.markESElected(esi)
+	} else {
+		delete(a.evpn.esElected, esi)
 	}
 }
 
@@ -2075,13 +2097,10 @@ func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 	return a.syncSegmentLocked(esi, false)
 }
 
-// A newly written segment starts with the operator's choice. On a transient
-// read error preserve the election history so a withdrawing peer cannot
-// leave itself as the manual DF.
 func (a *Applier) syncSegmentLocked(esi [bpf.ESILen]byte, written bool) *bpf.EsiEntry {
 	entry, _, err := a.refreshESLocal(esi)
-	if written && (err == nil || errors.Is(err, ebpf.ErrKeyNotExist)) {
-		delete(a.evpn.esElected, esi)
+	if written {
+		a.resetDFHistoryLocked(esi, entry, err)
 	}
 	a.syncESPeersOf(esi)
 	a.handESReplayOwedLocked()
@@ -2191,7 +2210,7 @@ func (a *Applier) keptOperatorDF(esi [bpf.ESILen]byte, cands int) ([bpf.IPv6Addr
 // election keeps until it has another PE's RT4 to elect from.
 type esDFBook interface {
 	BeginOperatorWrite(esi [bpf.ESILen]byte) func() ([16]byte, [16]byte)
-	CommandAttachment(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool)
+	DFLocalPE(esi [bpf.ESILen]byte) (netip.Addr, bool)
 	WriteDFRank(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) error
 	WriteDF(esi [bpf.ESILen]byte, previous, df [16]byte, manual bool) ([16]byte, error)
 	OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool)
