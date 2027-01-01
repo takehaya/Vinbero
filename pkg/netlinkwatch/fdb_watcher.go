@@ -126,6 +126,9 @@ type FDBWatcher struct {
 	// learned after the bridge domain's local MACs were flushed
 	// (ForgetBridgeDomain).
 	localMu sync.Mutex
+	// A bridge flush can fail a port lookup for every MAC at once.
+	// Limit the warnings across the watcher. Guarded by localMu.
+	lastPortLookupWarning time.Time
 	// claimer lets a local MAC take the place of a route's entry. Nil:
 	// a route's entry always stays. Guarded by mu.
 	claimer LocalMACClaimer
@@ -1106,9 +1109,12 @@ func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh, overlap boo
 		return candidate, true
 	}
 	if err != nil && overlap {
-		w.logger.Warn("keeping learned MAC after bridge port lookup failed",
-			zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", candidate),
-			zap.String("mac", n.HardwareAddr.String()), zap.Error(err))
+		if now := time.Now(); now.Sub(w.lastPortLookupWarning) >= 30*time.Second {
+			w.lastPortLookupWarning = now
+			w.logger.Warn("keeping learned MAC after bridge port lookup failed",
+				zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", candidate),
+				zap.String("mac", n.HardwareAddr.String()), zap.Error(err))
+		}
 		return 0, false
 	}
 	if err != nil || port.MasterIndex == n.MasterIndex {
