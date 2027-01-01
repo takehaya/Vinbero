@@ -148,6 +148,7 @@ type segmentWrite struct {
 	read, finished bool
 	result         *bpf.EsiEntry // last surviving election during the command
 	attachment     *bpf.EsiEntry // last known attachment, including after undo
+	known          bool          // nil with known set means the entry is absent
 }
 
 func (s *EthernetSegments) settingsLocked(esi [bpf.ESILen]byte) SegmentSettings {
@@ -162,7 +163,8 @@ func (s *EthernetSegments) BeginOperatorWrite(esi [bpf.ESILen]byte) func() ([16]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, err := s.previous(esi)
-	w := &segmentWrite{esi: esi, entry: prev, attachment: prev, settings: s.settingsLocked(esi), read: err == nil}
+	w := &segmentWrite{esi: esi, entry: prev, settings: s.settingsLocked(esi), read: err == nil}
+	w.attachment, w.known = prev, w.read
 	s.command = w
 	return func() ([16]byte, [16]byte) {
 		s.mu.Lock()
@@ -289,7 +291,7 @@ func (s *EthernetSegments) WriteDF(esi [bpf.ESILen]byte, previous, df [16]byte, 
 		s.operatorDF[esi] = c
 	}
 	if w := s.command; w != nil && w.esi == esi {
-		w.result, w.attachment = entry, entry
+		w.result, w.attachment, w.known = entry, entry, true
 		if !w.finished {
 			return [16]byte{}, nil
 		}
@@ -442,7 +444,7 @@ func (s *EthernetSegments) changedLocked(esi [bpf.ESILen]byte, prev, next *bpf.E
 	u := &segmentUndo{EsiEntry: prev, choice: c}
 	if w := s.command; w != nil && !w.finished && w.esi == esi {
 		u.result, w.result = w.result, nil
-		w.attachment = next
+		w.attachment, w.known = next, true
 		if c.armed != nil && next != nil {
 			df := next.DfPeSrcAddr
 			c.armed = &df
@@ -463,13 +465,13 @@ func (s *EthernetSegments) restoreLocked(esi [bpf.ESILen]byte, prev *segmentUndo
 
 // CommandAttachment identifies the local PE after a failed command
 // if the next lookup fails. Never replay its possibly stale DF.
-func (s *EthernetSegments) CommandAttachment(esi [bpf.ESILen]byte) *bpf.EsiEntry {
+func (s *EthernetSegments) CommandAttachment(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if w := s.command; w != nil && !w.finished && w.esi == esi {
-		return w.attachment
+		return w.attachment, w.known
 	}
-	return nil
+	return nil, false
 }
 
 // replace writes entry for esi (nil removes it) and returns the entry it

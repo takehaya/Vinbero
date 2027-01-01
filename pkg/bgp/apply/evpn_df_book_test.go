@@ -157,7 +157,9 @@ func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, _, df [16]byte, _ bool) ([16]
 
 func (*fakeDFBook) BeginOperatorWrite([bpf.ESILen]byte) func() ([16]byte, [16]byte) { return nil }
 
-func (*fakeDFBook) CommandAttachment([bpf.ESILen]byte) *bpf.EsiEntry { return nil }
+func (b *fakeDFBook) CommandAttachment(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
+	return b.fh.esis[esi], true
+}
 
 type dfBookMaps struct{ *fakeHeadend }
 
@@ -979,7 +981,10 @@ func testLegacyDFManualRestoration(t *testing.T) {
 // A failed read is not evidence that a segment without an RD has never
 // elected a peer. Otherwise its manual DF can pin the departing peer.
 func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
-	for _, when := range []string{"set", "during save", "rollback", "rejected create", "create rollback", "create undo failed", "delete rollback", "create", "reelect", "restore"} {
+	for _, when := range []string{
+		"set", "during save", "rollback", "create", "reelect", "restore",
+		"rejected create", "unknown attachment", "create rollback", "create undo failed", "delete rollback",
+	} {
 		t.Run(when, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 			store := &dfSaveStore{}
@@ -1010,9 +1015,18 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			failure := errors.New("save failed")
 			var err error
 			switch when {
-			case "rejected create":
+			case "rejected create", "unknown attachment":
+				if when == "unknown attachment" {
+					shared.fail = "replay read" // no initial snapshot
+				}
 				err = a.WriteOperatorES(testESI, func() error {
+					if when == "unknown attachment" {
+						shared.fail = "replay write" // the peer is known even if its election cannot write
+					}
 					a.Apply(peer)
+					if shared.fail != "" {
+						t.Fatal("the election did not try to write the DF")
+					}
 					shared.fail = "read outage"
 					return create()
 				})

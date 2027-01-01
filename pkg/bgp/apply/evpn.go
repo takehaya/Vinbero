@@ -1923,13 +1923,10 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, dfOnly
 			a.rt4SentLocked(esi, w.rt4Origin, false)
 		}
 		entry := a.syncESAttachmentLocked(esi)
-		// A DF-only change cannot change which PE is local. Keep the
-		// election on a failed lookup. A provisional attachment could
-		// have counted our own reflected RT4 as another PE's.
-		if w.elected && (!dfOnly || entry != nil) {
+		if w.elected {
 			a.restoreESElectedLocked(w, entry)
-		}
-		if w.elected || matchesLegacyLink(entry, w.legacyOrigin) {
+			a.electDF(esi, entry)
+		} else if matchesLegacyLink(entry, w.legacyOrigin) {
 			a.electDF(esi, entry)
 		}
 		return err
@@ -1968,14 +1965,20 @@ func (a *Applier) noteESElectionLocked(esi [bpf.ESILen]byte) {
 // the entry put back, marks esi too, even when its RT4 is gone again.
 // Caller holds esMu.
 func (a *Applier) restoreESElectedLocked(w *esWrite, entry *bpf.EsiEntry) {
-	delete(a.evpn.esElected, w.esi)
 	if w.wasElected {
 		a.markESElected(w.esi)
 		return
 	}
-	if entry == nil && a.evpn.esBook != nil {
-		entry = a.evpn.esBook.CommandAttachment(w.esi)
+	if entry == nil {
+		var known bool
+		if a.evpn.esBook != nil {
+			entry, known = a.evpn.esBook.CommandAttachment(w.esi)
+		}
+		if !known {
+			return // A failed lookup cannot invalidate an election.
+		}
 	}
+	delete(a.evpn.esElected, w.esi)
 	if entry == nil || entry.LocalAttached == 0 {
 		return
 	}
@@ -2183,7 +2186,7 @@ func (a *Applier) keptOperatorDF(esi [bpf.ESILen]byte, cands int) ([bpf.IPv6Addr
 // election keeps until it has another PE's RT4 to elect from.
 type esDFBook interface {
 	BeginOperatorWrite(esi [bpf.ESILen]byte) func() ([16]byte, [16]byte)
-	CommandAttachment(esi [bpf.ESILen]byte) *bpf.EsiEntry
+	CommandAttachment(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool)
 	WriteDFRank(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) error
 	WriteDF(esi [bpf.ESILen]byte, previous, df [16]byte, manual bool) ([16]byte, error)
 	OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool)
