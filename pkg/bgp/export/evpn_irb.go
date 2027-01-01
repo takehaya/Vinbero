@@ -83,10 +83,7 @@ func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
 		return
 	}
 	if cloned == nil {
-		clear(st.localHosts)
-		clear(st.retryIRB)
-		clear(st.hostsByMAC)
-		maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
+		st.forgetHosts()
 		e.withdrawAllHostsLocked(bdID, st)
 		e.refillMACsLocked(bdID, st)
 		return
@@ -96,8 +93,8 @@ func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
 		e.refillMACsLocked(bdID, st)
 		return
 	}
-	e.reconcileHostsLocked(bdID, st, changed)
-	e.refillIfRoomLocked(bdID, st)
+	freed := e.reconcileHostsLocked(bdID, st, changed)
+	e.refillIfRoomLocked(bdID, st, freed)
 }
 
 // ClearBDIRB disables Symmetric IRB export for bdID, forgets cached local
@@ -112,12 +109,21 @@ func (e *EVPNExporter) ClearBDIRB(bdID uint16) {
 	if !ok {
 		return
 	}
-	clear(st.localHosts)
-	clear(st.retryIRB)
-	clear(st.hostsByMAC)
-	maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
+	st.forgetHosts()
 	e.withdrawAllHostsLocked(bdID, st)
 	e.refillMACsLocked(bdID, st)
+}
+
+func (st *bdState) forgetHosts() {
+	clear(st.localHosts)
+	clear(st.hostsByMAC)
+	maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
+	// A failed withdrawal can leave the old SID advertised when the
+	// neighbour returns. Retire its retry only with the publication.
+	maps.DeleteFunc(st.retryIRB, func(k bgp.EVPNMACKey, _ bool) bool {
+		_, held := st.advertisedHosts[k]
+		return !held
+	})
 }
 
 // OnLocalNeigh implements netlinkwatch.NeighSink: a local host ARP/ND binding
@@ -150,11 +156,11 @@ func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.
 		return
 	}
 	delete(st.localHosts, key)
-	delete(st.retryIRB, key)
 	removeHostOfMAC(st.hostsByMAC, key)
 	st.waitingHosts.remove(key)
 	delete(st.refused, key)
 	if _, adv := st.advertisedHosts[key]; !adv {
+		delete(st.retryIRB, key)
 		return
 	}
 	if err := e.withdrawHostLocked(bdID, st, key); err != nil {
@@ -184,9 +190,10 @@ func removeHostOfMAC(byMAC map[string]map[bgp.EVPNMACKey]struct{}, key bgp.EVPNM
 
 // A full reconciliation can add and withdraw routes in the same pass.
 // A host checked before a later withdrawal can now use the freed slot.
-func (e *EVPNExporter) refillIfRoomLocked(bdID uint16, st *bdState) {
-	// Preserve ordinary refill timing in BDs without automatic routes.
-	if !e.usesSegmentsLocked(bdID, st) {
+func (e *EVPNExporter) refillIfRoomLocked(bdID uint16, st *bdState, freed bool) {
+	// A guarded IRB retry can withdraw an old route even in domains
+	// without automatic routes. Preserve ordinary refill timing otherwise.
+	if !freed && !e.usesSegmentsLocked(bdID, st) {
 		return
 	}
 	if e.bdRT2RoomLocked(st) && (st.waitingHosts.Len() != 0 || st.waiting.Len() != 0) {
@@ -229,16 +236,14 @@ func (e *EVPNExporter) pruneStaleHostsLocked(bdID uint16, st *bdState) []bgp.EVP
 	return held
 }
 
-func (e *EVPNExporter) reconcileHostsLocked(bdID uint16, st *bdState, forceReAdvertise bool) {
+func (e *EVPNExporter) reconcileHostsLocked(bdID uint16, st *bdState, forceReAdvertise bool) bool {
 	cfg := e.irbCfg[bdID]
 	if !irbExportReady(cfg) {
 		e.withdrawAllHostsLocked(bdID, st)
-		return
+		return false
 	}
 	_ = e.pruneStaleHostsLocked(bdID, st)
-	for _, key := range slices.SortedFunc(maps.Keys(st.localHosts), compareMACKeys) {
-		_ = e.advertiseLocked(bdID, st, key, forceReAdvertise)
-	}
+	return e.reconcileKeysLocked(bdID, st, st.localHosts, forceReAdvertise)
 }
 
 func (e *EVPNExporter) withdrawAllHostsLocked(bdID uint16, st *bdState) {
@@ -455,6 +460,9 @@ func (e *EVPNExporter) withdrawHostLocked(bdID uint16, st *bdState, key bgp.EVPN
 		return err
 	}
 	delete(st.advertisedHosts, key)
+	if !st.isLocal(key) {
+		delete(st.retryIRB, key)
+	}
 	st.atLimit = false
 	return nil
 }

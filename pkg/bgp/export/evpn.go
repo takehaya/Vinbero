@@ -1066,11 +1066,21 @@ func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 	if limit := st.binding.MaxPrefixes; limit > 0 {
 		e.trimBDToLimitLocked(bdID, st, held, heldHosts, limit)
 	}
-	for _, key := range slices.SortedFunc(maps.Keys(st.local), compareMACKeys) {
-		_ = e.advertiseLocked(bdID, st, key, false)
+	freedMAC := e.reconcileKeysLocked(bdID, st, st.local, false)
+	freedHost := e.reconcileHostsLocked(bdID, st, false)
+	e.refillIfRoomLocked(bdID, st, freedMAC || freedHost)
+}
+
+// Report slots freed while visiting keys. Comparing only the totals
+// before and after the pass would miss a withdrawal after an addition.
+func (e *EVPNExporter) reconcileKeysLocked(bdID uint16, st *bdState, keys map[bgp.EVPNMACKey]struct{}, force bool) bool {
+	freed := false
+	for _, key := range slices.SortedFunc(maps.Keys(keys), compareMACKeys) {
+		before := st.rt2Count()
+		_ = e.advertiseLocked(bdID, st, key, force)
+		freed = freed || st.rt2Count() < before
 	}
-	e.reconcileHostsLocked(bdID, st, false)
-	e.refillIfRoomLocked(bdID, st)
+	return freed
 }
 
 func (e *EVPNExporter) trimBDToLimitLocked(bdID uint16, st *bdState, heldMACs, heldHosts []bgp.EVPNMACKey, limit uint32) {

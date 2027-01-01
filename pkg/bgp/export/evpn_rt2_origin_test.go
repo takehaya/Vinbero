@@ -1828,8 +1828,14 @@ func TestTakeoverStopsBatchOnClaimChange(t *testing.T) {
 // live. The next FDB announcement must retry the new IRB attributes
 // even though neither the takeover sequence nor the ESI changed.
 func TestTakeoverRetriesIRBReplacement(t *testing.T) {
-	t.Run("learned", func(t *testing.T) { retryIRBReplacement(t, false) })
-	t.Run("neighbour outlives row", func(t *testing.T) { retryIRBReplacement(t, true) })
+	t.Run("learned", func(t *testing.T) { retryIRBReplacement(t, false, nil) })
+	t.Run("neighbour outlives row", func(t *testing.T) { retryIRBReplacement(t, true, nil) })
+	t.Run("neighbour returns after failed withdrawal", func(t *testing.T) {
+		retryIRBReplacement(t, false, func(h *adHost) { h.OnLocalNeigh(100, adMAC, h.ip, false) })
+	})
+	t.Run("IRB returns after failed withdrawal", func(t *testing.T) {
+		retryIRBReplacement(t, false, func(h *adHost) { h.ClearBDIRB(100) })
+	})
 }
 
 // AddPath can report success on a policy withdrawal. Only the
@@ -1855,24 +1861,34 @@ func (s *irbRetrySpeaker) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 	return s.PushEVPNMac(context.Background(), r)
 }
 
-func TestTakeoverRejectedHostFreesSlot(t *testing.T) {
+func newIRBRetryHost(t *testing.T) (*adHost, *irbRetrySpeaker) {
 	h := newADHost(t, false)
-	st := h.bds[100]
-	st.binding.MaxPrefixes = 1
 	h.mobility = fakeMobility{adMAC.String(): 2}
 	speaker := &irbRetrySpeaker{adRecorder: h.a}
 	h.evpn = speaker
+	return h, speaker
+}
+
+func takeoverIRBConfig() *BDIRBExportConfig {
+	return &BDIRBExportConfig{
+		RouterMAC: "02:00:00:00:01:00",
+		L3Info: L3IRBExportInfo{
+			V4SID:       netip.MustParseAddr("fd00:1:1:101::"),
+			L3ExportRTs: []string{"65000:200"}, Ready: true,
+		},
+	}
+}
+
+func TestTakeoverRejectedHostFreesSlot(t *testing.T) {
+	h, speaker := newIRBRetryHost(t)
+	st := h.bds[100]
+	st.binding.MaxPrefixes = 1
 	h.OnLocalNeigh(100, adMAC, h.ip, true)
 	other := net.HardwareAddr{2, 0, 0, 0, 0, 10}
 	h.entries[other.String()] = h.row
 	h.OnLocalMAC(100, other, true)
 	speaker.reject = true
-	h.SetBDIRB(100, &BDIRBExportConfig{
-		RouterMAC: "02:00:00:00:01:00",
-		L3Info: L3IRBExportInfo{
-			V4SID: netip.MustParseAddr("fd00:1:1:101::"), L3ExportRTs: []string{"65000:200"}, Ready: true,
-		},
-	})
+	h.SetBDIRB(100, takeoverIRBConfig())
 	if _, ok := st.advertisedHosts[h.kv]; !ok || st.waiting.Len() != 1 {
 		t.Fatal("the old route must keep its slot while the learned row remains")
 	}
@@ -1897,18 +1913,34 @@ func TestTakeoverRejectedHostFreesSlot(t *testing.T) {
 	}
 }
 
-func retryIRBReplacement(t *testing.T, aged bool) {
-	h := newADHost(t, false)
-	h.mobility = fakeMobility{adMAC.String(): 2}
-	speaker := &irbRetrySpeaker{adRecorder: h.a}
-	h.evpn = speaker
-	cfg := &BDIRBExportConfig{
-		RouterMAC: "02:00:00:00:01:00",
-		L3Info: L3IRBExportInfo{
-			V4SID:       netip.MustParseAddr("fd00:1:1:100::"),
-			L3ExportRTs: []string{"65000:200"}, Ready: true,
-		},
+// A full IRB reconciliation can visit a waiting neighbour before the
+// rejected replacement frees its slot. Neither host has an FDB row left.
+func TestTakeoverRefillAfterIRBReconcile(t *testing.T) {
+	h, speaker := newIRBRetryHost(t)
+	st := h.bds[100]
+	st.binding.MaxPrefixes = 1
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	first := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	ip := netip.MustParseAddr("192.0.2.1")
+	h.OnLocalNeigh(100, first, ip, true)
+	speaker.reject = true
+	cfg := takeoverIRBConfig()
+	h.SetBDIRB(100, cfg)
+	delete(h.entries, adMAC.String())
+	h.mobility = fakeMobility{}
+	h.WithdrawGoneMACs()
+	h.SetBDIRB(100, cfg)
+	key := st.macKey(first.String())
+	key.IPAddr = ip.String()
+	if _, ok := st.advertisedHosts[key]; !ok || st.waitingHosts.Len() != 0 || speaker.unclaimed != 1 {
+		t.Fatalf("waiting neighbour missed its slot: hosts %v, checks %d", st.advertisedHosts, speaker.unclaimed)
 	}
+}
+
+func retryIRBReplacement(t *testing.T, aged bool, remove func(*adHost)) {
+	h, speaker := newIRBRetryHost(t)
+	cfg := takeoverIRBConfig()
+	cfg.L3Info.V4SID = netip.MustParseAddr("fd00:1:1:100::")
 	h.SetBDIRB(100, cfg)
 	h.learn()
 	speaker.reject = true
@@ -1930,6 +1962,14 @@ func retryIRBReplacement(t *testing.T, aged bool) {
 		h.OnLocalNeigh(100, adMAC, h.ip, true)
 		h.OnLocalNeigh(100, adMAC, h.ip, true)
 		want = 0
+	} else if remove != nil {
+		h.a.hostErr = errors.New("withdrawal failed")
+		remove(h)
+		h.SetBDIRB(100, cfg)
+		h.a.hostErr = nil
+		speaker.reject = false
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.OnLocalMAC(100, adMAC, true)
 	} else {
 		speaker.reject = false
 		h.OnLocalMAC(100, adMAC, true)
