@@ -742,8 +742,9 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 別の PE から自 PE の port へ移った host は、RFC 7432 §15 に従い、その PE が広告した RT2 に代わって local になります。
 
 symmetric IRB では、PE は MAC+IP 経路に bridge domain の L2 RT と L3 VRF の RT の両方を付けて広告します。
-GoBGP が MAC の移動を判定するときに比べるのは、MAC と Ethernet Tag が一致し、bridge domain の L2 RT を共有する経路だけです。
-たとえば、同じ L3 VRF に属する 2 つの VLAN でも、L2 RT が異なれば、別々の segment で同じ VRRP の MAC を使えます。
+GoBGP は MAC の移動を判定するとき、MAC と Ethernet Tag が一致し、自 PE の bridge domain の L2 RT を含む経路だけを相手の広告から選んで比較します。
+受信した経路からは各 RT の用途が分からないため、自 PE で L2 と L3 の両方に使う RT も L2 RT として扱います。
+同じ L3 VRF に属する 2 つの VLAN で、別々の segment で同じ VRRP の MAC を使う場合は、VLAN ごとに異なる L2 RT を割り当て、L3 VRF の RT とも分けてください。
 片方の VLAN でホストが移動しても、もう片方の経路と sequence number は変わりません。
 
 これらの経路を広告するすべての PE を、GoBGP fork の tag `v4.12.1-mup-draft01.3.g463bc5ff` 以降を使う Vinbero に更新してください。
@@ -950,7 +951,7 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 - static entry (`fdb create`) も表に従うので、segment の回線に固定したホストは segment の ESI を保ちます。回線を削除したり別の domain に移したりすると、固定したホストは segment にいないものとして扱います。`fdb create` と `fdb delete` は次の FDB 照合で反映されます。
 - SVI の neighbour の位置が不明になるのは、再起動、binding の付け直し、この設定の有効化より前に FDB entry が期限切れになっていた場合と、`fdb_map` に空きがなく MAC を登録できなかった場合です。通信していない single-homed のホストかもしれないので、この設定がない場合と同じように広告します。segment にいる可能性もあるため、そのような segment を持つ PE は、ほかの PE が広告しているホストを引き取りません。その PE がまだ広告しているかどうかは、5 秒おきに、1 回につき最大 1,024 ホストまで、順不同で確認します。最初のフレームが届くと、ホストの位置が決まります。
 - 位置が不明なホストについて、GoBGP は bridge domain 内での競合の確認と経路の登録を一度の処理で行います。
-  L3 RT だけを共有する経路は、segment の ESI を持っていても、このホストの広告を妨げません。
+  自 PE の bridge domain の L2 RT を含まない経路は、L3 RT を共有し、segment の ESI を持っていても、このホストの広告を妨げません。
 - 再起動した PE は、BGP セッションが確立する前に SVI の neighbour を読み込みます。そのため、位置が不明なホストを同じ segment のほかの PE が広告していても、この時点ではわかりません。その間、ほかの PE がこのホスト宛ての転送先に、再起動した PE を選ぶことがあります。再起動した PE はフレームを自分の回線に flooding するので、segment へのリンクが停止していればフレームは失われます。ほかの PE の経路を書き込んでから約 5 秒以内に、自分の経路を取り下げます。
 - 同じ segment の PE が同時に再起動すると、通信していないホストの位置はどちらの PE にもわかりません。両方が ESI 0 で広告し、どちらかの PE で最初の FDB 照合が行われると、その PE の経路を取り下げます。照合が重なると両方の経路がなくなり、次のフレームか neighbour の通知まで経路がありません。この設定がない場合も同じです。
 - PE 内で移動したホストの MAC+IP 経路は、最初のフレームが届くまで元の回線に従います。回線が停止して復旧したときは、フレームがなくても経路が戻ります。

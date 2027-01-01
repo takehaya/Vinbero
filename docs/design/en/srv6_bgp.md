@@ -756,8 +756,9 @@ Selection, failover and resource cleanup follow these rules:
 Under RFC 7432 §15, a host that moves from another PE to a port of this PE takes the place of the RT2 advertised by the remote PE.
 
 With symmetric IRB, the PE advertises both the bridge domain's L2 route targets and the L3 VRF's route targets on a MAC+IP route.
-GoBGP compares routes for MAC mobility only when the MAC and Ethernet tag match and the routes share an L2 target of the bridge domain.
-Two VLANs with distinct L2 targets can therefore use the same VRRP MAC on different segments in one L3 VRF.
+GoBGP compares a peer's route with a local route for MAC mobility only when the MAC and Ethernet tag match and the peer advertises one of the local bridge domain's L2 targets.
+A received route does not distinguish L2 targets from L3 targets. If the local PE uses a target for both, it counts that target as L2.
+To use the same VRRP MAC on different segments in two VLANs of one L3 VRF, give each VLAN its own L2 targets and keep them separate from the VRF's L3 targets.
 A move in one VLAN leaves the other VLAN's route and sequence number unchanged.
 
 Upgrade every PE that originates these routes to a Vinbero build using GoBGP fork tag `v4.12.1-mup-draft01.3.g463bc5ff` or later.
@@ -958,7 +959,7 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 - A static entry (`fdb create`) follows the table too, so a host pinned on the segment keeps the segment ESI. Once its circuit is deleted or moved to another domain, the pinned host counts as being on no segment. `fdb create` and `fdb delete` take effect at the next FDB pass.
 - An SVI neighbour is unknown when its FDB entry aged out before a restart, before the binding was removed and added again or before the option was enabled, and when `fdb_map` had no room for its MAC. It is advertised as without the option, because it may be a silent single-homed host. It may also be on the segment, so a PE with such a segment does not take it over from another PE that advertises it. Every five seconds it checks whether that PE still does, for at most 1,024 such hosts per run and in no fixed order. The first frame settles where the host is.
 - GoBGP checks for a competing advertisement in the bridge domain and installs the unknown host’s route in one operation.
-  A route that shares only the L3 target cannot block this advertisement, even if it carries a segment ESI.
+  A route that carries none of the local bridge domain's L2 targets cannot block this advertisement, even if it shares the L3 target and carries a segment ESI.
 - After a restart, the PE reads the SVI neighbours before its BGP sessions are up, so it cannot know yet that another member advertises an unknown host. The other PEs can then choose the restarted PE for that host. It floods the frames to its circuits, and they are lost if its link to the segment is down. The PE withdraws the route within about five seconds of installing the other member's route.
 - If both members restart at once, neither knows where a silent host is. Both advertise it with ESI zero until the first FDB pass on either of them, which withdraws the route there. If the passes coincide, both routes go, and the host has no route until its next frame or neighbour event. This is the same without the option.
 - After a move within the PE, the MAC+IP route keeps the old circuit until the first frame. After a link flap it returns without one.
