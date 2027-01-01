@@ -226,6 +226,11 @@ The group is placed by reusing the existing `bd_peer` mechanism. One synthetic E
 
 Up to 32 segments per bridge domain (the size of this range) and 1024 in all can be aliased. A segment that does not fit stays on per-PE forwarding, which is logged once when it starts waiting. When another segment of the same bridge domain loses its last member, dissolves its group and frees an index, the waiting segments are tried in ESI order up to the first that does not take it. A segment refused by the overall bound is tried the same way, in bridge domain and ESI order, when any segment loses its last member or a segment waiting for its retry gives up the slot it was to take again; this walk continues past any segment whose per-BD range has filled since it was refused.
 RT1 tracking has a separate node-wide limit of 4,096 per-EVI and 8,192 per-ES NLRIs. Additional paths for the same NLRI do not consume another slot.
+If either table refuses a new NLRI, Vinbero schedules an EVPN replay when a slot opens in that table.
+A slot opens when an NLRI loses its last path.
+Vinbero batches these requests with MUP retries and reads the current EVPN loc-rib once per batch.
+The wait starts at 10 seconds. If the same table refuses routes again on replay, its next wait doubles, up to 5 minutes. A replay that fits restores the 10-second wait.
+Even if the table fills up again, an additional path for an NLRI admitted in the meantime can still fit.
 
 A segment that took its group down after a failed write, or dissolved it for want of the source locator, does not hand its place to a waiting segment then and forms again on its own retry. If another segment leaves before that retry, the walk that follows may give the free place to a waiting segment, and if the segment loses its last member before that retry, its place goes to waiting segments. When a waiting segment takes a place on a retry or otherwise, the next waiting segment is tried too, since more than one place may be free.
 

@@ -1106,7 +1106,7 @@ func makeBGPReplayHook(bc *bgpComponents, routeDemux **demux.Demux) func([]bgp.F
 	// advertising. The scope runs the delivery under the view lock, so the
 	// applier counts only the replay's own failed writes.
 	return func(families []bgp.Family) error {
-		return bc.applier.ReplayAndReconcile(func(scope apply.ReplayScope) error {
+		return bc.applier.ReplayFamiliesAndReconcile(families, func(scope apply.ReplayScope) error {
 			return (*routeDemux).ReplayBuiltinScoped("applier", families, scope)
 		})
 	}

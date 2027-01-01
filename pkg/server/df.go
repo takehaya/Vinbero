@@ -17,7 +17,7 @@ import (
 )
 
 type dfController interface {
-	ReplacedDF([bpf.ESILen]byte) [16]byte
+	WithDFReplacements(func(func([bpf.ESILen]byte) [16]byte))
 	DFOrigins([bpf.ESILen]byte, *bpf.EsiEntry) ([]netip.Addr, bool, string)
 }
 
@@ -108,11 +108,8 @@ func (s *EthernetSegmentServer) describeDF(esi [bpf.ESILen]byte, e *bpf.EsiEntry
 	}
 }
 
-func (s *EthernetSegmentServer) describeLegacyDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, out *v1.EthernetSegment) {
-	if s.df == nil || !entry.IsLocalAttached() || entry.DfPeSrcAddr == ([16]byte{}) {
-		return
-	}
-	if op := s.df.ReplacedDF(esi); op != ([16]byte{}) {
+func describeLegacyDF(entry *bpf.EsiEntry, out *v1.EthernetSegment, op [16]byte) {
+	if entry.IsLocalAttached() && entry.DfPeSrcAddr != ([16]byte{}) && op != ([16]byte{}) {
 		out.ReplacedDfPeSrcAddr = bpf.FormatIPv6(op)
 	}
 }

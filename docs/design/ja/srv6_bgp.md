@@ -163,7 +163,8 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 - 追跡上限による loc-rib 受け取り直し: 追跡上限 ([ecmp.md](ecmp.md#l3vpn-の-path-集約)) や EVPN RT5 の GW-IP 解決テーブル上限で経路を破棄した状態で枠が空くと、対象 family (L3VPN なら `vpnv4` / `vpnv6`、EVPN RT5 なら `evpn`) の loc-rib を即座に受け取り直します。破棄した経路は記録しないためです。宛先上限の場合は、破棄分がすべて収まるか、64 個分の枠が空くか、withdraw から 10 秒経過した時点で受け取り直します。
 - EVPN RT5 の GW-IP 解決テーブル: gateway IP を持つ RT5 を最大 4096 本、いずれかの VRF が取り込む有効な L3 SID 付き RT2 path を最大 8192 本保持します。RT5 から参照されていない RT2 も、将来の RT5 に備えて空きがある間は保持します。満杯時は RT5 が参照する RT2 が未参照 RT2 を追い出します。追い出された RT2 や満杯時に届いた未参照 RT2 は、大規模 fabric で host withdraw のたびに loc-rib を読み直さないよう破棄します。破棄した RT2 の IP を RT5 が待ち始めたら EVPN の loc-rib を受け取り直します。破棄した IP が 8192 件を超えた後は、どの gateway IP でも受け取り直します。
 - GW-IP テーブルの満杯通知と枠の開放: RT5 が参照する RT2 を拒否するのは、テーブル内の全 path が参照中のときだけです。withdraw や RT5 の参照先変更で枠が空くと受け取り直します。RT5 や参照中 RT2 を拒否した事実は、枠が空くまで 1 回だけ log に出します。
-- 空き検知時のタイマー扱い: 再試行中なら待ち時間を飛ばして次の再試行を実行し、回数はそのまま数えます。停止後の 5 分間でも追跡状態の書き直しを 1 回実行し、失敗すればそこから 5 分を数え直します。loc-rib の受け取り直しは binding 変更と同様に回数を最初から数え、それでも読めずに停止した場合は 5 分後にその family をもう一度受け取り直します。
+- 空き検知時のタイマー扱い: 再試行中なら待ち時間を飛ばして次の再試行を実行し、回数はそのまま数えます。停止後の 5 分間でも追跡状態の書き直しを 1 回実行し、失敗すればそこから 5 分を数え直します。空きができて loc-rib を読み直すときは、読み取りに失敗すれば再試行します。停止中でも読み直しに合わせて追跡状態を書き直しますが、書き込みに失敗しても、次に試すのは当初の 5 分が過ぎたときです。読み取りに失敗し続けた family もそのときに読み直します。
+- EVPN RT1 と MUP はタイマーを共有します。最初に空きができた表の待ち時間を使い、その間の再試行を 1 回にまとめます。どの表も最初は 10 秒待ちます。読み直しても同じ表に収まらない経路があると、その表の次の待ち時間を 2 倍に延ばします。最長で 5 分です。すべて収まると 10 秒に戻します。待ち時間中に別の理由で読み直した family は、再試行の対象から外します。上限を超えて取り込めなかった経路の件数は、読み直すたびに 1 行にまとめて記録します。
 
 ### IPv4 と IPv6 unicast の経路を複数の peer から受けた場合
 
@@ -708,7 +709,7 @@ bridge facet を持ち kernel device も AC も持たない VRF には host rout
 route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI) と RT2、RT3 の各経路を neighbor ごとに保持し、ADD-PATH 有効時は path ごとに保持します。RT4 も neighbor ごとに数えます。
 
 - RT2 と RT3 は NLRI ごとに 1 本を選んで data plane に反映します。
-- RT1 は追跡中の全経路を数えます。追跡する NLRI は per-ES が 8,192 件、per-EVI が 4,096 件までで、空きができても上限を超えた経路は自動で取り込み直しません。per-ES 経路が 1 本でも PE を指している間はその PE を segment に接続中とみなし、per-EVI 経路が指す接続中 PE を aliasing の member にします。ただし、いずれかの PE の per-ES 経路に Single-Active が立っていれば aliasing を行いません。詳細は [ecmp.md](./ecmp.md) を参照してください。
+- RT1 は追跡中の全経路を数えます。追跡する NLRI は per-ES が 8,192 件、per-EVI が 4,096 件までです。上限に達して新しい NLRI を取り込めなかった場合、その表に空きができると Vinbero は EVPN の loc-rib を読み直します。MUP の再試行とまとめて読み直します。per-ES 経路が 1 本でも PE を指している間はその PE を segment に接続中とみなし、per-EVI 経路が指す接続中 PE を aliasing の member にします。ただし、いずれかの PE の per-ES 経路に Single-Active が立っていれば aliasing を行いません。詳細は [ecmp.md](./ecmp.md) を参照してください。
 
 選択と切り替え、およびリソース解放の規則は次のとおりです。
 
@@ -863,6 +864,7 @@ segment の作成時、起動時、運用者による差し替え時、graceful 
 - 1 つでも bridge 回線が稼働していれば segment 全体の RT4 が残ります。ある VLAN や BD の DF でその service の回線がすべて停止すると、その service 宛てのリモート BUM は届きません。`vinbero es list` の `RUNNING/TOTAL` で稼働状況を確認できます。Vinbero は AC の状態を考慮する DF 選出をほかの PE とネゴシエーションする機能を持ちません。
 - BD 全体に 1 つの DF 判定が適用される場合があります。ESI を持つ回線が停止して自 PE が DF から外れると、ほかの port で通信が続いていても、そこにリモート BUM が届かなくなります。回線を登録していない bridge member や、流れているフレームと VLAN が異なる AC も対象です。
 - `legacy` では回線が停止しても自 PE を DF と表示することがあります。復旧後、RT4 が伝わるまでの間に BUM が重複したり CE に戻ったりすることがあります。
+- `legacy` では、回線の状態に応じて自分の RT4 を取り下げたり再広報したりしたときに `esi_map` の読み書きに失敗すると、1 秒ごとに DF 選出を再試行します。他の PE の RT4 を受信したときの選出に失敗した場合は、次の選出の機会まで待ちます。手動指定した DF によっては、読み書きが復旧するまで DF が不在になります。回線が復旧した PE が RT4 の広報に失敗すると、1 秒ごとの再試行で広報に成功するまで、2 台の PE が BUM を転送することがあります。
 - `legacy` では、いずれかの PE が回線の停止や復旧に伴って RT4 を取り下げたり再広報したりすると、手動指定した DF が変わることがあります。回線の状態が変わっても手動指定を維持するには、全 PE で `--df-link-tracking off` を指定するか、全 PE で `--rd` を省略して RT4 を使わずに運用します。どちらの場合も回線の停止に応じた DF の自動交代は行いません。
 - v0.2.1 の PE は自分の回線が停止しても RT4 を取り下げません。DF になり得るすべての PE を更新してください。
 
@@ -1022,7 +1024,7 @@ DF 選出の設定は PE 間で揃えてください。
     state file には手動指定したアドレスが残ります。
     再起動時には選出結果をもとに表示を更新し、復元した指定については交代のログを出しません。
   - EVPN auto-advertise が有効で `rd` を持つ segment は、自 PE の RT4 を使って他 PE が選出するため、RT4 の送出成否にかかわらず常に election に任せます。起動時・`es create` 時・RT4 受信時に選出します。ただし `local_pe_src_addr` が routable でない segment は RT4 が広報されず、他 PE はこの PE を除いて選出します。この PE 自身は自アドレスを含めて最小を選び、自アドレスが IPv4-mapped なら DF を書きません。EVPN を運ばない BGP session 環境では全 PE が自分を選んでしまうため、`rd` を付けないでください。
-  - 手動広報した RT4 (`bgp advertise-evpn-es`) は考慮しないため、手動広報する segment には手動 DF を設定しないでください。`es create`、`es df-set`、`es df-clear` の応答と `es list` は election 後の `esi_map` 上の DF を返し、state file には operator 指定の DF を保持します。
+  - 手動広報した RT4 (`bgp advertise-evpn-es`) は考慮しないため、手動広報する segment には手動 DF を設定しないでください。`es create`、`es df-set`、`es df-clear` の応答と `es list` は election 後の `esi_map` 上の DF を返し、state file には operator 指定の DF を保持します。保存中は、変更がすでに `esi_map` に反映されていても、`es list` には変更前の確定した segment が表示されます。
 - `local_pe_src_addr` と RT4 広報の検証規則は次のとおりです。
   - `rd` 付きで `es create` した segment の自動広報 RT4 では、NLRI の originating router IP と next hop の両方に `local_pe_src_addr` を設定し、`bgp.global.next_hop` は使いません。前述のとおり、RT4 による split horizon の判定では、この next hop と外側の送信元を照合します。route reflector で next hop を書き換えると `legacy` の DF 選出と両方式の split-horizon に影響します。
   - `es create` で `local_pe_src_addr` を変更すると、アドレスが NLRI の一部で自動置換されないため、`rd` の変更有無にかかわらず旧アドレスの RT4 を撤去してから新 RT4 を広告します。
@@ -1107,7 +1109,12 @@ import policy が拒否した更新を GoBGP が新しい TEID 付きの撤回�
 SDK の MUP controller も TEID が 0 の T1ST を使いません。
 
 Vinbero が追跡する ISD と DSD はそれぞれ 1,024 件、T1ST と T2ST はそれぞれ 4,096 件までです。
-空きができても上限を超えた経路は自動で取り込み直しません。
+どの上限も IPv4 と IPv6 の合計に適用します。表が満杯で新しい経路を取り込めなかった場合、Vinbero はその経路の family を記録します。
+その表に空きができると、EVPN RT1 の再試行とまとめて、記録した family の loc-rib を読み直します。
+たとえば、IPv6 の ISD を取り込めなかった後に IPv4 の ISD が削除されると、`mup_ipv6` の loc-rib を読み直します。
+読み直す前に撤回された経路は取り込みません。再び上限に達して取り込めなかった経路は、次に空きができるまで待ちます。
+loc-rib を読み直すときは、ISD と DSD の変更を処理した後で全 session を一度に確認します。読み取りが途中で失敗しても、そこまでに受け取った経路で確認します。
+T2ST を撤回しても、Vinbero が uplink のエントリを削除するまで、その T2ST の枠は空きません。
 `mup_uplink_v4_map` と `mup_uplink_v6_map` の上限はそれぞれ 4,096 件です。
 
 Vinbero は MUP の経路ごとに、peer と path ID の組み合わせを区別して最大 32 本の path を保持します。
