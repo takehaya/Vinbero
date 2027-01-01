@@ -146,12 +146,7 @@ type segmentWrite struct {
 	entry          *bpf.EsiEntry
 	settings       SegmentSettings
 	read, finished bool
-	result         dfResult
-}
-
-type dfResult struct {
-	entry  *bpf.EsiEntry // nil when the operator's own write stands
-	manual bool
+	result         *bpf.EsiEntry // last surviving election during the command
 }
 
 func (s *EthernetSegments) settingsLocked(esi [bpf.ESILen]byte) SegmentSettings {
@@ -172,8 +167,8 @@ func (s *EthernetSegments) BeginOperatorWrite(esi [bpf.ESILen]byte) func() ([16]
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		w.finished = true
-		if e := w.result.entry; e != nil {
-			return s.displaceLocked(esi, w.result, nil), e.DfPeSrcAddr
+		if e := w.result; e != nil {
+			return s.displaceLocked(esi, e, nil), e.DfPeSrcAddr
 		}
 		return [16]byte{}, [16]byte{}
 	}
@@ -188,7 +183,7 @@ func (s *EthernetSegments) ReplyEntry(esi [bpf.ESILen]byte) (*bpf.EsiEntry, [16]
 	if w := s.command; w != nil && w.finished && w.esi == esi {
 		s.command = nil
 		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			entry = w.result.entry
+			entry = w.result
 		}
 	}
 	return entry, s.operatorDF[esi].displaced
@@ -286,34 +281,34 @@ func (s *EthernetSegments) WriteDF(esi [bpf.ESILen]byte, previous, df [16]byte, 
 	if err != nil {
 		return [16]byte{}, err
 	}
-	result := dfResult{entry, manual}
+	// A hold ending can restore the manual rule. Save that change with
+	// the choice, even if another election picks the same address.
+	if c, ok := s.operatorDF[esi]; manual && ok && c.recorded == df {
+		c.displaced = [16]byte{}
+		s.operatorDF[esi] = c
+	}
 	if w := s.command; w != nil && w.esi == esi {
-		w.result = result
+		w.result = entry
 		if !w.finished {
 			return [16]byte{}, nil
 		}
 	}
-	return s.displaceLocked(esi, result, &previous), nil
+	return s.displaceLocked(esi, entry, &previous), nil
 }
 
-func (s *EthernetSegments) displaceLocked(esi [bpf.ESILen]byte, r dfResult, previous *[16]byte) [16]byte {
+func (s *EthernetSegments) displaceLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, previous *[16]byte) [16]byte {
 	c, ok := s.operatorDF[esi]
-	if !ok || !r.entry.IsLocalAttached() || r.entry.DfMode == bpf.DFRFC7432 {
+	if !ok || !entry.IsLocalAttached() || entry.DfMode == bpf.DFRFC7432 {
 		return [16]byte{}
 	}
-	if r.entry.DfPeSrcAddr == c.recorded {
-		// Restoring the manual rule ends displacement. Merely electing
-		// the same address again does not.
-		if r.manual {
-			c.displaced = [16]byte{}
-		}
+	if entry.DfPeSrcAddr == c.recorded {
 		// The election may have overwritten an uncommitted DF left
 		// behind when both saving and undoing a command failed.
 		if c.armed != nil && *c.armed != c.recorded {
 			df := c.recorded
 			c.armed = &df
+			s.operatorDF[esi] = c
 		}
-		s.operatorDF[esi] = c
 		return [16]byte{}
 	}
 	armed := c.armed
@@ -438,14 +433,14 @@ func (s *EthernetSegments) previous(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error)
 type segmentUndo struct {
 	*bpf.EsiEntry
 	choice dfChoice
-	result dfResult
+	result *bpf.EsiEntry
 }
 
 func (s *EthernetSegments) changedLocked(esi [bpf.ESILen]byte, prev *bpf.EsiEntry, df [16]byte) *segmentUndo {
 	c := s.operatorDF[esi]
 	u := &segmentUndo{EsiEntry: prev, choice: c}
 	if w := s.command; w != nil && !w.finished && w.esi == esi {
-		u.result, w.result = w.result, dfResult{}
+		u.result, w.result = w.result, nil
 		if c.armed != nil {
 			c.armed = &df
 			s.operatorDF[esi] = c

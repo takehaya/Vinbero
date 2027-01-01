@@ -918,8 +918,8 @@ func TestLegacyDFReplacementSameAddressAndClear(t *testing.T) {
 // its rollback copy or afterwards. Only a surviving restoration clears
 // the displacement when the map cannot be read at replay.
 func testLegacyDFManualRestoration(t *testing.T) {
-	for _, early := range []bool{true, false} {
-		t.Run(fmt.Sprintf("before_set=%t", early), func(t *testing.T) {
+	for _, when := range []string{"before set", "before set then same address", "during save"} {
+		t.Run(when, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 			store := &dfSaveStore{}
 			book := vinbero.NewEthernetSegments(shared, store, nil)
@@ -950,8 +950,11 @@ func testLegacyDFManualRestoration(t *testing.T) {
 			}
 			wantDF, wantMark := local, manual
 			err := a.WriteOperatorDF(testESI, func() error {
-				if early {
+				if when != "during save" {
 					restore()
+					if when == "before set then same address" {
+						a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+					}
 					wantDF, wantMark = manual, [16]byte{}
 					shared.fail = "read outage"
 				}
