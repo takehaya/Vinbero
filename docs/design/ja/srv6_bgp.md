@@ -735,7 +735,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   最後の広告が別の BD 向けだった経路は、別の path で残った BD において最後尾に並びます。その中では `{RD, Ethernet Tag, IP}` が最小の経路を選びます。
   非採用の neighbor の RT が変わっても順番と BD は変わりません。
   ただし sequence number と sticky flag は全 neighbor から集計します。詳細は後述の MAC Mobility を参照してください。
-- per-ES A-D の mass withdraw: その PE と segment を指す per-ES 経路が RD や neighbor を問わず 1 本もなくなったときに発動します。PE が復帰するまで、その PE と segment を指す RT2 は、BD と segment に有効な aliasing group がある場合だけ使います。接続中の PE の path を優先し、この RT2 を使うときも残った PE 経由で転送します。詳細は [ecmp.md](./ecmp.md) の mass withdraw の節を参照してください。
+- per-ES A-D の mass withdraw: その PE と segment を指す per-ES 経路が RD や neighbor を問わず 1 本もなくなったときに発動します。mass withdraw の印が残っている間は、その PE と segment を指す RT2 は、BD と segment に有効な aliasing group がある場合だけ使います。接続中の PE の path を優先し、この RT2 を使うときも残った PE 経由で転送します。詳細は [ecmp.md](./ecmp.md) の mass withdraw の節を参照してください。
 
 ### MAC Mobility
 
@@ -1011,7 +1011,7 @@ v0.2.1 以前の Vinbero は、GoBGP によるこの取り下げを検知でき�
 対向 PE の回線が切れると、古い PE にホストが接続したままでも、その MAC への経路がなくなることがあります。
 対向 PE だけを更新しても、古い PE からの広告は復旧しません。
 v0.2.1 を含む Vinbero の受信側は、どちらの RT1 も届く前から RT2 の広告元に直接転送できます。
-その PE と segment の mass withdrawal を記録している場合は、per-ES RT1 が戻ると直接転送を再開します。
+その PE と segment の mass withdraw の印が残っている間は、per-ES RT1 が戻るまで直接転送を再開しません。
 aliasing には per-EVI RT1 も必要です。
 DF 選出の設定は PE 間で揃えてください。
 

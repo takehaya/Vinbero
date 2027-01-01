@@ -767,17 +767,21 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 // adoptDepartedMacs installs, over the group that just formed, the MACs of the
 // segment whose own PE withdrew its attachment and whose RT2s are still there.
 // They are the MACs the group would have kept, had it formed before the mass
-// withdraw.
-func (a *Applier) adoptDepartedMacs(esi [bpf.ESILen]byte) {
+// withdraw. Return the number of attachments examined before deduplication.
+func (a *Applier) adoptDepartedMacs(esi [bpf.ESILen]byte) int {
 	routes := map[evpnRouteKey]struct{}{}
-	for m := range a.evpn.esWithdrawn {
-		if m.esi == esi {
-			maps.Copy(routes, a.evpn.rt2ByES[m])
+	visited := 0
+	for pe := range a.evpn.esBacked[esi] {
+		visited++
+		// A single NLRI can have paths over several departed PEs.
+		for k := range a.evpn.rt2ByES[esMemberKey{esi: esi, pe: pe}] {
+			routes[k] = struct{}{}
 		}
 	}
 	for _, k := range sortedRouteKeys(routes) {
 		a.syncEVPNRoute(k)
 	}
+	return visited
 }
 
 // resolveESEncapSource picks one encap source for the whole ES write, falling
