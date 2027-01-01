@@ -383,6 +383,8 @@ func (p *PluginOps) applyForwardingLocked(err error) error {
 		p.forwardingAppliedLocked(goal)
 		return nil
 	}
+	// Accepted forwarding needs a route pass even before its retry deadline.
+	p.watchHeadend(err, &p.releases)
 	p.mu.Lock()
 	if p.currentRevisionLocked(goal.txn) {
 		p.outputFailure = err.Error()

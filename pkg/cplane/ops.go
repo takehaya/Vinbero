@@ -70,6 +70,7 @@ type PluginOps struct {
 	serviceEntries int
 	routeWake      chan struct{}
 	releases       ownership.Notifications
+	rowReleases    ownership.Notifications // wake RetryPending without forcing a route pass
 	lastDesired    map[v1.PluginApplyKind]uint64
 	// publishingAdvertise is the newest ADVERTISE commit among the staged
 	// ones a Publish is applying, 0 outside one
@@ -1027,6 +1028,28 @@ func (p *PluginOps) holdRefused(txn *applyTxn) {
 	p.pending[txn.kind] = txn
 }
 
+// A live refusal can go back to the guest without leaving work to retry.
+func (p *PluginOps) watchHeldHeadend(txn *applyTxn, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending[txn.kind] == txn {
+		p.watchHeadend(err, &p.rowReleases)
+	}
+}
+
+// Watch only actual lease conflicts. A map owner alone leaves the lease
+// free, so watching it would wake the worker again on every retry.
+// Repeated watches share one entry per key until release or retirement.
+func (p *PluginOps) watchHeadend(err error, n *ownership.Notifications) {
+	var conflict *LeaseError
+	if p.routeWake == nil || p.leases == nil || !errors.As(err, &conflict) || conflict.Holder == p.owner {
+		return
+	}
+	if conflict.Kind == LeaseHeadendV4 || conflict.Kind == LeaseHeadendV6 {
+		p.leases.WatchRelease(conflict.Kind, conflict.Key, p.owner, n, p.routeWake)
+	}
+}
+
 // RetryPending reapplies declarations that could not be applied when the
 // plugin went live.
 //
@@ -1131,6 +1154,7 @@ func (p *PluginOps) retryHeld(txn *applyTxn) error {
 	err := p.applyTransactionLocked(txn)
 	if err != nil && !acceptedWaiting(err) {
 		p.holdRefused(txn)
+		p.watchHeldHeadend(txn, err)
 	}
 	return err
 }
@@ -1413,6 +1437,7 @@ func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() b
 		// can restore a sibling that was already withdrawn.
 		if !acceptedWaiting(err) {
 			onRefusal(txn)
+			p.watchHeldHeadend(txn, err)
 		}
 		return err
 	}
@@ -2320,6 +2345,9 @@ func (p *PluginOps) retire() {
 	}
 	p.saveRetiredSetsLocked()
 	p.fenceLocked()
+	if p.leases != nil {
+		p.leases.Unwatch(&p.rowReleases, &p.releases)
+	}
 	p.moveLocked(genRetired)
 }
 

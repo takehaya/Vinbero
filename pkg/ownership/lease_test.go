@@ -427,3 +427,21 @@ func TestLeasesConcurrentAcquire(t *testing.T) {
 		}
 	}
 }
+
+func TestUnwatchRemovesOnlyTheRetiredConsumer(t *testing.T) {
+	l := ownership.NewLeases()
+	var retired, live ownership.Notifications
+	for _, kind := range []ownership.LeaseKind{ownership.LeaseHeadendV4, ownership.LeaseHeadendV6} {
+		for _, key := range []string{"first", "second"} {
+			mustAcquire(t, l, kind, key, ownerA)
+			l.WatchRelease(kind, key, ownerB, &retired, nil)
+			l.WatchRelease(kind, key, ownerB, &retired, nil)
+			l.WatchRelease(kind, key, ownerB, &live, nil)
+		}
+	}
+	l.Unwatch(&retired)
+	l.ReleaseOwner(ownerA)
+	if retired.Take() || !live.Take() {
+		t.Fatal("only the remaining consumer should receive releases")
+	}
+}

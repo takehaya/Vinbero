@@ -243,6 +243,22 @@ func (l *Leases) WatchRelease(kind LeaseKind, key string, owner bpf.OwnerTag, n 
 	}
 }
 
+// Unwatch removes a retiring worker's subscriptions across all watched keys.
+func (l *Leases) Unwatch(consumers ...*Notifications) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, byKey := range l.waiters {
+		for key, waiters := range byKey {
+			for _, n := range consumers {
+				delete(waiters, n)
+			}
+			if len(waiters) == 0 {
+				delete(byKey, key)
+			}
+		}
+	}
+}
+
 func (l *Leases) wakeLocked(kind LeaseKind, key string) {
 	for n := range l.waiters[kind][key] {
 		n.add()

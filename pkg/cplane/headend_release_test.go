@@ -1,0 +1,210 @@
+package cplane
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+)
+
+// No guest events. Inside synctest, Wait lets the worker process every
+// wake without advancing the clock to the 15-second retry.
+func idleHeadendWorker(t *testing.T, p *PluginOps, beforeBatch func()) *worker {
+	t.Helper()
+	w := newWorker("waiter", p.logger, nil, nil, nil, nil, 0, beforeBatch)
+	t.Cleanup(w.close)
+	p.routeWake = w.routeWake
+	synctest.Wait()
+	return w
+}
+
+func headendPair(t *testing.T) (*PluginOps, *PluginOps, *serviceFake) {
+	t.Helper()
+	a, f := compositionOps(t)
+	b, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerB, HeadendReconciler: a.headend, ApplyMutex: a.applyMu,
+		Services: a.services, Policy: a.policy, StrictInputs: true, Capabilities: a.caps, Guard: a.guard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishComposition(t, b)
+	return a, b, f
+}
+
+func TestHeadendReleaseMovesOnlyTheWithdrawnRow(t *testing.T) {
+	for _, how := range []string{"withdraw", "replay"} {
+		t.Run(how, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b, f := headendPair(t)
+				idleHeadendWorker(t, b, b.RetryPending)
+				keep := grp("keep", [2]byte{2, 2})
+				if err := putGroups(a, grp("move", [2]byte{1, 1}), keep); err != nil {
+					t.Fatal(err)
+				}
+				if putGroupsKept(t, b, grp("move", [2]byte{1, 9}), grp("other", [2]byte{3, 3})) == "" {
+					t.Fatal("expected a refused group")
+				}
+				wantOwned(t, b, f, "10.0.0.3/32/3")
+				f.takeWrites()
+				if how == "replay" {
+					a.beginInputReplay()
+					if err := completeGroups(a, keep); err != nil {
+						t.Fatal(err)
+					}
+					publishReplay(t, a)
+				} else if err := putGroups(a, grp("move")); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				wantOwned(t, a, f, "10.0.0.2/32/2")
+				wantOwned(t, b, f, "10.0.0.1/32/9", "10.0.0.3/32/3")
+				if got := f.takeWrites(); !slices.Equal(got, []string{"delete v4 10.0.0.1/32", "create v4 10.0.0.1/32"}) {
+					t.Errorf("handover writes = %v", got)
+				}
+			})
+		})
+	}
+}
+
+func TestHeadendReleaseWatchesEachGroupAndRearms(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, f := headendPair(t)
+		w := idleHeadendWorker(t, b, b.RetryPending)
+		if err := putGroups(a, oneEach("a", 1, 4)...); err != nil {
+			t.Fatal(err)
+		}
+		if err := putGroups(b, grp("first", [2]byte{1, 2}), grp("second", [2]byte{2, 2}),
+			grp("together", [2]byte{3, 2}, [2]byte{4, 2})); err != nil {
+			t.Fatal(err)
+		}
+		release := func(key string) {
+			t.Helper()
+			if err := putGroups(a, grp(key)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		release("a01")
+		wantOwned(t, a, f, "10.0.0.1/32/1", "10.0.0.3/32/1", "10.0.0.4/32/1")
+		wantOwned(t, b, f, "10.0.0.2/32/2")
+		release("a02")
+		wantOwned(t, b, f, "10.0.0.2/32/2")
+		release("a03")
+		wantOwned(t, b, f, "10.0.0.2/32/2", "10.0.0.3/32/2", "10.0.0.4/32/2")
+
+		// The remaining watch has been registered on every retry.
+		w.close()
+		b.retire()
+		release("a00")
+		if len(w.routeWake) != 0 {
+			t.Error("release woke the retired worker")
+		}
+	})
+}
+
+func TestHeadendReleaseRetriesStagedIPv6Set(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		maps := newVRFHeadendOps()
+		scope, err := ParseScope(ScopeSpec{HeadendPrefixes: []string{"2001:db8::/32"}, VRFs: []string{"blue"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := NewPluginOps(PluginOpsConfig{
+			Owner: ownerB, Headend: maps, VRFs: &fakeVRFs{ids: map[string]uint32{"blue": 5}},
+			Capabilities: wasm.Capabilities{wasm.CapHeadend: {}}, Guard: NewGuard(scope, nil, nil),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		idleHeadendWorker(t, p, p.RetryPending)
+		keys := []string{"2001:db8:1::/64", "2001:db8:2::/64"}
+		for _, k := range keys {
+			if err := p.headend.CreateHeadendV6In(5, k, groupEntry(1), ownerA); err != nil {
+				t.Fatal(err)
+			}
+		}
+		chunk := &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{
+			headendIn("blue", "2001:db8:1::7/64", "fd00::9"), headendIn("blue", "2001:db8:2::8/64", "fd00::9"),
+		}}
+		if err := putChunk(p, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6, chunk); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Publish(); !errors.Is(err, ErrLeaseHeld) {
+			t.Fatalf("publication = %v, want a lease conflict", err)
+		}
+		for _, k := range keys {
+			if err := p.headend.DeleteHeadendV6In(5, k, ownerA); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		for _, k := range keys {
+			id := vrfKey(5, k)
+			if maps.o6[id] != ownerB || maps.v6[id] == nil || maps.v6[id].Segments[0][15] != 9 {
+				t.Errorf("missing waiter row or owner at %v", id)
+			}
+		}
+	})
+}
+
+func TestHeadendReleaseDoesNotSpinOnRPCOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, f := headendPair(t)
+		retries := 0
+		idleHeadendWorker(t, b, func() {
+			retries++
+			if retries <= 2 { // Bound a broken implementation that keeps waking itself.
+				b.RetryPending()
+			}
+		})
+		if err := putGroups(a, grp("a", [2]byte{1, 1})); err != nil {
+			t.Fatal(err)
+		}
+		f.seedV4("10.0.0.2/32", bpf.OwnerRPC)
+		if err := putGroups(b, grp("leased", [2]byte{1, 9}), grp("rpc", [2]byte{2, 9})); err != nil {
+			t.Fatal(err)
+		}
+		if err := putGroups(a, grp("a")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		wantOwned(t, b, f, "10.0.0.1/32/9")
+		if retries != 1 || b.PendingDeclarations() != 1 {
+			t.Errorf("got %d retries and %d pending, want one wake and only RPC pending", retries, b.PendingDeclarations())
+		}
+	})
+}
+
+// The composition passed preflight but its first write failed. A competing
+// owner can acquire the key before the worker's next forwarding attempt.
+func TestHeadendReleaseRetriesAcceptedComposition(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, f := headendPair(t)
+		idleHeadendWorker(t, b, b.RetryPending)
+		f.failOn = "10.0.0.1/32"
+		if err := putComposition(b, forwardingComposition(1, [2]byte{1, 9})); !acceptedWaiting(err) {
+			t.Fatalf("expected accepted composition waiting to write, got %v", err)
+		}
+		f.failOn = ""
+		if err := putGroups(a, grp("a", [2]byte{1, 1})); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(retryInterval)
+		synctest.Wait()
+		if !b.forwardPending.Load() || b.retryDue() {
+			t.Fatal("expected forwarding to be waiting for its next deadline")
+		}
+		if err := putGroups(a, grp("a")); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		wantOwned(t, b, f, "10.0.0.1/32/9")
+	})
+}
