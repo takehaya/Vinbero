@@ -1974,7 +1974,7 @@ func (a *Applier) restoreESElectedLocked(w *esWrite, entry *bpf.EsiEntry) {
 		return
 	}
 	if entry == nil && a.evpn.esBook != nil {
-		entry = a.evpn.esBook.UnchangedAttachment(w.esi)
+		entry = a.evpn.esBook.CommandAttachment(w.esi)
 	}
 	if entry == nil || entry.LocalAttached == 0 {
 		return
@@ -2183,7 +2183,7 @@ func (a *Applier) keptOperatorDF(esi [bpf.ESILen]byte, cands int) ([bpf.IPv6Addr
 // election keeps until it has another PE's RT4 to elect from.
 type esDFBook interface {
 	BeginOperatorWrite(esi [bpf.ESILen]byte) func() ([16]byte, [16]byte)
-	UnchangedAttachment(esi [bpf.ESILen]byte) *bpf.EsiEntry
+	CommandAttachment(esi [bpf.ESILen]byte) *bpf.EsiEntry
 	WriteDFRank(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) error
 	WriteDF(esi [bpf.ESILen]byte, previous, df [16]byte, manual bool) ([16]byte, error)
 	OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool)

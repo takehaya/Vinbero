@@ -33,6 +33,10 @@ type sharedEsiMap struct {
 func (s *sharedEsiMap) CreateEsi(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fail == "replay write" {
+		s.fail = ""
+		return errors.New("write failed")
+	}
 	s.m[esi] = *e
 	return nil
 }
@@ -153,7 +157,7 @@ func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, _, df [16]byte, _ bool) ([16]
 
 func (*fakeDFBook) BeginOperatorWrite([bpf.ESILen]byte) func() ([16]byte, [16]byte) { return nil }
 
-func (*fakeDFBook) UnchangedAttachment([bpf.ESILen]byte) *bpf.EsiEntry { return nil }
+func (*fakeDFBook) CommandAttachment([bpf.ESILen]byte) *bpf.EsiEntry { return nil }
 
 type dfBookMaps struct{ *fakeHeadend }
 
@@ -975,7 +979,7 @@ func testLegacyDFManualRestoration(t *testing.T) {
 // A failed read is not evidence that a segment without an RD has never
 // elected a peer. Otherwise its manual DF can pin the departing peer.
 func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
-	for _, when := range []string{"set", "during save", "rollback", "rejected create", "create rollback", "delete rollback", "create", "reelect", "restore"} {
+	for _, when := range []string{"set", "during save", "rollback", "rejected create", "create rollback", "create undo failed", "delete rollback", "create", "reelect", "restore"} {
 		t.Run(when, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 			store := &dfSaveStore{}
@@ -992,12 +996,12 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			if err := a.WriteOperatorES(testESI, create); err != nil {
 				t.Fatal(err)
 			}
-			during := when == "during save" || when == "rollback" || when == "create rollback" || when == "delete rollback"
-			if !during && when != "rejected create" {
+			switch when {
+			case "set", "create", "reelect", "restore":
 				a.Apply(peer)
 			}
 			store.save = func() error {
-				if during {
+				if when == "during save" {
 					a.Apply(peer)
 				}
 				shared.fail = "replay read"
@@ -1016,9 +1020,12 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 					t.Fatal("create succeeded without reading the old entry")
 				}
 				err, shared.fail = nil, ""
-			case "rollback", "create rollback", "delete rollback":
+			case "rollback", "create rollback", "create undo failed", "delete rollback":
 				store.save = func() error {
 					a.Apply(peer)
+					if when == "create undo failed" {
+						shared.fail = "replay write"
+					}
 					return failure
 				}
 				write := a.WriteOperatorES
@@ -1028,12 +1035,15 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 				err = write(testESI, func() error {
 					var err error
 					switch when {
-					case "create rollback":
+					case "create rollback", "create undo failed":
 						err = create()
 					case "delete rollback":
 						_, err = book.Delete(testESI)
 					default:
 						_, err = book.SetDF(testESI, local)
+					}
+					if shared.fail != "" {
+						t.Fatalf("undo missed the injected failure: %s", shared.fail)
 					}
 					shared.fail = "replay read"
 					return err
@@ -1086,7 +1096,7 @@ func TestLegacyDFProvenance(t *testing.T) {
 		}
 	}
 	for _, op := range []string{"create", "delete", "link"} {
-		for _, save := range []string{"commit", "rollback"} {
+		for _, save := range []string{"commit", "rollback", "undo failed"} {
 			for _, replay := range []string{"ok", "replay read", "replay write"} {
 				t.Run(op+"/"+save+"/"+replay, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
@@ -1187,7 +1197,7 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 	if save == "commit" && err != nil || save != "commit" && !errors.Is(err, failed) {
 		t.Fatalf("unexpected save outcome: %v", err)
 	}
-	if op == "delete" && save == "commit" {
+	if op == "delete" && save != "rollback" {
 		if _, err := shared.GetEsi(testESI); !errors.Is(err, ebpf.ErrKeyNotExist) || displaced(book) != ([16]byte{}) || logs.FilterMessage(msg).Len() != 0 {
 			t.Fatal("deleted choice survived or logged a replacement")
 		}
