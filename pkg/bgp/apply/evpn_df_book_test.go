@@ -1228,43 +1228,46 @@ func TestLegacyDFStaleElectionAfterUpsert(t *testing.T) {
 // Each timing can leave a different write in the map. Only a surviving
 // election can displace a choice. On success the reply is the report.
 func TestLegacyDFProvenance(t *testing.T) {
-	for _, start := range []string{"unset", "armed", "replaced"} {
-		for _, before := range []bool{false, true} {
-			for _, during := range []bool{false, true} {
-				for _, save := range []string{"commit", "rollback", "undo failed"} {
-					for _, replay := range []string{"ok", "replay read", "replay write"} {
-						name := fmt.Sprintf("%s/before=%t/during=%t/%s/%s", start, before, during, save, replay)
-						t.Run(name, func(t *testing.T) {
-							checkDFProvenance(t, start, before, during, save, replay, "set")
-						})
-					}
-				}
-			}
-		}
-	}
-	for _, op := range []string{"create", "delete", "link"} {
+	run := func(start, event, op string) {
 		for _, save := range []string{"commit", "rollback", "undo failed"} {
 			for _, replay := range []string{"ok", "replay read", "replay write"} {
-				t.Run(op+"/"+save+"/"+replay, func(t *testing.T) {
+				t.Run(start+"/"+event+"/"+op+"/"+save+"/"+replay, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						checkDFProvenance(t, "armed", false, true, save, replay, op)
+						checkDFProvenance(t, start, event, op, save, replay)
 					})
 				})
 			}
 		}
 	}
+	peers := []string{"none", "peer before", "peer after", "peer both"}
+	for _, event := range peers {
+		run("unset", event, "set")
+	}
+	events := append(peers, "link", "end before", "end after")
+	for _, start := range []string{"armed", "replaced", "restored", "held"} {
+		for _, event := range events {
+			for _, op := range []string{"set", "clear", "create", "delete"} {
+				run(start, event, op)
+			}
+		}
+	}
+	run("armed", "link", "advertised")
 	t.Run("same address after undo failure", func(t *testing.T) {
-		checkDFProvenance(t, "armed", false, false, "undo failed", "ok", "same address")
+		checkDFProvenance(t, "armed", "none", "same address", "undo failed", "ok")
 	})
 	t.Run("hold", testLegacyDFManualRestoration)
 }
 
-func checkDFProvenance(t *testing.T, start string, before, during bool, save, replay, op string) {
+func checkDFProvenance(t *testing.T, start, event, op, save, replay string) {
 	shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 	store := &dfSaveStore{}
 	book := vinbero.NewEthernetSegments(shared, store, nil)
 	core, logs := observer.New(zap.InfoLevel)
-	a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+	var opts []Option
+	if start == "held" {
+		opts = append(opts, WithGracefulRestart())
+	}
+	a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core), opts...)
 	defer a.Close()
 	a.SetESBook(book)
 	local := netip.MustParseAddr("2001:db8::9")
@@ -1272,14 +1275,21 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 	old := netip.MustParseAddr("2001:db8::5").As16()
 	next := netip.MustParseAddr("2001:db8::3").As16()
 	rd := ""
-	if op == "link" {
+	if op == "clear" || op == "delete" {
+		next = [16]byte{}
+	}
+	if op == "advertised" {
 		rd = "10.0.0.1:1"
 		book.SetRT4AutoAdvertise(true)
 	}
 	create := func(df [16]byte) error {
 		return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local.As16(), DfPeSrcAddr: df}, rd)
 	}
-	if err := create([16]byte{}); err != nil {
+	var initial [16]byte
+	if start == "held" || start == "restored" {
+		initial = old // restoring a choice does not enable replacement logging
+	}
+	if err := create(initial); err != nil {
 		t.Fatal(err)
 	}
 	set := func(df [16]byte) error {
@@ -1289,10 +1299,22 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 	elect := func() {
 		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, peer.String())})
 	}
-	if start == "unset" {
+	switch start {
+	case "unset":
 		old = [16]byte{}
-	} else if err := a.WriteOperatorDF(testESI, func() error { return set(old) }); err != nil {
-		t.Fatal(err)
+	case "held", "restored":
+		if start == "held" {
+			// The previous run elected the local PE over the saved choice.
+			if _, err := shared.SetEsiDfPe(testESI, local.As16()); err != nil {
+				t.Fatal(err)
+			}
+			a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+		}
+		a.ElectRestoredDF(testESI)
+	default:
+		if err := a.WriteOperatorDF(testESI, func() error { return set(old) }); err != nil {
+			t.Fatal(err)
+		}
 	}
 	const msg = "EVPN election replaced manual DF"
 	if start == "replaced" {
@@ -1303,13 +1325,19 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 		logs.TakeAll()
 	}
 
+	fire := func(when string) {
+		switch {
+		case event == "peer "+when || event == "peer both":
+			elect()
+		case event == "link" && when == "after":
+			a.LegacyRT4Changed(testESI, local)
+		case event == "end "+when:
+			a.EVPNEndOfRIB()
+		}
+	}
 	failed := errors.New("save failed")
 	store.save = func() error {
-		if op == "link" {
-			a.LegacyRT4Changed(testESI, local)
-		} else if during {
-			elect()
-		}
+		fire("after")
 		if save == "commit" {
 			return nil
 		}
@@ -1323,9 +1351,7 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 		write = a.WriteOperatorES
 	}
 	err := write(testESI, func() error {
-		if before {
-			elect()
-		}
+		fire("before")
 		var err error
 		switch op {
 		case "create":
@@ -1334,6 +1360,9 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 			_, err = book.Delete(testESI)
 		default:
 			err = set(next)
+		}
+		if shared.fail != "" {
+			t.Fatalf("undo missed the injected failure: %s", shared.fail)
 		}
 		if replay != "ok" {
 			shared.fail = replay
@@ -1344,34 +1373,65 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 	if save == "commit" && err != nil || save != "commit" && !errors.Is(err, failed) {
 		t.Fatalf("unexpected save outcome: %v", err)
 	}
-	if op == "delete" && save != "rollback" {
-		if _, err := shared.GetEsi(testESI); !errors.Is(err, ebpf.ErrKeyNotExist) || displaced(book) != ([16]byte{}) || logs.FilterMessage(msg).Len() != 0 {
-			t.Fatal("deleted choice survived or logged a replacement")
-		}
-		return
-	}
-	// An undo restores the value just before the map change. An
-	// unsuccessful undo leaves the command's own write or a later election.
-	want, recorded := next, old
+	recorded := old
 	if save == "commit" {
 		recorded = next
 	}
-	if save == "rollback" {
+	if op == "delete" && save != "rollback" {
+		if save == "commit" && displaced(book) != ([16]byte{}) {
+			t.Fatal("delete retained the replacement mark")
+		}
+		for i := range 3 {
+			if i > 0 {
+				elect()
+			}
+			if _, err := shared.GetEsi(testESI); !errors.Is(err, ebpf.ErrKeyNotExist) || book.RecordedDF(testESI) != recorded || logs.FilterMessage(msg).Len() != 0 {
+				t.Fatal("deleted choice survived or logged a replacement")
+			}
+		}
+		return
+	}
+
+	// First identify the surviving map write, independently of the log.
+	// A successful undo restores the DF just before the operator's change.
+	before := event == "peer before" || event == "peer both"
+	after := event == "peer after" || event == "peer both"
+	end := start == "held" && (event == "end before" || event == "end after")
+	want := next
+	switch {
+	case save == "rollback":
 		want = old
 		if before || start == "replaced" {
 			want = peer.As16()
-		}
-	} else if during && op != "link" {
-		want = peer.As16()
-	}
-	if (before || during) && replay == "ok" {
-		want = peer.As16()
-		if op == "link" {
+		} else if start == "held" && event != "end before" {
 			want = local.As16()
 		}
+	case after:
+		want = peer.As16()
+	case end && event == "end after":
+		want = old
 	}
+
+	// A replay supersedes that write. The peer wins if present. With no
+	// peer, the manual rule or the restart hold determines the DF.
+	replayDue := before || after || end || event == "link" || op == "create" && save == "commit"
+	if replayDue && replay == "ok" {
+		switch {
+		case before || after || start == "replaced":
+			want = peer.As16()
+		case op == "advertised" || recorded == ([16]byte{}) || start == "held" && !end && save != "commit":
+			want = local.As16()
+		default:
+			want = recorded
+		}
+	}
+
+	// A surviving uncommitted command is not itself an election. An old
+	// mark can still be visible until the manual rule has been restored.
 	wantLogs, mark := 0, [16]byte{}
-	if want == peer.As16() || want == local.As16() || save != "commit" && start == "replaced" {
+	uncommitted := save == "undo failed" && want == next
+	alreadyReplaced := start == "replaced" || start == "held" && event != "end before"
+	if want != recorded && (!uncommitted || alreadyReplaced) {
 		mark = recorded
 		if start == "armed" && save != "commit" {
 			wantLogs = 1
@@ -1399,8 +1459,9 @@ func checkDFProvenance(t *testing.T, start string, before, during bool, save, re
 	}
 	// Even after both save and undo failed, the next real election
 	// must report the original choice once. A replay cannot log twice.
-	if mark == ([16]byte{}) && recorded != ([16]byte{}) {
-		wantLogs++
+	newChoice := save == "commit" && recorded != ([16]byte{}) && want == recorded
+	if newChoice || save != "commit" && start == "armed" {
+		wantLogs = 1
 	}
 	want, mark = peer.As16(), recorded
 	elect()
