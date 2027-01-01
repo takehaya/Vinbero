@@ -28,11 +28,14 @@ type segmentReader interface {
 	GetEsi(esiID) (*bpf.EsiEntry, error)
 }
 
+// repairPause is the time between two runs of the repair worker.
+const repairPause = 5 * time.Second
+
 // StartMACRepair starts after replay. A peer can suppress an unchanged
 // local RT2 without a new local learn when that peer eventually leaves.
 // Stop and join before detaching the exporter or stopping the session.
 func (e *EVPNExporter) StartMACRepair(ctx context.Context) func() {
-	return e.startMACRepair(ctx, 5*time.Second)
+	return e.startMACRepair(ctx, repairPause)
 }
 
 func (e *EVPNExporter) startMACRepair(ctx context.Context, pause time.Duration) func() {
@@ -71,34 +74,21 @@ type repairBuffer struct {
 // Snapshot a single BD at a time. Include segments still advertising zero
 // so a rolling upgrade or rollback cannot strand their surviving hosts.
 func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
+	e.settleHosts()
 	r, ok := e.evpn.(macRepairer)
 	if !ok {
 		return
 	}
 	e.mu.Lock()
 	buf.ids = slices.AppendSeq(buf.ids[:0], maps.Keys(e.ad.byBD))
-	attached := len(buf.ids)
-	// A failed boot snapshot leaves the circuit index empty. Neighbours
-	// advertised before the peers connected still need to yield to them.
-	if e.unreadable && len(e.ad.segments) > 0 {
-		for bd, st := range e.bds {
-			if len(st.unsettled) > 0 && e.ad.byBD[bd] == nil {
-				buf.ids = append(buf.ids, bd)
-			}
-		}
-	}
 	e.mu.Unlock()
 	maxKeys := 0
-	for i, bd := range buf.ids {
+	for _, bd := range buf.ids {
 		if bd == 0 {
 			continue
 		}
 		if ctx.Err() != nil {
 			return
-		}
-		e.yieldSegmentHosts(bd)
-		if i >= attached {
-			continue // no known circuit on which to repair a missing MAC
 		}
 		st, keys := e.snapshotRepairKeys(bd, buf.keys)
 		maxKeys = max(maxKeys, len(keys))
@@ -119,26 +109,93 @@ func (e *EVPNExporter) repairPass(ctx context.Context, buf *repairBuffer) {
 	}
 }
 
-// yieldSegmentHosts withdraws a host of an unknown circuit once fdb_map has it
-// behind another member of a segment of this PE. After a restart the
-// neighbours are read before the sessions are up, so that member's routes come
-// too late to hold the host back. The FDB pass withdraws such a host as well,
-// but runs only every few minutes. It is soon enough for any other host.
-func (e *EVPNExporter) yieldSegmentHosts(bd uint16) {
+// maxRetries bounds the hosts left to another PE that one run of the repair
+// worker tries again, over all domains. The map gives them in no fixed order.
+const maxRetries = 1024
+
+// settleHosts does for silent hosts what cannot wait for the FDB pass, which
+// runs only every few minutes. It covers domains without a known circuit too: a
+// failed read at startup leaves the circuit list empty. The caller must not
+// hold e.mu.
+func (e *EVPNExporter) settleHosts() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	st := e.bds[bd]
-	r, ok := e.sidOps.(fdbEntryReader)
-	if st == nil || st.draining || !ok {
-		return
-	}
-	before := st.rt2Count()
-	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
-		hw, err := net.ParseMAC(mac)
-		if err != nil {
+	tries := 0
+	for bd, st := range e.bds {
+		if st.draining {
 			continue
 		}
-		if f, err := r.GetFdb(bd, hw); err != nil || f == nil || f.IsRemote == 0 || e.ad.segments[f.Esi] == nil {
+		before := st.rt2Count()
+		e.settleTiesLocked(bd, st)
+		e.yieldSegmentHostsLocked(bd, st)
+		for mac, elsewhere := range st.unsettled {
+			if !elsewhere {
+				continue
+			}
+			if tries++; tries > maxRetries {
+				break
+			}
+			if d := e.decideLocked(bd, st, mac); d.changed {
+				e.putAllLocked(bd, st, mac, d)
+			}
+		}
+		if st.rt2Count() < before {
+			e.refillAllRT2Locked(bd, st)
+		}
+	}
+}
+
+// settleTiesLocked times the remote rows that count as absent (tiedLocked), and
+// withdraws a host whose row stays one. Each such row gets its own time: the
+// member that restarted withdraws within seconds, and the next one may restart
+// before an event or an FDB pass looks at the host. It reads the rows of the
+// advertised hosts whose own row is known to be gone. One that went unseen is
+// known from the next event or pass.
+func (e *EVPNExporter) settleTiesLocked(bd uint16, st *bdState) {
+	for mac, last := range st.onSegment {
+		if !last.rowGone || last.esi == (esiID{}) {
+			continue
+		}
+		var id esiID
+		remote := false
+		if st.hostAdvertised(mac) {
+			id, remote = e.remoteRowLocked(bd, mac)
+		}
+		switch {
+		case !remote || id != (esiID{}):
+			last.tied = time.Time{}
+			st.onSegment[mac] = last
+		case !last.tied.IsZero():
+			e.putAllLocked(bd, st, mac, e.decideLocked(bd, st, mac))
+		case e.tiedLocked(st, mac):
+			last.tied = time.Now()
+			st.onSegment[mac] = last
+		}
+	}
+}
+
+// remoteRowLocked returns the ESI of mac's FDB row if that is a remote one.
+func (e *EVPNExporter) remoteRowLocked(bd uint16, mac string) (id esiID, ok bool) {
+	r, ok := e.sidOps.(fdbEntryReader)
+	hw, err := net.ParseMAC(mac)
+	if !ok || err != nil {
+		return id, false
+	}
+	f, err := r.GetFdb(bd, hw)
+	if err != nil || f == nil || f.IsRemote == 0 {
+		return id, false
+	}
+	return f.Esi, true
+}
+
+// yieldSegmentHostsLocked withdraws a host of an unknown circuit once fdb_map
+// has it behind another member of a segment of this PE. After a restart the
+// neighbours are read before the sessions are up, so that member's routes come
+// too late to hold the host back. For any other host the FDB pass is soon
+// enough.
+func (e *EVPNExporter) yieldSegmentHostsLocked(bd uint16, st *bdState) {
+	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
+		if id, remote := e.remoteRowLocked(bd, mac); !remote || e.ad.segments[id] == nil {
 			continue
 		}
 		for _, key := range slices.SortedFunc(maps.Keys(st.hostsByMAC[mac]), compareMACKeys) {
@@ -146,9 +203,6 @@ func (e *EVPNExporter) yieldSegmentHosts(bd uint16) {
 				e.recheckLocked(bd, st, key)
 			}
 		}
-	}
-	if st.rt2Count() < before {
-		e.refillAllRT2Locked(bd, st)
 	}
 }
 

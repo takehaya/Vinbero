@@ -8,8 +8,8 @@ import (
 // ErrSegmentPolicy means local import policy rejected or changed the segment advertisement.
 var ErrSegmentPolicy = errors.New("local policy rejected or changed EVPN segment reachability")
 
-// ErrMACElsewhere means another PE advertises the MAC, or local import policy
-// rejects the route.
+// ErrMACElsewhere means another PE advertises the MAC, and the route would take
+// it over.
 var ErrMACElsewhere = errors.New("another PE advertises the MAC")
 
 // EVPNRouteType enumerates the RFC 7432 / RFC 9252 EVPN NLRI types

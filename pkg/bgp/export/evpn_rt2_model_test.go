@@ -1,6 +1,7 @@
 package export
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,6 +11,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -38,6 +43,9 @@ type esiModel struct {
 	// reported tells whether the last loss of a host's row sent an event.
 	reported map[string]bool
 	known    map[string]bool // on remembered a segment circuit at the last check
+	// elsewhere holds the hosts another PE advertises, without a row for it. A
+	// remote row of a moved host stands for a higher sequence number.
+	elsewhere, moved map[string]bool
 	// failures lets some RT2 pushes and withdrawals fail. unsettled tells
 	// whether one did since the last pass.
 	failures, unsettled bool
@@ -56,11 +64,35 @@ var (
 
 const modelSingle = 2
 
+// modelWire is what on advertises to. It refuses to take over a host that
+// another PE advertises, and has lost the routes of one that moved.
+type modelWire struct {
+	*adRecorder
+	m *esiModel
+}
+
+func (w modelWire) PushUnclaimedMAC(r bgp.EVPNRoute) error {
+	if w.m.elsewhere[r.MAC] {
+		return bgp.ErrMACElsewhere
+	}
+	return w.PushEVPNMac(context.Background(), r)
+}
+
+func (w modelWire) MACPublication(k bgp.EVPNMACKey, _ esiID) (uuid.UUID, bool) {
+	_, sent := w.m.on.bds[100].advertisedHosts[k]
+	return uuid.Nil, sent && !w.m.moved[k.MAC]
+}
+
+func (w modelWire) RestoreMAC(bgp.EVPNRoute, esiID, uuid.UUID) (uint32, bool, error) {
+	return 0, false, nil
+}
+
 func modelMAC(i int) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, byte(i + 1)} }
 
 func newESIModel(t *testing.T) *esiModel {
 	m := &esiModel{t: t, fdb: map[string]*bpf.FdbEntry{}, circ: map[bpf.HeadendL2Key]circuit{},
-		down: map[uint32]bool{}, option: map[esiID]bool{}, neigh: map[string]map[netip.Addr]bool{}, remote: map[string]bool{}, waits: map[string]bool{}, reported: map[string]bool{}, known: map[string]bool{}}
+		down: map[uint32]bool{}, option: map[esiID]bool{}, neigh: map[string]map[netip.Addr]bool{}, remote: map[string]bool{}, waits: map[string]bool{}, reported: map[string]bool{}, known: map[string]bool{},
+		elsewhere: map[string]bool{}, moved: map[string]bool{}}
 	seqs := fakeMobility{}
 	for i := range 5 {
 		seqs[modelMAC(i).String()] = uint32(i)
@@ -72,6 +104,7 @@ func newESIModel(t *testing.T) *esiModel {
 		x.evpn, x.mobility = new(adRecorder), seqs
 		*e = x
 	}
+	m.on.evpn = modelWire{m.on.evpn.(*adRecorder), m}
 	for _, id := range modelSegments {
 		m.setOption(id, true)
 	}
@@ -91,7 +124,8 @@ func newESIModel(t *testing.T) *esiModel {
 func (m *esiModel) each(f func(*EVPNExporter)) { f(m.on); f(m.off) }
 
 func (m *esiModel) failRT2s(err error) {
-	m.each(func(e *EVPNExporter) { e.evpn.(*adRecorder).macErr = err })
+	m.on.evpn.(modelWire).macErr = err
+	m.off.evpn.(*adRecorder).macErr = err
 }
 
 // setCircuit changes a circuit. With the option that reconciles the domain,
@@ -165,8 +199,20 @@ func (m *esiModel) step(rng *rand.Rand) (pass bool) {
 		m.reported[mac] = event
 		logf("row of %s gone, event %t", mac, event)
 	case r < 35:
+		if rng.IntN(2) == 0 {
+			m.each(func(e *EVPNExporter) { e.OnLocalMAC(100, hw, false) })
+		}
 		m.fdb[mac], m.remote[mac], m.waits[mac] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: 3}, true, true
-		logf("%s remote", mac)
+		m.moved[mac] = rng.IntN(2) == 0
+		logf("%s remote, moved %t", mac, m.moved[mac])
+		if rng.IntN(2) == 0 {
+			for range 1 + tieWait/repairPause {
+				m.on.repairMACs(m.t.Context())
+				time.Sleep(repairPause)
+			}
+			logf("repair worker for %v", tieWait)
+			m.checkTies()
+		}
 	case r < 40:
 		m.fdb[mac] = &bpf.FdbEntry{Oif: k.Ifindex, PeerIndex: k.VlanId, IsStatic: 1}
 		logf("pin %s on %+v", mac, k)
@@ -213,6 +259,13 @@ func (m *esiModel) step(rng *rand.Rand) (pass bool) {
 		irb, bridge := rng.IntN(2) == 0, uint32(10+rng.IntN(2))
 		m.each(func(e *EVPNExporter) { m.replay(e, irb, b, bridge) })
 		logf("replay, IRB %t, RD %s, bridge %d", irb, b.RD, bridge)
+	case r < 87:
+		m.elsewhere[mac] = !m.elsewhere[mac]
+		logf("another PE has %s %t", mac, m.elsewhere[mac])
+	case r < 90:
+		m.on.repairMACs(m.t.Context())
+		logf("repair worker")
+		m.checkRetried()
 	default:
 		m.each(func(e *EVPNExporter) {
 			for i := range 5 {
@@ -300,6 +353,47 @@ func (m *esiModel) routes(e *EVPNExporter, mac string) map[string]rt2Origin {
 	return out
 }
 
+// checkRetried requires, after a run of the repair worker, that the option
+// holds back no address of a single-homed host without a row, unless another
+// PE advertises the host.
+func (m *esiModel) checkRetried() {
+	m.t.Helper()
+	for i := range modelSingle {
+		mac := modelMAC(i).String()
+		if m.fdb[mac] != nil || m.elsewhere[mac] || m.failures {
+			continue
+		}
+		on := m.routes(m.on, mac)
+		for ip := range m.routes(m.off, mac) {
+			if _, ok := on[ip]; !ok && ip != "" {
+				m.t.Fatalf("%s: %q is held back\n%s", mac, ip, strings.Join(m.log[max(0, len(m.log)-25):], "\n"))
+			}
+		}
+	}
+}
+
+// checkTies requires, once the repair worker has run for long enough, that no
+// host known to have lost its row is advertised on a segment while fdb_map has
+// it behind another PE without one. A moved host is left to the pass, and so is
+// a failed withdrawal.
+func (m *esiModel) checkTies() {
+	m.t.Helper()
+	if m.unsettled {
+		return
+	}
+	st := m.on.bds[100]
+	for mac, last := range st.onSegment {
+		if f := m.fdb[mac]; f == nil || f.IsRemote == 0 || m.moved[mac] || !last.rowGone || last.esi == (esiID{}) {
+			continue
+		}
+		for k := range st.advertisedHosts {
+			if k.MAC == mac {
+				m.t.Fatalf("%s is still advertised\n%s", mac, strings.Join(m.log[max(0, len(m.log)-25):], "\n"))
+			}
+		}
+	}
+}
+
 func (m *esiModel) check(pass bool) {
 	m.t.Helper()
 	for i := range 5 {
@@ -325,7 +419,7 @@ func (m *esiModel) check(pass bool) {
 		if len(slices.Compact(esis)) > 1 && !m.unsettled {
 			fail("the routes of one host differ in ESI")
 		}
-		if pass && i < modelSingle && !m.failures {
+		if pass && i < modelSingle && !m.failures && !m.elsewhere[mac] {
 			if m.waits[mac] {
 				maps.DeleteFunc(on, func(ip string, _ rt2Origin) bool { _, ok := off[ip]; return !ok })
 			}
@@ -342,7 +436,7 @@ func (m *esiModel) check(pass bool) {
 				fail(fmt.Sprintf("%q advertised with ESI %x, want %t, %x", ip, o.esi, advertise, id))
 			}
 		}
-		if !known || !advertise || m.failures || i >= modelSingle && m.remote[mac] {
+		if !known || !advertise || m.failures || m.elsewhere[mac] || i >= modelSingle && m.remote[mac] {
 			continue
 		}
 		for ip := range off {
@@ -361,12 +455,14 @@ func (m *esiModel) check(pass bool) {
 // sequence some RT2 updates fail, and the ESIs must be right after the next
 // pass.
 func TestAutoESIHostModel(t *testing.T) {
-	for seed := range uint64(300) {
-		m := newESIModel(t)
-		m.failures = seed%2 == 1
-		rng := rand.New(rand.NewPCG(seed, 11))
-		for range 300 {
-			m.check(m.step(rng))
+	synctest.Test(t, func(t *testing.T) {
+		for seed := range uint64(300) {
+			m := newESIModel(t)
+			m.failures = seed%2 == 1
+			rng := rand.New(rand.NewPCG(seed, 11))
+			for range 300 {
+				m.check(m.step(rng))
+			}
 		}
-	}
+	})
 }

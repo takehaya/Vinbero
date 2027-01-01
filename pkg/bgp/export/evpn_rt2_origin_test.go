@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -22,7 +24,7 @@ func TestDecideRT2(t *testing.T) {
 	withhold := rt2Decision{}
 	zero := rt2Decision{advertise: true}
 	no, yes := []bool{false}, []bool{true}
-	here := []fdbRow{rowAbsent, rowLearned, rowStatic}
+	here := []fdbRow{rowAbsent, rowTied, rowLearned, rowStatic}
 
 	table := []struct {
 		name    string
@@ -65,7 +67,7 @@ func TestDecideRT2(t *testing.T) {
 			t.Errorf("%s: %+v\n got %+v\nwant %+v", table[match].name, f, got, table[match].want)
 		}
 	}
-	for _, row := range []fdbRow{rowAbsent, rowRemote, rowLearned, rowStatic} {
+	for _, row := range []fdbRow{rowAbsent, rowRemote, rowTied, rowLearned, rowStatic} {
 		for _, at := range []attachment{atPlain, atUnknown, atUp, atMaybe, atDown, atLost} {
 			for _, covered := range []bool{false, true} {
 				check(rt2Facts{row: row, at: at, segment: id, covered: covered})
@@ -77,7 +79,7 @@ func TestDecideRT2(t *testing.T) {
 			t.Errorf("row %q matches nothing", r.name)
 		}
 	}
-	if combinations != 4*6*2 {
+	if combinations != 5*6*2 {
 		t.Errorf("checked %d combinations", combinations)
 	}
 }
@@ -226,7 +228,7 @@ func TestRT2Facts(t *testing.T) {
 func TestRT2FactsNilRow(t *testing.T) {
 	e, _, _ := newADExporter(t)
 	e.sidOps.(*fdbEntrySidOps).entries[adMAC.String()] = nil
-	if row, at := e.fdbRowLocked(100, adMAC.String()); row != rowAbsent || at != (bpf.HeadendL2Key{}) {
+	if row, at := e.fdbRowLocked(100, e.bds[100], adMAC.String()); row != rowAbsent || at != (bpf.HeadendL2Key{}) {
 		t.Fatalf("row %d on %+v", row, at)
 	}
 }
@@ -404,12 +406,16 @@ func TestAutoESIOptOutKeepsCircuit(t *testing.T) {
 
 // A pass takes back a host whose neighbour entry went while its withdrawal
 // failed, and must not bring it back. After opt-out it still does while the
-// domain remembers a circuit that was on a segment.
+// domain remembers a circuit that was on a segment. In a domain with a segment
+// it does for any host.
 func TestAutoESIRetriesNeighbourWithdrawal(t *testing.T) {
-	for _, optOut := range []bool{false, true} {
+	for _, when := range []string{"option on", "opted out", "host on no segment"} {
 		h := newADHost(t, true)
+		if when == "host on no segment" {
+			h.row.Oif, h.row.PeerIndex = 8, 0
+		}
 		h.learn()
-		if optOut {
+		if when == "opted out" {
 			if err := h.EnableES(adID, adRD, testLocalPE); err != nil {
 				t.Fatal(err)
 			}
@@ -422,7 +428,7 @@ func TestAutoESIRetriesNeighbourWithdrawal(t *testing.T) {
 		pushed := len(h.a.pushed)
 		h.WithdrawGoneMACs()
 		if len(h.bds[100].advertisedHosts) != 0 || len(h.a.pushed) != pushed || len(h.a.withdrawn) != 1 {
-			t.Fatalf("opt-out %t: no retry: %v", optOut, h.a.events)
+			t.Fatalf("%s: no retry: %v", when, h.a.events)
 		}
 	}
 }
@@ -670,6 +676,36 @@ func TestAutoESIWithheldHostLeaves(t *testing.T) {
 	}
 }
 
+// A host held back whose entry turns remote has moved. Its MAC is forgotten.
+func TestAutoESIWithheldHostMoves(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitPortChanged(7, false)
+	h.OnLocalMAC(100, adMAC, true)
+	st := h.bds[100]
+	if len(st.unsettled) != 1 || len(st.local) != 1 {
+		t.Fatalf("held back %v, local %v", st.unsettled, st.local)
+	}
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	h.WithdrawGoneMACs()
+	if len(st.unsettled) != 0 || len(st.local) != 0 {
+		t.Fatalf("held back %v, local %v", st.unsettled, st.local)
+	}
+}
+
+// The event that first finds a host on a circuit that is down withdraws all its
+// routes, not only the one the event is about.
+func TestAutoESIWithheldAtOnce(t *testing.T) {
+	h := newADHost(t, true)
+	h.CircuitChanged(8, 10, 100, adID, false)
+	h.CircuitChanged(9, 10, 100, esiID{}, true)
+	h.row.Oif = 9
+	h.learn()
+	h.want(t, "on no segment", esiID{})
+	h.row.Oif = 8
+	h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("192.0.2.3"), true)
+	h.none(t, "on a segment circuit that is down")
+}
+
 // A push that fails while a pass or an event brings the routes in line is
 // reported, so that a refill stops for the retry.
 func TestAutoESIReportsFailedChange(t *testing.T) {
@@ -709,12 +745,12 @@ func TestAutoESIUnseenHost(t *testing.T) {
 // claimRecorder refuses an RT2 whose MAC another PE advertises.
 type claimRecorder struct {
 	*adRecorder
-	elsewhere string // the MAC
+	elsewhere string // the MAC, or "*" for every one
 	refusals  int
 }
 
 func (c *claimRecorder) PushUnclaimedMAC(r bgp.EVPNRoute) error {
-	if r.MAC == c.elsewhere {
+	if r.MAC == c.elsewhere || c.elsewhere == "*" {
 		c.refusals++
 		return bgp.ErrMACElsewhere
 	}
@@ -746,6 +782,12 @@ func TestAutoESIUnknownHostElsewhere(t *testing.T) {
 	if len(h.a.pushed) != pushed+1 || c.refusals != 2 {
 		t.Fatalf("new IRB: %d pushes, %d refusals", len(h.a.pushed)-pushed, c.refusals)
 	}
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:78"})
+	h.none(t, "new IRB, and fdb_map has the host behind the other PE")
+	if len(h.a.pushed) != pushed+1 {
+		t.Fatalf("pushed %+v", h.a.pushed[pushed+1:])
+	}
 	for _, auto := range []bool{true, false} {
 		h := newADHost(t, auto)
 		h.evpn = &claimRecorder{h.a, adMAC.String(), 0}
@@ -753,6 +795,396 @@ func TestAutoESIUnknownHostElsewhere(t *testing.T) {
 		h.learn()
 		h.want(t, "learned here", esiID{})
 	}
+}
+
+// The repair worker advertises a host left to another PE soon after that PE
+// withdrew, whether fdb_map had the host there in between or not. The host's
+// bridge domain needs no circuit for that.
+func TestAutoESIRetriesHostElsewhere(t *testing.T) {
+	for name, row := range map[string]*bpf.FdbEntry{
+		"no row":            nil,
+		"row on no segment": {IsRemote: 1},
+		"row on a segment":  {IsRemote: 1, Esi: adID},
+	} {
+		h := newADHost(t, true)
+		b := evpnTestBinding()
+		b.VRFName, b.VRFID, b.RD = "evi200", 4, "65000:200"
+		h.SetBDIRB(200, &BDIRBExportConfig{Asymmetric: true})
+		if err := h.EnableBD(b, 200, 20); err != nil {
+			t.Fatal(err)
+		}
+		c := &claimRecorder{h.a, adMAC.String(), 0}
+		h.evpn = c
+		st := h.bds[200]
+		v6 := netip.MustParseAddr("2001:db8::9")
+		delete(h.entries, adMAC.String())
+		h.OnLocalNeigh(200, adMAC, h.ip, true)
+		if row != nil {
+			h.entries[adMAC.String()] = row
+			h.OnLocalNeigh(200, adMAC, v6, true)
+			h.WithdrawGoneMACs()
+			h.repairMACs(t.Context())
+			delete(h.entries, adMAC.String())
+		} else {
+			h.OnLocalNeigh(200, adMAC, v6, true)
+		}
+		asked := c.refusals
+		h.repairMACs(t.Context())
+		if len(st.advertisedHosts) != 0 || c.refusals != asked+2 {
+			t.Fatalf("%s: advertised %v, asked %d times", name, st.advertisedHosts, c.refusals-asked)
+		}
+		c.elsewhere = ""
+		h.repairMACs(t.Context())
+		if len(st.advertisedHosts) != 2 {
+			t.Fatalf("%s: the other PE left: advertised %v", name, st.advertisedHosts)
+		}
+		if again, ok := st.unsettled[adMAC.String()]; again || !ok {
+			t.Fatalf("%s: want the host left to the pass, got %t, %t", name, again, ok)
+		}
+		h.OnLocalNeigh(200, adMAC, h.ip, false)
+		h.OnLocalNeigh(200, adMAC, v6, false)
+		h.WithdrawGoneMACs()
+		if len(st.unsettled) != 0 || st.rt2Count() != 0 {
+			t.Fatalf("%s: the host left: %v, %d routes", name, st.unsettled, st.rt2Count())
+		}
+	}
+}
+
+// takenAddress is a claimRecorder where an operator's route has the address.
+type takenAddress struct {
+	*claimRecorder
+	ip string
+}
+
+func (c takenAddress) PushUnclaimedMAC(r bgp.EVPNRoute) error {
+	if r.IPAddr == c.ip {
+		return bgp.ErrAdvertisedByAnotherProducer
+	}
+	return c.claimRecorder.PushUnclaimedMAC(r)
+}
+
+// The failure of one address of a host must not end the retries of another one
+// that is left to another PE.
+func TestAutoESIRetriesHostElsewhereBesideFailure(t *testing.T) {
+	h := newADHost(t, true)
+	c := takenAddress{&claimRecorder{h.a, adMAC.String(), 0}, "2001:db8::9"}
+	h.evpn = c
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.OnLocalNeigh(100, adMAC, netip.MustParseAddr(c.ip), true)
+	h.repairMACs(t.Context())
+	h.none(t, "while another PE has the MAC")
+	c.elsewhere = ""
+	h.repairMACs(t.Context())
+	if st := h.bds[100]; len(st.advertisedHosts) != 1 || st.advertisedHosts[h.kv] != (rt2Origin{}) {
+		t.Fatalf("that PE withdrew: %v", st.advertisedHosts)
+	}
+}
+
+// One run of the worker tries a bounded number of hosts again. That does not
+// hold up a host of another domain that turned out to be behind another member.
+func TestAutoESIRetriesAreBounded(t *testing.T) {
+	h := newADHost(t, true)
+	b := evpnTestBinding()
+	b.VRFName, b.VRFID, b.RD = "evi200", 4, "65000:200"
+	h.SetBDIRB(200, &BDIRBExportConfig{Asymmetric: true})
+	if err := h.EnableBD(b, 200, 20); err != nil {
+		t.Fatal(err)
+	}
+	c := &claimRecorder{h.a, "*", 0}
+	h.evpn = c
+	for i := range maxRetries + 20 {
+		mac := net.HardwareAddr{2, 0, 0, 1, byte(i >> 8), byte(i)}
+		bd := uint16(100)
+		if i < 10 {
+			bd = 200 // the bound is for both domains
+		}
+		h.OnLocalNeigh(bd, mac, netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), true)
+	}
+	asked := c.refusals
+	h.repairMACs(t.Context())
+	if n := c.refusals - asked; n != maxRetries {
+		t.Fatalf("asked for %d hosts", n)
+	}
+	for range 8 { // the order of the domains varies
+		delete(h.entries, adMAC.String())
+		c.elsewhere = ""
+		h.OnLocalNeigh(200, adMAC, h.ip, true)
+		c.elsewhere = "*"
+		h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+		h.repairMACs(t.Context())
+		if n := len(h.bds[200].advertisedHosts); n != 0 {
+			t.Fatalf("%d hosts of the other domain advertised", n)
+		}
+	}
+	c.elsewhere = ""
+	for _, want := range []int{maxRetries, maxRetries + 20} {
+		h.repairMACs(t.Context())
+		if n := len(h.bds[100].advertisedHosts) + len(h.bds[200].advertisedHosts); n != want {
+			t.Fatalf("%d hosts advertised, want %d", n, want)
+		}
+	}
+}
+
+// tiedHost is a silent host of the segment whose routes this PE advertises.
+type tiedHost struct {
+	*adHost
+	r *repairRecorder
+}
+
+func newTiedHost(t *testing.T) tiedHost {
+	h := tiedHost{adHost: newADHost(t, true)}
+	h.CircuitChanged(8, 10, 100, adID, true)
+	h.r = &repairRecorder{adRecorder: h.a, live: true}
+	h.evpn = h.r
+	h.learn()
+	delete(h.entries, adMAC.String())
+	h.OnLocalMAC(100, adMAC, false)
+	return h
+}
+
+func (h tiedHost) remote(id esiID) {
+	h.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: id}
+}
+
+func (h tiedHost) kept(t *testing.T, when string, want bool) {
+	t.Helper()
+	if o, ok := h.bds[100].advertisedHosts[h.kv]; ok != want || ok && o.esi != adID {
+		t.Fatalf("%s: %+v (%t)", when, o, ok)
+	}
+}
+
+// work runs the repair worker for d. The host must stay all that time.
+func (h tiedHost) work(t *testing.T, when string, d time.Duration) {
+	t.Helper()
+	for ; d > 0; d -= repairPause {
+		h.repairMACs(t.Context())
+		h.kept(t, when, true)
+		time.Sleep(repairPause)
+	}
+}
+
+// Another member of the segment that restarts advertises a silent host with ESI
+// zero until its worker finds the host behind this PE. As long as GoBGP has
+// this PE's routes they stay, whatever looks at the host, but not for good.
+func TestAutoESISilentHostTied(t *testing.T) {
+	for name, look := range map[string]func(tiedHost){
+		"pass":           func(h tiedHost) { h.WithdrawGoneMACs() },
+		"neighbour":      func(h tiedHost) { h.OnLocalNeigh(100, adMAC, h.ip, true) },
+		"second address": func(h tiedHost) { h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("2001:db8::9"), true) },
+		"other circuit":  func(h tiedHost) { h.CircuitPortChanged(8, false) },
+		"IRB": func(h tiedHost) {
+			h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:77"})
+		},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newTiedHost(t)
+			h.remote(esiID{})
+			look(h)
+			h.kept(t, name, true)
+			h.repairMACs(t.Context())
+			time.Sleep(tieWait - time.Nanosecond)
+			look(h)
+			h.kept(t, name+" again", true)
+			time.Sleep(time.Nanosecond)
+			look(h)
+			h.WithdrawGoneMACs()
+			h.kept(t, name+", it lasts", false)
+		})
+	}
+
+	h := newTiedHost(t)
+	h.remote(esiID{})
+	h.r.live = false
+	h.WithdrawGoneMACs()
+	h.kept(t, "GoBGP withdrew the route for a move", false)
+
+	// Such a host has ESI zero here too, so the other member would not find it
+	// on the segment.
+	p := newADHost(t, true)
+	p.evpn = &repairRecorder{adRecorder: p.a, live: true}
+	p.CircuitChanged(7, 20, 100, esiID{}, true)
+	p.row.PeerIndex = 0
+	p.learn()
+	p.want(t, "perhaps on the segment", esiID{})
+	delete(p.entries, adMAC.String())
+	p.OnLocalMAC(100, adMAC, false)
+	p.entries[adMAC.String()] = &bpf.FdbEntry{IsRemote: 1}
+	p.WithdrawGoneMACs()
+	p.none(t, "perhaps on the segment, and remote")
+
+	h = newTiedHost(t)
+	h.remote(adID)
+	h.WithdrawGoneMACs()
+	h.kept(t, "the other member knows the segment", false)
+
+	h = newTiedHost(t)
+	h.remote(esiID{})
+	h.WithdrawGoneMACs()
+	h.CircuitPortChanged(7, false)
+	h.kept(t, "this member's link goes down", false)
+}
+
+// The repair worker alone withdraws a silent host whose remote row with ESI zero
+// lasts, 15 to 20 seconds after the row appeared. The row of the next member
+// that restarts gets the same time.
+func TestAutoESITieEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTiedHost(t)
+		h.work(t, "no row, which starts no wait", repairPause)
+		for range 2 { // two members restart, one after the other
+			h.remote(esiID{})
+			h.work(t, "a member restarts", tieWait)
+			delete(h.entries, adMAC.String())
+			h.work(t, "it withdrew", time.Minute)
+		}
+
+		// The other member learned the host. This PE leaves its route to the
+		// FDB pass, as each of two members could otherwise yield to the other.
+		h.remote(esiID{})
+		h.work(t, "a member restarts", 2*repairPause)
+		h.remote(adID)
+		h.work(t, "and learns the host", time.Minute)
+
+		h.remote(esiID{})
+		h.work(t, "the host moved", tieWait)
+		h.a.withdrawErr = errors.New("busy")
+		h.repairMACs(t.Context())
+		h.kept(t, "failed withdrawal", true)
+		h.a.withdrawErr = nil
+		h.repairMACs(t.Context())
+		h.kept(t, "the host moved", false)
+		h.repairMACs(t.Context())
+		delete(h.entries, adMAC.String())
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.kept(t, "an event after the row went", true)
+	})
+}
+
+// The time of a tie ends with the row, even if the worker did not see it go.
+func TestAutoESITieStartsAgain(t *testing.T) {
+	for name, between := range map[string]func(tiedHost){
+		"neighbour": func(h tiedHost) { h.OnLocalNeigh(100, adMAC, h.ip, true) },
+		"learned": func(h tiedHost) {
+			h.entries[adMAC.String()] = h.row
+			h.learn()
+			delete(h.entries, adMAC.String())
+			h.OnLocalMAC(100, adMAC, false)
+		},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newTiedHost(t)
+			h.remote(esiID{})
+			h.work(t, name, tieWait)
+			delete(h.entries, adMAC.String())
+			between(h)
+			h.remote(esiID{})
+			h.work(t, name+", another member restarts", tieWait)
+			h.repairMACs(t.Context())
+			h.kept(t, name+", it lasts", false)
+		})
+	}
+}
+
+// After opt-out the remote row of a host is left to the pass, as for any host
+// without the option.
+func TestAutoESITieAfterOptOut(t *testing.T) {
+	h := newTiedHost(t)
+	h.remote(esiID{})
+	h.repairMACs(t.Context())
+	if err := h.EnableES(adID, adRD, testLocalPE); err != nil {
+		t.Fatal(err)
+	}
+	h.repairMACs(t.Context())
+	if o, ok := h.bds[100].advertisedHosts[h.kv]; !ok || o.esi != (esiID{}) {
+		t.Fatalf("after opt-out: %+v (%t)", o, ok)
+	}
+	h.WithdrawGoneMACs()
+	h.kept(t, "pass after opt-out", false)
+}
+
+// The worker reads fdb_map only for advertised hosts without a row of their own.
+// One that moved or left stays in the domain's memory and must cost nothing. If
+// it comes back, its next tie gets the full time.
+func TestAutoESITieReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTiedHost(t)
+		fdb := &countingFDB{fdbEntrySidOps: h.sidOps.(*fdbEntrySidOps)}
+		h.sidOps = fdb
+		reads := func(when string, want int) {
+			t.Helper()
+			fdb.reads = 0
+			h.settleHosts()
+			if fdb.reads != want {
+				t.Fatalf("%s: %d reads, want %d", when, fdb.reads, want)
+			}
+		}
+		back := func() {
+			h.r.live = true
+			h.entries[adMAC.String()] = h.row
+			h.learn()
+			reads("own row", 0)
+			delete(h.entries, adMAC.String())
+			h.OnLocalMAC(100, adMAC, false)
+			reads("silent", 1)
+		}
+		back()
+		for range 2 {
+			h.remote(esiID{})
+			h.work(t, "remote row", tieWait)
+			h.repairMACs(t.Context())
+			h.kept(t, "moved", false)
+			h.r.live = false
+			reads("moved", 0)
+			h.OnLocalNeigh(100, adMAC, h.ip, true)
+			reads("moved, neighbour reported", 0)
+			back()
+		}
+		h.OnLocalNeigh(100, adMAC, h.ip, false)
+		if _, known := h.bds[100].onSegment[adMAC.String()]; !known {
+			t.Fatal("the host's circuit is forgotten")
+		}
+		reads("departed", 0)
+	})
+}
+
+// A move with a higher sequence number is no tie. It ends one at once, and is
+// left to the next pass if there was none.
+func TestAutoESITieTurnsIntoMove(t *testing.T) {
+	h := newTiedHost(t)
+	h.remote(esiID{})
+	h.r.live = false
+	h.repairMACs(t.Context())
+	h.repairMACs(t.Context())
+	h.kept(t, "a move", true)
+	h.r.live = true
+	h.repairMACs(t.Context())
+	h.kept(t, "a tie", true)
+	h.r.live = false
+	h.repairMACs(t.Context())
+	h.kept(t, "a tie that became a move", false)
+}
+
+// The place of a withdrawn host goes to one the cap holds back.
+func TestAutoESITieEndsAtTheCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTiedHost(t)
+		b := evpnTestBinding()
+		b.MaxPrefixes = 1
+		if err := h.EnableBD(b, 100, 10); err != nil {
+			t.Fatal(err)
+		}
+		next := net.HardwareAddr{2, 0, 0, 0, 0, 99}
+		h.entries[next.String()] = &bpf.FdbEntry{Oif: 9}
+		h.OnLocalNeigh(100, next, netip.MustParseAddr("192.0.2.99"), true)
+		h.remote(esiID{})
+		h.work(t, "the host moved", tieWait)
+		h.repairMACs(t.Context())
+		h.kept(t, "the host moved", false)
+		if n := len(h.bds[100].advertisedHosts); n != 1 {
+			t.Fatalf("%d hosts advertised", n)
+		}
+	})
 }
 
 // A host left to another PE does not hold up the hosts the cap holds back.

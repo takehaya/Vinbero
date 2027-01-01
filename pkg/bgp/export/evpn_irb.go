@@ -215,7 +215,7 @@ func (e *EVPNExporter) pruneStaleHostsLocked(bdID uint16, st *bdState) []bgp.EVP
 	var held []bgp.EVPNMACKey
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
 		if st.isLocal(key) && irbExportReady(cfg) && hostEligibleForIRB(key.IPAddr, cfg) {
-			if row, _ := e.fdbRowLocked(bdID, key.MAC); row != rowRemote {
+			if row, _ := e.fdbRowLocked(bdID, st, key.MAC); row != rowRemote {
 				held = append(held, key)
 				continue
 			}
@@ -314,8 +314,10 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 	return r, true
 }
 
-// unclaimedPusher advertises an RT2 unless another PE advertises its MAC. The
-// error is bgp.ErrMACElsewhere then.
+// unclaimedPusher advertises an RT2 unless that takes its MAC over from another
+// PE. The error is bgp.ErrMACElsewhere then. It is for new routes. One that is
+// advertised already is replaced as usual, because the reconcile that forces
+// that has withdrawn the hosts fdb_map holds behind another PE.
 type unclaimedPusher interface {
 	PushUnclaimedMAC(bgp.EVPNRoute) error
 }
@@ -373,7 +375,8 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		origin, err = e.pushMACLocked(bdID, key, r, d.segment, was, origin)
 	}
 	if errors.Is(err, bgp.ErrMACElsewhere) {
-		return nil // the MAC stays unsettled
+		st.unsettled[key.MAC] = true
+		return nil
 	}
 	if err != nil {
 		e.logPushErrorLocked(st, key, "advertise RT2 MAC+IP for local IRB host", err,

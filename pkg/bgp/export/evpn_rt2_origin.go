@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -18,6 +19,7 @@ type fdbRow uint8
 const (
 	rowAbsent fdbRow = iota
 	rowRemote
+	rowTied    // remote, but not a move of the host (tiedLocked)
 	rowLearned // local and dynamic
 	rowStatic  // local, pinned by an operator
 )
@@ -94,7 +96,8 @@ type rt2Decision struct {
 // take it back nor repair its routes.
 //
 // The MAC-only route ends with its row (forgetGoneMACLocked), so for that
-// route the rows for an absent one do not apply.
+// route the rows for an absent one do not apply. A remote row that is no move
+// (tiedLocked) counts as an absent one.
 func decideRT2(f rt2Facts) rt2Decision {
 	switch {
 	case f.row == rowRemote, f.at == atDown, f.at == atLost:
@@ -116,6 +119,7 @@ type lastCircuit struct {
 	at      bpf.HeadendL2Key
 	rowGone bool // the row went, so a local row is a new one
 	esi     esiID
+	tied    time.Time // when the repair worker found the row to be a tie
 }
 
 // maxDeparted bounds the circuits a domain remembers of MACs that have
@@ -136,22 +140,28 @@ type hostDecision struct {
 func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDecision {
 	f, at, clear := e.rt2FactsLocked(bd, st, mac)
 	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
+	elsewhere, unsettled := st.unsettled[mac]
 	if f.row == rowRemote {
 		st.lostRow(mac)
-		delete(st.unsettled, mac)
+		if !elsewhere {
+			delete(st.unsettled, mac)
+		}
 		return d
 	}
-	_, unsettled := st.unsettled[mac]
 	d.changed = unsettled || !d.advertise || d.esi != st.onSegment[mac].esi
 	if d.advertise && !d.yield {
 		delete(st.unsettled, mac)
 	} else {
-		st.unsettled[mac] = struct{}{}
+		st.unsettled[mac] = false
 	}
 	if f.at == atPlain || f.at == atUnknown {
 		delete(st.onSegment, mac)
 	} else {
-		st.onSegment[mac] = lastCircuit{at: at, rowGone: !f.row.local(), esi: d.esi}
+		last := lastCircuit{at: at, rowGone: !f.row.local(), esi: d.esi}
+		if f.row == rowTied {
+			last.tied = st.onSegment[mac].tied
+		}
+		st.onSegment[mac] = last
 	}
 	if d.advertise && e.ad.enabled[bd] > 0 && f.row == rowLearned && !clear && !st.warnedAC {
 		e.logger.Warn("cannot identify the learned circuit, advertising ESI zero", zap.Uint16("bd_id", bd))
@@ -163,7 +173,7 @@ func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDeci
 // rt2FactsLocked also returns the circuit the facts are about, and whether it
 // is one of the domain's and beyond doubt.
 func (e *EVPNExporter) rt2FactsLocked(bd uint16, st *bdState, mac string) (f rt2Facts, at bpf.HeadendL2Key, clear bool) {
-	f.row, at = e.fdbRowLocked(bd, mac)
+	f.row, at = e.fdbRowLocked(bd, st, mac)
 	last, known := st.onSegment[mac]
 	if at.Ifindex == 0 {
 		at = last.at
@@ -246,7 +256,7 @@ type fdbEntryReader interface {
 
 // fdbRowLocked reads the FDB row of mac, and the circuit a local row names,
 // zero for a row without a port.
-func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (fdbRow, bpf.HeadendL2Key) {
+func (e *EVPNExporter) fdbRowLocked(bd uint16, st *bdState, mac string) (fdbRow, bpf.HeadendL2Key) {
 	r, ok := e.sidOps.(fdbEntryReader)
 	if !ok {
 		return rowLearned, bpf.HeadendL2Key{}
@@ -260,6 +270,9 @@ func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (fdbRow, bpf.HeadendL
 		return rowAbsent, bpf.HeadendL2Key{}
 	}
 	if f.IsRemote != 0 {
+		if f.Esi == (esiID{}) && e.tiedLocked(st, mac) {
+			return rowTied, bpf.HeadendL2Key{}
+		}
 		return rowRemote, bpf.HeadendL2Key{}
 	}
 	k := bpf.HeadendL2Key{Ifindex: f.Oif, VlanId: f.PeerIndex}
@@ -267,6 +280,30 @@ func (e *EVPNExporter) fdbRowLocked(bd uint16, mac string) (fdbRow, bpf.HeadendL
 		return rowStatic, k
 	}
 	return rowLearned, k
+}
+
+// tieWait bounds how long a remote row counts as a tie, from when the repair
+// worker finds it (settleTiesLocked). It gives another member of the segment a
+// few runs of its own worker.
+const tieWait = 3 * repairPause
+
+// tiedLocked reports whether the RT2 behind a remote row with ESI zero leaves
+// the host on its segment here. A member that restarts advertises a silent
+// host like that until its worker finds the host behind this PE
+// (yieldSegmentHostsLocked), and would keep it if this PE withdrew its routes
+// first. A move has a higher sequence number, for which GoBGP withdraws them.
+func (e *EVPNExporter) tiedLocked(st *bdState, mac string) bool {
+	r, ok := e.evpn.(macRepairer)
+	last := st.onSegment[mac]
+	if !ok || last.esi == (esiID{}) || !last.tied.IsZero() && time.Since(last.tied) >= tieWait {
+		return false
+	}
+	for key := range st.hostsByMAC[mac] {
+		if _, live := r.MACPublication(key, last.esi); live {
+			return true
+		}
+	}
+	return false
 }
 
 // originOfLocked is the origin decision d gives the route key.
@@ -291,7 +328,8 @@ func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 }
 
 // putAllLocked gives every route of mac the decision d. When that fails for a
-// changed one, the next decision to advertise counts as a change again. A
+// changed one, the next decision to advertise counts as a change again. The mark
+// of a route left to another PE stays, whatever happened to the others. A
 // MAC-only route whose row is gone is left alone, as this can be the event of
 // a neighbour. As without the option, the next pass withdraws the route if the
 // MAC has no local row by then.
@@ -305,8 +343,8 @@ func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDe
 			errs = append(errs, e.putLocked(bd, st, key, d, false))
 		}
 	}
-	if d.changed && errors.Join(errs...) != nil {
-		st.unsettled[mac] = struct{}{}
+	if d.changed && !st.unsettled[mac] && errors.Join(errs...) != nil {
+		st.unsettled[mac] = false
 	}
 }
 
@@ -350,10 +388,13 @@ func (e *EVPNExporter) recheckUnsettledLocked(bd uint16, st *bdState) {
 	for _, mac := range slices.Sorted(maps.Keys(st.unsettled)) {
 		if !st.present(mac) {
 			delete(st.unsettled, mac)
-		} else if d := e.decideLocked(bd, st, mac); d.changed {
-			if !d.row.local() {
-				st.forgetMAC(st.macKey(mac))
-			}
+			continue
+		}
+		d := e.decideLocked(bd, st, mac)
+		if !d.row.local() {
+			st.forgetMAC(st.macKey(mac))
+		}
+		if d.changed {
 			e.putAllLocked(bd, st, mac, d)
 		}
 	}
@@ -392,6 +433,17 @@ func (st *bdState) sentESI(key bgp.EVPNMACKey) esiID {
 // present reports whether mac has a route to advertise or to hold back.
 func (st *bdState) present(mac string) bool {
 	return st.isLocal(st.macKey(mac)) || len(st.hostsByMAC[mac]) > 0
+}
+
+// hostAdvertised reports whether a MAC+IP route of a neighbour with mac is
+// advertised.
+func (st *bdState) hostAdvertised(mac string) bool {
+	for key := range st.hostsByMAC[mac] {
+		if _, ok := st.advertisedHosts[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // lostRow records that the row that named mac's last circuit is gone.
