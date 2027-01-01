@@ -22,9 +22,10 @@ type dfPollPorts struct {
 // Immutable. Replacing the pointer invalidates a lookup that was in flight
 // when a circuit was replaced, even on the same device and VLAN.
 type dfPort struct {
-	index     uint32
-	refs      int
-	name, mac string
+	index        uint32
+	refs         int
+	name, mac    string
+	pruneOnSweep bool
 }
 
 func (p *dfPollPorts) reset() {
@@ -61,6 +62,7 @@ func (p *dfPollPorts) change(index uint32, delta int, link LinkID) {
 	next.refs += delta
 	if link.Ifindex == index {
 		next.name, next.mac = link.Name, string(link.MAC)
+		next.pruneOnSweep = false
 	}
 	switch {
 	case next.refs == 0:
@@ -104,17 +106,19 @@ func (c *L2Circuits) currentPortLocked(port *dfPort) bool {
 	return el != nil && el.Value == port
 }
 
-func (c *L2Circuits) applyPortSample(port *dfPort, a *netlink.LinkAttrs) bool {
+func (c *L2Circuits) applyPortSample(port *dfPort, a *netlink.LinkAttrs, verified bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.currentPortLocked(port) || uint32(a.Index) != port.index {
 		return false
 	}
-	if port.name != "" && (a.Name != port.name || string(a.HardwareAddr) != port.mac) {
+	// A live XDP link identifies the device across a missed rename or MAC
+	// change. Without it, a mismatch can also mean a reused ifindex.
+	changed := a.Name != port.name || string(a.HardwareAddr) != port.mac
+	if changed && !verified && port.name != "" {
 		return false
 	}
-	if port.name == "" {
-		// First good lookup after an inconclusive boot snapshot.
+	if changed || port.pruneOnSweep {
 		c.poll.change(port.index, 0, LinkID{Ifindex: port.index, Name: a.Name, MAC: a.HardwareAddr})
 	}
 	c.sink.CircuitPortChanged(port.index, portRunning(a))
@@ -127,15 +131,19 @@ func (v *Vinbero) pollDFPorts(h linkLookup) {
 		index := int(p.index)
 		v.devMu.Lock()
 		attached := v.byIfindex[index]
+		hasXDP := attached != nil && attached.xdp != nil
 		v.devMu.Unlock()
 		link, err := h.LinkByIndex(index)
 		if errors.As(err, &netlink.LinkNotFoundError{}) {
+			if p.pruneOnSweep {
+				continue
+			}
 			if _, confirm := h.LinkByIndex(index); errors.As(confirm, &netlink.LinkNotFoundError{}) {
 				gone[p.index] = p
 			}
 			continue
 		}
-		if err != nil || !v.sameDFDevice(index, attached) || !v.l2.applyPortSample(p, link.Attrs()) {
+		if err != nil || !v.sameDFDevice(index, attached) || !v.l2.applyPortSample(p, link.Attrs(), hasXDP) {
 			continue
 		}
 		v.bumMembersChanged(link)
@@ -145,7 +153,16 @@ func (v *Vinbero) pollDFPorts(h linkLookup) {
 		// Batch confirmed deletions. deleteWhere holds the book lock
 		// while checking that no circuit was replaced during the reads.
 		v.deleteHeadendL2(func(i uint32) bool {
-			return gone[i] != nil && v.l2.currentPortLocked(gone[i])
+			p := gone[i]
+			if p == nil || !v.l2.currentPortLocked(p) {
+				return false
+			}
+			// recordMatches remembers this decision for all VLANs. If any
+			// survive a map error, leave further cleanup to the minute sweep.
+			next := *p
+			next.pruneOnSweep = true
+			v.l2.poll.ports[i].Value = &next
+			return true
 		})
 	}
 	v.flushLostPorts(h, false)

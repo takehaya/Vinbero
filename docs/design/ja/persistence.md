@@ -353,7 +353,7 @@ graceful restart では pin 済みの service SID のうち引き継げるもの
 ]
 ```
 
-`rfc7432` 方式を選んだ segment では `df_election` を、ID を指定した回線では `df_id` を `state.json` に保存します。旧版はこの 2 項目を読めないため、旧版へ戻す前に方式を `legacy` に戻して ID 指定を解除してください。自 PE が接続する `rfc7432` の segment がある場合、起動時にも BGP、EVPN auto-advertise、RD が必要です。復元した回線の ID が不正であれば警告を出し、その BD では非 DF として扱います。前回の entry を再利用できる場合、最初の EVPN End-of-RIB か再起動時の掃除、あるいは運用者による差し替えまで前回の N と順位を保ちます。その間に表示する origin は、再受信済み分と自 PE のアドレスです。保持中に回線の停止で RT4 を取り下げると、前回の順位を消します。保持が終了し、かつ RT4 の再広報から 3 秒が経過するまで、自 PE は非 DF のままです。前回の entry を再利用できない場合は、RT4 の広報から 3 秒間は非 DF として扱います。
+`rfc7432` 方式を選んだ segment では `df_election` を、ID を指定した回線では `df_id` を `state.json` に保存します。旧版はこの 2 項目を読めないため、旧版へ戻す前に方式を `legacy` に戻して ID 指定を解除してください。自 PE が接続する `rfc7432` の segment がある場合、起動時にも BGP、EVPN auto-advertise、RD が必要です。復元した回線の ID が不正であれば警告を出し、その BD では非 DF として扱います。前回の entry を再利用できる場合、最初の EVPN End-of-RIB か再起動時の掃除、あるいは運用者による差し替えまで前回の N と順位を保ちます。その間に表示する origin は、再受信済み分と自 PE のアドレスです。保持中に回線の停止で RT4 を取り下げると、前回の順位を消します。保持が終了し、かつ RT4 の再広告から DF の待ち時間が経過するまで、自 PE は非 DF のままです。前回の entry を再利用できない場合も、RT4 を広告してから待ち時間が経過するまで非 DF として扱います。vinberod は起動時に設定ファイルから `bgp.global.evpn_df_wait` (既定値 `3s`) を読みます。待ち時間は `state.json` に保存しません。
 
 `legacy` 方式の `df_pe_src_addr` には、operator が `es create`、`df-set`、`df-clear` で指定した DF を保存します。BGP の DF 選出が決めた DF は保存しません。起動時は記録した DF を `esi_map` に書き込み、他の PE から RT4 を受信するまでその DF を維持します。後述の graceful restart で前回の DF を保持する場合、記録済み DF が効くのは保持終了後に他 PE の RT4 を一度も受けていないときだけです。ただし前回の run ですでにその DF が効いていた場合は例外です。例外として、EVPN auto-advertise が有効で `rd` を持つ segment では、ESI が検証を通る限り起動時に BGP の DF 選出が DF を決めます。仕様は [srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) を参照してください。`rd` は RT4 の auto-advertise に使う値であり、`esi_map` には保存されないため `state.json` にだけ残ります。
 
