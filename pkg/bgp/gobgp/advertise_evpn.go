@@ -127,57 +127,20 @@ func addSegmentMAC(seq *uint32) pathAdder {
 	}
 }
 
-// PushUnclaimedMAC advertises an RT2 with ESI zero unless that takes the MAC
-// over from another PE. The error is bgp.ErrMACElsewhere then. GoBGP checks and
-// adds in one step, but refuses for a route under any target of this one. With
-// symmetric IRB that can be the same MAC in another bridge domain of the L3 VRF.
-// Only in that case the check and the add are separate steps, and a route that
-// another PE's session delivers between them is taken over.
+// PushUnclaimedMAC advertises a host with ESI zero only if no other PE
+// advertises its MAC in the bridge domain. GoBGP checks and installs the
+// route under one MAC lock. A refusal leaves the host for a later retry.
 func (e *evpnProducerSession) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 	return e.session.pushMAC(r, e.producer, func(srv *gobgpsrv.BgpServer, path *apiutil.Path) (uuid.UUID, error) {
 		added, err := srv.RestoreEVPNMacPath(path)
 		if err != nil {
 			return uuid.Nil, err
 		}
-		if added != nil {
-			return added.UUID, nil
-		}
-		if taken, err := takesOverMAC(srv, r); err != nil {
-			return uuid.Nil, err
-		} else if taken {
+		if added == nil {
 			return uuid.Nil, bgp.ErrMACElsewhere
 		}
-		return addLocalPath(srv, path)
+		return added.UUID, nil
 	})
-}
-
-// takesOverMAC reports whether r, advertised with addLocalPath, takes its MAC
-// over from another PE: from one in its own bridge domain, or from one that
-// has the MAC on a segment in another domain of the L3 VRF. Among routes with
-// ESI zero GoBGP withdraws none, so those of another domain stay.
-func takesOverMAC(srv *gobgpsrv.BgpServer, r bgp.EVPNRoute) (bool, error) {
-	mac, err := net.ParseMAC(r.MAC)
-	if err != nil {
-		return false, err
-	}
-	taken := false
-	for _, of := range []struct {
-		targets []string
-		esiZero bool // counts too
-	}{{r.RTs, true}, {r.L3RTs, false}} {
-		rts, err := parseRouteTargets(of.targets)
-		if err != nil {
-			return false, err
-		}
-		if err := srv.ListEVPNMacPaths(rts, mac, func(p *apiutil.Path) bool {
-			_, esi, ok := macRoute(p)
-			taken = taken || ok && p.PeerAddress.IsValid() && (of.esiZero || esi != [10]byte{})
-			return !taken
-		}); err != nil {
-			return false, err
-		}
-	}
-	return taken, nil
 }
 
 func (s *Session) pushMAC(r bgp.EVPNRoute, producer string, add pathAdder) error {
@@ -397,11 +360,15 @@ func encodeEVPNMacPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	}
 	nlri := gobgppkt.NewEVPNNLRI(gobgppkt.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT, macRoute)
 
-	attrs, err := buildEVPNMacAttrs(r, sid, hasIP && ip.Is4(), nlri, nh)
+	targets, scope, err := macRouteTargets(r.RTs, r.L3RTs)
 	if err != nil {
 		return nil, err
 	}
-	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, nil
+	attrs, err := buildEVPNMacAttrs(r, sid, hasIP && ip.Is4(), nlri, nh, targets)
+	if err != nil {
+		return nil, err
+	}
+	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs, MACScope: scope}, nil
 }
 
 func parseEVPNMacIPAddr(raw string) (netip.Addr, bool, error) {
@@ -425,12 +392,9 @@ func buildEVPNMacAttrs(
 	isV4 bool,
 	nlri *gobgppkt.EVPNNLRI,
 	nh netip.Addr,
+	ecs []gobgppkt.ExtendedCommunityInterface,
 ) ([]gobgppkt.PathAttributeInterface, error) {
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0)}
-	ecs, err := mergeUniqueRouteTargets(r.RTs, r.L3RTs)
-	if err != nil {
-		return nil, err
-	}
 	if r.RouterMAC != "" {
 		rmEC, err := parseUnicastRouterMAC(r.RouterMAC)
 		if err != nil {
@@ -487,29 +451,34 @@ func buildEVPNMacPrefixSID(r bgp.EVPNRoute, sid netip.Addr, isV4 bool) (*gobgppk
 	return gobgppkt.NewPathAttributePrefixSID(l2TLV, l3TLV), nil
 }
 
-func mergeUniqueRouteTargets(lists ...[]string) ([]gobgppkt.ExtendedCommunityInterface, error) {
-	seen := make(map[string]struct{})
+// macRouteTargets puts both sets on the wire. Only the BD's targets
+// participate in mobility, including any RT used in both roles.
+func macRouteTargets(l2, l3 []string) ([]gobgppkt.ExtendedCommunityInterface, *apiutil.EVPNMACScope, error) {
+	scope := &apiutil.EVPNMACScope{}
+	seen := make(map[[8]byte]struct{})
 	var ecs []gobgppkt.ExtendedCommunityInterface
-	for _, list := range lists {
+	for i, list := range [][]string{l2, l3} {
 		for _, rt := range list {
 			id, err := vpnid.Parse(rt)
 			if err != nil {
-				return nil, fmt.Errorf("parse RT: %w", err)
+				return nil, nil, fmt.Errorf("parse RT: %w", err)
 			}
-			canon := id.String()
-			if _, dup := seen[canon]; dup {
+			b := id.RouteTarget()
+			if _, dup := seen[b]; dup {
 				continue
 			}
-			seen[canon] = struct{}{}
-			b := id.RouteTarget()
+			seen[b] = struct{}{}
+			if i == 0 {
+				scope.L2RTs = append(scope.L2RTs, b)
+			}
 			ec, err := gobgppkt.ParseExtended(b[:])
 			if err != nil {
-				return nil, fmt.Errorf("parse RT %q: %w", rt, err)
+				return nil, nil, fmt.Errorf("parse RT %q: %w", rt, err)
 			}
 			ecs = append(ecs, ec)
 		}
 	}
-	return ecs, nil
+	return ecs, scope, nil
 }
 
 func parseUnicastRouterMAC(raw string) (gobgppkt.ExtendedCommunityInterface, error) {

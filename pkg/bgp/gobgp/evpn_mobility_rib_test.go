@@ -286,8 +286,17 @@ func TestPushUnclaimedMAC(t *testing.T) {
 		mobilityTestCheck(t, peer.WithdrawEVPNMac(t.Context(), otherKey))
 		waitUntil(t, "the peer's withdrawal", func() bool { return mobilityTestCount(a) == 0 })
 		mobilityTestCheck(t, exp.PushUnclaimedMAC(own))
-		if _, live := exp.MACPublication(key, own.ESI); !live {
+		id, live := exp.MACPublication(key, own.ESI)
+		if !live {
 			t.Fatalf("ESI %x: not advertised", esi)
+		}
+		// An exact local path also stops a restore. Falling back to
+		// AddPath here would replace it despite the guard's refusal.
+		if err := exp.PushUnclaimedMAC(own); !errors.Is(err, bgp.ErrMACElsewhere) {
+			t.Fatalf("ESI %x: repeated push = %v", esi, err)
+		}
+		if current, live := exp.MACPublication(key, own.ESI); !live || current != id {
+			t.Fatalf("ESI %x: refused push replaced %s with %s", esi, id, current)
 		}
 		waitUntil(t, "the route at the peer", func() bool { return mobilityTestCount(b) == 1 })
 		mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
@@ -295,9 +304,8 @@ func TestPushUnclaimedMAC(t *testing.T) {
 	}
 }
 
-// The bridge domains of an L3 VRF share its route target, but not their MACs. A
-// host is advertised although another domain has its MAC at another PE. If that
-// one is on a segment, GoBGP would withdraw it there, so it comes first.
+// Sharing the L3 VRF target alone never transfers ownership of a MAC,
+// even when the peer advertises it on a segment.
 func TestPushUnclaimedMACInOtherDomain(t *testing.T) {
 	a, port := startAutoESISpeaker(t, 1, true)
 	b, _ := startAutoESISpeaker(t, 2, false)
@@ -320,8 +328,9 @@ func TestPushUnclaimedMACInOtherDomain(t *testing.T) {
 		err  error
 	}{
 		{"other domain", 200, [10]byte{}, nil},
-		{"other domain, on a segment", 200, autoESITestID, bgp.ErrMACElsewhere},
+		{"other domain, on a segment", 200, autoESITestID, nil},
 		{"own domain", 150, [10]byte{}, bgp.ErrMACElsewhere},
+		{"own domain, on a segment", 150, autoESITestID, bgp.ErrMACElsewhere},
 	} {
 		other := symmetric(autoESITestRoute(2, mobilityTestMAC, "10.0.200.9", tc.esi), tc.bd)
 		mobilityTestCheck(t, peer.PushEVPNMac(t.Context(), other))
@@ -334,7 +343,6 @@ func TestPushUnclaimedMACInOtherDomain(t *testing.T) {
 			second.IPAddr = "10.0.150.10"
 			mobilityTestCheck(t, exp.PushUnclaimedMAC(second))
 			waitUntil(t, "the routes at the peer", func() bool { return mobilityTestCount(b) == 2 })
-			time.Sleep(200 * time.Millisecond)
 			if n := localEVPNMacCount(t, b); n != 1 || mobilityTestCount(a) != 1 {
 				t.Fatalf("%s: the peer has %d routes of its own", tc.name, n)
 			}
@@ -346,7 +354,12 @@ func TestPushUnclaimedMACInOtherDomain(t *testing.T) {
 		}
 		if tc.esi != ([10]byte{}) {
 			mobilityTestCheck(t, exp.PushEVPNMac(t.Context(), own))
-			waitUntil(t, "a plain push takes the MAC over", func() bool { return localEVPNMacCount(t, b) == 0 })
+			waitUntil(t, "the plain push at the peer", func() bool { return mobilityTestCount(b) == 1 })
+			if tc.bd == 150 {
+				waitUntil(t, "a move within the domain", func() bool { return localEVPNMacCount(t, b) == 0 })
+			} else if localEVPNMacCount(t, b) != 1 {
+				t.Fatal("a plain push displaced the other domain's route")
+			}
 			mobilityTestCheck(t, exp.WithdrawEVPNMac(t.Context(), key))
 		}
 		mobilityTestCheck(t, peer.WithdrawEVPNMac(t.Context(), bgp.EVPNMACKey{RD: other.RD, MAC: other.MAC, IPAddr: other.IPAddr}))

@@ -1026,9 +1026,12 @@ func TestAutoESISilentHostTied(t *testing.T) {
 }
 
 // The repair worker alone withdraws a silent host whose remote row with ESI zero
-// lasts, 15 to 20 seconds after the row appeared. The row of the next member
-// that restarts gets the same time.
+// lasts, 15 to 20 seconds after the row appeared. Seeing a gap between rows
+// starts a fresh wait for the next member.
 func TestAutoESITieEnds(t *testing.T) {
+	if tieWait != 15*time.Second {
+		t.Fatalf("tie wait = %v, want 15s", tieWait)
+	}
 	synctest.Test(t, func(t *testing.T) {
 		h := newTiedHost(t)
 		h.work(t, "no row, which starts no wait", repairPause)

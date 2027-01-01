@@ -755,6 +755,17 @@ Selection, failover and resource cleanup follow these rules:
 
 Under RFC 7432 §15, a host that moves from another PE to a port of this PE takes the place of the RT2 advertised by the remote PE.
 
+With symmetric IRB, the PE advertises both the bridge domain's L2 route targets and the L3 VRF's route targets on a MAC+IP route.
+GoBGP compares a peer's route with a local route for MAC mobility only when the MAC and Ethernet tag match and the peer advertises one of the local bridge domain's L2 targets.
+A received route does not distinguish L2 targets from L3 targets. If the local PE uses a target for both, it counts that target as L2.
+To use the same VRRP MAC on different segments in two VLANs of one L3 VRF, give each VLAN its own L2 targets and keep them separate from the VRF's L3 targets.
+A move in one VLAN leaves the other VLAN's route and sequence number unchanged.
+
+Upgrade every PE that originates these routes to a Vinbero build using GoBGP fork tag `v4.12.1-mup-draft01.3.g463bc5ff` or later.
+An older PE still compares routes across the shared L3 target and can withdraw its own MAC+IP route during a rolling upgrade.
+The new dependency in `go.mod` changes the identity of native control-plane plugins.
+After restarting `vinberod`, register each native plugin again with its original flags.
+
 - When a live tc bridge learn takes over a remote FDB entry, the applier restores the old entry if the local write fails.
   On a move, the takeover sequence is one above the maximum received or previously used here.
   GoBGP also checks the current routes for this MAC, tag and VPN on publication.
@@ -937,7 +948,7 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 | A segment with this option | Segment ESI, or zero without per-ES coverage | Not advertised |
 | A port that may be on such a segment (see below) | ESI zero | Not advertised |
 | No such segment | ESI zero | ESI zero |
-| Unknown: no local entry, and not last seen on such a segment | ESI zero, unless another PE advertises the MAC | Same |
+| Unknown: no local entry, and not last seen on such a segment | ESI zero, unless another PE advertises the MAC in the same bridge domain | Same |
 
 - VLAN zero in the FDB identifies only the port. It can mean an untagged circuit or a circuit whose VLAN is unknown.
   When a port has several circuits in the domain, `fdb create`, bridge learns and RT2 takeover through an xdp-mode report record VLAN zero.
@@ -949,12 +960,13 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 - Give the port the same circuits on every member. If one member mixes circuits, its ESI-zero routes can take the hosts over, and they are then reachable only through that member.
 - A static entry (`fdb create`) follows the table too, so a host pinned on the segment keeps the segment ESI. Once its circuit is deleted or moved to another domain, the pinned host counts as being on no segment. `fdb create` and `fdb delete` take effect at the next FDB pass.
 - An SVI neighbour is unknown when its FDB entry aged out before a restart, before the binding was removed and added again or before the option was enabled, and when `fdb_map` had no room for its MAC. It is advertised as without the option, because it may be a silent single-homed host. It may also be on the segment, so a PE with such a segment does not take it over from another PE that advertises it. Every five seconds it checks whether that PE still does, for at most 1,024 such hosts per run and in no fixed order. The first frame settles where the host is.
-- With symmetric IRB, all domains of an L3 VRF export its route target. A route with ESI zero for the same MAC in another domain does not hold such a host back. One on a segment does, because GoBGP would take the new route for a move and withdraw the one in the other domain.
-- For the same reason, the same MAC on different segments in two domains of one L3 VRF can cost one of the hosts its MAC+IP route until it is learned again. An example is a VRRP address with the same group number in two VLANs. Forwarding within each domain goes on.
+- GoBGP checks for a competing advertisement in the bridge domain and installs the unknown host’s route in one operation.
+  A route that carries none of the local bridge domain's L2 targets cannot block this advertisement, even if it shares the L3 target and carries a segment ESI.
 - After a restart, the PE reads the SVI neighbours before its BGP sessions are up, so it cannot know yet that another member advertises an unknown host. The other PEs can then choose the restarted PE for that host. It floods the frames to its circuits, and they are lost if its link to the segment is down. The PE withdraws the route within about five seconds of installing the other member's route.
 - If both members restart at once, neither knows where a silent host is. Both advertise it with ESI zero until the first FDB pass on either of them, which withdraws the route there. If the passes coincide, both routes go, and the host has no route until its next frame or neighbour event. This is the same without the option.
 - After a move within the PE, the MAC+IP route keeps the old circuit until the first frame. After a link flap it returns without one.
 - A remote FDB entry withdraws the host. The exception is a host last seen on such a segment, if the entry comes from a route with ESI zero and without a higher sequence number. That is no move but probably another member that has just restarted, so the host stays advertised. If the entry is still there after 15 to 20 seconds, the PE withdraws the host. When the host's own entry went without an event, as with `fdb delete`, that time starts at the next FDB pass or event of the host.
+  If one remote entry replaces another before a worker run, FDB pass or event reveals the gap, the new entry gets only the time left on the first wait.
 - If a remote entry disappears before the host is learned again, the next neighbour event advertises the host on its last circuit. If `fdb create` replaces it, the host waits for that event too. So when the entry of a silent host has aged out here and the link of the member that advertises it fails, the host has no route until its next frame or neighbour event. Without the option the same happens once an FDB pass has seen the remote entry. With it, any event of the host before that pass is enough.
 - After opt-out, or when a circuit leaves the segment, the ESI is zero. A host seen on the circuit before the change is still withdrawn when the circuit goes down or leaves the domain. This ends when its FDB entry ages out and the host is learned again.
 - If a circuit is removed but its port stays in the bridge, a host learned there afterwards is on no segment. An entry that named only the port, for an untagged circuit or a port with several circuits, looks the same before and after the removal. Such a host stays withdrawn until its entry ages out and it is learned again. In tc mode the entry does not age out while the bridge keeps the MAC, that is, while the host sends frames.
@@ -1036,7 +1048,8 @@ After each pass vinberod waits five seconds before checking local export UUIDs a
 Recovery requires a current claim, a local FDB entry that the rule above puts on a running circuit, and a locally attached all-active segment there.
 The entry must be dynamic and unowned, or static while the segment has the option.
 IP routes also require a current neighbour and ready IRB export.
-GoBGP checks the MAC and tag against configured and effective targets during installation.
+GoBGP checks the MAC and tag against the configured L2 targets and those still present after import policy.
+A removed L2 target can still block repair, but only the remaining L2 targets set the minimum sequence number.
 A different wire ESI, sticky path or maximum sequence blocks repair.
 Two routes with ESI zero can coexist with the local evidence above. Stale evidence can therefore displace an unrelated zero route.
 After the last blocker leaves, allow the remainder of a pass, five seconds, one pass and propagation.
