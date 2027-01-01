@@ -849,7 +849,9 @@ If a link notification is missed, vinberod checks up to 64 interfaces each secon
 It counts each interface with an ESI bridge circuit once, regardless of the number of VLANs, and stops polling when there are none.
 For a stable set of N such interfaces, expect to detect a missed loss or recovery within about `ceil(N / 64)` seconds if lookups succeed and the watcher keeps up.
 For example, 65 interfaces take two seconds per round.
-An inconclusive lookup leaves the previous state in place.
+An inconclusive lookup leaves the previous state in place. If reads keep failing, there is no upper bound on detection time.
+A live XDP link lets the poll follow a missed rename or MAC change. Without that proof, an identity mismatch defers detection to the full link check.
+If removing a deleted interface's circuits fails, the minute sweep retries the cleanup.
 Vinberod still checks all links every minute and on resubscription.
 
 If a link change triggers an RT4 advertisement or withdrawal that fails, vinberod retries it once after 100 ms if still needed.
@@ -860,11 +862,30 @@ If the initial circuit list or a circuit's link state is unreadable, vinberod fa
 It retries the list every second.
 Use `TRACKED`, `REASON` and `RUNNING/TOTAL` to check coverage and `RT4_ADVERTISED` and `RT4_PENDING` to check publication.
 
+**Choosing the DF wait**
+
+`bgp.global.evpn_df_wait` applies to every `rfc7432` segment on the daemon. It defaults to `3s`.
+Set the same positive duration on all members, for example `200ms`. Vinberod accepts values below `100ms` with a warning.
+Use at least `100ms` as a starting point and allow for the time your slowest peer takes to receive and apply RT4, including any route reflectors.
+
+On link recovery the PE has continued learning peer origins during the outage, so the wait only needs to cover propagation of the returning RT4.
+A ready peer gives up the returning PE's services as soon as it applies that RT4.
+If the wait is W and propagation takes d, a longer wait leaves those services without a DF for about W − d. A shorter wait risks two DFs for about d − W.
+Repeated flaps faster than W can keep those services without a forwarder. Vinbero does not implement Service Carving Time (RFC 9722).
+BGP provides no acknowledgment that a peer has applied RT4. In `legacy` mode, both PEs can forward while RT4 propagates. A broadcast can reach the CE twice, and a broadcast the CE sends through the returning PE can come back once.
+
+On link recovery, a PE can skip the wait if it was the sole member in the last completed election when the link failed.
+It must also have successfully withdrawn RT4 and still see no other RT4 origin for the segment when it re-advertises.
+A reflected copy of its own origin counts only once.
+If each PE lost its link while the other was already down, both can meet these conditions.
+If they recover together, both can forward until they receive each other's RT4 and immediately recompute their ranks.
+
+A new election at creation, startup, operator replacement or graceful restart still waits the full interval for discovery. The restart hold must also end.
+
 **Limits**
 
-- One surviving bridge circuit keeps RT4 for the whole segment. If one VLAN or BD loses its only circuit on its DF, remote BUM for that service is lost. Vinbero does not negotiate AC-influenced DF election.
+- One surviving bridge circuit keeps RT4 for the whole segment. If one VLAN or BD loses its only circuit on its DF, remote BUM for that service is lost. Check `RUNNING/TOTAL` in `vinbero es list`. Vinbero does not negotiate AC-influenced DF election.
 - A BD can apply one DF verdict to all its bridge ports. If an ESI circuit goes down, a port that still carries traffic can lose remote BUM when this PE stops being DF. This includes bridge members without a registered circuit and ACs whose VLAN does not match the traffic.
-- In `rfc7432` mode, peers cede the returning PE's services as soon as they receive RT4. That PE waits about three seconds after every RT4 return before forwarding, even if it is the segment's only PE. Repeated flaps faster than the wait can keep those services dark. During graceful restart the PE also waits for the restart hold to end.
 - In `legacy` mode, a disconnected PE can still list itself as DF. On recovery, BUM can be duplicated or reflected back to the CE while the new RT4 propagates.
 - When link tracking withdraws or restores this PE’s own RT4, the PE retries a `legacy` election every second if an `esi_map` read or write fails. A failed election on receipt of a peer’s RT4 still needs another event. A manual choice can leave the segment without a DF until the map recovers. If the returning PE fails to advertise RT4, two PEs can forward BUM until the next one-second advertisement retry succeeds.
 - A link change that withdraws or restores any member's RT4 can replace a manual `legacy` DF. To keep a manual choice across link changes, set `--df-link-tracking off` on every member or omit `--rd` on every member and manage the segment without RT4. You give up automatic link failover in either case.
@@ -1031,12 +1052,12 @@ In `rfc7432` mode, each bridge domain (BD) on the segment elects its own DF. An 
 - Candidate list construction: the PE advertises DF Election algorithm 0 without capabilities and uses it even if the community is absent or duplicated; a peer requesting a different algorithm or capabilities logs a warning and falls back to algorithm 0. Each PE collects the distinct RT4 originating router addresses including its own and sorts them in ascending numerical order. For mixed families it logs a warning and places IPv4 before IPv6, matching zebra-rs. Split-horizon still matches the outer IPv6 source against next hops (which an IPv4 next hop cannot satisfy), so preserve the next hop across route reflectors.
 - Modulo election and V selection: for N candidates, the PE at 0-based rank `V % N` forwards remote BUM after split-horizon under RFC 7432 §8.5 and RFC 8584. With two PEs, V=100 selects the first and V=101 selects the second, even if the segment has only one BD. V defaults to the lowest access VLAN from 1 to 4094 in that BD on that segment. For an untagged circuit, VLAN 4095, or a peer using VNI or EVI 70101, set `vinbero hl2 create --df-id` explicitly to the same value (1 through 4294967294) on every circuit in that pair on every Vinbero PE, or use automatic selection on all of them; `--df-id auto` clears an override, and omission preserves it. A conflicting or missing ID prevents creation or a switch to RFC mode. Because RT4 carries no V, compare the configured values across PEs.
 - Migrating from `legacy` to `rfc7432` and status reporting: upgrade all PEs first, stage any explicit `--df-id` values in legacy mode, and rebuild plugins that call `vinbero_l2_is_df`. Then repeat the existing `es create` arguments with `--df-election rfc7432` on each PE in quick succession; during this transition remote BUM may temporarily duplicate or drop. For example, with V=101 and two PEs, both forward if the lower PE is on legacy, and neither forwards if the higher PE is on legacy.
-  A cold attachment stays non-DF during a three-second wait after successful RT4 advertisement.
+  A cold attachment stays non-DF for the configured DF wait after successful RT4 advertisement.
   At startup, vinberod begins that wait after adding its BGP neighbors.
   If the RT4 push fails, `es create` returns an error and keeps the saved segment non-DF.
   Vinberod retries pending RT4 advertisements every second and on each FDB pass.
   The wait begins when RT4 succeeds.
-  - In `es list`, `DF_STATUS` shows `RT4 not advertised` until a successful push, `waiting` during the three-second wait, `waiting for graceful restart` if the wait has elapsed and the restart hold continues, `map write failed` if the first map update fails (retrying every second until it succeeds), `ready` once the PE has installed its rank, and `held` only while the PE can still use the previous rank during graceful restart.
+  - In `es list`, `DF_STATUS` shows `RT4 not advertised` until a successful push, `waiting` during the default wait (for example, `waiting (200ms)` for a custom wait), `waiting for graceful restart` if the wait has elapsed and the restart hold continues, `map write failed` if the first map update fails (retrying every second until it succeeds), `ready` once the PE has installed its rank, and `held` only while the PE can still use the previous rank during graceful restart.
   - Verify with `vinbero es list` that all PEs agree on origins, N and V and elect exactly one DF per BD. Before downgrading, switch all PEs back to `--df-election legacy` and clear overrides with `--df-id auto`.
 
 Only `legacy` mode accepts manual DF settings.
@@ -1109,7 +1130,7 @@ Membership tracking enforces limits so a flood of crafted RT4s cannot grow state
 
 When graceful restart preserves a reusable entry, the hold rule depends on the election mode:
 
-- In `rfc7432` mode the PE keeps its installed N and rank while collecting origins. The first EVPN End-of-RIB, the restart sweep or a segment replacement ends the hold. A ready segment can skip the three-second wait if it stays attached in RFC mode with the same `local_pe_src_addr`. Entering RFC mode, reattaching or changing that address starts a new wait after a successful RT4 push. If link tracking withdraws RT4 during the hold, the PE clears its rank. It stays non-DF until the hold ends and three seconds have passed since RT4 was advertised again.
+- In `rfc7432` mode the PE keeps its installed N and rank while collecting origins. The first EVPN End-of-RIB, the restart sweep or a segment replacement ends the hold. A ready segment can skip the configured DF wait if it stays attached in RFC mode with the same `local_pe_src_addr`. Entering RFC mode, reattaching or changing that address starts a new wait after a successful RT4 push. If link tracking withdraws RT4 during the hold, the PE clears its rank. It stays non-DF until the hold ends and the configured wait has elapsed since RT4 was advertised again.
 - `legacy` mode (graceful restart with `pin_maps.enabled: true`): `esi_map` and `esi_peer_map` keep the previous run's DF and members until the first EVPN End-of-RIB from a peer, or until the restart sweep if none arrives. During the hold, retained members and the retained DF (unless it is the operator's recorded DF, which follows the normal operator DF rule) act as candidates alongside this PE and newly received RT4s, and retained members remain in `esi_peer_map`; a candidate whose RT4 arrives and is then withdrawn drops out. Ending the hold removes unrefreshed members and elects the DF from received RT4s; see [persistence.md](persistence.md#ethernet-segment). A cold start needs no hold because its DF is either the operator's setting or none, and none forwards just as self-DF does.
 
 ### Data plane responsibilities

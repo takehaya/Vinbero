@@ -1942,13 +1942,13 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 		a.scheduleLegacyRetryLocked(esi, w.legacyOrigin)
 	}
 	if w.rt4Lost {
-		_ = a.rt4FailedLocked(esi)
+		_, _ = a.rt4FailedLocked(esi)
 	}
 	if err != nil {
 		// On success the server configures the new attachment. On rollback
 		// there is no such callback to restart the wait.
 		if w.rt4Sent {
-			a.rt4SentLocked(esi, w.rt4Origin)
+			a.rt4SentLocked(esi, w.rt4Origin, false)
 		}
 		entry := a.syncESAttachmentLocked(esi)
 		if w.elected {

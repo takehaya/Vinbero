@@ -477,6 +477,7 @@ func initEVPNExporter(
 func applierOptions(cfg *config.Config, headendReconciler *headend.Reconciler, resMgr *netresource.ResourceManager) []apply.Option {
 	opts := []apply.Option{
 		apply.WithImportStats(),
+		apply.WithEVPNDFWait(cfg.BGP.Global.EVPNDFWait),
 		apply.WithHeadendWriter(headendReconciler),
 		// A plugin's claimed behaviors never reach the applier, so the
 		// behaviors it recognizes are Vinbero's own and the NEXT-CSID

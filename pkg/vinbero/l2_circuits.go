@@ -172,7 +172,7 @@ func (c *L2Circuits) Create(ckt L2Circuit) error {
 func (c *L2Circuits) create(ckt L2Circuit, lookup func(int) (netlink.Link, error)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.createLocked(ckt); err != nil {
+	if err := c.createLocked(&ckt); err != nil {
 		return err
 	}
 	if c.sink != nil {
@@ -184,7 +184,7 @@ func (c *L2Circuits) create(ckt L2Circuit, lookup func(int) (netlink.Link, error
 	return nil
 }
 
-func (c *L2Circuits) createLocked(ckt L2Circuit) error {
+func (c *L2Circuits) createLocked(ckt *L2Circuit) error {
 	ifindex, vlan := ckt.Link.Ifindex, ckt.VLAN
 	prev, err := c.maps.GetHeadendL2(ifindex, vlan)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -232,7 +232,7 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 		return nil
 	}
 	recs := c.store.L2Circuits()
-	rec := circuitRecord(ckt)
+	rec := circuitRecord(*ckt)
 	if i := indexOfCircuit(recs, ifindex, vlan); i >= 0 {
 		recs[i] = rec
 	} else {

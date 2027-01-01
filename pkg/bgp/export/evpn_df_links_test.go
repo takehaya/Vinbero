@@ -576,3 +576,186 @@ func TestDFEarlyRetryShutdown(t *testing.T) {
 		}
 	})
 }
+
+func TestDFLinkReturn(t *testing.T) {
+	setup := func(t *testing.T, policy string) (*EVPNExporter, *adRecorder, *recordingADDF) {
+		t.Helper()
+		e, a, _ := newADExporter(t)
+		df := new(recordingADDF)
+		e.SetMACMobility(df)
+		e.CircuitChanged(7, 10, 100, adID, true)
+		if err := e.ConfigureESLinks(adID, adRD, testLocalPE, true, false, policy); err != nil {
+			t.Fatal(err)
+		}
+		if df.sent != 1 || df.returning {
+			t.Fatal("initial advertisement must start discovery")
+		}
+		df.sole = true
+		return e, a, df
+	}
+	check := func(t *testing.T, e *EVPNExporter, df *recordingADDF, want bool) {
+		t.Helper()
+		if df.sent != 2 || df.returning != want || e.links[adID].resume {
+			t.Fatalf("advertisements=%d returning=%t resume=%t", df.sent, df.returning, e.links[adID].resume)
+		}
+	}
+	t.Run("repeated loss", func(t *testing.T) {
+		e, _, df := setup(t, "auto")
+		e.CircuitPortChanged(7, false)
+		e.CircuitChanged(8, 11, 101, adID, false)
+		e.CircuitPortChanged(7, true)
+		check(t, e, df, true)
+	})
+	t.Run("failed add", func(t *testing.T) {
+		e, a, df := setup(t, "auto")
+		e.CircuitPortChanged(7, false)
+		a.pushErr = errors.New("add")
+		e.CircuitPortChanged(7, true)
+		a.clearRT4Faults(e)
+		e.WithdrawGoneMACs()
+		check(t, e, df, true)
+	})
+	t.Run("failed withdrawal", func(t *testing.T) {
+		e, a, df := setup(t, "auto")
+		a.esWithdrawErr = errors.New("withdraw")
+		e.CircuitPortChanged(7, false)
+		a.clearRT4Faults(e)
+		e.CircuitPortChanged(7, true)
+		check(t, e, df, false)
+	})
+	t.Run("boot replay", func(t *testing.T) {
+		e, _, df := setup(t, "auto")
+		start := e.DeferAutoDF()
+		e.CircuitPortChanged(7, false)
+		start()
+		e.CircuitPortChanged(7, true)
+		check(t, e, df, false)
+	})
+	for _, policy := range []string{"auto", "off"} {
+		t.Run("reconfigure from "+policy, func(t *testing.T) {
+			// With auto the link withdrew the RT4. With off the
+			// operator write itself withdraws the installed route.
+			e, _, df := setup(t, policy)
+			e.CircuitPortChanged(7, false)
+			if err := e.ConfigureES(adID, adRD, testLocalPE, true, false); err != nil {
+				t.Fatal(err)
+			}
+			e.CircuitPortChanged(7, true)
+			check(t, e, df, false)
+		})
+	}
+	t.Run("old RD installed", func(t *testing.T) {
+		e, _, df := setup(t, "auto")
+		// Model a replacement whose desired and installed RT4 differ.
+		e.links[adID].want.rd = "10.0.0.1:99"
+		e.CircuitPortChanged(7, false)
+		e.CircuitPortChanged(7, true)
+		check(t, e, df, false)
+	})
+	t.Run("last circuit deleted", func(t *testing.T) {
+		e, _, df := setup(t, "auto")
+		e.CircuitPortChanged(7, false)
+		e.CircuitChanged(7, 10, 0, esiID{}, false)
+		check(t, e, df, false)
+	})
+}
+
+func TestDFEarlyRetryCleanup(t *testing.T) {
+	for _, action := range []string{"close", "detach", "orphan", "superseded"} {
+		t.Run(action, func(t *testing.T) {
+			e, a, _ := newADExporter(t)
+			e.CircuitChanged(7, 10, 100, adID, true)
+			if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+				t.Fatal(err)
+			}
+			a.esWithdrawErr = errors.New("withdraw")
+			e.CircuitPortChanged(7, false)
+			if e.earlyRT4.Len() != 1 {
+				t.Fatal("missing retry before shutdown")
+			}
+			switch action {
+			case "close":
+				e.Close()
+			case "detach":
+				e.Detach()
+			case "superseded":
+				current := e.earlyRT4.PushBack(earlyRT4Retry{id: adID, due: time.Now().Add(time.Hour)})
+				e.links[adID].early = current
+				if e.runEarlyRT4() == nil || e.earlyRT4.Len() != 1 || e.earlyRT4.Front() != current {
+					t.Fatal("superseded retry blocked or displaced its successor")
+				}
+				e.Detach()
+			case "orphan":
+				// Even if a deleter missed cancellation, the queue must
+				// make progress without touching the retired segment.
+				delete(e.links, adID)
+				if e.runEarlyRT4() != nil || len(a.esOps) != 2 {
+					t.Fatal("orphan scheduled or sent another retry")
+				}
+			}
+			if e.earlyRT4.Len() != 0 {
+				t.Fatal("retry queue retained the segment")
+			}
+		})
+	}
+}
+
+func TestDFEarlyRetryCircuitChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, a, _ := newADExporter(t)
+		e.CircuitChanged(7, 10, 100, adID, true)
+		if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+			t.Fatal(err)
+		}
+		stop := e.StartRT4Retry(t.Context())
+		defer stop()
+		synctest.Wait()
+		a.esWithdrawErr = errors.New("withdraw")
+		e.CircuitPortChanged(7, false)
+		advanceDFRetry(50)
+		e.CircuitChanged(8, 20, 200, adID, false) // still down
+		a.clearRT4Faults(e)
+		advanceDFRetry(50)
+		if e.PendingRT4Withdrawals() != 0 {
+			t.Fatal("second down circuit canceled or postponed the withdrawal")
+		}
+		a.pushErr = errors.New("push")
+		e.CircuitPortChanged(7, true)
+		advanceDFRetry(100)
+		e.CircuitPortChanged(8, true) // still up, still failing
+		a.clearRT4Faults(e)
+		advanceDFRetry(100)
+		if e.DFLinkStatus(adID).Advertised {
+			t.Fatal("later circuit granted a second early retry for the same add")
+		}
+		advanceDFRetry(700)
+		if !e.DFLinkStatus(adID).Advertised {
+			t.Fatal("regular retry lost the pending add")
+		}
+	})
+}
+
+func TestDFEarlyRetryOldRDWhileUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, a, _ := newADExporter(t)
+		e.CircuitChanged(7, 10, 100, adID, true)
+		if err := e.EnableES(adID, adRD, testLocalPE); err != nil {
+			t.Fatal(err)
+		}
+		stop := e.StartRT4Retry(t.Context())
+		defer stop()
+		synctest.Wait()
+		// The legacy segment keeps its old RD until the new push succeeds.
+		a.pushErr = errors.New("push")
+		if err := e.EnableES(adID, "10.0.0.1:8", testLocalPE); err == nil {
+			t.Fatal("replacement succeeded despite push failure")
+		}
+		a.pushErr, a.esWithdrawErr = nil, errors.New("withdraw")
+		e.CircuitChanged(8, 20, 200, adID, true)
+		a.clearRT4Faults(e)
+		advanceDFRetry(100)
+		if len(a.withdrawnES) != 1 || a.withdrawnES[0].RD != adRD || !e.DFLinkStatus(adID).Advertised {
+			t.Fatalf("pending old RD while up: %v", a.esOps)
+		}
+	})
+}
