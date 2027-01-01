@@ -1078,7 +1078,7 @@ Full apply duration scales with map size. Reconciles serialize across plugins on
 
 A short forwarding gap remains between removal of the old row and installation of the new one. The worker must acquire `applyMu` and recheck the declaration.
 
-The first lease release wakes the worker immediately. After each retry triggered by a release, the worker waits ten times as long as that retry took before handling the next wake. The worker handles all headend and BGP advertisement releases that arrive during this pause in one retry.
+The first lease release wakes the worker immediately. After each retry triggered by a release, the worker waits ten times as long as that retry took, up to one second, before handling the next wake. The worker handles all headend and BGP advertisement releases that arrive during this pause in one retry.
 
 Pending declarations still get a retry before the next event or on the 15-second timer. This fallback covers rows written directly by operator RPCs, which have no lease to release. The built-in BGP applier wakes waiting plugins when it releases a lease. When the applier itself is waiting for a VPN prefix, it retries tracked routes with backoff.
 

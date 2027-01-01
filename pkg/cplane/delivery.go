@@ -31,7 +31,12 @@ const deliveryQueueDepth = 256
 // are not worth a busy timer on every plugin.
 const retryInterval = 15 * time.Second
 
-const wakeRest = 10
+// The pause after a wake, as a multiple of what the retry took. The cap keeps
+// a retry that waited for another plugin's apply from delaying later releases.
+const (
+	wakeRest    = 10
+	maxWakeRest = time.Second
+)
 
 // maxDrainRounds bounds how long releasing a snapshot's hold will chase
 // events that keep arriving before it forces the hold shut.
@@ -483,7 +488,7 @@ func (w *worker) run() {
 			w.beforeBatch()
 			// A wake retries all pending work under the lock the releasing
 			// owner needs. Let releases coalesce while that owner makes progress.
-			wake, rest = nil, time.After(wakeRest*time.Since(start))
+			wake, rest = nil, time.After(min(wakeRest*time.Since(start), maxWakeRest))
 		case <-rest:
 			wake, rest = w.routeWake, nil
 		case <-retries:

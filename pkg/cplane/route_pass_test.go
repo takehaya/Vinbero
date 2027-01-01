@@ -50,9 +50,18 @@ func TestLeaseReleaseWakesTheOwner(t *testing.T) {
 }
 
 func TestWorkerPacesLeaseWakes(t *testing.T) {
+	t.Run("ten times the retry", func(t *testing.T) {
+		testWorkerPacesLeaseWakes(t, 10*time.Millisecond, 10, 110*time.Millisecond)
+	})
+	t.Run("at most a second", func(t *testing.T) {
+		testWorkerPacesLeaseWakes(t, 200*time.Millisecond, 5, 1200*time.Millisecond)
+	})
+}
+
+func testWorkerPacesLeaseWakes(t *testing.T, cost time.Duration, releases int, second time.Duration) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		p, set, _ := twoVRFOps(t)
-		const cost = 10 * time.Millisecond
 		start := time.Now()
 		var runs []time.Duration
 		idleHeadendWorker(t, p, func() {
@@ -68,7 +77,7 @@ func TestWorkerPacesLeaseWakes(t *testing.T) {
 			t.Fatalf("commit: %v", err)
 		}
 
-		for range 10 {
+		for range releases {
 			if err := p.leases.Acquire(LeaseHeadendV4, r.Prefix, ownerB); err != nil {
 				t.Fatal(err)
 			}
@@ -82,10 +91,10 @@ func TestWorkerPacesLeaseWakes(t *testing.T) {
 		}
 		// The advertisement lease is released with a row wake already queued.
 		set.leases.ReleaseOwner(ownerB)
-		time.Sleep(2 * cost)
+		time.Sleep(second + cost - time.Since(start))
 		synctest.Wait()
-		if !slices.Equal(runs, []time.Duration{0, 11 * cost}) || set.LiveCount(ownerA) != 1 {
-			t.Fatalf("retry times %v, live %d, want [0s 110ms] and 1", runs, set.LiveCount(ownerA))
+		if !slices.Equal(runs, []time.Duration{0, second}) || set.LiveCount(ownerA) != 1 {
+			t.Fatalf("retry times %v, live %d, want [0s %v] and 1", runs, set.LiveCount(ownerA), second)
 		}
 	})
 }
