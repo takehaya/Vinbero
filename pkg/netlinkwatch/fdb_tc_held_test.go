@@ -2,6 +2,7 @@ package netlinkwatch
 
 import (
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,41 @@ func (c *tcClaimer) MayClaimHeldMAC(_ uint16, mac net.HardwareAddr, peer uint16)
 
 func (c *tcClaimer) ClaimHeldMAC(bd uint16, mac net.HardwareAddr, peer uint16, learn func() bool) bool {
 	return c.MayClaimHeldMAC(bd, mac, peer) && c.ClaimLocalMAC(bd, mac, learn)
+}
+
+type expiryDuringReturn struct {
+	*tcCircuit
+	w      *FDBWatcher
+	arrive func()
+}
+
+// Run the return just after the expiry reads the old row, if it can
+// acquire localMu there. Otherwise it must wait until the expiry finishes.
+func (m *expiryDuringReturn) LocalFdbSeen(bd uint16, mac net.HardwareAddr, within uint64) bool {
+	seen := m.tcCircuit.LocalFdbSeen(bd, mac, within)
+	if within != 0 && m.w.localMu.TryLock() {
+		m.w.localMu.Unlock()
+		m.arrive()
+	}
+	return seen
+}
+
+func TestBridgeExpiryCannotUndoTCHeldReturn(t *testing.T) {
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	sink := &fakeMACSink{}
+	w, ops, c := newMobilityTestWatcher(t, sink, mac)
+	ops.markGone(mac) // the RT2 holds the MAC, so there is no local row
+	w.SetLocalMACClaimer(&tcClaimer{fakeClaimer: c, peer: 95})
+	ev := bpf.FdbEvent{Kind: bpf.FdbEventTCHeld, BdID: 100, Oif: 3, MAC: mac, PeerIndex: 95, VLAN: 100}
+	arrive := sync.OnceFunc(func() {
+		w.learnTCHeld(ev, func(bpf.FdbEvent) int { return 10 })
+	})
+	w.mapOps = &expiryDuringReturn{&tcCircuit{ops, ev.Oif, ev.BdID}, w, arrive}
+	w.handleNeighUpdate(bridgeUpdate(unix.RTM_DELNEIGH, mac, netlink.NUD_STALE))
+	arrive()
+	if !ops.LocalFdbSeen(100, mac, 0) || len(sink.events) == 0 || !sink.events[len(sink.events)-1].added {
+		t.Fatalf("return lost: learns %v, deletes %v, advertisements %+v", ops.created, ops.deleted, sink.events)
+	}
 }
 
 func TestTCHeldChecksBeforeAndAfterNetlink(t *testing.T) {
