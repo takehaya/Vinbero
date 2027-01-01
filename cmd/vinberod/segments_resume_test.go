@@ -205,16 +205,21 @@ func testResumeLinkDF(t *testing.T, automatic bool) {
 		check(0, false)
 		for i := 1; i <= 2; i++ {
 			e.CircuitPortChanged(7, true)
-			check(i, false)
+			// The first advertisement at boot still needs discovery.
+			// After losing its ready rank, the sole PE resumes at once.
+			check(i, i == 2)
 			if i == 1 {
 				time.Sleep(4 * time.Second)
 				synctest.Wait()
 				check(i, false)
 				start()
+				time.Sleep(2999 * time.Millisecond)
+				synctest.Wait()
+				check(i, false)
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				check(i, true)
 			}
-			time.Sleep(3 * time.Second)
-			synctest.Wait()
-			check(i, true)
 			e.CircuitPortChanged(7, false)
 			check(i, false)
 		}

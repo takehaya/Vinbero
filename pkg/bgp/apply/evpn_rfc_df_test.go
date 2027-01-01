@@ -367,29 +367,37 @@ func rfcLink(t *testing.T, n int, auto, boot bool, wait time.Duration) *esiSpeak
 	return p
 }
 
+// synctest.Wait joins work already finished. Take the writer's lock
+// when sampling a rank that a future timer can still change.
+func (p *esiSpeaker) dfRankSnapshot() *bpf.EsiEntry {
+	p.a.evpn.esMu.Lock()
+	defer p.a.evpn.esMu.Unlock()
+	e := *p.esis[testESI]
+	return &e
+}
+
 func TestRFCDFSoleReturn(t *testing.T) {
 	for _, auto := range []bool{false, true} {
 		for _, boot := range []bool{false, true} {
 			t.Run(fmt.Sprintf("auto=%t/boot=%t", auto, boot), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					p := rfcLink(t, 1, auto, boot, 0)
-					e := p.esis[testESI]
 					time.Sleep(2999 * time.Millisecond)
 					synctest.Wait()
-					if e.DfReady != 0 {
+					if p.dfRankSnapshot().DfReady != 0 {
 						t.Fatal("empty membership skipped discovery")
 					}
 					time.Sleep(time.Millisecond)
 					synctest.Wait()
-					if !e.IsDF(100) {
+					if !p.dfRankSnapshot().IsDF(100) {
 						t.Fatal("default wait did not expire at three seconds")
 					}
 					p.exp.CircuitPortChanged(7, false)
-					if e.DfReady != 0 {
+					if p.dfRankSnapshot().DfReady != 0 {
 						t.Fatal("rank survived loss")
 					}
 					p.exp.CircuitPortChanged(7, true)
-					if !e.IsDF(100) || e.DfRank != 0 || e.DfCount != 1 || p.a.evpn.dfTimers[testESI] != nil {
+					if e := p.dfRankSnapshot(); !e.IsDF(100) || e.DfRank != 0 || e.DfCount != 1 || p.a.evpn.dfTimers[testESI] != nil {
 						t.Fatalf("sole PE did not resume synchronously: %+v", e)
 					}
 				})
@@ -410,18 +418,18 @@ func TestRFCDFReturnPeerTiming(t *testing.T) {
 		t.Run(wait.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				left, right := rfcLink(t, 1, false, false, wait), rfcLink(t, 2, false, false, wait)
-				l, r := left.esis[testESI], right.esis[testESI]
 				time.Sleep(3 * time.Second)
 				synctest.Wait()
 				left.exp.CircuitPortChanged(7, false)
 				left.a.Apply(peerOrigin(1)) // reflected local origin
 				left.exp.CircuitPortChanged(7, true)
-				if !l.IsDF(101) {
+				if !left.dfRankSnapshot().IsDF(101) {
 					t.Fatal("reflected self counted as a peer")
 				}
 				// A new origin during the skipped wait re-elects immediately.
 				left.a.Apply(peerOrigin(2))
 				right.a.Apply(peerOrigin(1))
+				l, r := left.dfRankSnapshot(), right.dfRankSnapshot()
 				for _, v := range []uint32{100, 101} {
 					if l.IsDF(v) == r.IsDF(v) || l.IsDF(v) != (v == 100) {
 						t.Fatalf("late peer, V=%d: left=%+v right=%+v", v, l, r)
@@ -432,6 +440,7 @@ func TestRFCDFReturnPeerTiming(t *testing.T) {
 				gone.IsWithdraw = true
 				right.a.Apply(gone)
 				left.exp.CircuitPortChanged(7, true)
+				l, r = left.dfRankSnapshot(), right.dfRankSnapshot()
 				if !r.IsDF(100) || l.DfReady != 0 {
 					t.Fatal("known peer should remain DF until the advertisement arrives")
 				}
@@ -442,17 +451,17 @@ func TestRFCDFReturnPeerTiming(t *testing.T) {
 				}
 				time.Sleep(50 * time.Millisecond)
 				right.a.Apply(peerOrigin(1))
-				if r.IsDF(100) || !r.IsDF(101) {
+				if r = right.dfRankSnapshot(); r.IsDF(100) || !r.IsDF(101) {
 					t.Fatal("ready peer did not cede at receipt")
 				}
 				time.Sleep(wait - 51*time.Millisecond)
 				synctest.Wait()
-				if l.DfReady != 0 {
+				if left.dfRankSnapshot().DfReady != 0 {
 					t.Fatal("returning PE elected too early")
 				}
 				time.Sleep(time.Millisecond)
 				synctest.Wait()
-				if !l.IsDF(100) || l.IsDF(101) {
+				if l = left.dfRankSnapshot(); !l.IsDF(100) || l.IsDF(101) {
 					t.Fatal("returning PE missed the configured deadline")
 				}
 			})
@@ -479,7 +488,7 @@ func TestRFCDFReturnDuringDiscovery(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if !e.IsDF(100) {
+		if !p.dfRankSnapshot().IsDF(100) {
 			t.Fatal("failed immediate rank write did not retry")
 		}
 	})
