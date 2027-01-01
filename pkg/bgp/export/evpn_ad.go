@@ -32,8 +32,8 @@ type adSpeaker interface {
 
 type adDF interface {
 	LegacyRT4Changed(esiID, netip.Addr)
-	RT4SentFrom(esiID, netip.Addr)
-	RT4Failed(esiID) error
+	RT4SentFrom(esiID, netip.Addr, bool)
+	RT4Lost(esiID) (bool, error)
 }
 
 type circuit struct {
@@ -90,7 +90,7 @@ func (e *EVPNExporter) DeferAutoDF() func() {
 		if df, ok := e.mobility.(adDF); ok {
 			for id, adv := range e.es {
 				if adv.rfc && e.rt4Adds[id] == nil {
-					df.RT4SentFrom(id, adv.localPE)
+					df.RT4SentFrom(id, adv.localPE, false)
 				}
 			}
 		}
