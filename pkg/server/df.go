@@ -17,7 +17,6 @@ import (
 )
 
 type dfController interface {
-	WithDFReplacements(func(func([bpf.ESILen]byte) [16]byte))
 	DFOrigins([bpf.ESILen]byte, *bpf.EsiEntry) ([]netip.Addr, bool, string)
 }
 

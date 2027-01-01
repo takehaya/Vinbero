@@ -117,7 +117,7 @@ func TestEthernetSegmentsElectionDoesNotWaitForTheStateFile(t *testing.T) {
 			<-store.saving // the state file write of esi2 is in flight
 			within(t, "WriteDF", func() {
 				df, _ := bpf.ParseIPv6("fc00:1::1")
-				if err := s.WriteDF(esi1, df); err != nil {
+				if _, err := s.WriteDF(esi1, opDF, df, false); err != nil {
 					t.Error(err)
 				}
 			})

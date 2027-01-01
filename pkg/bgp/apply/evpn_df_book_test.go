@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -32,6 +33,10 @@ type sharedEsiMap struct {
 func (s *sharedEsiMap) CreateEsi(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fail == "replay write" {
+		s.fail = ""
+		return errors.New("write failed")
+	}
 	s.m[esi] = *e
 	return nil
 }
@@ -145,13 +150,55 @@ type fakeDFBook struct {
 	operator   map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
 }
 
-func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error {
+func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, _, df [16]byte, _ bool) ([16]byte, error) {
 	_, err := b.fh.SetEsiDfPe(esi, df)
-	return err
+	return [16]byte{}, err
 }
 
-func (b *fakeDFBook) RecordedDF(esi [bpf.ESILen]byte) [bpf.IPv6AddrLen]byte {
-	return b.operator[esi]
+func (*fakeDFBook) BeginOperatorWrite([bpf.ESILen]byte) func() ([16]byte, [16]byte) { return nil }
+
+func (b *fakeDFBook) DFLocalPE(esi [bpf.ESILen]byte) (netip.Addr, bool) {
+	if e := b.fh.esis[esi]; e != nil && e.IsLocalAttached() && e.DfMode != bpf.DFRFC7432 {
+		return netip.AddrFrom16(e.LocalPeSrcAddr), true
+	}
+	return netip.Addr{}, true
+}
+
+type dfBookMaps struct{ *fakeHeadend }
+
+func (m dfBookMaps) GetEsi(id [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	e, err := m.fakeHeadend.GetEsi(id)
+	if err != nil {
+		return nil, err
+	}
+	copy := *e
+	return &copy, nil
+}
+
+func (m dfBookMaps) CreateEsi(id [bpf.ESILen]byte, entry *bpf.EsiEntry) error {
+	m.esis[id] = entry
+	return nil
+}
+
+func (m dfBookMaps) DeleteEsi(id [bpf.ESILen]byte) error {
+	delete(m.esis, id)
+	return nil
+}
+
+func useDFBook(t *testing.T, a *Applier, f *fakeHeadend, advertised bool) *vinbero.EthernetSegments {
+	t.Helper()
+	book := vinbero.NewEthernetSegments(dfBookMaps{f}, nil, nil)
+	book.SetRT4AutoAdvertise(advertised)
+	if err := book.Create(testESI, f.esis[testESI], "10.0.0.1:1"); err != nil {
+		t.Fatal(err)
+	}
+	a.SetESBook(book)
+	return book
+}
+
+func displaced(book *vinbero.EthernetSegments) [16]byte {
+	_, mark := book.ReplyEntry(testESI)
+	return mark
 }
 
 func (b *fakeDFBook) OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool) {
@@ -163,17 +210,15 @@ func TestLegacyDFReplacementFlaps(t *testing.T) {
 	a, f := evpnApplier(t)
 	seedLocalEsi(f, testESI, "2001:db8::2")
 	e := f.esis[testESI]
-	book := &fakeDFBook{fh: f, advertised: true, operator: make(map[[bpf.ESILen]byte][16]byte)}
-	a.SetESBook(book)
+	book := useDFBook(t, a, f, true)
 	core, logs := observer.New(zap.InfoLevel)
 	a.logger = zap.New(core)
 	peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::1")}
 	// Reissuing the same choice permits exactly one more replacement.
 	for want := 1; want <= 2; want++ {
 		if err := a.WriteOperatorDF(testESI, func() error {
-			e.DfPeSrcAddr = e.LocalPeSrcAddr
-			book.operator[testESI] = e.LocalPeSrcAddr
-			return nil
+			_, err := book.SetDF(testESI, e.LocalPeSrcAddr)
+			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -198,7 +243,7 @@ func TestLegacyDFReplacementRestart(t *testing.T) {
 		seedLocalEsi(f, testESI, "2001:db8::1")
 		e := f.esis[testESI]
 		e.DfPeSrcAddr = netip.MustParseAddr("2001:db8::2").As16()
-		a.SetESBook(&fakeDFBook{fh: f, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: e.DfPeSrcAddr}})
+		useDFBook(t, a, f, true)
 		core, logs := observer.New(zap.InfoLevel)
 		a.logger = zap.New(core)
 		a.ElectRestoredDF(testESI)
@@ -212,13 +257,15 @@ func TestLegacyDFReplacementDuringSave(t *testing.T) {
 	a, f := evpnApplier(t)
 	seedLocalEsi(f, testESI, "2001:db8::2")
 	e := f.esis[testESI]
-	a.SetESBook(&fakeDFBook{fh: f, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: e.LocalPeSrcAddr}})
+	book := useDFBook(t, a, f, true)
 	core, logs := observer.New(zap.InfoLevel)
 	a.logger = zap.New(core)
 	// Renew an active choice. The peer arrives while the save is pending.
 	for _, overlap := range []bool{false, true} {
 		err := a.WriteOperatorDF(testESI, func() error {
-			e.DfPeSrcAddr = e.LocalPeSrcAddr
+			if _, err := book.SetDF(testESI, e.LocalPeSrcAddr); err != nil {
+				return err
+			}
 			if overlap {
 				a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::1")})
 			}
@@ -228,7 +275,7 @@ func TestLegacyDFReplacementDuringSave(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if dfAddr(f, testESI) != "2001:db8::1" || a.ReplacedDF(testESI) != e.LocalPeSrcAddr ||
+	if dfAddr(f, testESI) != "2001:db8::1" || displaced(book) != e.LocalPeSrcAddr ||
 		logs.FilterMessage("EVPN election replaced manual DF").Len() != 0 {
 		t.Fatalf("expected only the response to report replacement: %v", logs.All())
 	}
@@ -239,8 +286,8 @@ func TestLegacyDFReplacementPrevious(t *testing.T) {
 	seedLocalEsi(f, testESI, "2001:db8::1")
 	e := f.esis[testESI]
 	manual := netip.MustParseAddr("2001:db8::2").As16()
-	a.SetESBook(&fakeDFBook{fh: f, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: manual}})
-	if err := a.WriteOperatorDF(testESI, func() error { e.DfPeSrcAddr = manual; return nil }); err != nil {
+	book := useDFBook(t, a, f, true)
+	if err := a.WriteOperatorDF(testESI, func() error { _, err := book.SetDF(testESI, manual); return err }); err != nil {
 		t.Fatal(err)
 	}
 	// The map already held another DF when this election read it.
@@ -259,11 +306,11 @@ func TestLegacyDFReplacementLog(t *testing.T) {
 		e := p.esis[testESI]
 		manual := netip.MustParseAddr("2001:db8::2").As16()
 		e.DfPeSrcAddr = manual
-		p.a.SetESBook(&fakeDFBook{fh: p.fakeHeadend, operator: map[[bpf.ESILen]byte][16]byte{testESI: manual}})
+		book := useDFBook(t, p.a, p.fakeHeadend, false)
 		peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::2")}
 		// The applier already knows a peer when the operator sets the DF.
 		p.a.Apply(peer)
-		if err := p.a.WriteOperatorDF(testESI, func() error { e.DfPeSrcAddr = manual; return nil }); err != nil {
+		if err := p.a.WriteOperatorDF(testESI, func() error { _, err := book.SetDF(testESI, manual); return err }); err != nil {
 			t.Fatal(err)
 		}
 		core, logs := observer.New(zap.InfoLevel)
@@ -632,20 +679,29 @@ func TestApplier_EVPNDFFailedCreateKeepsTheOperatorDF(t *testing.T) {
 		t.Fatalf("DF = %s before the create, want the operator's fd00:9:9::", got)
 	}
 	prev := *fh.esis[testESI]
-	err := a.WriteOperatorES(testESI, func() error { // es create --local-pe-src-addr fd00:2:2::
-		next := prev
-		next.LocalPeSrcAddr = netip.MustParseAddr("fd00:2:2::").As16()
-		fh.esis[testESI] = &next
-		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
-		restored := prev
-		fh.esis[testESI] = &restored // the save failed: the entry goes back
-		return errors.New("the state file is not written")
-	})
-	if err == nil {
-		t.Fatal("the failed write's error is lost")
-	}
-	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
-		t.Errorf("DF = %s after the failed create, want the operator's fd00:9:9::", got)
+	for _, failRead := range []bool{false, true} {
+		err := a.WriteOperatorES(testESI, func() error { // es create --local-pe-src-addr fd00:2:2::
+			next := prev
+			next.LocalPeSrcAddr = netip.MustParseAddr("fd00:2:2::").As16()
+			fh.esis[testESI] = &next
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
+			restored := prev
+			fh.esis[testESI] = &restored // the save failed: the entry goes back
+			if failRead {
+				fh.esiGetErr = errors.New("read failed")
+			}
+			return errors.New("the state file is not written")
+		})
+		if err == nil {
+			t.Fatal("the failed write's error is lost")
+		}
+		if failRead {
+			fh.esiGetErr = nil
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
+		}
+		if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+			t.Errorf("DF = %s after the failed create, want the operator's fd00:9:9::", got)
+		}
 	}
 }
 
@@ -803,7 +859,7 @@ func TestLegacyDFReplacementAfterSave(t *testing.T) {
 					t.Fatalf("expected rollback, got %v", err)
 				}
 				if fault == "rollback failed" {
-					if a.ReplacedDF(testESI) != ([16]byte{}) || logs.FilterMessage("EVPN election replaced manual DF").Len() != 0 {
+					if displaced(book) != ([16]byte{}) || logs.FilterMessage("EVPN election replaced manual DF").Len() != 0 {
 						t.Fatal("reported the uncommitted operator write as a successful election")
 					}
 					return
@@ -827,9 +883,9 @@ func TestLegacyDFReplacementAfterSave(t *testing.T) {
 			}
 			for _, df := range []string{"2001:db8::2", "2001:db8::1"} {
 				entry, err := shared.GetEsi(testESI)
-				if err != nil || entry.DfPeSrcAddr != netip.MustParseAddr(df).As16() || a.ReplacedDF(testESI) != manual ||
+				if err != nil || entry.DfPeSrcAddr != netip.MustParseAddr(df).As16() || displaced(book) != manual ||
 					logs.FilterMessage("EVPN election replaced manual DF").Len() != wantLogs {
-					t.Fatalf("want elected %s, replaced %x, %d logs, got %+v %v %x %v", df, manual, wantLogs, entry, err, a.ReplacedDF(testESI), logs.All())
+					t.Fatalf("want elected %s, replaced %x, %d logs, got %+v %v %x %v", df, manual, wantLogs, entry, err, displaced(book), logs.All())
 				}
 				a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::1")})
 			}
@@ -841,13 +897,12 @@ func TestLegacyDFReplacementSameAddressAndClear(t *testing.T) {
 	for _, remove := range []bool{false, true} {
 		p := newESISpeaker(t, 1, false)
 		e := p.esis[testESI]
-		book := &fakeDFBook{fh: p.fakeHeadend, advertised: true, operator: map[[bpf.ESILen]byte][16]byte{testESI: e.LocalPeSrcAddr}}
-		p.a.SetESBook(book)
-		if err := p.a.WriteOperatorDF(testESI, func() error { e.DfPeSrcAddr = e.LocalPeSrcAddr; return nil }); err != nil {
+		book := useDFBook(t, p.a, p.fakeHeadend, true)
+		if err := p.a.WriteOperatorDF(testESI, func() error { _, err := book.SetDF(testESI, e.LocalPeSrcAddr); return err }); err != nil {
 			t.Fatal(err)
 		}
 		p.a.LegacyRT4Changed(testESI, netip.AddrFrom16(e.LocalPeSrcAddr))
-		if p.a.ReplacedDF(testESI) != ([16]byte{}) {
+		if displaced(book) != ([16]byte{}) {
 			t.Fatal("electing the manual DF reported a replacement")
 		}
 		write := p.a.WriteOperatorDF
@@ -855,16 +910,16 @@ func TestLegacyDFReplacementSameAddressAndClear(t *testing.T) {
 			write = p.a.WriteOperatorES
 		}
 		if err := write(testESI, func() error {
-			delete(book.operator, testESI)
-			e.DfPeSrcAddr = [16]byte{}
 			if remove {
-				delete(p.esis, testESI)
+				_, err := book.Delete(testESI)
+				return err
 			}
-			return nil
+			_, err := book.SetDF(testESI, [16]byte{})
+			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, exists := p.a.evpn.replacedDF[testESI]; exists {
+		if book.RecordedDF(testESI) != ([16]byte{}) || displaced(book) != ([16]byte{}) {
 			t.Fatalf("replacement log still armed after clearing the manual DF (delete=%v)", remove)
 		}
 	}
@@ -873,9 +928,9 @@ func TestLegacyDFReplacementSameAddressAndClear(t *testing.T) {
 // End-of-RIB can restore the manual rule either before the book takes
 // its rollback copy or afterwards. Only a surviving restoration clears
 // the displacement when the map cannot be read at replay.
-func TestLegacyDFManualRestoration(t *testing.T) {
-	for _, early := range []bool{true, false} {
-		t.Run(fmt.Sprintf("before_set=%t", early), func(t *testing.T) {
+func testLegacyDFManualRestoration(t *testing.T) {
+	for _, when := range []string{"before set", "before set then same address", "during save"} {
+		t.Run(when, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 			store := &dfSaveStore{}
 			book := vinbero.NewEthernetSegments(shared, store, nil)
@@ -884,14 +939,14 @@ func TestLegacyDFManualRestoration(t *testing.T) {
 			if err := book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: manual}, ""); err != nil {
 				t.Fatal(err)
 			}
-			if err := book.WriteDF(testESI, local); err != nil {
+			if _, err := book.WriteDF(testESI, manual, local, false); err != nil {
 				t.Fatal(err)
 			}
 			a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 			a.SetESBook(book)
 			a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
 			a.ElectRestoredDF(testESI)
-			if a.ReplacedDF(testESI) != manual {
+			if displaced(book) != manual {
 				t.Fatal("expected a displaced manual choice before the command")
 			}
 			restore := func() {
@@ -906,8 +961,11 @@ func TestLegacyDFManualRestoration(t *testing.T) {
 			}
 			wantDF, wantMark := local, manual
 			err := a.WriteOperatorDF(testESI, func() error {
-				if early {
+				if when != "during save" {
 					restore()
+					if when == "before set then same address" {
+						a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+					}
 					wantDF, wantMark = manual, [16]byte{}
 					shared.fail = "read outage"
 				}
@@ -916,9 +974,511 @@ func TestLegacyDFManualRestoration(t *testing.T) {
 				return err
 			})
 			e, readErr := shared.GetEsi(testESI)
-			if err == nil || readErr != nil || e.DfPeSrcAddr != wantDF || a.ReplacedDF(testESI) != wantMark {
-				t.Fatalf("want DF %x and displaced %x after rollback, got %v %+v %v %x", wantDF, wantMark, err, e, readErr, a.ReplacedDF(testESI))
+			if err == nil || readErr != nil || e.DfPeSrcAddr != wantDF || displaced(book) != wantMark {
+				t.Fatalf("want DF %x and displaced %x after rollback, got %v %+v %v %x", wantDF, wantMark, err, e, readErr, displaced(book))
 			}
 		})
 	}
+}
+
+// A new choice on a segment without an RD starts with the peers present
+// at commit. A duplicate withdrawal must not undo that choice.
+func TestLegacyDFWithdrawnBeforeCommit(t *testing.T) {
+	local := netip.MustParseAddr("2001:db8::9")
+	peer := netip.MustParseAddr("2001:db8::2")
+	other := netip.MustParseAddr("2001:db8::6")
+	for _, tc := range []struct {
+		name, op        string
+		choice          netip.Addr
+		during, reflect bool
+	}{
+		{"set peer", "set", peer, false, false},
+		{"create", "create", peer, false, false},
+		{"reelect", "reelect", peer, false, false},
+		{"set another DF", "set", other, false, false},
+		{"withdraw during save", "set", other, true, false},
+		{"reflected RT4", "set", other, false, true},
+		{"reflected RT4 at restore", "restore", other, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			core, logs := observer.New(zap.InfoLevel)
+			a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+			defer a.Close()
+			a.SetESBook(book)
+			create := func(df netip.Addr) error {
+				return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local.As16(), DfPeSrcAddr: df.As16()}, "")
+			}
+			if err := create(netip.MustParseAddr("2001:db8::5")); err != nil {
+				t.Fatal(err)
+			}
+			route := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, peer.String())}
+			a.Apply(route)
+			route.IsWithdraw = true
+			if !tc.during {
+				a.Apply(route)
+			}
+			if tc.reflect {
+				a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, local.String())})
+			}
+			logs.TakeAll()
+			store.save = func() error {
+				if tc.during {
+					a.Apply(route)
+				}
+				shared.fail = "replay read"
+				return nil
+			}
+			set := func() error {
+				_, err := book.SetDF(testESI, tc.choice.As16())
+				return err
+			}
+			var err error
+			switch tc.op {
+			case "create":
+				err = a.WriteOperatorES(testESI, func() error { return create(tc.choice) })
+			case "reelect":
+				err = set()
+				a.ReelectDF(testESI)
+			case "restore":
+				err = set()
+				a.ElectRestoredDF(testESI)
+			default:
+				err = a.WriteOperatorDF(testESI, set)
+			}
+			if err != nil || shared.fail != "" {
+				t.Fatalf("write failed or missed lookup fault: %v %q", err, shared.fail)
+			}
+			a.Apply(route)
+			e, err := shared.GetEsi(testESI)
+			n := logs.FilterMessage("EVPN election replaced manual DF").Len()
+			if err != nil || e.DfPeSrcAddr != tc.choice.As16() || n != 0 || displaced(book) != ([16]byte{}) {
+				t.Fatalf("want manual DF %s and no replacement, got %+v, %v, %d logs", tc.choice, e, err, n)
+			}
+		})
+	}
+}
+
+// A peer still present at commit must not remain DF after it withdraws.
+func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
+	for _, when := range []string{
+		"set", "during save", "rollback", "create", "first create", "reelect", "restore",
+		"rejected create", "unknown attachment", "create rollback", "create undo failed", "delete rollback",
+		"reelect after undo failure",
+	} {
+		t.Run(when, func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			defer a.Close()
+			a.SetESBook(book)
+			local := netip.MustParseAddr("2001:db8::1").As16()
+			remote := netip.MustParseAddr("2001:db8::2")
+			peer := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, remote.String())}
+			attach := func(addr [16]byte) error {
+				return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: addr, DfPeSrcAddr: remote.As16()}, "")
+			}
+			create := func() error { return attach(local) }
+			if when != "first create" {
+				initial := create
+				if when == "create undo failed" || when == "reelect after undo failure" {
+					// The old local address becomes a peer of the surviving attachment.
+					initial = func() error { return attach(remote.As16()) }
+				}
+				if err := a.WriteOperatorES(testESI, initial); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch when {
+			case "set", "create", "first create", "reelect", "restore":
+				a.Apply(peer)
+			}
+			store.save = func() error {
+				if when == "during save" {
+					a.Apply(peer)
+				}
+				shared.fail = "replay read"
+				return nil
+			}
+			failure := errors.New("save failed")
+			var err error
+			switch when {
+			case "reelect after undo failure":
+				store.save = func() error {
+					shared.fail = "replay write"
+					return failure
+				}
+				if err := a.WriteOperatorES(testESI, create); !errors.Is(err, failure) || shared.fail != "" {
+					t.Fatalf("expected failed save and undo, got %v, pending fault %q", err, shared.fail)
+				}
+				a.Apply(peer)
+				store.save = nil
+				_, err = book.SetDF(testESI, remote.As16())
+				shared.fail = "replay read"
+				a.ReelectDF(testESI)
+			case "rejected create", "unknown attachment":
+				if when == "unknown attachment" {
+					shared.fail = "replay read" // no initial snapshot
+				}
+				err = a.WriteOperatorES(testESI, func() error {
+					if when == "unknown attachment" {
+						shared.fail = "replay write" // the peer is known even if its election cannot write
+					}
+					a.Apply(peer)
+					if shared.fail != "" {
+						t.Fatal("the election did not try to write the DF")
+					}
+					shared.fail = "read outage"
+					return create()
+				})
+				if err == nil {
+					t.Fatal("create succeeded without reading the old entry")
+				}
+				err, shared.fail = nil, ""
+			case "rollback", "create rollback", "create undo failed", "delete rollback":
+				store.save = func() error {
+					if when == "create undo failed" {
+						// Only the upsert can supply the attachment when the
+						// election write, undo and subsequent read all fail.
+						shared.fail = "replay write"
+					}
+					a.Apply(peer)
+					if when == "create undo failed" {
+						if shared.fail != "" {
+							t.Fatal("election missed the write failure")
+						}
+						shared.fail = "replay write"
+					}
+					return failure
+				}
+				write := a.WriteOperatorES
+				if when == "rollback" {
+					write = a.WriteOperatorDF
+				}
+				err = write(testESI, func() error {
+					var err error
+					switch when {
+					case "create rollback", "create undo failed":
+						err = create()
+					case "delete rollback":
+						_, err = book.Delete(testESI)
+					default:
+						_, err = book.SetDF(testESI, local)
+					}
+					if shared.fail != "" {
+						t.Fatalf("undo missed the injected failure: %s", shared.fail)
+					}
+					shared.fail = "replay read"
+					return err
+				})
+				if !errors.Is(err, failure) {
+					t.Fatalf("expected rollback, got %v", err)
+				}
+				err = nil
+			case "restore":
+				shared.fail = "replay read"
+				a.ElectRestoredDF(testESI)
+			case "reelect":
+				shared.fail = "replay read"
+				a.ReelectDF(testESI)
+			case "create", "first create":
+				err = a.WriteOperatorES(testESI, create)
+			default:
+				err = a.WriteOperatorDF(testESI, func() error {
+					_, err := book.SetDF(testESI, remote.As16())
+					return err
+				})
+			}
+			if err != nil || shared.fail != "" {
+				t.Fatalf("expected the read after the write to fail, got %v, pending fault %q", err, shared.fail)
+			}
+			peer.IsWithdraw = true
+			a.Apply(peer)
+			if e, err := shared.GetEsi(testESI); err != nil || e.DfPeSrcAddr != local {
+				t.Fatalf("want local DF after peer withdrawal, got %+v, %v", e, err)
+			}
+		})
+	}
+}
+
+// A legacy election can read the old attachment before an upsert and
+// reach the book after it. If the upsert survives a failed save and undo,
+// that write cannot displace a manual choice on a different kind of segment.
+func TestLegacyDFStaleElectionAfterUpsert(t *testing.T) {
+	for name, next := range map[string]*bpf.EsiEntry{
+		"detached": {},
+		"RFC":      {LocalAttached: 1, DfMode: bpf.DFRFC7432, LocalPeSrcAddr: netip.MustParseAddr("2001:db8::1").As16()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+			store := &dfSaveStore{}
+			book := vinbero.NewEthernetSegments(shared, store, nil)
+			local := netip.MustParseAddr("2001:db8::1").As16()
+			manual := netip.MustParseAddr("2001:db8::2").As16()
+			if err := book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: manual}, ""); err != nil {
+				t.Fatal(err)
+			}
+			failure := errors.New("save failed")
+			store.save = func() error {
+				if _, err := book.WriteDF(testESI, manual, local, false); err != nil {
+					t.Fatal(err)
+				}
+				shared.fail = "replay write"
+				return failure
+			}
+			finish := book.BeginOperatorWrite(testESI)
+			err := book.Create(testESI, next, "")
+			finish()
+			if !errors.Is(err, failure) || shared.fail != "" || displaced(book) != ([16]byte{}) {
+				t.Fatalf("unexpected displacement after failed undo: %v, fault %q, mark %x", err, shared.fail, displaced(book))
+			}
+		})
+	}
+}
+
+// Each timing can leave a different write in the map. Only a surviving
+// election can displace a choice. On success the reply is the report.
+func TestLegacyDFProvenance(t *testing.T) {
+	run := func(start, event, op string) {
+		for _, save := range []string{"commit", "rollback", "undo failed"} {
+			for _, replay := range []string{"ok", "replay read", "replay write"} {
+				t.Run(start+"/"+event+"/"+op+"/"+save+"/"+replay, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						checkDFProvenance(t, start, event, op, save, replay)
+					})
+				})
+			}
+		}
+	}
+	peers := []string{"none", "peer before", "peer after", "peer both"}
+	for _, event := range peers {
+		run("unset", event, "set")
+	}
+	events := append(peers, "link", "end before", "end after")
+	for _, start := range []string{"armed", "replaced", "restored", "held"} {
+		for _, event := range events {
+			for _, op := range []string{"set", "clear", "create", "delete"} {
+				run(start, event, op)
+			}
+		}
+	}
+	run("armed", "link", "advertised")
+	t.Run("same address after undo failure", func(t *testing.T) {
+		checkDFProvenance(t, "armed", "none", "same address", "undo failed", "ok")
+	})
+	t.Run("hold", testLegacyDFManualRestoration)
+}
+
+func checkDFProvenance(t *testing.T, start, event, op, save, replay string) {
+	shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+	store := &dfSaveStore{}
+	book := vinbero.NewEthernetSegments(shared, store, nil)
+	core, logs := observer.New(zap.InfoLevel)
+	var opts []Option
+	if start == "held" {
+		opts = append(opts, WithGracefulRestart())
+	}
+	a := NewApplier(headendOnSharedEsi{newFakeHeadend(), shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core), opts...)
+	defer a.Close()
+	a.SetESBook(book)
+	local := netip.MustParseAddr("2001:db8::9")
+	peer := netip.MustParseAddr("2001:db8::1")
+	old := netip.MustParseAddr("2001:db8::5").As16()
+	next := netip.MustParseAddr("2001:db8::3").As16()
+	rd := ""
+	if op == "clear" || op == "delete" {
+		next = [16]byte{}
+	}
+	if op == "advertised" {
+		rd = "10.0.0.1:1"
+		book.SetRT4AutoAdvertise(true)
+	}
+	create := func(df [16]byte) error {
+		return book.Create(testESI, &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: local.As16(), DfPeSrcAddr: df}, rd)
+	}
+	var initial [16]byte
+	if start == "held" || start == "restored" {
+		initial = old // restoring a choice does not enable replacement logging
+	}
+	if err := create(initial); err != nil {
+		t.Fatal(err)
+	}
+	set := func(df [16]byte) error {
+		_, err := book.SetDF(testESI, df)
+		return err
+	}
+	elect := func() {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, peer.String())})
+	}
+	switch start {
+	case "unset":
+		old = [16]byte{}
+	case "held", "restored":
+		if start == "held" {
+			// The previous run elected the local PE over the saved choice.
+			if _, err := shared.SetEsiDfPe(testESI, local.As16()); err != nil {
+				t.Fatal(err)
+			}
+			a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+		}
+		a.ElectRestoredDF(testESI)
+	default:
+		if err := a.WriteOperatorDF(testESI, func() error { return set(old) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const msg = "EVPN election replaced manual DF"
+	if start == "replaced" {
+		elect()
+		if logs.FilterMessage(msg).Len() != 1 {
+			t.Fatal("initial choice was not displaced")
+		}
+		logs.TakeAll()
+	}
+
+	fire := func(when string) {
+		switch {
+		case event == "peer "+when || event == "peer both":
+			elect()
+		case event == "link" && when == "after":
+			a.LegacyRT4Changed(testESI, local)
+		case event == "end "+when:
+			a.EVPNEndOfRIB()
+		}
+	}
+	failed := errors.New("save failed")
+	store.save = func() error {
+		fire("after")
+		if save == "commit" {
+			return nil
+		}
+		if save == "undo failed" {
+			shared.fail = "replay write"
+		}
+		return failed
+	}
+	write := a.WriteOperatorDF
+	if op == "create" || op == "delete" {
+		write = a.WriteOperatorES
+	}
+	err := write(testESI, func() error {
+		fire("before")
+		var err error
+		switch op {
+		case "create":
+			err = create(next)
+		case "delete":
+			_, err = book.Delete(testESI)
+		default:
+			err = set(next)
+		}
+		if shared.fail != "" {
+			t.Fatalf("undo missed the injected failure: %s", shared.fail)
+		}
+		if replay != "ok" {
+			shared.fail = replay
+		}
+		return err
+	})
+	shared.fail = ""
+	if save == "commit" && err != nil || save != "commit" && !errors.Is(err, failed) {
+		t.Fatalf("unexpected save outcome: %v", err)
+	}
+	recorded := old
+	if save == "commit" {
+		recorded = next
+	}
+	if op == "delete" && save != "rollback" {
+		if save == "commit" && displaced(book) != ([16]byte{}) {
+			t.Fatal("delete retained the replacement mark")
+		}
+		for i := range 3 {
+			if i > 0 {
+				elect()
+			}
+			if _, err := shared.GetEsi(testESI); !errors.Is(err, ebpf.ErrKeyNotExist) || book.RecordedDF(testESI) != recorded || logs.FilterMessage(msg).Len() != 0 {
+				t.Fatal("deleted choice survived or logged a replacement")
+			}
+		}
+		return
+	}
+
+	// First identify the surviving map write, independently of the log.
+	// A successful undo restores the DF just before the operator's change.
+	before := event == "peer before" || event == "peer both"
+	after := event == "peer after" || event == "peer both"
+	end := start == "held" && (event == "end before" || event == "end after")
+	want := next
+	switch {
+	case save == "rollback":
+		want = old
+		if before || start == "replaced" {
+			want = peer.As16()
+		} else if start == "held" && event != "end before" {
+			want = local.As16()
+		}
+	case after:
+		want = peer.As16()
+	case end && event == "end after":
+		want = old
+	}
+
+	// A replay supersedes that write. The peer wins if present. With no
+	// peer, the manual rule or the restart hold determines the DF.
+	replayDue := before || after || end || event == "link" || op == "create" && save == "commit"
+	if replayDue && replay == "ok" {
+		switch {
+		case before || after || start == "replaced":
+			want = peer.As16()
+		case op == "advertised" || recorded == ([16]byte{}) || start == "held" && !end && save != "commit":
+			want = local.As16()
+		default:
+			want = recorded
+		}
+	}
+
+	// A surviving uncommitted command is not itself an election. An old
+	// mark can still be visible until the manual rule has been restored.
+	wantLogs, mark := 0, [16]byte{}
+	uncommitted := save == "undo failed" && want == next
+	alreadyReplaced := start == "replaced" || start == "held" && event != "end before"
+	if want != recorded && (!uncommitted || alreadyReplaced) {
+		mark = recorded
+		if start == "armed" && save != "commit" {
+			wantLogs = 1
+		}
+	}
+	check := func() {
+		t.Helper()
+		entry, err := shared.GetEsi(testESI)
+		if err != nil || entry.DfPeSrcAddr != want || book.RecordedDF(testESI) != recorded || displaced(book) != mark || logs.FilterMessage(msg).Len() != wantLogs {
+			t.Fatalf("want DF %x record %x displaced %x logs %d, got %+v %x %x %v", want, recorded, mark, wantLogs, entry, book.RecordedDF(testESI), displaced(book), logs.All())
+		}
+	}
+	check()
+	if op == "same address" {
+		// The first election restores the recorded address, so the
+		// replacement is owed only when that peer withdraws.
+		route := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, netip.AddrFrom16(old).String())}
+		a.Apply(route)
+		want = old
+		check()
+		route.IsWithdraw = true
+		a.Apply(route)
+		want, mark, wantLogs = local.As16(), old, 1
+		check()
+	}
+	// Even after both save and undo failed, the next real election
+	// must report the original choice once. A replay cannot log twice.
+	newChoice := save == "commit" && recorded != ([16]byte{}) && want == recorded
+	if newChoice || save != "commit" && start == "armed" {
+		wantLogs = 1
+	}
+	want, mark = peer.As16(), recorded
+	elect()
+	elect()
+	check()
 }

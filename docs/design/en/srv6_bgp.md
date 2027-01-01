@@ -888,7 +888,9 @@ A new election at creation, startup, operator replacement or graceful restart st
 - One surviving bridge circuit keeps RT4 for the whole segment. If one VLAN or BD loses its only circuit on its DF, remote BUM for that service is lost. Check `RUNNING/TOTAL` in `vinbero es list`. Vinbero does not negotiate AC-influenced DF election.
 - A BD can apply one DF verdict to all its bridge ports. If an ESI circuit goes down, a port that still carries traffic can lose remote BUM when this PE stops being DF. This includes bridge members without a registered circuit and ACs whose VLAN does not match the traffic.
 - In `legacy` mode, a disconnected PE can still list itself as DF. On recovery, BUM can be duplicated or reflected back to the CE while the new RT4 propagates.
-- When link tracking withdraws or restores this PE’s own RT4, the PE retries a `legacy` election every second if an `esi_map` read or write fails. A failed election on receipt of a peer’s RT4 still needs another event. A manual choice can leave the segment without a DF until the map recovers. If the returning PE fails to advertise RT4, two PEs can forward BUM until the next one-second advertisement retry succeeds.
+- When link tracking withdraws or restores this PE’s own RT4, the PE retries a `legacy` election every second if an `esi_map` read or write fails.
+  For each ESI, `vinberod` logs one warning when retries start and one info message when the election succeeds or retries are cancelled.
+  A failed election on receipt of a peer’s RT4 still needs another event. A manual choice can leave the segment without a DF until the map recovers. If the returning PE fails to advertise RT4, two PEs can forward BUM until the next one-second advertisement retry succeeds.
 - A link change that withdraws or restores any member's RT4 can replace a manual `legacy` DF. To keep a manual choice across link changes, set `--df-link-tracking off` on every member or omit `--rd` on every member and manage the segment without RT4. You give up automatic link failover in either case.
 - A v0.2.1 member does not withdraw RT4 on its own link loss. Upgrade each potential DF.
 
@@ -1071,17 +1073,23 @@ Only `legacy` mode accepts manual DF settings.
 - Manual DF settings (`es create --df-pe` or `es df-set`) follow these rules:
   - A manual DF stays in effect only while the election holds no RT4 from another PE for that segment, such as on a PE whose BGP does not carry EVPN where self-election would make every PE a DF. The first RT4 from another PE hands control to the election, and withdrawing all remote RT4s elects this PE because the operator-configured PE may have gone down.
   - The manual DF returns on the next `es create`, `es df-set`, or restart, even if that PE is down. On a graceful restart that preserves the previous run's DF, it returns when the hold ends with no remote RT4 received since startup, or stays immediately if it was already in force during the previous run. When the retained DF is another PE, `vinberod` logs a warning because this PE will not forward BUM if that peer is down.
-  - `es df-set` writes the DF into `esi_map` immediately. With remote RT4s present, the next RT4 update or withdrawal triggers a new election. In `legacy` mode, when link tracking withdraws or restores this PE's RT4, this PE also runs the election. RT4 carries no manual DF choice, so recovery elects the lowest address even if every PE previously chose a different DF by hand.
+  - `es df-set` writes the DF into `esi_map` immediately. With remote RT4s present, the next RT4 update or withdrawal triggers a new election.
+    If the `esi_map` lookup after `es create` or `es df-set` fails, the PE uses the local address it just wrote to identify other PEs with RT4s at the time the command completed.
+    On a segment without an RD, if all other PEs had already withdrawn, the next election keeps the new manual choice. If a remote RT4 remained, the last peer's withdrawal elects the local PE.
+    In `legacy` mode, when link tracking withdraws or restores this PE's RT4, this PE also runs the election. RT4 carries no manual DF choice, so recovery elects the lowest address even if every PE previously chose a different DF by hand.
   - Once an election replaces a manual DF, the manual choice no longer controls forwarding.
     If a later election picks the same PE, `es list` still shows `replaced <address>` in `DF_STATUS` and the elected PE in `DF_PE`.
     JSON gives the previous choice in `replaced_df_pe_src_addr`.
     Use `es df-set` to make a new choice, even for the same address, or `es df-clear` to clear it.
   - For each manual choice made while `vinberod` is running, the first election that moves the DF away from that address logs the ESI and both addresses once.
-    If the election runs during a write, the command response shows the result and `vinberod` skips the replacement log.
+    If a command succeeds, its reply reports any replacement during the write and `vinberod` skips the replacement log.
+    If the command fails, `vinberod` logs a replacement only if an election displaced the previous choice and the result survived rollback.
+    Even if both the save and rollback fail, the operator’s uncommitted write alone does not count as an election.
     The state file retains the configured address.
     On restart, `vinberod` rebuilds the status from the election without logging a replacement for the restored choice.
   - A segment with an `rd` while EVPN auto-advertise is enabled is always left to the election at `es create`, at startup, and on every RT4, regardless of whether its RT4 actually went out, because peers elect from this PE's RT4. A restored segment with a non-routable `local_pe_src_addr` is not advertised: remote PEs elect without this PE, while this PE includes its own address and picks the lowest it knows, or writes no DF if its address is IPv4-mapped. Leave out `rd` where BGP sessions carry no EVPN so peers do not all elect themselves.
   - Manually advertised RT4s (`bgp advertise-evpn-es`) are not tracked for manual DF precedence, so do not set a manual DF on a segment advertised that way. `es create`, `es df-set`, `es df-clear` and `es list` report the DF currently in `esi_map` after election, while the state file preserves the operator-configured DF. During a save, `es list` shows the last committed segment even if `esi_map` already contains the pending change.
+    If the command could not read the previous entry, the list shows the entry it reads from `esi_map` instead.
 - `local_pe_src_addr` and RT4 advertisement validation follow these rules:
   - The RT4 that EVPN auto-advertise sends for a segment created with `es create` and an `rd` uses `local_pe_src_addr` as both the NLRI originating router IP and the next hop; `bgp.global.next_hop` is not used. The RT4 split-horizon check matches this next hop against the outer source as described above. Rewriting the next hop on a route reflector affects legacy DF election and split-horizon in both modes.
   - When `es create` changes `local_pe_src_addr`, with or without changing `rd`, the old RT4 is withdrawn before advertising the new one because the address is part of the NLRI and would otherwise remain a candidate on peers.

@@ -230,7 +230,7 @@ func (a *Applier) releaseEarlierDF() int {
 	var members []esPeerKey
 	for esi, h := range held {
 		a.noteHeldESPeersLocked(esi, h)
-		entries[esi], _ = a.refreshESLocal(esi)
+		entries[esi], _, _ = a.refreshESLocal(esi)
 		members = append(members, a.esMemberPeers(esi)...)
 	}
 	failed := a.syncESPeerSet(members) > 0
