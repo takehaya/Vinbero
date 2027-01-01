@@ -482,6 +482,10 @@ func TestDFPollStaleSample(t *testing.T) {
 	delete(v.byIfindex, 7)
 	down.byIndex[7].Attrs().Name = "other"
 	v.pollDFPorts(down)
+	withoutXDP := *attached
+	withoutXDP.xdp = nil
+	v.byIfindex[7] = &withoutXDP
+	v.pollDFPorts(down)
 	down.byIndex[7].Attrs().Name = "ac7"
 	down.byIndex[7].Attrs().HardwareAddr = macB
 	v.pollDFPorts(down)
@@ -560,6 +564,15 @@ func TestDFPollDeleteBackoff(t *testing.T) {
 	if len(m.entries) != 2 {
 		t.Fatal("poll retried before the sweep")
 	}
+	// A successful lookup of the same device ends the backoff. Its
+	// next disappearance should trigger a fresh deletion attempt.
+	v.pollDFPorts(h)
+	m.failWhere = true
+	v.pollDFPorts(gone)
+	if logs.Len() != 2 || len(f.calls) != 2 {
+		t.Fatalf("cleanup still deferred after reappearance: warnings=%d scans=%v", logs.Len(), f.calls)
+	}
+	m.failWhere = false
 	v.pruneHeadendL2(gone, nil)
 	if len(m.entries) != 0 || v.l2.pollTick() != nil {
 		t.Fatal("sweep did not finish the deletion")
