@@ -260,9 +260,9 @@ On an Ethernet Segment this requires `--auto-esi-routes`. A static remote entry 
 
 ### Local entries of the bridge and ageing
 
-At startup, the FDB watcher skips bridges in the state file with `bd_id` zero.
+When the FDB watcher reads the state file at startup, it skips records with `bd_id` zero.
 If several records share a `bd_id`, it skips all of them.
-Correct the records and restart vinberod to restore learning on those bridges.
+Vinberod separately registers bridge facets restored from the configuration, even if the watcher skipped their state records.
 
 In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto-advertisement turns it into RT2 routes.
 
@@ -277,7 +277,8 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
   If a remote route has already replaced the local entry, vinberod leaves that route in place and withdraws the old local advertisement.
   If the port is gone, normal deletion applies.
   If the lookup fails for another reason, vinberod keeps the entry, which can still age out.
-  The FDB watcher checks each delete but logs at most one such warning every 30 seconds across all ports and BDs.
+  The FDB watcher logs at most one such warning every 30 seconds across all ports and BDs.
+  This limit applies only to logging.
 - Both ageing passes keep a local MAC while the bridge holds it on the port recorded in `fdb_map`. If the host moves to another bridge port, the old entry ages normally even if XDP does not watch the new port. Ageing withdraws the RT2. The bridge can report the MAC again when it relearns it or when vinberod replays the FDB.
 - When the bridge expires a MAC, vinberod keeps its local entry and RT2 if `fdb_map` was refreshed within the last 30 seconds. This covers hosts that send only to remote hosts through XDP. A bridge FDB replay also refreshes the timestamp. Without further updates, the entry ages out.
 - For an older entry on the same port, bridge expiry withdraws the RT2. If XDP learns the MAC again, the next ageing cycle restores the RT2.

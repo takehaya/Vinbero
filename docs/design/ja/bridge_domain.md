@@ -257,9 +257,9 @@ Ethernet Segment 上では `--auto-esi-routes` を有効にしてください。
 
 ### bridge の local エントリーと ageing
 
-起動時に FDB watcher は、状態ファイルのうち `bd_id` が 0 の bridge を監視対象から外します。
-同じ `bd_id` のレコードが複数ある場合も、該当する bridge をすべて監視対象から外します。
-その bridge での学習を再開するには、レコードを修正して vinberod を再起動してください。
+起動時に FDB watcher は、状態ファイルから bridge を登録する際に `bd_id` が 0 のレコードを読み飛ばします。
+同じ `bd_id` のレコードが複数ある場合も、該当するレコードをすべて読み飛ばします。
+その場合でも、vinberod は設定から復元した bridge facet を別途登録します。
 
 tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写し、EVPN 自動広告では RT2 として広告します。
 
@@ -270,13 +270,14 @@ tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写�
   port がこの bridge から外れ、今もその MAC を自身のアドレスに使っている場合も同様です。
   ただし、同じ BD に登録した新しい bridge に port が移っていれば、古い bridge からの削除通知を無視し、エントリを残します。
   bridge に属さない port で XDP が学習した MAC は、port が存在し、port 自身の MAC と異なれば残します。
-- 同じ BD に 2 つの bridge が登録されている間、学習した MAC の削除通知を受けると、vinberod は port がどちらの bridge に属するかを確認します。
+- 同じ BD に 2 つの bridge が登録されている間、vinberod は学習した MAC を削除する前に、port がどちらの bridge に属するかを確認します。
   port がもう一方の bridge に移っていれば、ローカルの FDB エントリと RT2 を残します。
   すでにリモート経路がローカルエントリを置き換えていれば、その経路を残し、自 PE の古い広告を取り下げます。
   port がすでに存在しなければ、通常どおり削除を処理します。
   それ以外の理由で確認できなければ、エントリを残します。
-  FDB watcher は削除通知ごとに port を確認しますが、この警告の記録はすべての port と BD を合わせて 30 秒に 1 回までです。
   このエントリも通常どおり ageing の対象です。
+  FDB watcher はこの警告をすべての port と BD を合わせて 30 秒に 1 回まで記録します。
+  警告を省いても削除通知の扱いは変わりません。
 - どちらの ageing 処理でも、bridge が `fdb_map` と同じポートに持つローカル MAC は残します。ホストが別の bridge ポートへ移ると、XDP が移動先ポートを監視していなくても古いエントリは通常どおり ageing で消え、RT2 も取り下げます。その後 bridge が再学習するか、vinberod が FDB を replay すると再び RT2 を広告できます。
 - bridge が MAC の期限切れを通知しても、直近 30 秒以内に `fdb_map` のエントリが更新されていれば、エントリと RT2 を残します。XDP 経由でリモートとだけ通信するホストは bridge から見えないためです。bridge の FDB を replay したときも更新時刻を更新します。以降に更新がなければ ageing で消えます。
 - 同じポートにあり最後の更新から 30 秒を超えたエントリは、bridge が期限切れを通知すると RT2 を取り下げます。XDP が再び学習すれば、次の ageing 周期で RT2 を戻します。
