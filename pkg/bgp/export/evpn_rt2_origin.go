@@ -132,7 +132,8 @@ type hostDecision struct {
 	rt2Decision
 	row     fdbRow
 	changed bool   // all routes of the MAC need it, not only the one asked for
-	raised  uint32 // highest sequence recorded while publishing this decision
+	claim   uint32 // positive sequence this batch must still own
+	raised  bool   // a successful install advanced this claim
 }
 
 // decideLocked gathers the facts for mac, decides, and remembers the circuit
@@ -313,6 +314,19 @@ func (d hostDecision) guarded(seq uint32) bool {
 	return d.segment || d.row == rowLearned && seq > 0
 }
 
+// A peer can take the MAC back between two pushes. Once a batch has
+// started with a positive claim, only its own installs may advance it.
+// In particular, never send a later sibling as an ordinary first learn.
+func (d *hostDecision) accepts(seq uint32) bool {
+	if d.row != rowLearned {
+		return true
+	}
+	if d.claim == 0 {
+		d.claim = seq
+	}
+	return d.claim == seq
+}
+
 // originOfLocked is the origin decision d gives the route key.
 func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d hostDecision) rt2Origin {
 	o := rt2Origin{esi: d.esi}
@@ -329,7 +343,7 @@ func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d hostDecis
 func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
 	d := e.decideLocked(bd, st, key.MAC)
 	if d.changed {
-		e.putAllLocked(bd, st, key.MAC, d)
+		d = e.putAllLocked(bd, st, key.MAC, d)
 	}
 	return e.putLocked(bd, st, key, d, force)
 }
@@ -340,7 +354,7 @@ func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKe
 // MAC-only route whose row is gone is left alone, as this can be the event of
 // a neighbour. As without the option, the next pass withdraws the route if the
 // MAC has no local row by then.
-func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDecision) {
+func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDecision) hostDecision {
 	var errs []error
 	if key := st.macKey(mac); st.isLocal(key) && d.row.local() {
 		errs = append(errs, e.putOneLocked(bd, st, key, &d, false))
@@ -350,15 +364,17 @@ func (e *EVPNExporter) putAllLocked(bd uint16, st *bdState, mac string, d hostDe
 			errs = append(errs, e.putOneLocked(bd, st, key, &d, false))
 		}
 	}
-	e.catchUpLocked(bd, st, mac, d)
+	e.catchUpLocked(bd, st, mac, &d)
 	if d.changed && !st.unsettled[mac] && errors.Join(errs...) != nil {
 		st.unsettled[mac] = false
 	}
+	d.raised = false
+	return d
 }
 
 func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d hostDecision, force bool) error {
 	err := e.putOneLocked(bd, st, key, &d, force)
-	e.catchUpLocked(bd, st, key.MAC, d)
+	e.catchUpLocked(bd, st, key.MAC, &d)
 	return err
 }
 
@@ -366,14 +382,14 @@ func (e *EVPNExporter) putLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, d h
 // the new claim. Revisit earlier publications once, without admitting new
 // keys or recursing if the peer advances again. The next FDB announcement
 // retries any remaining differences using the then-current row and claim.
-func (e *EVPNExporter) catchUpLocked(bd uint16, st *bdState, mac string, d hostDecision) {
-	if d.raised == 0 || d.row != rowLearned || !d.advertise {
+func (e *EVPNExporter) catchUpLocked(bd uint16, st *bdState, mac string, d *hostDecision) {
+	if !d.raised || d.row != rowLearned || !d.advertise {
 		return
 	}
 	refresh := func(key bgp.EVPNMACKey, sent map[bgp.EVPNMACKey]rt2Origin) {
 		was, ok := sent[key]
-		if ok && was.seq < d.raised && st.isLocal(key) && e.localMACSeqLocked(bd, key) == d.raised {
-			_ = e.putOneLocked(bd, st, key, &d, false)
+		if ok && was.seq < d.claim && st.isLocal(key) {
+			_ = e.putOneLocked(bd, st, key, d, false)
 		}
 	}
 	refresh(st.macKey(mac), st.advertised)

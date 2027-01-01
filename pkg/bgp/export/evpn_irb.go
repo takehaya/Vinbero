@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 )
@@ -322,6 +323,19 @@ type unclaimedPusher interface {
 	PushUnclaimedMAC(bgp.EVPNRoute) error
 }
 
+// All bridge domains share the exporter producer. Only replace a route
+// left behind in the session if no live domain still tracks that NLRI.
+func (e *EVPNExporter) pushUnclaimedLocked(push unclaimedPusher, key bgp.EVPNMACKey, r bgp.EVPNRoute) error {
+	for bd := range e.bdsByRD[vpnid.Canonical(key.RD)] {
+		st := e.bds[bd]
+		key.RD = st.binding.RD
+		if _, held := st.advertisedHosts[key]; held {
+			return bgp.ErrMACElsewhere
+		}
+	}
+	return push.PushUnclaimedMAC(r)
+}
+
 // putHostLocked makes the MAC+IP RT2 key of a neighbour follow decision d.
 // While fdb_map holds a remote entry for the MAC, the host is at another PE:
 // the data plane learned the MAC from a frame through the core, or a received
@@ -342,6 +356,9 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	switch {
 	case d.advertise:
 		origin = e.originOfLocked(bdID, key, *d)
+		if !d.accepts(origin.seq) {
+			return nil
+		}
 	case !alreadyAdv:
 		return nil
 	case d.row != rowRemote || onSegment:
@@ -376,7 +393,7 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		return nil
 	}
 	if push, ok := e.evpn.(unclaimedPusher); ok && d.yield && !alreadyAdv {
-		err = push.PushUnclaimedMAC(r)
+		err = e.pushUnclaimedLocked(push, key, r)
 	} else {
 		origin, err = e.pushMACLocked(bdID, key, r, d, was, origin)
 	}

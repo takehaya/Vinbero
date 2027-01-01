@@ -6,10 +6,12 @@ import (
 	"testing"
 )
 
-func (m fakeMobility) RecordRestoredMACSeq(_ uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) {
-	if m[mac.String()] == oldSeq {
+func (m fakeMobility) RecordRestoredMACSeq(_ uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) bool {
+	if seq, held := m[mac.String()]; held && seq == oldSeq && newSeq > oldSeq {
 		m[mac.String()] = newSeq
+		return true
 	}
+	return false
 }
 
 func TestAutoESIRestoredSequence(t *testing.T) {

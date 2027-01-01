@@ -184,17 +184,19 @@ func (t *mobilityTable) sequence(mk macDPKey) uint32 {
 	return t.seqs[mk]
 }
 
-// RecordRestoredMACSeq advances a still-local MAC, including sequence zero. The exporter
-// holds its lock here, so this must never acquire evpnMu or revive a claim
-// released while the advertisement was in flight.
-func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) {
+// RecordRestoredMACSeq reports whether this install advanced the still-local
+// claim, including one at zero. The exporter holds its lock here, so never
+// acquire evpnMu or revive a claim released while the push was in flight.
+func (a *Applier) RecordRestoredMACSeq(bdID uint16, mac net.HardwareAddr, oldSeq, newSeq uint32) bool {
 	t := a.evpn.mobility
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
 	t.seqMu.Lock()
 	defer t.seqMu.Unlock()
 	if current, held := t.seqs[mk]; held && newSeq > oldSeq && current == oldSeq {
 		t.seqs[mk] = newSeq
+		return true
 	}
+	return false
 }
 
 // ClaimLocalMAC is how a MAC seen on a local port takes the place of the

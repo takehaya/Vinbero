@@ -299,8 +299,8 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 		delete(st.refused, key)
 		if sent[key].seq > origin.seq {
 			f, _, _ := e.rt2FactsLocked(bd, st, key.MAC)
-			d := hostDecision{rt2Decision: decideRT2(f), row: f.row, raised: sent[key].seq}
-			e.catchUpLocked(bd, st, key.MAC, d)
+			d := hostDecision{rt2Decision: decideRT2(f), row: f.row, claim: sent[key].seq, raised: true}
+			e.catchUpLocked(bd, st, key.MAC, &d)
 		}
 	}
 }

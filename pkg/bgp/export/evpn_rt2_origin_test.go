@@ -1767,7 +1767,7 @@ func (s *takeoverInstaller) PushSegmentMAC(r bgp.EVPNRoute) (uint32, error) {
 }
 
 func TestTakeoverClaimChangedDuringInstall(t *testing.T) {
-	for _, next := range []uint32{0, 4} {
+	for _, next := range []uint32{0, 2, 4} {
 		h := newADHost(t, false)
 		seqs := fakeMobility{adMAC.String(): 1}
 		h.mobility = seqs
@@ -1797,5 +1797,29 @@ func TestTakeoverEndsBeforeIRBChange(t *testing.T) {
 	h.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true, RouterMAC: "02:00:00:00:00:78"})
 	if len(h.a.failedWithdraws) == 0 || len(h.a.pushed) != 3 || h.a.pushed[2].MobilitySeq != 0 {
 		t.Fatalf("withdrawals %v, pushes %v", h.a.failedWithdraws, h.a.pushed)
+	}
+}
+
+func TestTakeoverStopsBatchOnClaimChange(t *testing.T) {
+	for _, next := range []uint32{0, 2, 4} {
+		h := newADHost(t, false)
+		h.row.IsRemote = 1
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("2001:db8::9"), true)
+		h.row.IsRemote = 0
+		seqs := fakeMobility{adMAC.String(): 1}
+		h.mobility = seqs
+		h.evpn = &takeoverInstaller{h.a, func() {
+			if next == 0 {
+				h.row.IsRemote = 1
+				delete(seqs, adMAC.String())
+			} else {
+				seqs[adMAC.String()] = next
+			}
+		}}
+		h.OnLocalMAC(100, adMAC, true)
+		if len(h.a.pushed) != 1 || h.a.pushed[0].IPAddr != "" || seqs[adMAC.String()] != next {
+			t.Fatalf("after claim changed to %d, sent %d routes, claim %v", next, len(h.a.pushed), seqs)
+		}
 	}
 }

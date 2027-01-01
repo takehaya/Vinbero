@@ -1117,12 +1117,9 @@ func (e *EVPNExporter) restoredOriginLocked(bd uint16, key bgp.EVPNMACKey, origi
 		return origin
 	}
 	if recorder, ok := e.mobility.(interface {
-		RecordRestoredMACSeq(uint16, net.HardwareAddr, uint32, uint32)
-	}); ok {
-		recorder.RecordRestoredMACSeq(bd, mac, origin.seq, seq)
-		if e.mobility.LocalMACSeq(bd, mac) == seq {
-			origin.seq = seq
-		}
+		RecordRestoredMACSeq(uint16, net.HardwareAddr, uint32, uint32) bool
+	}); ok && recorder.RecordRestoredMACSeq(bd, mac, origin.seq, seq) {
+		origin.seq = seq
 	}
 	return origin
 }
@@ -1158,7 +1155,7 @@ func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRo
 		}
 		installed := e.restoredOriginLocked(bd, key, origin, seq)
 		if installed.seq > origin.seq {
-			d.raised = installed.seq
+			d.claim, d.raised = installed.seq, true
 		}
 		return installed, nil
 	}
@@ -1184,7 +1181,7 @@ func (e *EVPNExporter) putMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey
 		return nil
 	}
 	origin := e.originOfLocked(bdID, key, *d)
-	if dup && was == origin {
+	if !d.accepts(origin.seq) || dup && was == origin {
 		return nil
 	}
 	if !dup && !e.bdRT2RoomLocked(st) {

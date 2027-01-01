@@ -398,3 +398,36 @@ func TestUnclaimedHostRecoversSessionRoute(t *testing.T) {
 	h.OnLocalNeigh(100, adMAC, h.ip, false)
 	check(false)
 }
+
+// Two domains can address the same local path. Only a route that neither
+// domain tracks can be left over from a failed withdrawal on rebind.
+func TestUnclaimedHostPreservesSharedRD(t *testing.T) {
+	h := newADHost(t, true)
+	s, _ := sessionSpeaker(t, 0, 1, false)
+	t.Cleanup(func() { _ = s.Stop(context.Background()) })
+	h.evpn = s.AsEVPNProducer(gobgp.ProducerExport)
+	h.nextHop = "2001:db8::1"
+	other := evpnTestBinding()
+	other.VRFName, other.VRFID, other.RD = "evi200", 4, "65000:0100"
+	if err := h.EnableBD(other, 200, 20); err != nil {
+		t.Fatal(err)
+	}
+	h.SetBDIRB(200, &BDIRBExportConfig{Asymmetric: true})
+	h.row.Oif, h.row.PeerIndex = 6, 0
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	speaker := h.evpn.(macRepairer)
+	id, live := speaker.MACPublication(h.kv, esiID{})
+	if !live {
+		t.Fatal("missing first publication")
+	}
+	delete(h.entries, adMAC.String())
+	h.OnLocalNeigh(200, adMAC, h.ip, true)
+	if next, live := speaker.MACPublication(h.kv, esiID{}); !live || next != id || len(h.bds[200].advertisedHosts) != 0 {
+		t.Fatalf("second domain displaced %s with %s, live %t", id, next, live)
+	}
+	h.OnLocalNeigh(100, adMAC, h.ip, false)
+	h.WithdrawGoneMACs()
+	if len(h.bds[200].advertisedHosts) != 1 {
+		t.Fatal("second domain never retried the released key")
+	}
+}
