@@ -270,9 +270,12 @@ func TestPushUnclaimedMAC(t *testing.T) {
 	mobilityTestConnect(t, b, 2, port, nil)
 	exp := a.AsEVPNProducer(ProducerExport).(*evpnProducerSession)
 	peer := b.AsEVPNProducer(ProducerExport)
-	own := autoESITestRoute(1, mobilityTestMAC, "10.0.0.9", [10]byte{})
-	key := bgp.EVPNMACKey{RD: own.RD, MAC: own.MAC, IPAddr: own.IPAddr}
-	for _, esi := range [][10]byte{{}, autoESITestID} {
+	for _, tc := range []struct{ local, remote [10]byte }{
+		{}, {remote: autoESITestID}, {local: autoESITestID},
+	} {
+		own := autoESITestRoute(1, mobilityTestMAC, "10.0.0.9", tc.local)
+		key := bgp.EVPNMACKey{RD: own.RD, MAC: own.MAC, IPAddr: own.IPAddr}
+		esi := tc.remote
 		other := autoESITestRoute(2, mobilityTestMAC, "", esi)
 		otherKey := bgp.EVPNMACKey{RD: other.RD, MAC: other.MAC}
 		mobilityTestCheck(t, peer.PushEVPNMac(t.Context(), other))

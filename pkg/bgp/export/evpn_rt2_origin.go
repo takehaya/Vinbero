@@ -130,10 +130,11 @@ const maxDeparted = 1 << 14
 // hostDecision is decideRT2's answer for one MAC.
 type hostDecision struct {
 	rt2Decision
-	row     fdbRow
-	changed bool         // all routes of the MAC need it, not only the one asked for
-	claim   bgp.MACClaim // the learn this batch must still own
-	raised  bool         // a successful install advanced this claim
+	row       fdbRow
+	changed   bool                    // all routes of the MAC need it, not only the one asked for
+	claim     bgp.MACClaim            // the learn this batch must still own
+	raised    bool                    // a successful install advanced this claim
+	refreshed map[bgp.EVPNMACKey]bool // guarded restores in this IRB change
 }
 
 // decideLocked gathers the facts for mac, decides, and remembers the circuit
@@ -331,14 +332,15 @@ func (e *EVPNExporter) originOfLocked(bd uint16, key bgp.EVPNMACKey, d *hostDeci
 
 // advertiseLocked decides the host of the RT2 key and brings that route in
 // line, together with the host's other routes when the decision changed.
-// force pushes a MAC+IP route again even if its origin is the same. The
-// caller holds e.mu.
-func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
+// A non-nil refreshed forces the new IRB attributes, except on routes
+// already restored with them by this or an earlier sibling's batch.
+func (e *EVPNExporter) advertiseLocked(bd uint16, st *bdState, key bgp.EVPNMACKey, refreshed map[bgp.EVPNMACKey]bool) error {
 	d := e.decideLocked(bd, st, key.MAC)
+	d.refreshed = refreshed
 	if d.changed {
 		d = e.putAllLocked(bd, st, key.MAC, d)
 	}
-	return e.putLocked(bd, st, key, d, force)
+	return e.putLocked(bd, st, key, d, refreshed != nil && !refreshed[key])
 }
 
 // putAllLocked gives every route of mac the decision d. When that fails for a

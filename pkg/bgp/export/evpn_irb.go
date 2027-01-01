@@ -149,7 +149,7 @@ func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.
 		st.localHosts[key] = struct{}{}
 		addHostOfMAC(st.hostsByMAC, key)
 		before := st.rt2Count()
-		_ = e.advertiseLocked(bdID, st, key, false)
+		_ = e.advertiseLocked(bdID, st, key, nil)
 		if st.rt2Count() < before {
 			e.refillAllRT2Locked(bdID, st)
 		}
@@ -212,7 +212,7 @@ func (e *EVPNExporter) refillHostsLocked(bdID uint16, st *bdState) {
 		return
 	}
 	room := func() bool { return e.bdRT2RoomLocked(st) }
-	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseLocked(bdID, st, key, false) != nil }
+	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseLocked(bdID, st, key, nil) != nil }
 	if refillWaiting(st.waitingHosts, room, advertise) {
 		return
 	}
@@ -324,10 +324,28 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 }
 
 // unclaimedPusher lets a neighbour without a learned row advertise
-// without taking the MAC from another PE. A peer or policy refusal
+// without taking the MAC from another segment. A peer or policy refusal
 // returns bgp.ErrMACElsewhere.
 type unclaimedPusher interface {
 	PushUnclaimedMAC(bgp.EVPNRoute) error
+}
+
+// A rejected IRB replacement can outlive the claim. Keep checking
+// policy on retries, but never use the departed row to take over.
+func (e *EVPNExporter) pushHostLocked(bdID uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, d *hostDecision, was, origin rt2Origin, alreadyAdv bool) (rt2Origin, error) {
+	push, ok := e.evpn.(unclaimedPusher)
+	unclaimed := origin.restored || d.yield && !alreadyAdv
+	if !ok || !unclaimed {
+		return e.pushMACLocked(bdID, key, r, d, was, origin)
+	}
+	if origin.restored {
+		e.bds[bdID].retryIRB[key] = true
+	}
+	err := e.pushUnclaimedLocked(bdID, push, key, r)
+	if err == nil && d.refreshed != nil {
+		d.refreshed[key] = true
+	}
+	return origin, err
 }
 
 // All domains share the exporter producer. A different domain that
@@ -397,6 +415,11 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 		if !current {
 			return nil
 		}
+		// The applier releases the old sequence after the FDB pass.
+		// Keep the remembered ESI but ignore that departed claim.
+		if !d.row.local() && (retry || was.restored) {
+			origin.seq, origin.restored = 0, true
+		}
 	case !alreadyAdv:
 		return nil
 	case d.row != rowRemote || onSegment:
@@ -428,14 +451,7 @@ func (e *EVPNExporter) putHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKe
 	if e.reservedMACLocked(key, d.guarded(origin.seq)) {
 		return nil
 	}
-	// A rejected IRB replacement can outlive the claim. Keep checking
-	// policy on retries, but never use the departed row to take over.
-	unclaimed := d.yield && !alreadyAdv || retry && !d.row.local() && !d.segment
-	if push, ok := e.evpn.(unclaimedPusher); ok && unclaimed {
-		err = e.pushUnclaimedLocked(bdID, push, key, r)
-	} else {
-		origin, err = e.pushMACLocked(bdID, key, r, d, was, origin)
-	}
+	origin, err = e.pushHostLocked(bdID, key, r, d, was, origin, alreadyAdv)
 	if errors.Is(err, bgp.ErrMACElsewhere) {
 		st.unsettled[key.MAC] = true
 		return nil

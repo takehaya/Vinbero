@@ -127,9 +127,9 @@ func addSegmentMAC(seq *uint32) pathAdder {
 	}
 }
 
-// PushUnclaimedMAC advertises a host with ESI zero only if no other PE
-// advertises its MAC in the bridge domain. GoBGP checks and installs the
-// route under one MAC lock. A refusal leaves the host for a later retry.
+// PushUnclaimedMAC restores a neighbour only if no peer on another
+// segment advertises its MAC. With ESI zero any peer in the same bridge
+// domain can veto it. GoBGP checks and installs under one MAC lock.
 func (e *evpnProducerSession) PushUnclaimedMAC(r bgp.EVPNRoute) error {
 	if e.producer != ProducerExport {
 		return errors.New("unclaimed MAC requires the EVPN exporter")

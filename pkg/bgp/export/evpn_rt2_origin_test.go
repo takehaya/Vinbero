@@ -714,7 +714,7 @@ func TestAutoESIReportsFailedChange(t *testing.T) {
 	h.row.Oif, h.a.pushErr = 8, errors.New("busy")
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.advertiseLocked(100, h.bds[100], h.kv, false); err == nil {
+	if err := h.advertiseLocked(100, h.bds[100], h.kv, nil); err == nil {
 		t.Fatal("no error")
 	}
 }
@@ -1988,6 +1988,58 @@ func TestTakeoverRetryWithoutNeighbourEvent(t *testing.T) {
 	}
 	if r := h.a.pushed[2]; r.L3SRv6SID != cfg.L3Info.V4SID.String() || r.MobilitySeq != 0 {
 		t.Fatalf("replacement SID %q, sequence %d", r.L3SRv6SID, r.MobilitySeq)
+	}
+}
+
+// One neighbour's retry can restore both addresses with the new IRB
+// config. Forcing either through AddPath again would bypass the peer check.
+func TestTakeoverGuardedIRBReconcile(t *testing.T) {
+	h, speaker := newIRBRetryHost(t)
+	h.OnLocalNeigh(100, adMAC, h.ip, true)
+	h.OnLocalNeigh(100, adMAC, netip.MustParseAddr("2001:db8::9"), true)
+	cfg := takeoverIRBConfig()
+	cfg.L3Info.V6SID = netip.MustParseAddr("fd00:1:1:102::")
+	speaker.reject = true
+	h.SetBDIRB(100, cfg)
+	delete(h.entries, adMAC.String())
+	h.mobility = fakeMobility{}
+	h.WithdrawGoneMACs()
+	if len(h.bds[100].advertisedHosts) != 0 || len(h.a.pushed) != 2 {
+		t.Fatal("expected both guarded retries to be refused")
+	}
+	speaker.reject = false
+	speaker.unclaimed = 0
+	cfg.L3Info.L3ExportRTs = []string{"65000:201"}
+	h.SetBDIRB(100, cfg)
+	if speaker.unclaimed != 2 || len(h.a.pushed) != 4 {
+		t.Fatalf("expected two guarded updates only, got %d checks and %d updates", speaker.unclaimed, len(h.a.pushed)-2)
+	}
+}
+
+func TestTakeoverIRBRetryOnRememberedSegment(t *testing.T) {
+	for _, covered := range []bool{true, false} {
+		h := newADHost(t, true)
+		if !covered {
+			h.ad.segments[adID].covered[100] = false
+		}
+		h.mobility = fakeMobility{adMAC.String(): 2}
+		speaker := &irbRetrySpeaker{adRecorder: h.a}
+		h.evpn = speaker
+		h.learn()
+		speaker.reject = true
+		h.SetBDIRB(100, takeoverIRBConfig())
+		delete(h.entries, adMAC.String())
+		// The FDB pass runs before the applier releases sequence 2.
+		speaker.reject = false
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		h.mobility = fakeMobility{}
+		h.OnLocalNeigh(100, adMAC, h.ip, true)
+		if speaker.unclaimed != 1 || len(h.a.pushed) != 3 {
+			t.Fatalf("covered=%v: got %d checks and %d pushes", covered, speaker.unclaimed, len(h.a.pushed))
+		}
+		if r := h.a.pushed[2]; r.MobilitySeq != 0 || (r.ESI == adID) != covered {
+			t.Fatalf("covered=%v: replacement with sequence %d, ESI %x", covered, r.MobilitySeq, r.ESI)
+		}
 	}
 }
 
