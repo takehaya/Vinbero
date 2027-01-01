@@ -1066,6 +1066,7 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 	for _, when := range []string{
 		"set", "during save", "rollback", "create", "first create", "reelect", "restore",
 		"rejected create", "unknown attachment", "create rollback", "create undo failed", "delete rollback",
+		"reelect after undo failure",
 	} {
 		t.Run(when, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
@@ -1083,7 +1084,7 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			create := func() error { return attach(local) }
 			if when != "first create" {
 				initial := create
-				if when == "create undo failed" {
+				if when == "create undo failed" || when == "reelect after undo failure" {
 					// The old local address becomes a peer of the surviving attachment.
 					initial = func() error { return attach(remote.As16()) }
 				}
@@ -1105,6 +1106,19 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			failure := errors.New("save failed")
 			var err error
 			switch when {
+			case "reelect after undo failure":
+				store.save = func() error {
+					shared.fail = "replay write"
+					return failure
+				}
+				if err := a.WriteOperatorES(testESI, create); !errors.Is(err, failure) || shared.fail != "" {
+					t.Fatalf("expected failed save and undo, got %v, pending fault %q", err, shared.fail)
+				}
+				a.Apply(peer)
+				store.save = nil
+				_, err = book.SetDF(testESI, remote.As16())
+				shared.fail = "replay read"
+				a.ReelectDF(testESI)
 			case "rejected create", "unknown attachment":
 				if when == "unknown attachment" {
 					shared.fail = "replay read" // no initial snapshot

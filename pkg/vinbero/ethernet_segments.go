@@ -518,7 +518,7 @@ func (s *EthernetSegments) replace(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) (*
 // putBack writes prev back for esi, or removes the entry when there was none,
 // after a change that failed with cause. A DF that election wrote since goes
 // with it; the applier elects again (Applier.WriteOperatorES).
-func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *segmentUndo, cause error) error {
+func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *segmentUndo, next *bpf.EsiEntry, cause error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var err error
@@ -528,6 +528,11 @@ func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *segmentUndo, caus
 		err = nil
 	}
 	if err != nil {
+		// Re-election outside the command needs the local PE of the
+		// surviving write. The RD and policy still belong to the saved record.
+		cfg := s.export[esi]
+		cfg.local = legacyLocalPE(next)
+		s.export[esi] = cfg
 		return fmt.Errorf("%w; putting the previous Ethernet Segment back failed: %v", cause, err)
 	}
 	s.restoreLocked(esi, prev)
@@ -535,8 +540,8 @@ func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *segmentUndo, caus
 }
 
 // Create writes the segment (an upsert) and saves it with the RD its RT4 is
-// advertised with. When the save fails the map gets the entry it had back,
-// so a failed create changes neither the map nor the state file.
+// advertised with. If the save fails, Create tries to restore the map
+// and reports any failure to do so with the save error.
 func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd string) error {
 	return s.CreateWithTracking(esi, entry, rd, "auto")
 }
@@ -564,7 +569,7 @@ func (s *EthernetSegments) CreateWithTracking(esi [bpf.ESILen]byte, entry *bpf.E
 			recs = append(recs, rec)
 		}
 		if err := s.store.SaveEthernetSegments(recs); err != nil {
-			return s.putBack(esi, prev, fmt.Errorf("the Ethernet Segment is not created: %w", err))
+			return s.putBack(esi, prev, entry, fmt.Errorf("the Ethernet Segment is not created: %w", err))
 		}
 	}
 	s.mu.Lock()
@@ -574,7 +579,7 @@ func (s *EthernetSegments) CreateWithTracking(esi [bpf.ESILen]byte, entry *bpf.E
 }
 
 // Delete removes the segment from the map and the state file and reports
-// whether there was one. When the save fails the entry is written back.
+// whether there was one. If the save fails, Delete tries to put the entry back.
 func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
@@ -597,7 +602,7 @@ func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
 			if prev == nil {
 				return false, cause
 			}
-			return false, s.putBack(esi, prev, cause)
+			return false, s.putBack(esi, prev, nil, cause)
 		}
 	}
 	s.mu.Lock()
