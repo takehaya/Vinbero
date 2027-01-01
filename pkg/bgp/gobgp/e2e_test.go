@@ -19,6 +19,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
@@ -134,17 +135,9 @@ func setupVPNv4Receive(t *testing.T) e2eReceive {
 	applier := apply.NewApplier(mapOps, locMgr, vrfbgp.NewManager(),
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
-	// Loopback ports for the remote PE (route source, plain gobgp) and the
-	// Vinbero PE (route sink, gobgp.Session + Applier).
-	pe1ListenPort, pe2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
-
 	// --- Vinbero PE (PE2): gobgp.Session, the code under test ---
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: pe2ListenPort,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	pe2ListenPort := bgptest.Start(t, ctx, pe2, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001,
@@ -160,7 +153,7 @@ func setupVPNv4Receive(t *testing.T) e2eReceive {
 	go pe1.Serve()
 	t.Cleanup(func() { pe1.Stop() })
 	if err := pe1.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: pe1ListenPort},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("PE1 StartBgp: %v", err)
 	}

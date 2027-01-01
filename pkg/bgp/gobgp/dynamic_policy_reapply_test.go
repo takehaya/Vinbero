@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 // startReapplyHub starts a hub with a dynamic neighbor range 127.0.0.0/24 of
@@ -19,11 +20,8 @@ import (
 func startReapplyHub(t *testing.T, logger *zap.Logger, maxPeers uint32) (*Session, int) {
 	t.Helper()
 	ctx := context.Background()
-	hubPort := freeLocalTCPPort(t)
 	hub := NewSession(logger)
-	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: int32(hubPort)}); err != nil {
-		t.Fatalf("hub.Start: %v", err)
-	}
+	hubPort := bgptest.Start(t, ctx, hub, 65480, "198.51.100.80")
 	t.Cleanup(func() { _ = hub.Stop(ctx) })
 	if err := hub.PutPolicy(ctx, bgp.RoutePolicy{
 		Name: "dyn-allow-all",
@@ -55,7 +53,7 @@ func startReapplyHub(t *testing.T, logger *zap.Logger, maxPeers uint32) (*Sessio
 	}, false); err != nil {
 		t.Fatalf("hub.SetPolicyAssignment: %v", err)
 	}
-	return hub, hubPort
+	return hub, int(hubPort)
 }
 
 func startReapplyClient(t *testing.T, asn uint32, localIP string, hubPort int) *Session {

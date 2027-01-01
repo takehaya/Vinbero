@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
@@ -23,16 +23,6 @@ type sessionPE struct {
 	s    *gobgp.Session
 	e    *EVPNExporter
 	port int
-}
-
-func sessionPort(t *testing.T) int {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
 }
 
 func startSessionPE(t *testing.T, port, n int, auto, listen bool) *sessionPE {
@@ -101,8 +91,7 @@ func waitForMACs(t *testing.T, what string, s *gobgp.Session, want int, id esiID
 // and falls back to ESI zero. Then the
 // second domain's circuit is removed and A's RT1s come back.
 func TestAutoESIRT1FailureBothOn(t *testing.T) {
-	port := sessionPort(t)
-	a := startSessionPE(t, port, 1, true, true)
+	a := startSessionPE(t, 0, 1, true, true)
 	b := startSessionPE(t, a.port, 2, true, false)
 	a.e.OnLocalMAC(100, adMAC, true)
 	waitForMACs(t, "A's RT2 at B", b.s, 1, adID)
@@ -125,8 +114,7 @@ func TestAutoESIRT1FailureBothOn(t *testing.T) {
 }
 
 func TestAutoESIMixedSessions(t *testing.T) {
-	port := sessionPort(t)
-	a := startSessionPE(t, port, 1, false, true)
+	a := startSessionPE(t, 0, 1, false, true)
 	b := startSessionPE(t, a.port, 2, true, false)
 	b.e.OnLocalMAC(100, adMAC, true)
 	waitForMACs(t, "B advertised", a.s, 1, adID)
@@ -167,8 +155,7 @@ func TestAutoESIMixedSessions(t *testing.T) {
 }
 
 func TestAutoESIRollingOptIn(t *testing.T) {
-	port := sessionPort(t)
-	a := startSessionPE(t, port, 1, false, true)
+	a := startSessionPE(t, 0, 1, false, true)
 	b := startSessionPE(t, a.port, 2, true, false)
 	b.e.OnLocalMAC(100, adMAC, true)
 	waitForMACs(t, "B advertised", a.s, 1, adID)
@@ -184,8 +171,7 @@ func TestAutoESIRollingOptIn(t *testing.T) {
 
 // Both PEs already hold the host before B enables automatic routes.
 func TestAutoESIOneSidedOptIn(t *testing.T) {
-	port := sessionPort(t)
-	a := startSessionPE(t, port, 1, false, true)
+	a := startSessionPE(t, 0, 1, false, true)
 	b := startSessionPE(t, a.port, 2, false, false)
 	a.e.OnLocalMAC(100, adMAC, true)
 	waitForMACs(t, "A at B", b.s, 1, esiID{})
@@ -207,8 +193,7 @@ type takeoverSeq struct{}
 func (takeoverSeq) LocalMACSeq(uint16, net.HardwareAddr) uint32 { return 1 }
 
 func TestAutoESISessionDown(t *testing.T) {
-	port := sessionPort(t)
-	a := startSessionPE(t, port, 1, true, true)
+	a := startSessionPE(t, 0, 1, true, true)
 	b := startSessionPE(t, a.port, 2, false, false)
 	a.e.SetMACMobility(takeoverSeq{})
 	b.e.OnLocalMAC(100, adMAC, true)
@@ -229,8 +214,7 @@ func TestAutoESISessionDown(t *testing.T) {
 }
 
 func TestAutoESIHostsBothFamilies(t *testing.T) {
-	port := sessionPort(t)
-	a := startSessionPE(t, port, 1, true, true)
+	a := startSessionPE(t, 0, 1, true, true)
 	b := startSessionPE(t, a.port, 2, false, false)
 	a.e.SetMACMobility(takeoverSeq{})
 	b.e.SetBDIRB(100, &BDIRBExportConfig{Asymmetric: true})
@@ -246,9 +230,8 @@ func TestAutoESIHostsBothFamilies(t *testing.T) {
 }
 
 func TestAutoESIPeriodicPassRestores(t *testing.T) {
-	port := sessionPort(t)
 	ctx := t.Context()
-	a := startSessionPE(t, port, 1, true, true)
+	a := startSessionPE(t, 0, 1, true, true)
 	a.e.SetMACMobility(takeoverSeq{})
 
 	bSess := gobgp.NewSession(zap.NewNop())
@@ -290,12 +273,12 @@ func TestAutoESIPeriodicPassRestores(t *testing.T) {
 }
 
 func TestAutoESISameRDSuppression(t *testing.T) {
-	port := sessionPort(t)
 	ctx := t.Context()
+	var port int
 	startSharedRD := func(n int, auto, listen bool) *sessionPE {
-		pe := &sessionPE{port: port}
 		s, p := sessionSpeaker(t, port, n, listen)
 		port = p
+		pe := &sessionPE{port: p}
 		t.Cleanup(func() { _ = s.Stop(context.Background()) })
 		e, _, _ := newADExporter(t)
 		e.evpn = s.AsEVPNProducer(gobgp.ProducerExport)
@@ -346,23 +329,15 @@ func (p *sessionPE) live() bool {
 
 func sessionSpeaker(t *testing.T, port, n int, listen bool) (*gobgp.Session, int) {
 	t.Helper()
-	for range 8 {
-		s := gobgp.NewSession(zap.NewNop())
-		lp := int32(-1)
-		if listen {
-			lp = int32(port)
-		}
-		err := s.Start(t.Context(), bgp.GlobalConfig{LocalASN: uint32(65000 + n), RouterID: fmt.Sprintf("10.0.0.%d", n), ListenPort: lp})
-		if err == nil {
-			return s, port
-		}
-		if !listen || !strings.Contains(err.Error(), "address already in use") {
-			t.Fatal(err)
-		}
-		port = sessionPort(t)
+	s := gobgp.NewSession(zap.NewNop())
+	asn, id := uint32(65000+n), fmt.Sprintf("10.0.0.%d", n)
+	if listen {
+		return s, int(bgptest.Start(t, t.Context(), s, asn, id))
 	}
-	t.Fatal("could not bind test BGP speaker")
-	return nil, 0
+	if err := s.Start(t.Context(), bgp.GlobalConfig{LocalASN: asn, RouterID: id, ListenPort: -1}); err != nil {
+		t.Fatal(err)
+	}
+	return s, port
 }
 
 func (*fdbEntrySidOps) GetFdbOwner(uint16, net.HardwareAddr) (bpf.OwnerTag, bool, error) {

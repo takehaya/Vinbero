@@ -1,40 +1,44 @@
 package gobgp
 
 import (
-	"net"
-	"sync"
+	"context"
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
-// freePort returns a TCP port that nothing listens on now, for a test speaker
-// to listen on, and that no earlier call in this test binary returned. Tests
-// never use fixed ports: two runs of a package on one host, or two packages
-// that go test runs at the same time, would take each other's. The port is
-// probed on the wildcard address, where GoBGP listens.
-func freePort(t *testing.T) int32 {
+// Only give the port to the dialing peer once StartListening succeeds.
+// A failed bind leaves the deferred session and its policies intact.
+// Change only the port of that pending bind before trying again.
+func listenDeferred(t *testing.T, ctx context.Context, s *Session) int32 {
 	t.Helper()
-	freePortsMu.Lock()
-	defer freePortsMu.Unlock()
-	for {
-		l, err := net.Listen("tcp", ":0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := int32(l.Addr().(*net.TCPAddr).Port)
-		if err := l.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if !freePortsGiven[port] {
-			freePortsGiven[port] = true
-			return port
-		}
+	s.srvMu.RLock()
+	pending := s.deferredListenPort
+	s.srvMu.RUnlock()
+	if pending == 0 {
+		t.Fatal("no deferred BGP listener")
 	}
+	return bgptest.Listen(t, pending, func(port int32) error {
+		if port != pending {
+			pending = port
+			s.srvMu.Lock()
+			s.deferredListenPort = port
+			s.srvMu.Unlock()
+		}
+		return s.StartListening(ctx)
+	})
 }
 
-var (
-	freePortsMu    sync.Mutex
-	freePortsGiven = map[int32]bool{}
-)
-
-// FreePort is freePort for the tests in package gobgp_test.
-func FreePort(t *testing.T) int32 { return freePort(t) }
+func TestListenDeferredRetriesBusyPort(t *testing.T) {
+	busy := bgptest.BusyPort(t)
+	s := newTestSession(t)
+	if err := s.Start(t.Context(), bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.0.0.1", ListenPort: busy, DeferListen: true}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Stop(context.Background()) }()
+	port := listenDeferred(t, t.Context(), s)
+	if got := gobgpListenPort(t, s); got == busy || got != port {
+		t.Fatalf("listener on %d, want %d after collision on %d", got, port, busy)
+	}
+}

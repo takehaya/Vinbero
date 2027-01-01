@@ -84,8 +84,7 @@ func TestLSWireUnknownDescriptor(t *testing.T) {
 
 func testLSWire(t *testing.T, node func(byte) []byte) {
 	t.Helper()
-	port := freePort(t)
-	s := startWithdrawSpeaker(t, port, []bgp.Family{bgp.FamilyLS})
+	s, port := startWithdrawSpeaker(t, []bgp.Family{bgp.FamilyLS})
 	events := make(chan bgp.RouteEvent, 16)
 	cancel, err := s.Subscribe(bgp.FamilyLS, func(e bgp.RouteEvent) {
 		if !e.EndOfRIB {

@@ -18,8 +18,7 @@ func (m fakeMobility) PrepareMACSeq(_ uint16, mac net.HardwareAddr, macOnly bool
 }
 
 func TestAutoESIRestoredSequence(t *testing.T) {
-	port := sessionPort(t)
-	a := startSessionPE(t, port, 1, true, true)
+	a := startSessionPE(t, 0, 1, true, true)
 	b := startSessionPE(t, a.port, 2, false, false)
 	a.e.SetMACMobility(fakeMobility{adMAC.String(): 6})
 	seqs := fakeMobility{adMAC.String(): 5}
@@ -48,7 +47,7 @@ func TestAutoESIRestoredSequence(t *testing.T) {
 }
 
 func TestAutoESIInstalledSequence(t *testing.T) {
-	a := startSessionPE(t, sessionPort(t), 1, true, true)
+	a := startSessionPE(t, 0, 1, true, true)
 	b := startSessionPE(t, a.port, 2, true, false)
 	a.e.SetMACMobility(fakeMobility{adMAC.String(): 6})
 	seqs := fakeMobility{adMAC.String(): 3}
@@ -67,7 +66,7 @@ func TestAutoESIInstalledSequence(t *testing.T) {
 // A first learn during fallback has no previous publication. The
 // automatic circuit still needs to advance past the peer's sequence.
 func TestAutoESIFirstLearnInFallback(t *testing.T) {
-	a := startSessionPE(t, sessionPort(t), 1, true, true)
+	a := startSessionPE(t, 0, 1, true, true)
 	b := startSessionPE(t, a.port, 2, true, false)
 	dup := evpnTestBinding()
 	dup.VRFName, dup.RD = "evi101", "10.0.0.2:100"

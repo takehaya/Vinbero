@@ -16,33 +16,37 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
-// grPorts are the loopback ports of one graceful restart test: a restarted
-// speaker listens on the same port again.
-type grPorts struct {
-	helper    int32 // the neighbor: plain gobgp, acting as helper
-	restarter int32 // the Vinbero speaker under test
-}
-
-func newGRPorts(t *testing.T) grPorts {
-	return grPorts{helper: gobgp.FreePort(t), restarter: gobgp.FreePort(t)}
+// Restarting on a different port would strand the helper on its old
+// target. On a bind conflict, let the subtest clean up both ends before
+// trying the same restart with a fresh port.
+func withRestartPort(t *testing.T, run func(*testing.T, int32) error) {
+	t.Helper()
+	bgptest.Listen(t, 0, func(port int32) error {
+		var err error
+		if !t.Run("restart", func(t *testing.T) { err = run(t, port) }) {
+			t.FailNow()
+		}
+		return err
+	})
 }
 
 var vpnv4Family = &gobgpapi.Family{Afi: gobgpapi.Family_AFI_IP, Safi: gobgpapi.Family_SAFI_MPLS_VPN}
 
 // startHelper runs a plain gobgp that dials the Vinbero speaker on
-// ports.restarter, with graceful restart for VPNv4 when gr is set. Its
+// port, with graceful restart for VPNv4 when gr is set. Its
 // ConnectRetry is short so it reconnects quickly after the speaker restarts.
-func startHelper(t *testing.T, ports grPorts, gr bool) *gobgpsrv.BgpServer {
+func startHelper(t *testing.T, port int32, gr bool) *gobgpsrv.BgpServer {
 	t.Helper()
 	ctx := context.Background()
 	s := gobgpsrv.NewBgpServer()
 	go s.Serve()
 	t.Cleanup(s.Stop)
 	if err := s.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: ports.helper},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("helper StartBgp: %v", err)
 	}
@@ -50,7 +54,7 @@ func startHelper(t *testing.T, ports grPorts, gr bool) *gobgpsrv.BgpServer {
 	peer := &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: uint32(ports.restarter), LocalAddress: "127.0.0.1",
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(port), LocalAddress: "127.0.0.1",
 		},
 		Timers:   &gobgpapi.Timers{Config: &gobgpapi.TimersConfig{ConnectRetry: 1, HoldTime: 30, KeepaliveInterval: 10}},
 		AfiSafis: []*gobgpapi.AfiSafi{afi},
@@ -67,13 +71,11 @@ func startHelper(t *testing.T, ports grPorts, gr bool) *gobgpsrv.BgpServer {
 
 // startSpeaker starts a Vinbero speaker without its neighbor, so a test can
 // subscribe first, as the daemon does.
-func startSpeaker(t *testing.T, ports grPorts) *gobgp.Session {
+func startSpeaker(t *testing.T) (*gobgp.Session, int32) {
 	t.Helper()
 	s := gobgp.NewSession(zap.NewNop())
-	if err := s.Start(context.Background(), bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: ports.restarter}); err != nil {
-		t.Fatalf("speaker Start: %v", err)
-	}
-	return s
+	port := bgptest.Start(t, context.Background(), s, 65002, "10.0.0.2")
+	return s, port
 }
 
 func addHelperPeer(t *testing.T, s *gobgp.Session, gr *bgp.GracefulRestart) {
@@ -143,9 +145,9 @@ func stopSpeaker(t *testing.T, s *gobgp.Session) {
 // NOTIFICATION, and the neighbor removes the speaker's routes at once, as it
 // always has.
 func TestStopWithoutGracefulRestartWithdraws(t *testing.T) {
-	ports := newGRPorts(t)
-	sp := startSpeaker(t, ports)
-	h := startHelper(t, ports, true)
+	sp, port := startSpeaker(t)
+	t.Cleanup(func() { _ = sp.Stop(context.Background()) })
+	h := startHelper(t, port, true)
 	addHelperPeer(t, sp, nil)
 	waitHelperEstablished(t, h)
 	if err := sp.Advertise(context.Background(), speakerRoute("10.1.0.0/24")); err != nil {
@@ -168,11 +170,18 @@ func TestStopWithoutGracefulRestartWithdraws(t *testing.T) {
 // one of them again; the neighbor keeps that one throughout and removes the
 // other once the restarted speaker's End-of-RIB arrives.
 func TestGracefulRestartKeepsRoutesAcrossRestart(t *testing.T) {
+	withRestartPort(t, checkGracefulRestart)
+}
+
+func checkGracefulRestart(t *testing.T, port int32) error {
 	ctx := context.Background()
 	gr := &bgp.GracefulRestart{RestartTimeSec: 120, Families: []bgp.Family{bgp.FamilyVPNv4}}
-	ports := newGRPorts(t)
-	sp := startSpeaker(t, ports)
-	h := startHelper(t, ports, true)
+	sp := gobgp.NewSession(zap.NewNop())
+	if err := sp.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: port}); err != nil {
+		return err
+	}
+	t.Cleanup(func() { _ = sp.Stop(ctx) })
+	h := startHelper(t, port, true)
 	addHelperPeer(t, sp, gr)
 	waitHelperEstablished(t, h)
 	for _, p := range []string{"10.1.0.0/24", "10.2.0.0/24"} {
@@ -194,7 +203,10 @@ func TestGracefulRestartKeepsRoutesAcrossRestart(t *testing.T) {
 		t.Fatalf("helper holds %v while the speaker is down, want both routes stale", paths)
 	}
 
-	restarted := startSpeaker(t, ports)
+	restarted := gobgp.NewSession(zap.NewNop())
+	if err := restarted.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: port}); err != nil {
+		return err
+	}
 	t.Cleanup(func() { _ = restarted.Stop(ctx) })
 	if err := restarted.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
 		t.Fatalf("Advertise after restart: %v", err)
@@ -216,6 +228,7 @@ func TestGracefulRestartKeepsRoutesAcrossRestart(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	return nil
 }
 
 // eventLog records what a subscription delivered, in order.
@@ -246,14 +259,13 @@ func (l *eventLog) snapshot() []string {
 // the neighbor's End-of-RIB marker.
 func TestSubscribeDeliversEndOfRIBAfterRoutes(t *testing.T) {
 	ctx := context.Background()
-	ports := newGRPorts(t)
-	h := startHelper(t, ports, true)
+	sp, port := startSpeaker(t)
+	t.Cleanup(func() { _ = sp.Stop(ctx) })
+	h := startHelper(t, port, true)
 	const routes = 20
 	for i := range routes {
 		addHelperRoute(t, h, fmt.Sprintf("10.9.%d.0/24", i))
 	}
-	sp := startSpeaker(t, ports)
-	t.Cleanup(func() { _ = sp.Stop(ctx) })
 	var log eventLog
 	cancel, err := sp.Subscribe("", log.handle)
 	if err != nil {
@@ -372,11 +384,18 @@ func helperSeesGRFlags(t *testing.T, h *gobgpsrv.BgpServer) (restart, forwarding
 // the OPEN (RFC 4724 Section 4.2) and get them back only at the end of the
 // deferral.
 func TestGracefulRestartKeepsRoutesOverDynamicNeighbor(t *testing.T) {
+	withRestartPort(t, checkDynamicRestart)
+}
+
+func checkDynamicRestart(t *testing.T, port int32) error {
 	ctx := context.Background()
 	gr := &bgp.GracefulRestart{RestartTimeSec: 6, Families: []bgp.Family{bgp.FamilyVPNv4}}
-	ports := newGRPorts(t)
-	sp := startSpeaker(t, ports)
-	h := startHelper(t, ports, true)
+	sp := gobgp.NewSession(zap.NewNop())
+	if err := sp.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: port}); err != nil {
+		return err
+	}
+	t.Cleanup(func() { _ = sp.Stop(ctx) })
+	h := startHelper(t, port, true)
 	addHelperRange(t, sp, gr.Clone())
 	waitHelperEstablished(t, h)
 	if err := sp.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
@@ -392,7 +411,10 @@ func TestGracefulRestartKeepsRoutesOverDynamicNeighbor(t *testing.T) {
 		return stale
 	})
 
-	restarted := startSpeaker(t, ports)
+	restarted := gobgp.NewSession(zap.NewNop())
+	if err := restarted.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: port}); err != nil {
+		return err
+	}
 	t.Cleanup(func() { _ = restarted.Stop(ctx) })
 	if err := restarted.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
 		t.Fatalf("Advertise after restart: %v", err)
@@ -422,6 +444,7 @@ func TestGracefulRestartKeepsRoutesOverDynamicNeighbor(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	return nil
 }
 
 // A neighbor added late with the restart flag of the boot configuration (an
@@ -442,10 +465,9 @@ func TestGracefulRestartLateNeighborKeepsWithdrawals(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			gr := &bgp.GracefulRestart{RestartTimeSec: 60, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
-			ports := newGRPorts(t)
-			sp := startSpeaker(t, ports)
+			sp, port := startSpeaker(t)
 			t.Cleanup(func() { _ = sp.Stop(ctx) })
-			h := startHelper(t, ports, true)
+			h := startHelper(t, port, true)
 			if err := sp.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
 				t.Fatalf("Advertise: %v", err)
 			}
@@ -481,10 +503,9 @@ func TestGracefulRestartLateNeighborKeepsWithdrawals(t *testing.T) {
 func TestGracefulRestartDoesNotWaitForShutDownNeighbor(t *testing.T) {
 	ctx := context.Background()
 	gr := &bgp.GracefulRestart{RestartTimeSec: 60, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
-	ports := newGRPorts(t)
-	sp := startSpeaker(t, ports)
+	sp, port := startSpeaker(t)
 	t.Cleanup(func() { _ = sp.Stop(ctx) })
-	h := startHelper(t, ports, true)
+	h := startHelper(t, port, true)
 	if err := sp.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
 		t.Fatalf("Advertise: %v", err)
 	}

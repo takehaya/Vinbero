@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/evpn"
 )
@@ -22,14 +23,14 @@ var evpnFamily = &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi
 
 // startEVPNReceiver starts a plain GoBGP that peers with 127.0.0.1:txPort and
 // negotiates EVPN. It stands for any remote node running GoBGP.
-func startEVPNReceiver(t *testing.T, listen, txPort int32) *gobgpsrv.BgpServer {
+func startEVPNReceiver(t *testing.T, txPort int32) *gobgpsrv.BgpServer {
 	t.Helper()
 	ctx := context.Background()
 	rx := gobgpsrv.NewBgpServer()
 	go rx.Serve()
 	t.Cleanup(func() { rx.Stop() })
 	if err := rx.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: listen},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("receiver StartBgp: %v", err)
 	}
@@ -66,12 +67,8 @@ func peerState(rx *gobgpsrv.BgpServer) gobgpapi.PeerState_SessionState {
 // This is what keeps the validation from being stricter than needed.
 func TestE2E_ValidESIsAreAcceptedByReceiver(t *testing.T) {
 	ctx := context.Background()
-	esiTxPort := gobgp.FreePort(t) // the Vinbero speaker (gobgp.Session)
-	esiRxPort := gobgp.FreePort(t) // the receiving plain GoBGP
 	tx := gobgp.NewSession(zap.NewNop())
-	if err := tx.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: esiTxPort}); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	esiTxPort := bgptest.Start(t, ctx, tx, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = tx.Stop(ctx) })
 	if err := tx.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001, HoldTimeSec: 90, KeepaliveSec: 30,
@@ -79,7 +76,7 @@ func TestE2E_ValidESIsAreAcceptedByReceiver(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddPeer: %v", err)
 	}
-	rx := startEVPNReceiver(t, esiRxPort, esiTxPort)
+	rx := startEVPNReceiver(t, esiTxPort)
 	waitSessionEstablished(t, tx, rx)
 
 	esis := map[string][evpn.ESILen]byte{
@@ -129,9 +126,8 @@ func TestE2E_ValidESIsAreAcceptedByReceiver(t *testing.T) {
 // route never leaves the process.
 func TestE2E_InvalidESIIsNotSent(t *testing.T) {
 	ctx := context.Background()
-	esiTxPort := gobgp.FreePort(t)
 	tx := gobgp.NewSession(zap.NewNop())
-	if err := tx.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: esiTxPort}); err != nil {
+	if err := tx.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: -1}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = tx.Stop(ctx) })
@@ -155,15 +151,14 @@ func TestE2E_InvalidESIIsNotSent(t *testing.T) {
 // (EthernetSegmentIdentifier.DecodeFromBytes). The route is never accepted.
 func TestE2E_ReceiverRejectsNonzeroReservedOctet(t *testing.T) {
 	ctx := context.Background()
-	esiTxPort, esiRxPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	txSrv := gobgpsrv.NewBgpServer()
 	go txSrv.Serve()
 	t.Cleanup(func() { txSrv.Stop() })
-	if err := txSrv.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65002, RouterId: "10.0.0.2", ListenPort: esiTxPort},
-	}); err != nil {
-		t.Fatalf("StartBgp: %v", err)
-	}
+	esiTxPort := bgptest.Listen(t, 0, func(port int32) error {
+		return txSrv.StartBgp(ctx, &gobgpapi.StartBgpRequest{
+			Global: &gobgpapi.Global{Asn: 65002, RouterId: "10.0.0.2", ListenPort: port},
+		})
+	})
 	if err := txSrv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf:     &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65001},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{Family: evpnFamily}}},
@@ -173,7 +168,7 @@ func TestE2E_ReceiverRejectsNonzeroReservedOctet(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("AddPeer: %v", err)
 	}
-	rx := startEVPNReceiver(t, esiRxPort, esiTxPort)
+	rx := startEVPNReceiver(t, esiTxPort)
 	waitFor(t, "session established", 30*time.Second, func() bool {
 		return peerState(rx) == gobgpapi.PeerState_SESSION_STATE_ESTABLISHED
 	})

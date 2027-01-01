@@ -10,6 +10,7 @@ import (
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 // setImportReject puts (reject) or removes the import reject of neighbor
@@ -53,10 +54,8 @@ func adjInCount(s *Session, neighbor string, rf gobgppkt.Family) int {
 // doSoftResetIn no reset is done and the need is reported.
 func TestUpdatePeerDoesTheSoftResetInItIsAskedFor(t *testing.T) {
 	ctx := context.Background()
-	port1 := policyFreePort(t)
-	port2 := policyFreePort(t)
-	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", port1, true)
-	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", port2, true)
+	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", bgptest.Candidate(t), true)
+	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", bgptest.Candidate(t), true)
 	addTestIPv4Path(t, s1, "10.10.0.0/24", "192.0.2.1", nil)
 	setImportReject(t, s2, "127.0.0.1", true)
 
@@ -65,23 +64,20 @@ func TestUpdatePeerDoesTheSoftResetInItIsAskedFor(t *testing.T) {
 		Passive: true, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
 		Families: []bgp.Family{bgp.FamilyIPv4Unicast},
 	}
+
+	if err := s2.AddPeer(ctx, p2); err != nil {
+		t.Fatalf("s2.AddPeer: %v", err)
+	}
+	port2 := listenDeferred(t, ctx, s2)
 	p1 := bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65102, RemotePort: uint16(port2),
 		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
 		Families: []bgp.Family{bgp.FamilyIPv4Unicast},
 	}
-	if err := s2.AddPeer(ctx, p2); err != nil {
-		t.Fatalf("s2.AddPeer: %v", err)
-	}
-	if err := s2.StartListening(ctx); err != nil {
-		t.Fatalf("s2.StartListening: %v", err)
-	}
 	if err := s1.AddPeer(ctx, p1); err != nil {
 		t.Fatalf("s1.AddPeer: %v", err)
 	}
-	if err := s1.StartListening(ctx); err != nil {
-		t.Fatalf("s1.StartListening: %v", err)
-	}
+	listenDeferred(t, ctx, s1)
 	waitPeerState(t, s2, "127.0.0.1", "established", 10*time.Second)
 	waitCond(t, "the route in s2's Adj-RIB-In", 10*time.Second, func() bool {
 		return adjInCount(s2, "127.0.0.1", gobgppkt.RF_IPv4_UC) > 0

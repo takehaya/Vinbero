@@ -17,6 +17,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -37,6 +38,7 @@ type evpnUSIDPeer struct {
 	exp     *export.EVPNExporter
 	applier *apply.Applier
 	session *gobgp.Session
+	port    int32
 	locBase [16]byte
 }
 
@@ -44,7 +46,6 @@ func startEVPNUSIDPeer(
 	t *testing.T,
 	asn uint32,
 	routerID string,
-	listenPort int32,
 	loc locator.Locator,
 	bdID uint16,
 	rt string,
@@ -88,11 +89,7 @@ func startEVPNUSIDPeer(
 	applier := apply.NewApplier(mapOps, locMgr, vm, noFIB{}, loc.Name, asn, zap.NewNop())
 
 	sess := gobgp.NewSession(zap.NewNop())
-	if err := sess.Start(ctx, bgp.GlobalConfig{
-		LocalASN: asn, RouterID: routerID, ListenPort: listenPort,
-	}); err != nil {
-		t.Fatalf("session Start: %v", err)
-	}
+	listenPort := bgptest.Start(t, ctx, sess, asn, routerID)
 	t.Cleanup(func() { _ = sess.Stop(ctx) })
 	subscribeE2E(t, sess, func(ev bgp.RouteEvent) {
 		if ev.Source.IsLocal() {
@@ -111,6 +108,7 @@ func startEVPNUSIDPeer(
 		exp:     exp,
 		applier: applier,
 		session: sess,
+		port:    listenPort,
 		locBase: loc.Prefix.Masked().Addr().As16(),
 	}
 }
@@ -246,9 +244,8 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pe1Port, pe2Port := gobgp.FreePort(t), gobgp.FreePort(t)
-			pe1 := startEVPNUSIDPeer(t, 65001, "10.0.1.1", pe1Port, tc.loc1, tc.bdID, tc.rt, "2001:db8::1")
-			pe2 := startEVPNUSIDPeer(t, 65002, "10.0.1.2", pe2Port, tc.loc2, tc.bdID, tc.rt, "2001:db8::2")
+			pe1 := startEVPNUSIDPeer(t, 65001, "10.0.1.1", tc.loc1, tc.bdID, tc.rt, "2001:db8::1")
+			pe2 := startEVPNUSIDPeer(t, 65002, "10.0.1.2", tc.loc2, tc.bdID, tc.rt, "2001:db8::2")
 
 			if err := pe1.session.AddPeer(ctx, bgp.PeerConfig{
 				Neighbor: "127.0.0.2", LocalAddress: "127.0.0.1", PeerASN: 65002,
@@ -258,7 +255,7 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 				t.Fatalf("PE1 AddPeer: %v", err)
 			}
 			if err := pe2.session.AddPeer(ctx, bgp.PeerConfig{
-				Neighbor: "127.0.0.1", LocalAddress: "127.0.0.2", RemotePort: uint16(pe1Port),
+				Neighbor: "127.0.0.1", LocalAddress: "127.0.0.2", RemotePort: uint16(pe1.port),
 				PeerASN: 65001, HoldTimeSec: 90, KeepaliveSec: 30,
 				Families: []bgp.Family{bgp.FamilyEVPN},
 			}); err != nil {

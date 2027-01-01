@@ -10,6 +10,7 @@ import (
 	"net"
 	"os/exec"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -468,6 +469,39 @@ func transferGROBursts(t *testing.T, conn, peer net.Conn, data []byte, forget fu
 		}
 	}
 	return got
+}
+
+type groBurstWriter struct {
+	net.Conn
+	writes int
+}
+
+func (c *groBurstWriter) Write(p []byte) (int, error) {
+	c.writes++
+	return c.Conn.Write(p)
+}
+
+// Let any runnable writer reach the pipe while neighbour deletion is
+// blocked, as it can be on RTNL. Only earlier bursts may have started.
+func TestGROBurstsWaitForNeighbourDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer func() { _ = conn.Close() }()
+		defer func() { _ = peer.Close() }()
+		writer := &groBurstWriter{Conn: conn}
+		deletions := 0
+		forget := func() {
+			synctest.Wait()
+			if writer.writes != deletions {
+				t.Fatalf("%d writes after %d completed deletions", writer.writes, deletions)
+			}
+			deletions++
+		}
+		transferGROBursts(t, writer, peer, make([]byte, 2<<20), forget, func() string { return "" })
+		if deletions < 2 || writer.writes != deletions {
+			t.Fatalf("got %d writes and %d deletions, want a deletion before each burst", writer.writes, deletions)
+		}
+	})
 }
 
 // dump describes the fixture for a failure message: the non-zero counters

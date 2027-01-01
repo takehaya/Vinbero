@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 func mpCaps(fs ...gobgppkt.Family) []gobgppkt.ParameterCapabilityInterface {
@@ -170,8 +171,7 @@ func TestSessionWarnsWhenPeerLacksExtendedNexthop(t *testing.T) {
 			ctx := context.Background()
 			core, logs := observer.New(zapcore.WarnLevel)
 			s := NewSession(zap.New(core))
-			port := policyFreePort(t)
-			if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65101, RouterID: "192.0.2.1", ListenPort: port, DeferListen: true}); err != nil {
+			if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65101, RouterID: "192.0.2.1", ListenPort: bgptest.Candidate(t), DeferListen: true}); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = s.Stop(context.Background()) })
@@ -181,9 +181,7 @@ func TestSessionWarnsWhenPeerLacksExtendedNexthop(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.StartListening(ctx); err != nil {
-				t.Fatal(err)
-			}
+			port := listenDeferred(t, ctx, s)
 			caps := mpCaps(gobgppkt.RF_IPv4_VPN, gobgppkt.RF_IPv6_VPN)
 			if withENHE {
 				caps = append(caps, enheCap(gobgppkt.RF_IPv4_VPN))

@@ -21,6 +21,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/auth"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
@@ -28,28 +29,17 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	port1, port2 := freePort(t), freePort(t)
 	s1 := NewSession(zap.NewNop())
 	s2 := NewSession(zap.NewNop())
-	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65101, RouterID: "192.0.2.1", ListenPort: port1, DeferListen: true}); err != nil {
+	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65101, RouterID: "192.0.2.1", ListenPort: bgptest.Candidate(t), DeferListen: true}); err != nil {
 		t.Fatalf("s1.Start: %v", err)
 	}
 	defer func() { _ = s1.Stop(context.Background()) }()
-	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65102, RouterID: "192.0.2.2", ListenPort: port2, DeferListen: true}); err != nil {
+	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65102, RouterID: "192.0.2.2", ListenPort: bgptest.Candidate(t), DeferListen: true}); err != nil {
 		t.Fatalf("s2.Start: %v", err)
 	}
 	defer func() { _ = s2.Stop(context.Background()) }()
 
-	p1 := bgp.PeerConfig{
-		Neighbor:        "127.0.0.1",
-		PeerASN:         65102,
-		Description:     "initial-desc",
-		RemotePort:      uint16(port2),
-		HoldTimeSec:     30,
-		KeepaliveSec:    10,
-		ConnectRetrySec: 1,
-		Families:        []bgp.Family{bgp.FamilyIPv6Unicast},
-	}
 	p2 := bgp.PeerConfig{
 		Neighbor:        "127.0.0.1",
 		PeerASN:         65101,
@@ -63,15 +53,21 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 	if err := s2.AddPeer(ctx, p2); err != nil {
 		t.Fatalf("s2.AddPeer: %v", err)
 	}
-	if err := s2.StartListening(ctx); err != nil {
-		t.Fatalf("s2.StartListening: %v", err)
+	port2 := listenDeferred(t, ctx, s2)
+	p1 := bgp.PeerConfig{
+		Neighbor:        "127.0.0.1",
+		PeerASN:         65102,
+		Description:     "initial-desc",
+		RemotePort:      uint16(port2),
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 1,
+		Families:        []bgp.Family{bgp.FamilyIPv6Unicast},
 	}
 	if err := s1.AddPeer(ctx, p1); err != nil {
 		t.Fatalf("s1.AddPeer: %v", err)
 	}
-	if err := s1.StartListening(ctx); err != nil {
-		t.Fatalf("s1.StartListening: %v", err)
-	}
+	listenDeferred(t, ctx, s1)
 
 	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
 

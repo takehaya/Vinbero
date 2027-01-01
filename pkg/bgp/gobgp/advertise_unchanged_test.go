@@ -48,8 +48,7 @@ func TestAdvertisingAnUnchangedRouteSendsNothing(t *testing.T) {
 		}},
 	} {
 		t.Run(string(tc.family), func(t *testing.T) {
-			port := freePort(t)
-			s := startWithdrawSpeaker(t, port, []bgp.Family{tc.family})
+			s, port := startWithdrawSpeaker(t, []bgp.Family{tc.family})
 			nb := withdrawNeighbor(t, uint32(port), []*gobgpapi.Family{tc.api})
 			var (
 				mu   sync.Mutex

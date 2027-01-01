@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
@@ -23,15 +24,24 @@ import (
 func srpRTSender(t *testing.T) (*gobgp.Session, *gobgpsrv.BgpServer) {
 	t.Helper()
 	ctx := context.Background()
-	srpRTSenderPort, srpRTReceiverPort := gobgp.FreePort(t), gobgp.FreePort(t)
 
+	snd := gobgp.NewSession(zap.NewNop())
+	srpRTSenderPort := bgptest.Start(t, ctx, snd, 65000, "192.0.2.1")
+	t.Cleanup(func() { _ = snd.Stop(ctx) })
 	rcv := gobgpsrv.NewBgpServer()
 	go rcv.Serve()
 	t.Cleanup(rcv.Stop)
 	if err := rcv.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65000, RouterId: "192.0.2.2", ListenPort: srpRTReceiverPort},
+		Global: &gobgpapi.Global{Asn: 65000, RouterId: "192.0.2.2", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("receiver StartBgp: %v", err)
+	}
+	if err := snd.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor: "127.0.0.1", Passive: true, PeerASN: 65000,
+		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+		Families: []bgp.Family{bgp.FamilySRPolicyIPv6},
+	}); err != nil {
+		t.Fatalf("sender AddPeer: %v", err)
 	}
 	if err := rcv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf:      &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65000},
@@ -43,18 +53,6 @@ func srpRTSender(t *testing.T) (*gobgp.Session, *gobgpsrv.BgpServer) {
 		t.Fatalf("receiver AddPeer: %v", err)
 	}
 
-	snd := gobgp.NewSession(zap.NewNop())
-	if err := snd.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "192.0.2.1", ListenPort: srpRTSenderPort}); err != nil {
-		t.Fatalf("sender Start: %v", err)
-	}
-	t.Cleanup(func() { _ = snd.Stop(ctx) })
-	if err := snd.AddPeer(ctx, bgp.PeerConfig{
-		Neighbor: "127.0.0.1", RemotePort: uint16(srpRTReceiverPort), PeerASN: 65000,
-		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
-		Families: []bgp.Family{bgp.FamilySRPolicyIPv6},
-	}); err != nil {
-		t.Fatalf("sender AddPeer: %v", err)
-	}
 	waitSessionEstablished(t, snd, rcv)
 	return snd, rcv
 }
@@ -153,24 +151,26 @@ func TestSession_SRPolicyCarriesNoAdvertiseOrRouteTargets(t *testing.T) {
 // 4.2.2).
 func TestSession_ReceivedSRPolicyForAnotherHeadendIsMarked(t *testing.T) {
 	ctx := context.Background()
-	srpRTHeadendSenderPort, srpRTHeadendPort := gobgp.FreePort(t), gobgp.FreePort(t)
-	start := func(id string, port, peerPort int32) *gobgp.Session {
+	start := func(id string, peerPort int32) (*gobgp.Session, int32) {
 		t.Helper()
 		s := gobgp.NewSession(zap.NewNop())
-		if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: id, ListenPort: port}); err != nil {
-			t.Fatalf("Start %s: %v", id, err)
+		var port int32
+		if peerPort == 0 {
+			port = bgptest.Start(t, ctx, s, 65000, id)
+		} else if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: id, ListenPort: -1}); err != nil {
+			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = s.Stop(ctx) })
 		if err := s.AddPeer(ctx, bgp.PeerConfig{
-			Neighbor: "127.0.0.1", RemotePort: uint16(peerPort), PeerASN: 65000,
+			Neighbor: "127.0.0.1", Passive: peerPort == 0, RemotePort: uint16(peerPort), PeerASN: 65000,
 			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
 			Families: []bgp.Family{bgp.FamilySRPolicyIPv6},
 		}); err != nil {
 			t.Fatalf("AddPeer %s: %v", id, err)
 		}
-		return s
+		return s, port
 	}
-	headend := start("192.0.2.12", srpRTHeadendPort, srpRTHeadendSenderPort)
+	headend, srpRTHeadendPort := start("192.0.2.12", 0)
 	var mu sync.Mutex
 	live := map[uint32]bgp.CandidatePath{}
 	cancel, err := headend.Subscribe(bgp.FamilySRPolicyIPv6, func(ev bgp.RouteEvent) {
@@ -187,7 +187,7 @@ func TestSession_ReceivedSRPolicyForAnotherHeadendIsMarked(t *testing.T) {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	t.Cleanup(cancel)
-	snd := start("192.0.2.1", srpRTHeadendSenderPort, srpRTHeadendPort)
+	snd, _ := start("192.0.2.1", srpRTHeadendPort)
 	waitFor(t, "SR Policy session ESTABLISHED", 30*time.Second, func() bool {
 		peers, err := snd.Peers(ctx)
 		return err == nil && len(peers) == 1 && peers[0].SessionState == "established"

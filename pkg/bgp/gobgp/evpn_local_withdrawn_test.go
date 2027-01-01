@@ -15,6 +15,7 @@ import (
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 // localEVPNNLRIs lists the NLRIs of the EVPN paths srv originated itself.
@@ -53,10 +54,7 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 func peerWithRemoteEVPN(t *testing.T, s *Session) *gobgpsrv.BgpServer {
 	t.Helper()
 	ctx := context.Background()
-	mobilityRemotePort, mobilityLocalPort := freePort(t), freePort(t)
-	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: mobilityLocalPort}); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	mobilityLocalPort := bgptest.Start(t, ctx, s, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = s.Stop(ctx) })
 	if err := s.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001, HoldTimeSec: 90, KeepaliveSec: 30,
@@ -68,7 +66,7 @@ func peerWithRemoteEVPN(t *testing.T, s *Session) *gobgpsrv.BgpServer {
 	go remote.Serve()
 	t.Cleanup(remote.Stop)
 	if err := remote.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: mobilityRemotePort},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("remote StartBgp: %v", err)
 	}

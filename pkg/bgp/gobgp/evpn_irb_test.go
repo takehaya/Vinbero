@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 func TestDualTLVRT2_EncodeDecodeRoundTrip(t *testing.T) {
@@ -245,12 +246,9 @@ func TestDualTLVRT2_TwoSpeakerTCPAndSeparateWithdraw(t *testing.T) {
 		asn = 65100
 		mac = "02:aa:bb:cc:dd:01"
 	)
-	pe1Port, pe2Port, rrPort := freePort(t), freePort(t), freePort(t)
 
 	pe1 := NewSession(zap.NewNop())
-	if err := pe1.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: "10.1.0.1", ListenPort: pe1Port}); err != nil {
-		t.Fatalf("PE1 Start: %v", err)
-	}
+	pe1Port := bgptest.Start(t, ctx, pe1, asn, "10.1.0.1")
 	t.Cleanup(func() { _ = pe1.Stop(ctx) })
 	if err := pe1.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.3", PeerASN: asn, Passive: true,
@@ -260,9 +258,7 @@ func TestDualTLVRT2_TwoSpeakerTCPAndSeparateWithdraw(t *testing.T) {
 	}
 
 	pe2 := NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: "10.1.0.2", ListenPort: pe2Port}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	pe2Port := bgptest.Start(t, ctx, pe2, asn, "10.1.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.3", PeerASN: asn, Passive: true,
@@ -275,7 +271,7 @@ func TestDualTLVRT2_TwoSpeakerTCPAndSeparateWithdraw(t *testing.T) {
 	go rr.Serve()
 	t.Cleanup(func() { rr.Stop() })
 	if err := rr.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: asn, RouterId: "127.0.0.3", ListenPort: rrPort},
+		Global: &gobgpapi.Global{Asn: asn, RouterId: "127.0.0.3", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("RR StartBgp: %v", err)
 	}
