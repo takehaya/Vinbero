@@ -260,6 +260,10 @@ On an Ethernet Segment this requires `--auto-esi-routes`. A static remote entry 
 
 ### Local entries of the bridge and ageing
 
+At startup, the FDB watcher skips bridges in the state file with `bd_id` zero.
+If several records share a `bd_id`, it skips all of them.
+Correct the records and restart vinberod to restore learning on those bridges.
+
 In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto-advertisement turns it into RT2 routes.
 
 - The MACs of the bridge's ports and the bridge's own MAC are copied into `fdb_map` but are not advertised as RT2. Decapsulated frames are redirected to the bridge's transmit path, so they never reach the host. A MAC that the operator placed on a port, as with `bridge fdb add MAC dev tap0 master`, is advertised as RT2.

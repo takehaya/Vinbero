@@ -257,6 +257,10 @@ Ethernet Segment 上では `--auto-esi-routes` を有効にしてください。
 
 ### bridge の local エントリーと ageing
 
+起動時に FDB watcher は、状態ファイルのうち `bd_id` が 0 の bridge を監視対象から外します。
+同じ `bd_id` のレコードが複数ある場合も、該当する bridge をすべて監視対象から外します。
+その bridge での学習を再開するには、レコードを修正して vinberod を再起動してください。
+
 tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写し、EVPN 自動広告では RT2 として広告します。
 
 - bridge のポート自身の MAC と bridge 自身の MAC は `fdb_map` に写しますが、RT2 にはしません。decap したフレームは bridge の送信経路へ redirect されるため、ホストには届かないからです。一方、`bridge fdb add MAC dev tap0 master` のように運用者がポートへ設定した MAC は RT2 にします。
