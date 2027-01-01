@@ -291,11 +291,15 @@ func (e *EVPNExporter) repairMissing(bd uint16, st *bdState, candidate repairKey
 	if !ok {
 		return
 	}
+	record, ok := e.prepareMACSeqLocked(bd, key, origin)
+	if !ok {
+		return
+	}
 	seq, added, err := r.RestoreMAC(route, physical, missing)
 	if err != nil {
 		e.logPushErrorLocked(st, key, "restore local RT2", err, zap.String("mac", key.MAC))
 	} else if added {
-		sent[key] = e.restoredOriginLocked(bd, key, origin, seq)
+		sent[key] = origin.restoredOriginLocked(record, seq)
 		delete(st.refused, key)
 	}
 }

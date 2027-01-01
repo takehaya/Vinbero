@@ -1105,26 +1105,27 @@ func (e *EVPNExporter) macPublicationLocked(key bgp.EVPNMACKey) (uint16, *bdStat
 	return id, owner
 }
 
-// A peer on the same segment may have advanced the sequence during
-// suppression. Keep the current local learn in step with the installed
-// RT2, including a takeover that originally had sequence zero.
-func (e *EVPNExporter) restoredOriginLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin, seq uint32) rt2Origin {
-	if seq <= origin.seq {
-		return origin
+// Capture the write-back before entering GoBGP. A first learn can be
+// advertised without a claim to update.
+func (e *EVPNExporter) prepareMACSeqLocked(bd uint16, key bgp.EVPNMACKey, origin rt2Origin) (func(uint32) bool, bool) {
+	source, ok := e.mobility.(interface {
+		PrepareMACSeq(uint16, net.HardwareAddr, uint32) (func(uint32) bool, bool)
+	})
+	if !ok {
+		return nil, true
 	}
 	mac, err := net.ParseMAC(key.MAC)
 	if err != nil {
-		return origin
+		return nil, false
 	}
-	if recorder, ok := e.mobility.(interface {
-		RecordRestoredMACSeq(uint16, net.HardwareAddr, uint32, uint32)
-	}); ok {
-		recorder.RecordRestoredMACSeq(bd, mac, origin.seq, seq)
-		if e.mobility.LocalMACSeq(bd, mac) == seq {
-			origin.seq = seq
-		}
+	return source.PrepareMACSeq(bd, mac, origin.seq)
+}
+
+func (o rt2Origin) restoredOriginLocked(record func(uint32) bool, seq uint32) rt2Origin {
+	if seq > o.seq && record != nil && record(seq) {
+		o.seq = seq
 	}
-	return origin
+	return o
 }
 
 func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt2Origin) bgp.EVPNRoute {
@@ -1145,17 +1146,21 @@ func (e *EVPNExporter) macRouteLocked(st *bdState, key bgp.EVPNMACKey, origin rt
 	}
 }
 
-// Ordinary learns use AddPath. Only the automatic export and its
-// last rewrite to ESI zero have segment-specific sequence semantics.
+// A takeover can cross a newer peer route. Let GoBGP raise the
+// MAC-only sequence under its MAC lock, even on a plain port.
 func (e *EVPNExporter) pushMACLocked(bd uint16, key bgp.EVPNMACKey, r bgp.EVPNRoute, segment bool, was, origin rt2Origin) (rt2Origin, error) {
 	if push, ok := e.evpn.(interface {
 		PushSegmentMAC(bgp.EVPNRoute) (uint32, error)
-	}); ok && (segment || was.esi != (esiID{})) {
+	}); ok && (segment || was.esi != (esiID{}) || key.IPAddr == "" && origin.seq > 0) {
+		record, ok := e.prepareMACSeqLocked(bd, key, origin)
+		if !ok {
+			return origin, errors.New("remote MAC replacing local FDB entry")
+		}
 		seq, err := push.PushSegmentMAC(r)
 		if err != nil {
 			return origin, err
 		}
-		return e.restoredOriginLocked(bd, key, origin, seq), nil
+		return origin.restoredOriginLocked(record, seq), nil
 	}
 	return origin, e.evpn.PushEVPNMac(context.Background(), r)
 }
