@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
@@ -30,16 +31,9 @@ func TestListRoutes_PeerLearnedOnlyAndLocalOriginSkipped(t *testing.T) {
 		t.Fatalf("ListRoutes before Start: err = %v, want ErrSessionNotStarted", err)
 	}
 
-	listerPE1ListenPort := gobgp.FreePort(t) // remote PE (RT2 source, plain gobgp)
-	listerPE2ListenPort := gobgp.FreePort(t) // Vinbero PE (the ListRoutes side)
-
 	// PE2: the Vinbero session under test.
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: listerPE2ListenPort,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	listerPE2ListenPort := bgptest.Start(t, ctx, pe2, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001,
@@ -67,7 +61,7 @@ func TestListRoutes_PeerLearnedOnlyAndLocalOriginSkipped(t *testing.T) {
 	go pe1.Serve()
 	t.Cleanup(func() { pe1.Stop() })
 	if err := pe1.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: listerPE1ListenPort},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("PE1 StartBgp: %v", err)
 	}

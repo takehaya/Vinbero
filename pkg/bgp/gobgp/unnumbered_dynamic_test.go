@@ -20,6 +20,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/auth"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/fib"
 )
 
@@ -369,23 +370,16 @@ func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
 	}
 }
 
-func freeLocalTCPPort(t *testing.T) int {
-	t.Helper()
-	return int(freePort(t))
-}
-
 func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {
 	ctx := context.Background()
-	port1 := freeLocalTCPPort(t)
-	port2 := freeLocalTCPPort(t)
 
 	s1 := NewSession(zap.NewNop())
 	s2 := NewSession(zap.NewNop())
-	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65401, RouterID: "198.51.100.1", ListenPort: int32(port1), DeferListen: true}); err != nil {
+	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65401, RouterID: "198.51.100.1", ListenPort: bgptest.Candidate(t), DeferListen: true}); err != nil {
 		t.Fatalf("s1.Start: %v", err)
 	}
 	defer func() { _ = s1.Stop(ctx) }()
-	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65402, RouterID: "198.51.100.2", ListenPort: int32(port2), DeferListen: true}); err != nil {
+	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65402, RouterID: "198.51.100.2", ListenPort: bgptest.Candidate(t), DeferListen: true}); err != nil {
 		t.Fatalf("s2.Start: %v", err)
 	}
 	defer func() { _ = s2.Stop(ctx) }()
@@ -410,9 +404,7 @@ func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("s1.AddPeer: %v", err)
 	}
-	if err := s1.StartListening(ctx); err != nil {
-		t.Fatalf("s1.StartListening: %v", err)
-	}
+	port1 := listenDeferred(t, ctx, s1)
 
 	if err := s2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor:        "127.0.0.1",
@@ -425,9 +417,7 @@ func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("s2.AddPeer: %v", err)
 	}
-	if err := s2.StartListening(ctx); err != nil {
-		t.Fatalf("s2.StartListening: %v", err)
-	}
+	listenDeferred(t, ctx, s2)
 
 	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
 
@@ -651,12 +641,8 @@ func TestDynamicNeighborGhostPeerDoesNotLockOutCap(t *testing.T) {
 	// 2. Live GoBGP loopback test: TCP connect-then-close ghost from 127.0.0.2 must not
 	// lock out a subsequent legitimate dynamic BGP client from 127.0.0.3 with max_dynamic_peers=1.
 	ctx := context.Background()
-	hubPort := freeLocalTCPPort(t)
-	clientPort := freeLocalTCPPort(t)
 	hub := NewSession(zap.NewNop())
-	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65450, RouterID: "198.51.100.50", ListenPort: int32(hubPort)}); err != nil {
-		t.Fatalf("hub.Start: %v", err)
-	}
+	hubPort := bgptest.Start(t, ctx, hub, 65450, "198.51.100.50")
 	defer func() { _ = hub.Stop(ctx) }()
 	if err := hub.PutPeerGroup(ctx, bgp.PeerGroupConfig{
 		Name:                "pg-ghost",
@@ -714,7 +700,7 @@ func TestDynamicNeighborGhostPeerDoesNotLockOutCap(t *testing.T) {
 
 	// Connect legitimate BGP client from 127.0.0.3; it must reach ESTABLISHED.
 	client := NewSession(zap.NewNop())
-	if err := client.Start(ctx, bgp.GlobalConfig{LocalASN: 65453, RouterID: "198.51.100.53", ListenPort: int32(clientPort)}); err != nil {
+	if err := client.Start(ctx, bgp.GlobalConfig{LocalASN: 65453, RouterID: "198.51.100.53", ListenPort: -1}); err != nil {
 		t.Fatalf("client.Start: %v", err)
 	}
 	defer func() { _ = client.Stop(ctx) }()
@@ -1377,16 +1363,14 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 
 func TestPeerGroupMemberEmptyPolicyOverrideSurvivesAddAndUpdate(t *testing.T) {
 	ctx := context.Background()
-	port1 := freeLocalTCPPort(t)
-	port2 := freeLocalTCPPort(t)
 
 	s1 := NewSession(zap.NewNop())
 	s2 := NewSession(zap.NewNop())
-	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65461, RouterID: "198.51.100.61", ListenPort: int32(port1), DeferListen: true}); err != nil {
+	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65461, RouterID: "198.51.100.61", ListenPort: bgptest.Candidate(t), DeferListen: true}); err != nil {
 		t.Fatalf("s1.Start: %v", err)
 	}
 	defer func() { _ = s1.Stop(ctx) }()
-	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65462, RouterID: "198.51.100.62", ListenPort: int32(port2), DeferListen: true}); err != nil {
+	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65462, RouterID: "198.51.100.62", ListenPort: bgptest.Candidate(t), DeferListen: true}); err != nil {
 		t.Fatalf("s2.Start: %v", err)
 	}
 	defer func() { _ = s2.Stop(ctx) }()
@@ -1429,9 +1413,7 @@ func TestPeerGroupMemberEmptyPolicyOverrideSurvivesAddAndUpdate(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("s1.AddPeer: %v", err)
 	}
-	if err := s1.StartListening(ctx); err != nil {
-		t.Fatalf("s1.StartListening: %v", err)
-	}
+	port1 := listenDeferred(t, ctx, s1)
 
 	if err := s2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor:        "127.0.0.1",
@@ -1444,9 +1426,7 @@ func TestPeerGroupMemberEmptyPolicyOverrideSurvivesAddAndUpdate(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("s2.AddPeer: %v", err)
 	}
-	if err := s2.StartListening(ctx); err != nil {
-		t.Fatalf("s2.StartListening: %v", err)
-	}
+	listenDeferred(t, ctx, s2)
 
 	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
 
@@ -1633,14 +1613,9 @@ func TestPeerGroupMemberAddPathsReceiveWithoutGR(t *testing.T) {
 
 func TestDeleteDynamicNeighborDisconnectsAdmittedPeersAndAllowsGroupDelete(t *testing.T) {
 	ctx := context.Background()
-	hubPort := freeLocalTCPPort(t)
-	c1Port := freeLocalTCPPort(t)
-	c2Port := freeLocalTCPPort(t)
 
 	hub := NewSession(zap.NewNop())
-	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65470, RouterID: "198.51.100.70", ListenPort: int32(hubPort)}); err != nil {
-		t.Fatalf("hub.Start: %v", err)
-	}
+	hubPort := bgptest.Start(t, ctx, hub, 65470, "198.51.100.70")
 	defer func() { _ = hub.Stop(ctx) }()
 
 	if err := hub.PutPeerGroup(ctx, bgp.PeerGroupConfig{
@@ -1670,9 +1645,9 @@ func TestDeleteDynamicNeighborDisconnectsAdmittedPeersAndAllowsGroupDelete(t *te
 		t.Fatalf("hub.AddDynamicNeighbor /32: %v", err)
 	}
 
-	startClient := func(asn uint32, localIP string, port int) *Session {
+	startClient := func(asn uint32, localIP string) *Session {
 		c := NewSession(zap.NewNop())
-		if err := c.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: localIP, ListenPort: int32(port)}); err != nil {
+		if err := c.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: localIP, ListenPort: -1}); err != nil {
 			t.Fatalf("client %s Start: %v", localIP, err)
 		}
 		t.Cleanup(func() { _ = c.Stop(ctx) })
@@ -1691,8 +1666,8 @@ func TestDeleteDynamicNeighborDisconnectsAdmittedPeersAndAllowsGroupDelete(t *te
 		return c
 	}
 
-	c1 := startClient(65471, "127.0.0.11", c1Port)
-	c2 := startClient(65472, "127.0.0.12", c2Port)
+	c1 := startClient(65471, "127.0.0.11")
+	c2 := startClient(65472, "127.0.0.12")
 	waitPeerState(t, hub, "127.0.0.11", "established", 10*time.Second)
 	waitPeerState(t, hub, "127.0.0.12", "established", 10*time.Second)
 
@@ -1756,14 +1731,9 @@ func TestDeleteDynamicNeighborDisconnectsAdmittedPeersAndAllowsGroupDelete(t *te
 
 func TestDynamicNeighborPerPeerPolicyAppliedOnBootAndReconnect(t *testing.T) {
 	ctx := context.Background()
-	hubPort := freeLocalTCPPort(t)
-	c1Port := freeLocalTCPPort(t)
-	c2Port := freeLocalTCPPort(t)
 
 	hub := NewSession(zap.NewNop())
-	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: int32(hubPort)}); err != nil {
-		t.Fatalf("hub.Start: %v", err)
-	}
+	hubPort := bgptest.Start(t, ctx, hub, 65480, "198.51.100.80")
 	defer func() { _ = hub.Stop(ctx) }()
 
 	if err := hub.PutPolicy(ctx, bgp.RoutePolicy{
@@ -1804,9 +1774,9 @@ func TestDynamicNeighborPerPeerPolicyAppliedOnBootAndReconnect(t *testing.T) {
 		t.Fatalf("hub.SetPolicyAssignment pre-staged 127.0.0.21: %v", err)
 	}
 
-	startClient := func(asn uint32, localIP string, port int) *Session {
+	startClient := func(asn uint32, localIP string) *Session {
 		c := NewSession(zap.NewNop())
-		if err := c.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: localIP, ListenPort: int32(port)}); err != nil {
+		if err := c.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: localIP, ListenPort: -1}); err != nil {
 			t.Fatalf("client %s Start: %v", localIP, err)
 		}
 		if err := c.AddPeer(ctx, bgp.PeerConfig{
@@ -1845,9 +1815,9 @@ func TestDynamicNeighborPerPeerPolicyAppliedOnBootAndReconnect(t *testing.T) {
 		}
 	}
 
-	c1 := startClient(65481, "127.0.0.21", c1Port)
+	c1 := startClient(65481, "127.0.0.21")
 	defer func() { _ = c1.Stop(ctx) }()
-	c2 := startClient(65482, "127.0.0.22", c2Port)
+	c2 := startClient(65482, "127.0.0.22")
 
 	waitPeerState(t, hub, "127.0.0.21", "established", 10*time.Second)
 	waitPeerState(t, hub, "127.0.0.22", "established", 10*time.Second)
@@ -1893,8 +1863,7 @@ func TestDynamicNeighborPerPeerPolicyAppliedOnBootAndReconnect(t *testing.T) {
 	}
 
 	// Reconnect 127.0.0.22 and re-advertise 10.93.2.0/24; quarantine MUST survive reconnect.
-	c2PortReconnect := freeLocalTCPPort(t)
-	c2Reconnect := startClient(65482, "127.0.0.22", c2PortReconnect)
+	c2Reconnect := startClient(65482, "127.0.0.22")
 	defer func() { _ = c2Reconnect.Stop(ctx) }()
 	waitPeerState(t, hub, "127.0.0.22", "established", 10*time.Second)
 	if err := advertiseHelperIPv4Unicast(c2Reconnect, "10.93.2.0/24", "127.0.0.22"); err != nil {

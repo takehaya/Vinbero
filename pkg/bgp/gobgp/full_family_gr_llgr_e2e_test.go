@@ -25,6 +25,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
@@ -179,7 +180,6 @@ func startLiveHelperSession(
 	localAddr string,
 	localASN uint32,
 	routerID string,
-	listenPort int32,
 	peerAddr string,
 	peerPort uint16,
 	peerASN uint32,
@@ -190,7 +190,7 @@ func startLiveHelperSession(
 	ctx := context.Background()
 	s := gobgp.NewSession(zap.NewNop())
 	if err := s.Start(ctx, bgp.GlobalConfig{
-		LocalASN: localASN, RouterID: routerID, ListenPort: listenPort,
+		LocalASN: localASN, RouterID: routerID, ListenPort: -1,
 	}); err != nil {
 		t.Fatalf("helper Start(%s): %v", localAddr, err)
 	}
@@ -263,9 +263,11 @@ func TestLiveFullFamilyGRAndLLGR(t *testing.T) {
 }
 
 func testLivePart1FullFamilyGR(t *testing.T) {
+	withRestartPort(t, checkLiveFullFamilyGR)
+}
+
+func checkLiveFullFamilyGR(t *testing.T, liveGRSpeakerPort int32) error {
 	ctx := context.Background()
-	liveGRSpeakerPort := gobgp.FreePort(t)
-	liveGRHelperPortA, liveGRHelperPortB := gobgp.FreePort(t), gobgp.FreePort(t)
 	pinDir := fmt.Sprintf("/sys/fs/bpf/vinbero_test_gr_%d_%d", os.Getpid(), time.Now().UnixNano())
 	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
 	pinCfg := &config.Config{}
@@ -323,11 +325,11 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 
 	// Start Helper speaker A (127.0.0.2, AS 65001) for EVPN/VPNv4/VPNv6/SRPolicy/MUP/IPv6Unicast
 	// and Helper speaker B (127.0.0.3, AS 65003) for IPv4Unicast.
-	helper := startLiveHelperSession(t, "127.0.0.2", helperASN, "10.0.1.1", liveGRHelperPortA,
+	helper := startLiveHelperSession(t, "127.0.0.2", helperASN, "10.0.1.1",
 		"127.0.0.1", uint16(liveGRSpeakerPort), localASN, allFams, grBoot1)
 	t.Cleanup(func() { _ = helper.Stop(ctx) })
 
-	helperV4 := startRawIPv4UnicastHelper(t, "127.0.0.3", 65003, "10.0.1.3", liveGRHelperPortB,
+	helperV4 := startRawIPv4UnicastHelper(t, "127.0.0.3", 65003, "10.0.1.3",
 		"127.0.0.1", uint32(liveGRSpeakerPort), localASN, 120, 3600)
 	t.Cleanup(helperV4.Stop)
 
@@ -456,7 +458,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	locs1 := newLiveGRLocatorManager(t)
 	sp1 := gobgp.NewSession(zap.NewNop())
 	if err := sp1.Start(ctx, bgp.GlobalConfig{LocalASN: localASN, RouterID: "10.0.1.2", ListenPort: liveGRSpeakerPort}); err != nil {
-		t.Fatalf("sp1 Start: %v", err)
+		return err
 	}
 	sp1Stopped := false
 	t.Cleanup(func() {
@@ -584,7 +586,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 
 	sp2 := gobgp.NewSession(zap.NewNop())
 	if err := sp2.Start(ctx, bgp.GlobalConfig{LocalASN: localASN, RouterID: "10.0.1.2", ListenPort: liveGRSpeakerPort}); err != nil {
-		t.Fatalf("sp2 Start: %v", err)
+		return err
 	}
 	t.Cleanup(func() { _ = sp2.Stop(ctx) })
 
@@ -775,6 +777,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 		!sharedFIB.has("2001:db8:71::/64") || sharedFIB.has("2001:db8:72::/64") {
 		t.Fatalf("unicast FIB mismatch after sweep: %+v", sharedFIB.routes)
 	}
+	return nil
 }
 
 func mustGetBinding(t *testing.T, vm *vrfbgp.Manager, vrfName string) vrfbgp.Binding {
@@ -791,7 +794,6 @@ func startRawIPv4UnicastHelper(
 	localAddr string,
 	localASN uint32,
 	routerID string,
-	listenPort int32,
 	peerAddr string,
 	peerPort uint32,
 	peerASN uint32,
@@ -802,7 +804,7 @@ func startRawIPv4UnicastHelper(
 	s := gobgpsrv.NewBgpServer()
 	go s.Serve()
 	if err := s.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: localASN, RouterId: routerID, ListenPort: listenPort},
+		Global: &gobgpapi.Global{Asn: localASN, RouterId: routerID, ListenPort: -1},
 	}); err != nil {
 		s.Stop()
 		t.Fatalf("raw v4 helper StartBgp(%s): %v", localAddr, err)
@@ -860,7 +862,6 @@ func startRawLLGRHelper(
 	localAddr string,
 	localASN uint32,
 	routerID string,
-	listenPort int32,
 	peerAddr string,
 	peerPort uint32,
 	peerASN uint32,
@@ -872,7 +873,7 @@ func startRawLLGRHelper(
 	s := gobgpsrv.NewBgpServer()
 	go s.Serve()
 	if err := s.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: localASN, RouterId: routerID, ListenPort: listenPort},
+		Global: &gobgpapi.Global{Asn: localASN, RouterId: routerID, ListenPort: -1},
 	}); err != nil {
 		s.Stop()
 		t.Fatalf("raw helper StartBgp(%s): %v", localAddr, err)
@@ -958,8 +959,6 @@ func ecmpMemberSIDs(t *testing.T, m *bpf.MapOperations, groupID uint32) []string
 
 func testLivePart2LLGR(t *testing.T) {
 	ctx := context.Background()
-	liveLLGRSpeakerPort := gobgp.FreePort(t)
-	liveLLGRHelperPortA, liveLLGRHelperPortB := gobgp.FreePort(t), gobgp.FreePort(t)
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
 		t.Skipf("BPF collection load failed (needs root): %v", err)
@@ -973,9 +972,7 @@ func testLivePart2LLGR(t *testing.T) {
 	t.Cleanup(applier.Close)
 
 	sp := gobgp.NewSession(zap.NewNop())
-	if err := sp.Start(ctx, bgp.GlobalConfig{LocalASN: localASN, RouterID: "10.0.2.2", ListenPort: liveLLGRSpeakerPort}); err != nil {
-		t.Fatalf("sp Start: %v", err)
-	}
+	liveLLGRSpeakerPort := bgptest.Start(t, ctx, sp, localASN, "10.0.2.2")
 	t.Cleanup(func() { _ = sp.Stop(ctx) })
 
 	d := demux.New(sp, sp, zap.NewNop())
@@ -1004,9 +1001,9 @@ func testLivePart2LLGR(t *testing.T) {
 	}
 
 	// Peer A (will drop TCP without NOTIFICATION; GR=2s, LLGR=15s) and healthy Peer B.
-	helperA := startRawLLGRHelper(t, "127.0.0.2", 65001, "10.0.2.1", liveLLGRHelperPortA,
+	helperA := startRawLLGRHelper(t, "127.0.0.2", 65001, "10.0.2.1",
 		"127.0.0.1", uint32(liveLLGRSpeakerPort), localASN, 2, 15, false)
-	helperB := startRawLLGRHelper(t, "127.0.0.3", 65003, "10.0.2.3", liveLLGRHelperPortB,
+	helperB := startRawLLGRHelper(t, "127.0.0.3", 65003, "10.0.2.3",
 		"127.0.0.1", uint32(liveLLGRSpeakerPort), localASN, 30, 30, false)
 	t.Cleanup(helperB.Stop)
 
@@ -1060,7 +1057,7 @@ func testLivePart2LLGR(t *testing.T) {
 
 	// Reconnect Peer A with short GR=1s, LLGR=2s and re-advertise 10.90.2.0/24 + 10.90.3.0/24:
 	// ECMP group must restore BOTH members once Peer A sends EoR!
-	helperA2 := startRawLLGRHelper(t, "127.0.0.2", 65001, "10.0.2.1", liveLLGRHelperPortA,
+	helperA2 := startRawLLGRHelper(t, "127.0.0.2", 65001, "10.0.2.1",
 		"127.0.0.1", uint32(liveLLGRSpeakerPort), localASN, 1, 2, true)
 	addRawVPNv4Path(t, helperA2, 65001, 2, "10.90.2.0/24", "fd00:a:a:2::", "2001:db8::a", nil)
 	addRawVPNv4Path(t, helperA2, 65001, 3, "10.90.3.0/24", "fd00:a:a:3::", "2001:db8::a", nil)

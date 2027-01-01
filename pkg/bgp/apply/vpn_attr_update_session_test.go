@@ -16,6 +16,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
@@ -84,16 +85,13 @@ func frrVPNUpdate(t *testing.T, prefix string, label uint32, withStructure bool)
 func startAttrUpdatePipeline(t *testing.T) (*rawSpeaker, <-chan programmedEntry) {
 	t.Helper()
 	ctx := context.Background()
-	attrPE2ListenPort := freePort(t) // the Vinbero PE
 
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65100, zap.NewNop())
 	programmed := make(chan programmedEntry, 256)
 
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.1", ListenPort: attrPE2ListenPort}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	attrPE2ListenPort := bgptest.Start(t, ctx, pe2, 65100, "10.255.0.1")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65100,

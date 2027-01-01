@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -13,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 var autoESITestID = [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
@@ -42,22 +42,10 @@ func startAutoESISpeaker(t *testing.T, n int, listen bool) (*Session, int32) {
 		t.Cleanup(func() { _ = s.Stop(context.Background()) })
 		return s, -1
 	}
-	var lastErr error
-	for range 8 {
-		port := freePort(t)
-		s := NewSession(zap.NewNop())
-		err := s.Start(ctx, bgp.GlobalConfig{LocalASN: uint32(65000 + n), RouterID: fmt.Sprintf("10.0.0.%d", n), ListenPort: port})
-		if err == nil {
-			t.Cleanup(func() { _ = s.Stop(context.Background()) })
-			return s, port
-		}
-		lastErr = err
-		if !strings.Contains(err.Error(), "address already in use") {
-			t.Fatal(err)
-		}
-	}
-	t.Fatalf("bind test BGP speaker: %v", lastErr)
-	return nil, 0
+	s := NewSession(zap.NewNop())
+	port := bgptest.Start(t, ctx, s, uint32(65000+n), fmt.Sprintf("10.0.0.%d", n))
+	t.Cleanup(func() { _ = s.Stop(context.Background()) })
+	return s, port
 }
 
 func localEVPNMacCount(t *testing.T, s *Session) int {

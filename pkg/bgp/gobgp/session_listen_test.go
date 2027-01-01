@@ -12,6 +12,7 @@ import (
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 func dialPort(port int32) error {
@@ -35,8 +36,14 @@ func gobgpListenPort(t *testing.T, s *Session) int32 {
 // a connection, and StartListening opens it. A second StartListening does
 // nothing.
 func TestSession_DeferListen(t *testing.T) {
+	bgptest.Listen(t, 0, func(port int32) error {
+		return checkDeferredListener(t, port)
+	})
+}
+
+func checkDeferredListener(t *testing.T, port int32) error {
+	t.Helper()
 	ctx := context.Background()
-	port := freePort(t)
 	s := newTestSession(t)
 	if err := s.StartListening(ctx); !errors.Is(err, bgp.ErrSessionNotStarted) {
 		t.Fatalf("StartListening before Start: %v, want ErrSessionNotStarted", err)
@@ -44,12 +51,15 @@ func TestSession_DeferListen(t *testing.T) {
 	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.1", ListenPort: port, DeferListen: true}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Stop(context.Background()) })
-	if err := dialPort(port); !errors.Is(err, syscall.ECONNREFUSED) {
+	defer func() { _ = s.Stop(context.Background()) }()
+	if err := dialPort(port); err == nil {
+		// Another probe may briefly accept the handshake.
+		return bgptest.ErrEarlyListener
+	} else if !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("dial before StartListening: %v, want ECONNREFUSED", err)
 	}
 	if err := s.StartListening(ctx); err != nil {
-		t.Fatalf("StartListening: %v", err)
+		return err
 	}
 	if err := dialPort(port); err != nil {
 		t.Fatalf("dial after StartListening: %v", err)
@@ -60,17 +70,15 @@ func TestSession_DeferListen(t *testing.T) {
 	if err := s.StartListening(ctx); err != nil {
 		t.Errorf("second StartListening: %v", err)
 	}
+	return nil
 }
 
 // Without DeferListen, Start listens as it always has, and StartListening
 // does nothing; with no listen port, neither listens.
 func TestSession_StartListeningWithoutDeferredPort(t *testing.T) {
 	ctx := context.Background()
-	port := freePort(t)
 	s := newTestSession(t)
-	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.1", ListenPort: port}); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	port := bgptest.Start(t, ctx, s, 65000, "10.255.0.1")
 	t.Cleanup(func() { _ = s.Stop(context.Background()) })
 	if err := dialPort(port); err != nil {
 		t.Fatalf("dial after Start: %v", err)

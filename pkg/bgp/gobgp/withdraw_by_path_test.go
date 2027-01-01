@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 // withdrawNeighbor is a plain gobgp speaker at 127.0.0.2 peered over iBGP
@@ -44,15 +45,13 @@ func withdrawNeighbor(t *testing.T, port uint32, families []*gobgpapi.Family) *g
 	return nb
 }
 
-// startWithdrawSpeaker starts a session on 127.0.0.1:port with the neighbor
-// at 127.0.0.2 configured for families, and waits for it to be established.
-func startWithdrawSpeaker(t *testing.T, port int32, families []bgp.Family) *Session {
+// startWithdrawSpeaker starts a session with the neighbor at 127.0.0.2
+// configured for families and returns the port that accepted the bind.
+func startWithdrawSpeaker(t *testing.T, families []bgp.Family) (*Session, int32) {
 	t.Helper()
 	ctx := context.Background()
 	s := NewSession(zap.NewNop())
-	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.61", ListenPort: port}); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	port := bgptest.Start(t, ctx, s, 65000, "10.255.0.61")
 	t.Cleanup(func() { _ = s.Stop(ctx) })
 	if err := s.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.2", PeerASN: 65000, Passive: true,
@@ -60,7 +59,7 @@ func startWithdrawSpeaker(t *testing.T, port int32, families []bgp.Family) *Sess
 	}); err != nil {
 		t.Fatalf("AddPeer: %v", err)
 	}
-	return s
+	return s, port
 }
 
 func waitEstablishedWithNeighbor(t *testing.T, s *Session) {
@@ -86,7 +85,6 @@ func globalPathCount(t *testing.T, srv *gobgpsrv.BgpServer, f gobgppkt.Family) i
 // withdrawal reaches a neighbor, which no longer holds the route, and the
 // session no longer tracks it.
 func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
-	port := freePort(t)
 	opaque := bgp.Family("test_opaque_withdraw_neighbor")
 	spec := opaqueTestSpec(opaque)
 	registerOpaqueTestFamily(t, spec)
@@ -114,7 +112,7 @@ func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
 		vfams = append(vfams, f.vinbero)
 		apis = append(apis, f.api)
 	}
-	s := startWithdrawSpeaker(t, port, vfams)
+	s, port := startWithdrawSpeaker(t, vfams)
 	nb := withdrawNeighbor(t, uint32(port), apis)
 	waitEstablishedWithNeighbor(t, s)
 	ctx := context.Background()

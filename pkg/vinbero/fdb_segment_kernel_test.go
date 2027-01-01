@@ -17,6 +17,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -481,21 +482,10 @@ func TestSharedHostOptionOffKernel(t *testing.T) {
 
 func sharedSpeaker(t *testing.T, n int) (*gobgp.Session, int) {
 	t.Helper()
-	for range 8 {
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		_ = ln.Close()
-		s := gobgp.NewSession(zap.NewNop())
-		if err = s.Start(t.Context(), bgp.GlobalConfig{LocalASN: 65000, RouterID: fmt.Sprintf("10.0.0.%d", n), ListenPort: int32(port)}); err == nil {
-			t.Cleanup(func() { _ = s.Stop(context.Background()) })
-			return s, port
-		}
-	}
-	t.Fatal("no BGP listener")
-	return nil, 0
+	s := gobgp.NewSession(zap.NewNop())
+	port := bgptest.Start(t, t.Context(), s, 65000, fmt.Sprintf("10.0.0.%d", n))
+	t.Cleanup(func() { _ = s.Stop(context.Background()) })
+	return s, int(port)
 }
 
 func sharedWait(t *testing.T, what string, ready func() bool) {

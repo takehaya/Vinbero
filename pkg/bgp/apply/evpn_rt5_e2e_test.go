@@ -15,6 +15,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/locator"
@@ -46,8 +47,6 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 		vpnV4SID    = "fd00:1:1:41::"
 		tenantRT    = "65000:200"
 	)
-	pe1Port, pe2Port, rrPort := apply.FreePort(t), apply.FreePort(t), apply.FreePort(t)
-	pe1RestartPt, rrRestartPt, pe3Port := apply.FreePort(t), apply.FreePort(t), apply.FreePort(t)
 
 	// PE2: Vinbero receiver wired with FakeDataPlane, Applier, Demux, VrfBgpServer.
 	dp := apply.NewFakeDataPlane()
@@ -80,11 +79,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	}, false)
 
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: asn, RouterID: "10.0.0.2", ListenPort: pe2Port,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	pe2Port := bgptest.Start(t, ctx, pe2, asn, "10.0.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 
 	routeDemux := demux.New(pe2, pe2, zap.NewNop())
@@ -123,11 +118,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 		t.Fatalf("NewResourceManager: %v", err)
 	}
 	pe1 := gobgp.NewSession(zap.NewNop())
-	if err := pe1.Start(ctx, bgp.GlobalConfig{
-		LocalASN: asn, RouterID: "10.0.0.1", ListenPort: pe1Port,
-	}); err != nil {
-		t.Fatalf("PE1 Start: %v", err)
-	}
+	pe1Port := bgptest.Start(t, ctx, pe1, asn, "10.0.0.1")
 	t.Cleanup(func() { _ = pe1.Stop(ctx) })
 	if err := pe1.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.3", PeerASN: asn, Passive: true,
@@ -138,7 +129,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	}
 
 	// iBGP Route Reflector (127.0.0.3) connects PE1 (127.0.0.1:pe1Port) and PE2 (127.0.0.2:pe2Port).
-	rr := startIBGPRR(t, asn, rrPort, "127.0.0.3", []rrClient{
+	rr := startIBGPRR(t, asn, "127.0.0.3", []rrClient{
 		{addr: "127.0.0.1", port: uint32(pe1Port)},
 		{addr: "127.0.0.2", port: uint32(pe2Port)},
 	})
@@ -288,11 +279,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 		t.Fatalf("persisted EvpnPrefix = %+v, want 2 routes", saved)
 	}
 	pe1Restarted := gobgp.NewSession(zap.NewNop())
-	if err := pe1Restarted.Start(ctx, bgp.GlobalConfig{
-		LocalASN: asn, RouterID: "10.0.0.1", ListenPort: pe1RestartPt,
-	}); err != nil {
-		t.Fatalf("restarted PE1 Start: %v", err)
-	}
+	pe1RestartPt := bgptest.Start(t, ctx, pe1Restarted, asn, "10.0.0.1")
 	t.Cleanup(func() { _ = pe1Restarted.Stop(ctx) })
 	routeSrv2 := server.NewBgpRouteServer(pe1Restarted.AsProducer(gobgp.ProducerOperator), pe1Restarted, pe1Restarted.AsEVPNProducer(gobgp.ProducerOperator), pe1Restarted, nil, nil)
 	routeSrv2.SetStore(resMgr2)
@@ -307,11 +294,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 		t.Fatalf("pe1Restarted AddPeer: %v", err)
 	}
 	pe3 := gobgp.NewSession(zap.NewNop())
-	if err := pe3.Start(ctx, bgp.GlobalConfig{
-		LocalASN: asn, RouterID: "10.0.0.5", ListenPort: pe3Port,
-	}); err != nil {
-		t.Fatalf("PE3 Start: %v", err)
-	}
+	pe3Port := bgptest.Start(t, ctx, pe3, asn, "10.0.0.5")
 	t.Cleanup(func() { _ = pe3.Stop(ctx) })
 	if err := pe3.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.4", PeerASN: asn, Passive: true,
@@ -319,7 +302,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PE3 AddPeer: %v", err)
 	}
-	_ = startIBGPRR(t, asn, rrRestartPt, "127.0.0.4", []rrClient{
+	_ = startIBGPRR(t, asn, "127.0.0.4", []rrClient{
 		{addr: "127.0.0.1", port: uint32(pe1RestartPt)},
 		{addr: "127.0.0.5", port: uint32(pe3Port)},
 	})
@@ -342,7 +325,7 @@ type rrClient struct {
 	port uint32
 }
 
-func startIBGPRR(t *testing.T, asn uint32, listenPort int32, localAddr string, clients []rrClient) *gobgpsrv.BgpServer {
+func startIBGPRR(t *testing.T, asn uint32, localAddr string, clients []rrClient) *gobgpsrv.BgpServer {
 	t.Helper()
 	ctx := context.Background()
 	rr := gobgpsrv.NewBgpServer()
@@ -350,7 +333,7 @@ func startIBGPRR(t *testing.T, asn uint32, listenPort int32, localAddr string, c
 	t.Cleanup(func() { rr.Stop() })
 	if err := rr.StartBgp(ctx, &gobgpapi.StartBgpRequest{
 		Global: &gobgpapi.Global{
-			Asn: asn, RouterId: localAddr, ListenPort: listenPort,
+			Asn: asn, RouterId: localAddr, ListenPort: -1,
 		},
 	}); err != nil {
 		t.Fatalf("RR StartBgp: %v", err)

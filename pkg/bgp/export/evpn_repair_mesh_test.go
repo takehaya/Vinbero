@@ -20,6 +20,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
@@ -57,18 +58,8 @@ func startMesh(t *testing.T, n, hosts, reflectors int, auto func(int) bool) ([]*
 	sessions := make([]*gobgp.Session, total+1)
 	pes := make([]*meshPE, n)
 	for i := 1; i <= total; i++ {
-		var s *gobgp.Session
-		var err error
-		for range 8 {
-			ports[i] = sessionPort(t)
-			s = gobgp.NewSession(zap.NewNop())
-			if err = s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: fmt.Sprintf("10.0.0.%d", i), ListenPort: int32(ports[i])}); err == nil {
-				break
-			}
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		s := gobgp.NewSession(zap.NewNop())
+		ports[i] = int(bgptest.Start(t, ctx, s, 65000, fmt.Sprintf("10.0.0.%d", i)))
 		sessions[i] = s
 		t.Cleanup(func() { _ = s.Stop(context.Background()) })
 		if i > n {

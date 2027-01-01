@@ -9,6 +9,7 @@ import (
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
 
 func TestExtCommunityPatternToAPI(t *testing.T) {
@@ -58,10 +59,8 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
-	port1 := policyFreePort(t)
-	port2 := policyFreePort(t)
-	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", port1, true)
-	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", port2, true)
+	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", bgptest.Candidate(t), true)
+	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", bgptest.Candidate(t), true)
 
 	must := func(err error) {
 		t.Helper()
@@ -126,12 +125,12 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 		Neighbor: "127.0.0.1", PeerASN: 65101, Passive: true,
 		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1, Families: families,
 	}))
-	must(s2.StartListening(ctx))
+	port2 := listenDeferred(t, ctx, s2)
 	must(s1.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65102, RemotePort: uint16(port2),
 		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1, Families: families,
 	}))
-	must(s1.StartListening(ctx))
+	listenDeferred(t, ctx, s1)
 	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
 	waitPeerState(t, s2, "127.0.0.1", "established", 10*time.Second)
 

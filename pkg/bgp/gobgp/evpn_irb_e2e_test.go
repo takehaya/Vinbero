@@ -17,6 +17,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -140,21 +141,16 @@ func TestLiveEVPNIRB_TwoPE(t *testing.T) {
 
 	// Start both GoBGP speakers in the host netns BEFORE switching the test
 	// thread into the isolated kernel netns so TCP 127.0.0.1 peers reliably.
-	evpnIRBPE1ListenPort, evpnIRBPE2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	pe1 := gobgp.NewSession(zap.NewNop())
 	if err := pe1.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65001, RouterID: "10.0.150.1", ListenPort: evpnIRBPE1ListenPort,
+		LocalASN: 65001, RouterID: "10.0.150.1", ListenPort: -1,
 	}); err != nil {
 		t.Fatalf("PE1 Start: %v", err)
 	}
 	t.Cleanup(func() { _ = pe1.Stop(ctx) })
 
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65002, RouterID: "10.0.150.2", ListenPort: evpnIRBPE2ListenPort,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	evpnIRBPE2ListenPort := bgptest.Start(t, ctx, pe2, 65002, "10.0.150.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 
 	// Configure PE2 receive pipeline: locator + tenant-a L3 VRF + evi-150 bridge + Applier.
@@ -476,7 +472,6 @@ func TestLiveEVPNIRB_AsymmetricTwoPE(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	pe1Port, pe2Port := gobgp.FreePort(t), gobgp.FreePort(t)
 	const (
 		bdID = uint16(160)
 		l2RT = "65000:160"
@@ -499,18 +494,14 @@ func TestLiveEVPNIRB_AsymmetricTwoPE(t *testing.T) {
 	// Start both GoBGP speakers in host netns before entering the isolated netns.
 	pe1 := gobgp.NewSession(zap.NewNop())
 	if err := pe1.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65011, RouterID: "10.0.160.1", ListenPort: pe1Port,
+		LocalASN: 65011, RouterID: "10.0.160.1", ListenPort: -1,
 	}); err != nil {
 		t.Fatalf("PE1 Start: %v", err)
 	}
 	t.Cleanup(func() { _ = pe1.Stop(ctx) })
 
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65012, RouterID: "10.0.160.2", ListenPort: pe2Port,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	pe2Port := bgptest.Start(t, ctx, pe2, 65012, "10.0.160.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 
 	// Enter isolated kernel netns and build real VRF + SVI bridges for PE1 and PE2.

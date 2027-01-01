@@ -11,6 +11,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/cplane"
 )
@@ -21,31 +22,27 @@ import (
 // when it equals what a replay handed the plugin.
 func TestListedRouteEqualsTheLiveOne(t *testing.T) {
 	ctx := context.Background()
-	senderPort, receiverPort := gobgp.FreePort(t), gobgp.FreePort(t)
-	start := func(cfg bgp.GlobalConfig, peer bgp.PeerConfig) *gobgp.Session {
+
+	start := func(asn uint32, id string, peer bgp.PeerConfig) (*gobgp.Session, int32) {
 		t.Helper()
 		s := gobgp.NewSession(zap.NewNop())
-		if err := s.Start(ctx, cfg); err != nil {
-			t.Fatal(err)
-		}
+		port := bgptest.Start(t, ctx, s, asn, id)
 		t.Cleanup(func() { _ = s.Stop(ctx) })
 		peer.Neighbor, peer.HoldTimeSec, peer.KeepaliveSec = "127.0.0.1", 90, 30
 		peer.Families = []bgp.Family{bgp.FamilyVPNv4}
 		if err := s.AddPeer(ctx, peer); err != nil {
 			t.Fatal(err)
 		}
-		return s
+		return s, port
 	}
-	receiver := start(bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: receiverPort},
-		bgp.PeerConfig{PeerASN: 65001, RemotePort: uint16(senderPort)})
+	receiver, receiverPort := start(65002, "10.0.0.2", bgp.PeerConfig{PeerASN: 65001, Passive: true})
 	live := make(chan bgp.RouteEvent, 16)
 	cancel, err := receiver.Subscribe(bgp.FamilyVPNv4, func(ev bgp.RouteEvent) { live <- ev })
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(cancel)
-	sender := start(bgp.GlobalConfig{LocalASN: 65001, RouterID: "10.0.0.1", ListenPort: senderPort},
-		bgp.PeerConfig{PeerASN: 65002, RemotePort: uint16(receiverPort)})
+	sender, _ := start(65001, "10.0.0.1", bgp.PeerConfig{PeerASN: 65002, RemotePort: uint16(receiverPort)})
 
 	var source bgp.PathSource
 	// The second round replaces the path of the first.

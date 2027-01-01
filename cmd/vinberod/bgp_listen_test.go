@@ -15,57 +15,14 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/config"
 )
 
-// GoBGP listens on all addresses, and takes a port number rather than a listener.
-func candidateBGPPort(t *testing.T) int32 {
-	t.Helper()
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := int32(l.Addr().(*net.TCPAddr).Port)
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return port
-}
-
-var errEarlyListener = errors.New("connection before the neighbors were added succeeded, want it refused")
-
-// A port can be taken after the probe closes or while a speaker restarts.
-// Retry the whole attempt, including any neighbor configured with that port.
-// A nonzero first port lets a test force the collision.
-func withBGPListenPort(t *testing.T, port int32, run func(int32) error) int32 {
-	t.Helper()
-	const attempts = 10
-	for i := range attempts {
-		if port == 0 || i > 0 {
-			port = candidateBGPPort(t)
-		}
-		err := run(port)
-		if err == nil {
-			return port
-		}
-		retry := errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, errEarlyListener)
-		if !retry || i == attempts-1 {
-			t.Fatalf("BGP listen attempt %d: %v", i+1, err)
-		}
-		t.Logf("retrying BGP on another port: %v", err)
-	}
-	return 0
-}
-
 func TestDeferredBGPListenRetriesBusyPort(t *testing.T) {
-	held, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = held.Close() }()
-	busy := int32(held.Addr().(*net.TCPAddr).Port)
-	got := withBGPListenPort(t, busy, func(port int32) error {
+	busy := bgptest.BusyPort(t)
+	got := bgptest.Listen(t, busy, func(port int32) error {
 		s := gobgp.NewSession(zap.NewNop())
 		if err := startBGPSpeaker(t.Context(), s, speakerBGPConfig(port)); err != nil {
 			t.Fatal(err)
@@ -155,7 +112,7 @@ func speakerPeers(restarting bool) []bgp.PeerConfig {
 // them) wait about 30 seconds before they try again; the plain gobgp
 // neighbor here does not, so the test checks the refusal itself.
 func TestRestartedSpeakerListensOnlyAfterItsNeighbors(t *testing.T) {
-	withBGPListenPort(t, 0, func(port int32) error {
+	bgptest.Listen(t, 0, func(port int32) error {
 		return checkSpeakerRestart(t, port)
 	})
 }
@@ -202,7 +159,7 @@ func checkSpeakerRestart(t *testing.T, port int32) error {
 	// Another test's probe can accept the handshake and close before
 	// our next bind. Require a refusal on a fresh port in that case.
 	if dialErr == nil {
-		return errEarlyListener
+		return bgptest.ErrEarlyListener
 	}
 	if !errors.Is(dialErr, syscall.ECONNREFUSED) {
 		t.Fatalf("a connection before the neighbors are added: got %v, want it refused", dialErr)

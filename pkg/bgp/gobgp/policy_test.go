@@ -15,12 +15,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 )
-
-func policyFreePort(t *testing.T) int32 {
-	t.Helper()
-	return freePort(t)
-}
 
 func startPolicyTestSession(t *testing.T, asn uint32, routerID string, port int32, deferListen bool) *Session {
 	t.Helper()
@@ -171,7 +167,7 @@ func TestPolicy_StatementNameIsolationAndDAGGuards(t *testing.T) {
 
 func TestPolicy_DeleteDefinedSetCrossTypeNameCollision(t *testing.T) {
 	ctx := context.Background()
-	s := startPolicyTestSession(t, 65100, "192.0.2.1", policyFreePort(t), false)
+	s := startPolicyTestSession(t, 65100, "192.0.2.1", -1, false)
 
 	// Two sets of different types sharing the same name "cust".
 	if err := s.PutDefinedSet(ctx, bgp.DefinedSet{
@@ -346,10 +342,8 @@ func TestPolicy_GoBGPExtAndLargeCommunityParity(t *testing.T) {
 
 func TestPolicy_UpdatePeerPreservesApplyPolicy(t *testing.T) {
 	ctx := context.Background()
-	port1 := policyFreePort(t)
-	port2 := policyFreePort(t)
-	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", port1, true)
-	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", port2, true)
+	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", bgptest.Candidate(t), true)
+	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", bgptest.Candidate(t), true)
 
 	// Pre-stage import reject-all policy on s2 for neighbor 127.0.0.1 BEFORE AddPeer.
 	if err := s2.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
@@ -365,23 +359,20 @@ func TestPolicy_UpdatePeerPreservesApplyPolicy(t *testing.T) {
 		Passive: true, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
 		Families: []bgp.Family{bgp.FamilyIPv4Unicast},
 	}
+
+	if err := s2.AddPeer(ctx, p2); err != nil {
+		t.Fatalf("s2.AddPeer: %v", err)
+	}
+	port2 := listenDeferred(t, ctx, s2)
 	p1 := bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65102, RemotePort: uint16(port2),
 		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
 		Families: []bgp.Family{bgp.FamilyIPv4Unicast},
 	}
-	if err := s2.AddPeer(ctx, p2); err != nil {
-		t.Fatalf("s2.AddPeer: %v", err)
-	}
-	if err := s2.StartListening(ctx); err != nil {
-		t.Fatalf("s2.StartListening: %v", err)
-	}
 	if err := s1.AddPeer(ctx, p1); err != nil {
 		t.Fatalf("s1.AddPeer: %v", err)
 	}
-	if err := s1.StartListening(ctx); err != nil {
-		t.Fatalf("s1.StartListening: %v", err)
-	}
+	listenDeferred(t, ctx, s1)
 	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
 	waitPeerState(t, s2, "127.0.0.1", "established", 10*time.Second)
 
@@ -443,11 +434,9 @@ func TestLivePolicyFilterAndAttrRewrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	port1 := policyFreePort(t)
-	port2 := policyFreePort(t)
 	// s1 = sender (AS 65101), s2 = receiver under test (AS 65102)
-	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", port1, true)
-	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", port2, true)
+	s1 := startPolicyTestSession(t, 65101, "192.0.2.1", bgptest.Candidate(t), true)
+	s2 := startPolicyTestSession(t, 65102, "192.0.2.2", bgptest.Candidate(t), true)
 
 	// Stage ALL routes in s1 BEFORE establishing the session so that on the very
 	// first OPEN/UPDATE exchange, any route-leak window on s2 would immediately
@@ -572,12 +561,12 @@ func TestLivePolicyFilterAndAttrRewrite(t *testing.T) {
 		Neighbor: "127.0.0.1", PeerASN: 65101, Passive: true,
 		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1, Families: families,
 	}))
-	must(s2.StartListening(ctx))
+	port2 := listenDeferred(t, ctx, s2)
 	must(s1.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65102, RemotePort: uint16(port2),
 		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1, Families: families,
 	}))
-	must(s1.StartListening(ctx))
+	listenDeferred(t, ctx, s1)
 
 	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
 	waitPeerState(t, s2, "127.0.0.1", "established", 10*time.Second)

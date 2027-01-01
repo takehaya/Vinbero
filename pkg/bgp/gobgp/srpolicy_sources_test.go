@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
@@ -22,11 +23,8 @@ import (
 // away only its path is withdrawn: the other is not delivered again.
 func TestSubscribe_SRPolicyPathsOfTwoPeers(t *testing.T) {
 	ctx := context.Background()
-	srPolicySourcesPort := gobgp.FreePort(t) // the port of the receiving session
 	receiver := gobgp.NewSession(zap.NewNop())
-	if err := receiver.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.9", ListenPort: srPolicySourcesPort}); err != nil {
-		t.Fatalf("receiver Start: %v", err)
-	}
+	srPolicySourcesPort := bgptest.Start(t, ctx, receiver, 65002, "10.0.0.9")
 	t.Cleanup(func() { _ = receiver.Stop(ctx) })
 
 	var mu sync.Mutex

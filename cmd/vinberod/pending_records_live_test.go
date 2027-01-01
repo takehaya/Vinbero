@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/netresource"
@@ -22,12 +23,17 @@ import (
 // policies, then peers, then listening, on a free loopback port.
 func pendingLiveSpeaker(t *testing.T, cfg *config.Config, res *netresource.ResourceManager) (*gobgp.Session, *server.BgpPeerServer, *bootBGPPolicyPlan, int32) {
 	t.Helper()
+	return pendingLiveSpeakerOnPort(t, cfg, res, 0)
+}
+
+func pendingLiveSpeakerOnPort(t *testing.T, cfg *config.Config, res *netresource.ResourceManager, first int32) (*gobgp.Session, *server.BgpPeerServer, *bootBGPPolicyPlan, int32) {
+	t.Helper()
 	ctx := context.Background()
 	lg := zap.NewNop()
 	var hub *gobgp.Session
 	var peerSrv *server.BgpPeerServer
 	var pol *bootBGPPolicyPlan
-	port := withBGPListenPort(t, 0, func(port int32) error {
+	port := bgptest.Listen(t, first, func(port int32) error {
 		// Applying a plan records which peers and ranges must wait. Rebuild
 		// it with the session if another listener took the port.
 		var err error
@@ -330,7 +336,13 @@ func TestPendingPeerAndAssignmentOfOneAddressEndFree(t *testing.T) {
 	cfg := &config.Config{BGP: config.BGPConfig{
 		PeerGroups: []config.BGPPeerGroupConfig{{Name: "accept", Families: []string{"ipv6_unicast"}}},
 	}}
-	hub, peerSrv, pol, _ := pendingLiveSpeaker(t, cfg, res)
+	// Force a failed bind after the first plan installs the pending
+	// neighbor. The new session must restore both holds on the address.
+	busy := bgptest.BusyPort(t)
+	hub, peerSrv, pol, port := pendingLiveSpeakerOnPort(t, cfg, res, busy)
+	if port == busy {
+		t.Fatalf("speaker used occupied port %d", busy)
+	}
 	policySrv := server.NewBgpPolicyServer(hub, res, zap.NewNop())
 	seedBootBGPPolicyServer(policySrv, pol, peerSrv)
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
@@ -79,16 +80,9 @@ func TestE2E_EVPNRT2ToFdbAndBdPeer(t *testing.T) {
 	applier := apply.NewApplier(mapOps, locMgr, vm,
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
-	evpnPE1ListenPort := gobgp.FreePort(t) // remote PE (RT2 source, plain gobgp)
-	evpnPE2ListenPort := gobgp.FreePort(t) // Vinbero PE (RT2 sink, gobgp.Session + Applier)
-
 	// Vinbero PE (PE2): the code under test.
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: evpnPE2ListenPort,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	evpnPE2ListenPort := bgptest.Start(t, ctx, pe2, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001,
@@ -104,7 +98,7 @@ func TestE2E_EVPNRT2ToFdbAndBdPeer(t *testing.T) {
 	go pe1.Serve()
 	t.Cleanup(func() { pe1.Stop() })
 	if err := pe1.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: evpnPE1ListenPort},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("PE1 StartBgp: %v", err)
 	}
@@ -233,13 +227,8 @@ func TestE2E_EVPNRT3ToBdPeer(t *testing.T) {
 	applier := apply.NewApplier(mapOps, locMgr, vm,
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
-	evpnRT3PE1ListenPort, evpnRT3PE2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: evpnRT3PE2ListenPort,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	evpnRT3PE2ListenPort := bgptest.Start(t, ctx, pe2, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001,
@@ -254,7 +243,7 @@ func TestE2E_EVPNRT3ToBdPeer(t *testing.T) {
 	go pe1.Serve()
 	t.Cleanup(func() { pe1.Stop() })
 	if err := pe1.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: evpnRT3PE1ListenPort},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("PE1 StartBgp: %v", err)
 	}
@@ -365,13 +354,8 @@ func TestE2E_EVPNReplayRescuesEarlyRoute(t *testing.T) {
 	applier := apply.NewApplier(mapOps, locMgr, vm,
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
-	evpnRescuePE1ListenPort, evpnRescuePE2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	pe2 := gobgp.NewSession(zap.NewNop())
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: evpnRescuePE2ListenPort,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	evpnRescuePE2ListenPort := bgptest.Start(t, ctx, pe2, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001,
@@ -386,7 +370,7 @@ func TestE2E_EVPNReplayRescuesEarlyRoute(t *testing.T) {
 	go pe1.Serve()
 	t.Cleanup(func() { pe1.Stop() })
 	if err := pe1.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: evpnRescuePE1ListenPort},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("PE1 StartBgp: %v", err)
 	}
