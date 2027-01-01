@@ -17,7 +17,7 @@ func dataPlaneConstants(cfg *config.Config, logger *zap.Logger) map[string]any {
 	if list.Kind == yaml.AliasNode {
 		list = list.Alias
 	}
-	if list.IsZero() {
+	if list.IsZero() || list.Kind == yaml.ScalarNode && list.ShortTag() == "!!null" {
 		return constants
 	}
 	if list.Kind != yaml.SequenceNode {

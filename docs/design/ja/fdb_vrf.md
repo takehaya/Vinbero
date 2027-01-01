@@ -54,13 +54,17 @@ End.DT2 受信側
     ① SID照合 → sid_aux_entry.l2.bd_id, bridge_ifindex
     ② デカプセル → inner L2フレーム
     ③ inner src MACをリモートエントリとして学習する
+       End.DT2M で split horizon により一部の port を除外したら、学習せずに ④ へ進む
        bd_peer_reverse_map で outer src → peer_index を O(1) 解決
        plugin peer からは学習せず、静的エントリと ES peer（32〜63）を指すエントリは保持する
-       End.DT2U では自動広告が有効な segment の RT4 のメンバーから届いた場合、その segment で学習してから 30 秒未満の local entry を残す
+       End.DT2U と End.DT2M は自動広告する segment の RT4 メンバーからの受信時、その回線で学習後 30 秒未満の local entry を残す
+       End.DT2M でこの entry を残し、src_MAC と dst_MAC が同じなら flood して ④ を省く
     ④ fdb_map[(bd_id, dst_MAC)] lookup
-       ├─ hit, local → oif へ redirect（fast-path）
-       ├─ hit, remote → flood: devmap（xdp mode）または bridge_ifindex（どちらも無ければ drop）
-       └─ miss（または group 宛先）→ flood: devmap（xdp mode）または bridge_ifindex（どちらも無ければ drop）
+       ├─ local に一致 → oif へ redirect。End.DT2M がその port を除外した場合は drop
+       └─ remote に一致、未登録、または group 宛て → flood
+       End.DT2M で一部の port を除外した場合は、残りの port への flood を tc に渡す。
+       local の宛先 port がポート表にない場合も tc に渡す。metadata の領域が足りない場合は先頭の segment で BD 全体を判定する。
+       除外がなければ devmap（xdp mode）か bridge_ifindex で flood し、どちらもなければ drop する。
 
 FDBウォッチャー（補助）
   VrfBridgeAttach API呼び出し時に FDBWatcher に動的登録される
@@ -127,7 +131,8 @@ tc モードでは bridge が通知なしで entry を更新しても、XDP が�
 AC の port を BD の bridge に所属させてください。
 Ethernet Segment 上では、`--auto-esi-routes` が有効で、受信 RT2 の ESI が回線の 0 以外の ESI と一致することも必要です。
 この設定が有効なら、どちらのモードでも、core から動的に学習した remote entry をホストからのフレームで local entry に戻せます。
-どちらのモードでも、この設定が有効な回線で外側の送信元が同じ segment のメンバーの RT4 の next hop と一致すると、End.DT2U は最後にローカルで学習してから 30 秒間、動的な local entry を残します。
+どちらのモードでも、End.DT2U と End.DT2M は最後にローカルで学習してから 30 秒間、動的な local entry を残します。
+この条件が適用されるのは、回線で `--auto-esi-routes` が有効で、外側の送信元が同じ segment のメンバーの RT4 の next hop と一致するときです。
 
 ### BPF map
 

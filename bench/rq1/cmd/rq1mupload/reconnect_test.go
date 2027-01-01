@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -17,10 +16,8 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
-	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
-	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
 // scriptedPeers reports one session state per Peers call, holding the last.
@@ -151,17 +148,7 @@ func TestGracefulRestartBounds(t *testing.T) {
 // receiver must get the route the source advertised before the drop.
 func TestReceiverRestartOverRealSessions(t *testing.T) {
 	ctx := context.Background()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
-	source := gobgp.NewSession(zap.NewNop())
-	if err := source.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.2", ListenPort: int32(port)}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = source.Stop(ctx) })
+	source, port := startTestSource(t, ctx, 0)
 	peer := bgp.PeerConfig{Neighbor: "127.0.0.1", PeerASN: 65100, Passive: true, Families: []bgp.Family{bgp.FamilyVPNv4},
 		GracefulRestart: &bgp.GracefulRestart{RestartTimeSec: 30, Families: []bgp.Family{bgp.FamilyVPNv4}}}
 	if err := source.AddPeer(ctx, peer); err != nil {

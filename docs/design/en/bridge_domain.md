@@ -225,11 +225,14 @@ The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to P
 
 End.DT2 can learn a remote MAC only if the frame's outer source matches a reverse key in the BD. For an EVPN peer, RT2 writes the key using the locator base derived from the advertised SRv6 SID. Without a SID Structure, the receiver assumes a `/48` locator. RT3 supplies a flood slot without writing a reverse key.
 
-End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with this PE, because the frame may come from a host on that segment, which is local here. If such an operator peer sends no RT2 for a single-homed host, End.DT2 can still learn the host's unicast source MAC from a frame it receives. Frames to that host are flooded until then. End.DT2M can learn from BUM frames sent by peers that share no segment with this PE.
+End.DT2M skips learning when split horizon excludes any port, because the frame may come from a host on that segment, which is local here. If an operator peer on the shared segment sends no RT2 for a single-homed host, End.DT2 can still learn the host's unicast source MAC from a frame it receives. Frames to that host are flooded until then. End.DT2M can learn from BUM frames sent by peers that share no segment with this PE.
 
-End.DT2U can also receive a shared host's frame from another member.
-It keeps a dynamic local entry less than 30 seconds old when the recorded circuit has `--auto-esi-routes` and the outer source matches an RT4 member of that segment.
+When the ACs of a BD span several segments and cannot fit in the port table, the first segment decides forwarding for the whole BD.
+This happens with more than 32 ACs, more than 8 segments or different VLAN IDs on the ACs.
+A BUM frame from a member of another segment can therefore reach the learner.
+End.DT2M and End.DT2U both keep a dynamic local entry less than 30 seconds old if the recorded circuit has `--auto-esi-routes` and the outer source matches an RT4 member of that circuit's segment.
 Only a local learn renews this interval, including a replay of the bridge FDB in tc mode.
+If the two inner MAC addresses match, End.DT2M still floods the frame that would have replaced the entry.
 
 For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base. If they differ, vinberod can warn and still advertise the route. The receiver can install the RT2 MAC in the FDB even when the frame's source misses the reverse key.
 
@@ -260,7 +263,18 @@ On an Ethernet Segment this requires `--auto-esi-routes`. A static remote entry 
 
 ### Local entries of the bridge and ageing
 
-In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto-advertisement turns it into RT2 routes.
+In a tc-mode BD, the FDB watcher copies entries from the kernel bridge's FDB into `fdb_map`.
+With EVPN auto-advertisement enabled for the BD, vinberod advertises learned MACs as RT2 routes.
+
+At startup, the watcher skips bridges with `bd_id` zero because Vinbero cannot learn MACs in BD zero.
+If several bridges in the state file share a nonzero `bd_id`, the watcher registers all of them.
+In tc mode, this lets a static End.DT2 SID with no bridge forward to a host known only to one of those bridges.
+Before deleting a learned MAC in that BD, the watcher makes one link lookup to check which bridge owns the port.
+
+Vinberod warns once per bridge with a zero or duplicate `bd_id` and skips restoring its VRF bridge facet from the state file.
+Without a bridge facet for the BD, EVPN cannot advertise those MACs.
+Vinberod still registers bridge facets declared in the configuration.
+Correct the affected records in the state file.
 
 - The MACs of the bridge's ports and the bridge's own MAC are copied into `fdb_map` but are not advertised as RT2. Decapsulated frames are redirected to the bridge's transmit path, so they never reach the host. A MAC that the operator placed on a port, as with `bridge fdb add MAC dev tap0 master`, is advertised as RT2.
 - When a bridge adopts a port's MAC, Linux may report the deletion of the permanent entry only on the bridge.
@@ -272,7 +286,9 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
   If the port has moved to the other bridge, vinberod keeps the local FDB entry and its RT2.
   If a remote route has already replaced the local entry, vinberod leaves that route in place and withdraws the old local advertisement.
   If the port is gone, normal deletion applies.
-  If the lookup fails for another reason, vinberod logs a warning and keeps the entry, which can still age out.
+  If the lookup fails for another reason, vinberod keeps the entry, which can still age out.
+  The FDB watcher logs at most one such warning every 30 seconds across all ports and BDs.
+  This limit applies only to logging.
 - Both ageing passes keep a local MAC while the bridge holds it on the port recorded in `fdb_map`. If the host moves to another bridge port, the old entry ages normally even if XDP does not watch the new port. Ageing withdraws the RT2. The bridge can report the MAC again when it relearns it or when vinberod replays the FDB.
 - When the bridge expires a MAC, vinberod keeps its local entry and RT2 if `fdb_map` was refreshed within the last 30 seconds. This covers hosts that send only to remote hosts through XDP. A bridge FDB replay also refreshes the timestamp. Without further updates, the entry ages out.
 - For an older entry on the same port, bridge expiry withdraws the RT2. If XDP learns the MAC again, the next ageing cycle restores the RT2.

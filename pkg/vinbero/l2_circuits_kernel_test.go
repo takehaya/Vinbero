@@ -164,24 +164,30 @@ func TestL2CircuitsHoldTableOpenAfterRestart_Kernel(t *testing.T) {
 	}
 }
 
-// The watcher started at boot syncs the FDB a reconciled bridge already
-// has into fdb_map.
+// At boot, even two legacy bridges sharing a BD must both contribute
+// their existing MACs to fdb_map before a host sends through a circuit.
 func TestFDBWatcherSyncsBridgeFDBAtBoot_Kernel(t *testing.T) {
 	withKernelNetns(t)
-	addVeth(t, "kfb0", "kfb0p")
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	v := newKernelVinberoPinned(t, statePath, "")
-	if _, err := v.GetResourceManager().CreateBridge("kbr0", 100, []string{"kfb0"}, "evi-100"); err != nil {
-		t.Fatal(err)
+	want := make(map[bpf.FdbKey]uint32)
+	for i, bd := range []uint16{100, 200, 200} {
+		port := fmt.Sprintf("kfb%d", i)
+		addVeth(t, port, port+"p")
+		if _, err := v.GetResourceManager().CreateBridge(fmt.Sprintf("kbr%d", i), bd, []string{port}, ""); err != nil {
+			t.Fatal(err)
+		}
+		k := bpf.FdbKey{BdId: bd, Mac: [6]byte{0x02, 0xaa, 0, 0, 0, byte(i + 1)}}
+		want[k] = linkID(t, port).Ifindex
 	}
 	_ = v.Close()
-	port := linkID(t, "kfb0")
-	mac := []byte{0x02, 0xaa, 0, 0, 0, 1}
-	if err := netlink.NeighSet(&netlink.Neigh{
-		LinkIndex: int(port.Ifindex), Family: unix.AF_BRIDGE, State: netlink.NUD_NOARP,
-		Flags: netlink.NTF_MASTER, HardwareAddr: mac,
-	}); err != nil {
-		t.Fatalf("bridge fdb add: %v", err)
+	for k, port := range want {
+		if err := netlink.NeighSet(&netlink.Neigh{
+			LinkIndex: int(port), Family: unix.AF_BRIDGE, State: netlink.NUD_NOARP,
+			Flags: netlink.NTF_MASTER, HardwareAddr: k.Mac[:],
+		}); err != nil {
+			t.Fatalf("bridge fdb add: %v", err)
+		}
 	}
 
 	v = newKernelVinberoPinned(t, statePath, "")
@@ -191,19 +197,23 @@ func TestFDBWatcherSyncsBridgeFDBAtBoot_Kernel(t *testing.T) {
 	if err := v.StartFDBWatcher(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	k := bpf.FdbKey{BdId: 100}
-	copy(k.Mac[:], mac)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		fdbs, err := v.GetMapOperations().ListFdb()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := fdbs[k]; ok {
+		matched := 0
+		for k, port := range want {
+			if entry := fdbs[k]; entry != nil && entry.Oif == port && entry.IsRemote == 0 {
+				matched++
+			}
+		}
+		if matched == len(want) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("fdb_map has no entry for the bridge's existing MAC: %v", fdbs)
+			t.Fatalf("fdb_map matched %d of %d expected local MACs and ports: %v", matched, len(want), want)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

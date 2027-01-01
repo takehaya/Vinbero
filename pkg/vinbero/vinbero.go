@@ -759,9 +759,8 @@ func (v *Vinbero) EthernetSegments() *EthernetSegments {
 	return v.es
 }
 
-// StartFDBWatcher starts the FDB watcher. The bridges of the state file and
-// the ones register adds are registered first, so the watcher's dump of the
-// existing FDB at its start reaches them.
+// StartFDBWatcher registers persisted bridges with nonzero BD IDs
+// and the bridges register adds before the watcher's initial FDB dump.
 func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwatch.FDBWatcher) error) error {
 	v.fdbWatcher = netlinkwatch.NewFDBWatcher(v.mapOps, v.logger)
 	v.fdbWatcher.SetAgingSeconds(v.cfg.Setting.FdbAgingSeconds)
@@ -775,11 +774,7 @@ func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwat
 			return mode == config.BumModeValueXDP
 		})
 	}
-	if v.resMgr != nil {
-		for _, br := range v.resMgr.ListBridges() {
-			v.fdbWatcher.RegisterBridge(int(br.Ifindex), br.BdID)
-		}
-	}
+	v.registerPersistedBridges()
 	if register != nil {
 		if err := register(v.fdbWatcher); err != nil {
 			return err
@@ -804,6 +799,19 @@ func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwat
 
 	v.logger.Info("FDB watcher started")
 	return nil
+}
+
+// Even when a shared BD cannot seed a VRF bridge facet, End.DT2 can
+// forward to MACs learned from either bridge. LearnFdb rejects BD zero.
+func (v *Vinbero) registerPersistedBridges() {
+	if v.resMgr == nil {
+		return
+	}
+	for _, br := range v.resMgr.ListBridges() {
+		if br.BdID != 0 {
+			v.fdbWatcher.RegisterBridge(int(br.Ifindex), br.BdID)
+		}
+	}
 }
 
 // GetResourceManager returns the resource manager instance

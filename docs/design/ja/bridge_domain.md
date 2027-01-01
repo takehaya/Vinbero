@@ -221,11 +221,15 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 End.DT2 がリモート MAC を学習するには、フレームの外側送信元がその BD の逆引きキーと一致する必要があります。EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きキーとして書き込みます。SID Structure がない場合は `/48` の locator とみなします。RT3 は flood slot だけを用意し、逆引きキーは書き込みません。
 
-End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは MAC を学習しません。そのフレームは segment 上のホストから届いた可能性があり、この PE にとってローカルなホストだからです。このような運用者 peer が配下の single-homed ホストの RT2 を送らなくても、End.DT2 が受信フレームの送信元 unicast MAC を学習できます。それまではそのホスト宛てのフレームを flood します。segment を共有しない peer からの BUM フレームなら End.DT2M も学習できます。
+End.DT2M は、split horizon で除外する port が 1 つでもあれば送信元 MAC を学習しません。そのフレームは segment 上のホストから届いた可能性があり、この PE にとってローカルなホストだからです。segment を共有する運用者 peer は、配下の single-homed ホストの RT2 を送らないことがあります。その場合も End.DT2 は受信フレームの送信元 unicast MAC を学習できます。それまではそのホスト宛てのフレームを flood します。segment を共有しない peer からの BUM フレームなら End.DT2M も学習できます。
 
-End.DT2U でも同じ segment の別の PE からホストのフレームが届くことがあります。
-動的な local entry に記録した回線で `--auto-esi-routes` が有効で、外側の送信元がその segment の RT4 で分かるメンバーと一致すれば、ローカルで学習してから 30 秒未満の entry を残します。
+複数の segment を持つ BD でポート表を作れないときは、先頭の segment の判定を BD 全体に適用します。
+AC が 32 個を超える場合、segment が 8 個を超える場合、または AC の VLAN ID が不揃いな場合がこれに当たります。
+そのため、別の segment のメンバーから届いた BUM フレームが学習の対象になることがあります。
+End.DT2M と End.DT2U は、最後にローカルで学習してから 30 秒未満の動的な local entry を次の条件で残します。
+記録した回線で `--auto-esi-routes` が有効で、外側の送信元がその回線の segment の RT4 メンバーと一致する場合です。
 この期間を延ばすのは、tc モードで bridge の FDB を読み直したときも含め、ローカルで学習したときだけです。
+この条件で entry を残した場合も、内側の送信元 MAC と宛先 MAC が同じなら End.DT2M はそのフレームを flood します。
 
 End.DT2 で MAC を学習させるには、送信側 PE で `source_locator` と `default_locator` の base を揃えてください。値が異なっていても、vinberod は警告を出したうえで経路を広告できます。受信側では、フレームの送信元が逆引きキーと一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 
@@ -257,7 +261,18 @@ Ethernet Segment 上では `--auto-esi-routes` を有効にしてください。
 
 ### bridge の local エントリーと ageing
 
-tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写し、EVPN 自動広告では RT2 として広告します。
+tc モードの BD では、FDB watcher がカーネルの bridge の FDB からエントリを `fdb_map` に写します。
+その BD で EVPN 自動広告が有効なら、vinberod は学習した MAC を RT2 として広告します。
+
+BD 0 では MAC を学習できないため、FDB watcher は起動時に `bd_id` が 0 の bridge を登録しません。
+状態ファイルで 0 以外の `bd_id` が重複していても、該当する bridge はすべて登録します。
+tc モードでは、bridge を指定していない静的な End.DT2 SID でも、いずれかの bridge だけが MAC を学習したホストへ転送できます。
+この BD で学習した MAC を削除する前に、FDB watcher はカーネルに 1 回問い合わせて、port がどの bridge に属するかを確認します。
+
+`bd_id` が 0 か重複している場合、vinberod は該当する bridge ごとに 1 回警告を出し、状態ファイルから VRF の bridge facet を復元しません。
+その BD に bridge facet がなければ、EVPN で MAC を広告できません。
+設定に記述した bridge facet は引き続き登録します。
+状態ファイルの該当レコードを修正してください。
 
 - bridge のポート自身の MAC と bridge 自身の MAC は `fdb_map` に写しますが、RT2 にはしません。decap したフレームは bridge の送信経路へ redirect されるため、ホストには届かないからです。一方、`bridge fdb add MAC dev tap0 master` のように運用者がポートへ設定した MAC は RT2 にします。
 - bridge が port の MAC を自身のアドレスに使うと、Linux はその permanent エントリの削除を bridge 側でしか通知しないことがあります。
@@ -266,12 +281,14 @@ tc モードの BD では、カーネルの bridge の FDB を `fdb_map` に写�
   port がこの bridge から外れ、今もその MAC を自身のアドレスに使っている場合も同様です。
   ただし、同じ BD に登録した新しい bridge に port が移っていれば、古い bridge からの削除通知を無視し、エントリを残します。
   bridge に属さない port で XDP が学習した MAC は、port が存在し、port 自身の MAC と異なれば残します。
-- 同じ BD に 2 つの bridge が登録されている間、学習した MAC の削除通知を受けると、vinberod は port がどちらの bridge に属するかを確認します。
+- 同じ BD に 2 つの bridge が登録されている間、vinberod は学習した MAC を削除する前に、port がどちらの bridge に属するかを確認します。
   port がもう一方の bridge に移っていれば、ローカルの FDB エントリと RT2 を残します。
   すでにリモート経路がローカルエントリを置き換えていれば、その経路を残し、自 PE の古い広告を取り下げます。
   port がすでに存在しなければ、通常どおり削除を処理します。
-  それ以外の理由で確認できなければ、警告を記録してエントリを残します。
+  それ以外の理由で確認できなければ、エントリを残します。
   このエントリも通常どおり ageing の対象です。
+  FDB watcher はこの警告をすべての port と BD を合わせて 30 秒に 1 回まで記録します。
+  警告を省いても削除通知の扱いは変わりません。
 - どちらの ageing 処理でも、bridge が `fdb_map` と同じポートに持つローカル MAC は残します。ホストが別の bridge ポートへ移ると、XDP が移動先ポートを監視していなくても古いエントリは通常どおり ageing で消え、RT2 も取り下げます。その後 bridge が再学習するか、vinberod が FDB を replay すると再び RT2 を広告できます。
 - bridge が MAC の期限切れを通知しても、直近 30 秒以内に `fdb_map` のエントリが更新されていれば、エントリと RT2 を残します。XDP 経由でリモートとだけ通信するホストは bridge から見えないためです。bridge の FDB を replay したときも更新時刻を更新します。以降に更新がなければ ageing で消えます。
 - 同じポートにあり最後の更新から 30 秒を超えたエントリは、bridge が期限切れを通知すると RT2 を取り下げます。XDP が再び学習すれば、次の ageing 周期で RT2 を戻します。

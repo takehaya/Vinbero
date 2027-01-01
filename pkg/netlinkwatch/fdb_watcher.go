@@ -126,6 +126,9 @@ type FDBWatcher struct {
 	// learned after the bridge domain's local MACs were flushed
 	// (ForgetBridgeDomain).
 	localMu sync.Mutex
+	// A bridge flush can fail a port lookup for every MAC at once.
+	// Limit the warnings across the watcher. Guarded by localMu.
+	lastPortLookupWarning time.Time
 	// claimer lets a local MAC take the place of a route's entry. Nil:
 	// a route's entry always stays. Guarded by mu.
 	claimer LocalMACClaimer
@@ -140,13 +143,14 @@ type FDBWatcher struct {
 // NewFDBWatcher creates a new FDB watcher
 func NewFDBWatcher(mapOps *bpf.MapOperations, logger *zap.Logger) *FDBWatcher {
 	return &FDBWatcher{
-		mapOps:    mapOps,
-		logger:    logger,
-		allowed:   make(map[int]uint16),
-		neighList: netlink.NeighList,
-		subscribe: netlink.NeighSubscribeWithOptions,
-		subSt:     netlinksub.New(logger, "FDB"),
-		done:      make(chan struct{}),
+		mapOps:      mapOps,
+		logger:      logger,
+		allowed:     make(map[int]uint16),
+		bridgeCount: make(map[uint16]int),
+		neighList:   netlink.NeighList,
+		subscribe:   netlink.NeighSubscribeWithOptions,
+		subSt:       netlinksub.New(logger, "FDB"),
+		done:        make(chan struct{}),
 	}
 }
 
@@ -156,13 +160,11 @@ func NewFDBWatcher(mapOps *bpf.MapOperations, logger *zap.Logger) *FDBWatcher {
 // to fdb_map here instead (the EVPN coordinator advertises it, DumpBridge).
 func (w *FDBWatcher) RegisterBridge(ifindex int, bdID uint16) {
 	w.mu.Lock()
+	w.initBridgeCountsLocked()
 	prev, had := w.allowed[ifindex]
 	changed := !had || prev != bdID
 	if changed {
 		w.unregisterBridgeLocked(ifindex)
-		if w.bridgeCount == nil {
-			w.bridgeCount = make(map[uint16]int)
-		}
 		w.allowed[ifindex] = bdID
 		w.bridgeCount[bdID]++
 	}
@@ -202,11 +204,25 @@ func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 	w.unregisterBridgeLocked(ifindex)
 }
 
+// A watcher constructed with a preloaded allowed map needs its counts
+// before the first registration change. NewFDBWatcher starts with both
+// maps initialized and never needs this walk.
+func (w *FDBWatcher) initBridgeCountsLocked() {
+	if w.bridgeCount != nil {
+		return
+	}
+	w.bridgeCount = make(map[uint16]int)
+	for _, bdID := range w.allowed {
+		w.bridgeCount[bdID]++
+	}
+}
+
 func (w *FDBWatcher) unregisterBridgeLocked(ifindex int) {
 	bdID, ok := w.allowed[ifindex]
 	if !ok {
 		return
 	}
+	w.initBridgeCountsLocked()
 	delete(w.allowed, ifindex)
 	w.bridgeCount[bdID]--
 	if w.bridgeCount[bdID] == 0 {
@@ -1093,9 +1109,12 @@ func (w *FDBWatcher) bridgeDeletePort(bdID uint16, n *netlink.Neigh, overlap boo
 		return candidate, true
 	}
 	if err != nil && overlap {
-		w.logger.Warn("keeping learned MAC after bridge port lookup failed",
-			zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", candidate),
-			zap.String("mac", n.HardwareAddr.String()), zap.Error(err))
+		if now := time.Now(); now.Sub(w.lastPortLookupWarning) >= 30*time.Second {
+			w.lastPortLookupWarning = now
+			w.logger.Warn("keeping learned MAC after bridge port lookup failed",
+				zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", candidate),
+				zap.String("mac", n.HardwareAddr.String()), zap.Error(err))
+		}
 		return 0, false
 	}
 	if err != nil || port.MasterIndex == n.MasterIndex {

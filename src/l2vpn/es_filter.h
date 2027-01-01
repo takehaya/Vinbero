@@ -137,7 +137,8 @@ struct es_sender {
 static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], int rv_shares, __u16 bd_id, __u32 df_id,
                                          const __u8 sender[IPV6_ADDR_LEN])
 {
-    struct esi_key ek = {};
+    // Allow a wide copy when the ESI starts at an aligned map value.
+    struct esi_key ek __attribute__((aligned(8))) = {};
     __builtin_memcpy(ek.esi, esi, ESI_LEN);
     struct esi_entry *e = bpf_map_lookup_elem(&esi_map, &ek);
     bool attached = e && e->local_attached;

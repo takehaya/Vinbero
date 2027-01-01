@@ -544,6 +544,138 @@ func TestEVPNMassWithdrawOutlivesTheRT2(t *testing.T) {
 	}
 }
 
+// Replaying a MAC or releasing a plugin claim must not give the MAC back
+// to a departed PE while the attachment is marked.
+func TestEVPNMassWithdrawHistory(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	depart := func(p segPE) {
+		a.Apply(evpnFrom(evpnPeerA, p.perES()))
+		a.Apply(evpnWithdrawFrom(evpnPeerA, p.perES()))
+	}
+	pe2, pe3, pe4 := segPE{2}, segPE{3}, segPE{4}
+	host := evpnFrom(evpnPeerA, pe2.host(pe2.rd(), mac))
+	for i := 2; i < maxTrackedESADs+2; i++ {
+		depart(segPE{i})
+	}
+	// A synthetic withdrawal of an unknown route is temporary. Neither
+	// it nor a repeated withdrawal should evict a real departure.
+	a.Apply(withdrawn(perESAD("fd00::1", evpnTestESI, false)))
+	a.Apply(withdrawn(perESAD(pe3.addr(), evpnTestESI, false)))
+	if n := len(a.evpn.esWithdrawn); n != maxTrackedESADs {
+		t.Fatalf("synthetic withdrawals left %d marks", n)
+	}
+	a.Apply(host) // delayed RT2 protects the oldest mark
+	depart(segPE{9001})
+	if fh.HasFdb(100, mac) || !a.evpn.departed(host.EVPN) || a.evpn.departed(pe3.host(pe3.rd(), mac)) {
+		t.Fatal("delayed RT2 did not protect PE2 and leave PE3 first for eviction")
+	}
+	a.Apply(withdrawn(host)) // plugin takes the last path, PE2 goes to the tail
+	depart(segPE{9002})
+	if a.evpn.departed(pe4.host(pe4.rd(), mac)) || !a.evpn.departed(host.EVPN) {
+		t.Fatal("lost the FIFO order after the last RT2 path left")
+	}
+	a.Apply(host) // plugin releases the route
+	if fh.HasFdb(100, mac) {
+		t.Fatal("plugin release restored forwarding through PE2")
+	}
+	if err := a.ReplayEVPN(func(h bgp.RouteHandler) error { h(host); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if fh.HasFdb(100, mac) {
+		t.Fatal("replay restored forwarding through PE2")
+	}
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	if !fh.HasFdb(100, mac) || a.evpn.departed(host.EVPN) {
+		t.Fatal("reattachment did not restore PE2's MAC")
+	}
+}
+
+// Two reflectors send one NLRI. Replacing a path changes the protection
+// of both attachments, but only at their first and last RT2 paths.
+func TestEVPNMassWithdrawPathReplacement(t *testing.T) {
+	a, fh := evpnApplier(t)
+	pe2, pe3 := segPE{2}, segPE{3}
+	for _, p := range []segPE{pe2, pe3} {
+		a.Apply(evpnFrom(evpnPeerA, p.perES()))
+		a.Apply(evpnWithdrawFrom(evpnPeerA, p.perES()))
+	}
+	const mac = "aa:bb:cc:00:00:01"
+	first := pe2.host(pe2.rd(), mac)
+	next := pe3.host(pe2.rd(), mac)
+	check := func(n int, oldest segPE) {
+		t.Helper()
+		history := &a.evpn.esHistory
+		if history.Len() != n || len(a.evpn.esBacked[evpnTestESI]) != 2-n || fh.HasFdb(100, mac) {
+			t.Fatalf("want %d unbacked marks, got %d, backed %v, FDB %v", n, history.Len(), a.evpn.esBacked, fh.fdb)
+		}
+		if n > 0 && history.Front().Value != (esMemberKey{esi: evpnTestESI, pe: oldest.addr()}) {
+			t.Fatalf("oldest mark = %v, want %s", history.Front().Value, oldest.addr())
+		}
+	}
+	a.Apply(evpnFrom(evpnPeerA, first))
+	a.Apply(evpnFrom(evpnPeerB, first))
+	check(1, pe3)
+	a.Apply(evpnFrom(evpnPeerA, next))
+	check(0, segPE{})
+	a.Apply(evpnFrom(evpnPeerB, next))
+	check(1, pe2)
+	a.Apply(evpnFrom(evpnPeerA, first))
+	check(0, segPE{})
+	a.Apply(evpnWithdrawFrom(evpnPeerB, next))
+	check(1, pe3)
+	a.Apply(evpnWithdrawFrom(evpnPeerA, first))
+	check(2, pe3)
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe3.perES()))
+	if a.evpn.esHistory.Len() != 0 || len(a.evpn.esWithdrawn)+len(a.evpn.esBacked) != 0 {
+		t.Fatal("reattachment leaked a mark or its index")
+	}
+}
+
+func TestEVPNMassWithdrawAdoption(t *testing.T) {
+	a, fh := evpnApplier(t)
+	const mac = "aa:bb:cc:00:00:01"
+	pe2, pe3 := segPE{2}, segPE{3}
+	// These departures have the same PE address but different ESIs.
+	for i := range 128 {
+		esi := [bpf.ESILen]byte{0, 7, byte(i)}
+		ad := perESAD(pe2.addr(), esi, false)
+		a.Apply(ad)
+		a.Apply(withdrawn(ad))
+		host := pe2.host(fmt.Sprintf("65000:%d", i), mac)
+		host.ESI = esi
+		a.Apply(evpnFrom(evpnPeerA, host))
+	}
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	host := pe2.host(pe2.rd(), mac)
+	a.Apply(evpnFrom(evpnPeerA, host))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	// A mark without an RT2 on this same segment also needs no visit.
+	ad := perESAD("fd00::4", evpnTestESI, false)
+	a.Apply(ad)
+	a.Apply(withdrawn(ad))
+	if len(a.evpn.esBacked) != 129 || fh.HasFdb(100, mac) {
+		t.Fatalf("before aliasing: %d segments, FDB %v", len(a.evpn.esBacked), fh.fdb)
+	}
+	a.Apply(evpnFrom(evpnPeerA, pe3.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe3.perEVI()))
+	idx, _ := esPeerOf(t, fh)
+	if e := fh.fdb[fdbKey{100, mac}]; e == nil || e.PeerIndex != idx {
+		t.Fatalf("new group did not adopt the departed MAC: %v", e)
+	}
+	a.evpnMu.Lock()
+	visits := a.adoptDepartedMacs(evpnTestESI)
+	a.evpnMu.Unlock()
+	if visits != 1 {
+		t.Fatalf("adoption examined %d attachments, want only PE2 on this segment", visits)
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe3.perEVI()))
+	if fh.HasFdb(100, mac) {
+		t.Fatal("lost the departure when the group dissolved")
+	}
+}
+
 // The FDB write that moves a MAC onto a forming group fails. Nothing more
 // comes from BGP, so the tracked pass has to finish the move.
 func TestEVPNFailedRepointIsRetried(t *testing.T) {

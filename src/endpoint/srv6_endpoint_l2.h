@@ -22,7 +22,7 @@ static __always_inline __u16 find_peer_index_by_src(
     struct in6_addr *outer_src,
     struct bd_peer_reverse_key *rk)
 {
-    // DT2U keeps this key through decapsulation to identify the sender.
+    // The no-SRH path keeps this key through decapsulation to identify the sender.
     struct bd_peer_reverse_key scratch = { .bd_id = bd_id };
     if (rk)
         *rk = scratch;
@@ -64,14 +64,14 @@ static __always_inline bool fdb_shared_source(__u16 bd_id, union fdb_forward old
 
 // Learn inner source MAC as a remote FDB entry.
 // Called after decap when the inner Ethernet header is accessible.
-// Skips update if existing FDB entry already matches (avoids redundant map writes).
+// Returns true only when an RT4 member left a recent local entry in place.
 //
 // Parameters:
 //   inner_eth: pointer to inner Ethernet header (must be bounds-checked by caller)
 //   bd_id:     Bridge Domain ID (must be non-zero)
 //   peer_idx:  peer index from find_peer_index_by_src / bd_peer_reverse_map
-//   sender:    outer source at DT2U, NULL at DT2M (already filtered)
-static __always_inline void fdb_learn_remote_mac(
+//   sender:    outer source saved before decapsulation
+static __always_inline bool fdb_learn_remote_mac(
     struct ethhdr *inner_eth,
     __u16 bd_id,
     __u16 peer_idx,
@@ -84,24 +84,19 @@ static __always_inline void fdb_learn_remote_mac(
     if (peer_owner && peer_owner->tag[0] == 'p' && peer_owner->tag[1] == 'l' &&
         peer_owner->tag[2] == 'u' && peer_owner->tag[3] == 'g' &&
         peer_owner->tag[4] == 'i' && peer_owner->tag[5] == 'n' && peer_owner->tag[6] == ':')
-        return;
+        return false;
 
     // Only learn unicast source MACs (bit 0 of first octet = multicast flag)
     if (inner_eth->h_source[0] & 0x01)
-        return;
+        return false;
 
     struct fdb_key learn_key = { .bd_id = bd_id };
-    if (sender) {
-        // DT2U keeps the outer source live. Copy the aligned inner MAC
-        // in halfwords to avoid byte assembly and extra register spills.
-        const __u16 *src = (const __u16 *)inner_eth->h_source;
-        __u16 *dst = (__u16 *)learn_key.mac;
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-    } else {
-        __builtin_memcpy(learn_key.mac, inner_eth->h_source, ETH_ALEN);
-    }
+    // Keep the outer source live without assembling the inner MAC byte by byte.
+    const __u16 *src = (const __u16 *)inner_eth->h_source;
+    __u16 *dst = (__u16 *)learn_key.mac;
+    dst[0] = src[0];
+    dst[1] = src[1];
+    dst[2] = src[2];
 
     struct fdb_entry *existing = bpf_map_lookup_elem(&fdb_map, &learn_key);
     // An entry pointing into the ES peer range is the control plane's EVPN
@@ -115,13 +110,13 @@ static __always_inline void fdb_learn_remote_mac(
     if (existing) {
         union fdb_forward old = fdb_read_forward(existing);
         if (old.is_static || (old.is_remote && bd_peer_index_is_es(old.peer_index)))
-            return;
-        if (sender && !old.is_remote && fdb_shared_source(bd_id, old, existing->last_seen, sender))
-            return;
+            return false;
+        if (!old.is_remote && fdb_shared_source(bd_id, old, existing->last_seen, sender))
+            return true;
         if (!old.is_remote || old.peer_index != peer_idx) {
             union fdb_forward next = { .is_remote = 1, .peer_index = peer_idx };
             if (!fdb_replace_forward(existing, old, next))
-                return;
+                return false;
         }
         // Aging metadata is best effort and is not part of the identity CAS.
         existing->last_seen = bpf_ktime_get_ns();
@@ -136,6 +131,7 @@ static __always_inline void fdb_learn_remote_mac(
             fdb_learn_counted(bd_id);
     }
     DEBUG_PRINT("FDB: learned remote MAC, bd_id=%d peer_index=%d\n", bd_id, peer_idx);
+    return false;
 }
 
 // The ports a BUM frame at End.DT2M must not reach when they are some, not
@@ -149,10 +145,9 @@ struct dt2m_es {
     struct bd_es_esi bd_esi;  // bd_local_esi_map's segment, for dt2m_es_flood's fallback
 };
 
-// Whether End.DT2M learns the frame's source MAC as remote. Not from a
-// sender that shares a segment of the BD (split horizon): its frame may
-// come from a host on the segment, which is local here. Such frames were
-// dropped before learning when they left out every port.
+// Skip remote learning when split horizon excluded any port. A BD
+// without a per-port table can miss a shared segment here. The learner
+// still checks the segment of the recorded local circuit.
 static __always_inline bool dt2m_es_learns(const struct dt2m_es *es)
 {
     return !es || !es->t || !ES_MASK_SH(es->masks);
@@ -311,11 +306,14 @@ static __always_inline int fdb_forward_l2(
     struct ethhdr *inner_eth,
     __u16 bd_id,
     __u32 bridge_ifindex,
-    const struct dt2m_es *es)
+    const struct dt2m_es *es,
+    bool kept_local)
 {
-    // A group destination is flooded: no FDB entry may narrow it to one
-    // port or peer.
-    if (inner_eth->h_dest[0] & 0x01)
+    // Flood group destinations. At DT2M a frame with identical MACs also
+    // used to hit the remote row it had just learned. Keep flooding that
+    // frame even when the sender check preserves the local row.
+    if ((inner_eth->h_dest[0] & 0x01) ||
+        (es && kept_local && !__builtin_memcmp(inner_eth->h_dest, inner_eth->h_source, ETH_ALEN)))
         return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
     struct fdb_key dk = { .bd_id = bd_id };
     __builtin_memcpy(dk.mac, inner_eth->h_dest, ETH_ALEN);
@@ -333,6 +331,11 @@ static __always_inline int fdb_forward_l2(
 // End.DT2 Implementations
 // ========================================================================
 
+#define DT2M_FILTER_CONTINUE (-1)
+
+static __always_inline int dt2m_bum_filter(
+    struct xdp_md *ctx, __u16 bd_id, struct in6_addr *outer_src, struct dt2m_es *es);
+
 // End.DT2: Decapsulation with L2 table lookup (FDB) + remote MAC learning
 // RFC 8986 Section 4.11
 // Strips outer headers (Eth + IPv6 + SRH), learns inner src MAC as remote,
@@ -344,7 +347,7 @@ static __always_inline int end_dt2_srh(
     struct ipv6_sr_hdr *srh,
     struct sid_aux_entry *aux,
     __u16 l3_offset,
-    const struct dt2m_es *es)
+    struct dt2m_es *es)
 {
     if (!aux) return XDP_DROP;
 
@@ -365,8 +368,18 @@ static __always_inline int end_dt2_srh(
     struct in6_addr outer_src;
     __builtin_memcpy(&outer_src, &ip6h->saddr, sizeof(struct in6_addr));
 
+    // Check the SRH before the ES filter can charge a drop to a segment.
+    int len = srv6_outer_len(ctx, srh, l3_offset);
+    if (!len)
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    if (es) {
+        int act = dt2m_bum_filter(ctx, bd_id, &outer_src, es);
+        if (act != DT2M_FILTER_CONTINUE)
+            return act;
+    }
+
     // 4. Strip outer headers (Eth + IPv6 + SRH)
-    if (srv6_strip_outer(ctx, srh, l3_offset)) {
+    if (bpf_xdp_adjust_head(ctx, len)) {
         DEBUG_PRINT("End.DT2: failed to strip outer headers\n");
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
@@ -379,14 +392,15 @@ static __always_inline int end_dt2_srh(
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // 6. Remote MAC learning
+    bool kept_local = false;
     if (bd_id != 0 && dt2m_es_learns(es)) {
         __u16 peer_idx = find_peer_index_by_src(bd_id, &outer_src, NULL);
         if (peer_idx != BD_PEER_INDEX_INVALID)
-            fdb_learn_remote_mac(inner_eth, bd_id, peer_idx, es ? NULL : outer_src.s6_addr);
+            kept_local = fdb_learn_remote_mac(inner_eth, bd_id, peer_idx, outer_src.s6_addr);
     }
 
     // 7. FDB forwarding decision
-    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex, es);
+    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex, es, kept_local);
 }
 
 static __always_inline int process_end_dt2(
@@ -408,7 +422,7 @@ static __always_inline int end_dt2_nosrh(
     __u8 nexthdr,
     struct sid_aux_entry *aux,
     __u16 l3_offset,
-    const struct dt2m_es *es)
+    struct dt2m_es *es)
 {
     if (!aux) return XDP_DROP;
 
@@ -419,11 +433,17 @@ static __always_inline int end_dt2_nosrh(
     __u16 bd_id = aux->l2.bd_id;
     __u32 bridge_ifindex = aux->l2.bridge_ifindex;
 
+    if (es) {
+        int act = dt2m_bum_filter(ctx, bd_id, &ip6h->saddr, es);
+        if (act != DT2M_FILTER_CONTINUE)
+            return act;
+    }
+
     // 2. Resolve peer index BEFORE decap (ip6h->saddr is lost after adjust_head)
     struct bd_peer_reverse_key rk;
     __u16 peer_idx = BD_PEER_INDEX_INVALID;
     if (bd_id != 0)
-        peer_idx = find_peer_index_by_src(bd_id, &ip6h->saddr, es ? NULL : &rk);
+        peer_idx = find_peer_index_by_src(bd_id, &ip6h->saddr, &rk);
 
     // 3. Strip outer Ethernet + IPv6 (no SRH to strip)
     if (srv6_decap_l2_nosrh(ctx, nexthdr, l3_offset) != 0)
@@ -437,11 +457,12 @@ static __always_inline int end_dt2_nosrh(
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // 5. Remote MAC learning (if BD configured and peer was resolved)
+    bool kept_local = false;
     if (bd_id != 0 && peer_idx != BD_PEER_INDEX_INVALID && dt2m_es_learns(es))
-        fdb_learn_remote_mac(inner_eth, bd_id, peer_idx, es ? NULL : rk.src_addr);
+        kept_local = fdb_learn_remote_mac(inner_eth, bd_id, peer_idx, rk.src_addr);
 
     // 6. FDB forwarding decision
-    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex, es);
+    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex, es, kept_local);
 }
 
 static __always_inline int process_end_dt2_nosrh(
@@ -470,11 +491,11 @@ static __always_inline int process_end_dt2_nosrh(
 // the per-port verdicts. A BD whose ports are all on one segment takes that
 // segment's verdict for the whole frame.
 // Shared by the SRH and noSRH DT2M entrypoints.
-#define DT2M_FILTER_CONTINUE (-1)
-
 static __always_inline int dt2m_bum_filter(
     struct xdp_md *ctx, __u16 bd_id, struct in6_addr *outer_src, struct dt2m_es *es)
 {
+    // Only a partial exclusion needs the masks, sender and fallback ESI
+    // after decapsulation. Initialize those fields before returning a table.
     es->t = NULL;
     if (bd_id == 0)
         return DT2M_FILTER_CONTINUE;
@@ -491,6 +512,8 @@ static __always_inline int dt2m_bum_filter(
     }
     __builtin_memcpy(es->sender.addr, outer_src, IPV6_ADDR_LEN);
 
+    // The ESI starts at the aligned map value even though its type is packed.
+    const __u8 *esi = __builtin_assume_aligned(lv->esi, 8);
     if (lv->flags & BD_LOCAL_ESI_MIXED) {
         struct bd_es_ports *t = bpf_map_lookup_elem(&bd_es_port_map, &bd_id32);
         if (t) {
@@ -503,14 +526,15 @@ static __always_inline int dt2m_bum_filter(
             }
             es->t = t;
             es->masks = m;
-            __builtin_memcpy(es->bd_esi.esi, lv->esi, ESI_LEN);
+            es->bd_esi = (struct bd_es_esi){};
+            __builtin_memcpy(es->bd_esi.esi, esi, ESI_LEN);
             es->bd_esi.df_id = lv->df_id;
             return DT2M_FILTER_CONTINUE;
         }
         // The table is being replaced: the first segment's verdict.
     }
 
-    int v = es_rx_verdict(lv->esi, -1, bd_id, lv->df_id, es->sender.addr);
+    int v = es_rx_verdict(esi, -1, bd_id, lv->df_id, es->sender.addr);
     if (v == ES_RX_SPLIT_HORIZON) {
         STATS_INC(STATS_SPLIT_HORIZON_RX, pkt_len);
         return XDP_DROP;
@@ -530,12 +554,7 @@ static __always_inline int process_end_dt2m(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    struct dt2m_es es = {};
-    if (aux) {
-        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr, &es);
-        if (act != DT2M_FILTER_CONTINUE)
-            return act;
-    }
+    struct dt2m_es es;
     return end_dt2_srh(ctx, ip6h, srh, aux, l3_offset, &es);
 }
 
@@ -547,14 +566,7 @@ static __always_inline int process_end_dt2m_nosrh(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    struct dt2m_es es = {};
-    // Only Ethernet frames are subject to split horizon and DF filtering.
-    // end_dt2_nosrh handles an IP payload with l2_nosrh_not_a_frame.
-    if (aux && nexthdr == IPPROTO_ETHERNET) {
-        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr, &es);
-        if (act != DT2M_FILTER_CONTINUE)
-            return act;
-    }
+    struct dt2m_es es;
     return end_dt2_nosrh(ctx, ip6h, nexthdr, aux, l3_offset, &es);
 }
 

@@ -254,7 +254,22 @@ Whether a PE is attached to a segment is decided by the number of per-ES routes 
 
 Single-homed MACs (ESI all zero) are not indexed. They belong to no segment, so a per-ES withdraw can never be a claim about such a MAC. A per-EVI withdraw is not treated as a mass withdraw; it only removes one member from the group. When the members run out, the group and the ES peer are torn down and the FDB entries go back to the `bd_peer` of the advertising PE.
 
-Even after a mass withdraw, the RT2 routes stay in BGP and arrive again in a loc-rib replay. To keep them from coming back, the withdrawn `{ESI, PE}` is marked (`esWithdrawn`), and while the mark is there, RT2 routes pointing to that PE and segment are not used except for MACs covered by an aliasing group. When the per-ES route is advertised again, the mark is cleared and the MACs are restored from the remembered RT2 routes. gobgp does not resend an unchanged RT2, so Vinbero does not wait for the RT2 to be advertised again. The mark stays until the PE comes back, even if the RT2 routes disappear in the meantime, because the same route can arrive once more, for example when a plugin releases an RT2 it had claimed. At 8,192 marks, Vinbero makes room for new ones by removing only marks with no remaining RT2 routes. The count can exceed 8,192 while RT2 routes still depend on those marks.
+After a mass withdraw, Vinbero marks the departed `{ESI, PE}` in `esWithdrawn`.
+While the mark remains, a delayed RT2 or a loc-rib replay cannot restore direct forwarding over that attachment.
+If an aliasing group forms, Vinbero looks up the marked PEs with RT2 paths on that ESI and forwards their MACs through the group.
+When the per-ES route returns, Vinbero clears the mark and restores the MACs from the RT2 paths it still holds, without waiting for another advertisement.
+
+An attachment with even one RT2 path keeps its mark, including when the path is an unused alternative.
+Vinbero queues only marks without RT2 paths, in the order they lost their last path or were created without one.
+This history covers a route that returns when a plugin releases its claim.
+The first RT2 path removes the mark from the queue and protects it again.
+
+At 8,192 marks or more, a new departure evicts the oldest queued mark if one exists.
+If every mark still protects an RT2, Vinbero keeps the new mark too.
+Above 8,192, a mark that loses its last RT2 path is discarded immediately.
+Memory use therefore grows with the number of departed attachments that still have RT2 paths.
+When the total exceeds 8,192, at most one mark has no RT2 path.
+Once a mark is discarded, a late RT2 can restore direct forwarding before the per-ES route returns.
 
 ## Prober
 
