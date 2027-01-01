@@ -154,7 +154,12 @@ func TestSession_ReceivedSRPolicyForAnotherHeadendIsMarked(t *testing.T) {
 	start := func(id string, peerPort int32) (*gobgp.Session, int32) {
 		t.Helper()
 		s := gobgp.NewSession(zap.NewNop())
-		port := bgptest.Start(t, ctx, s, 65000, id)
+		var port int32
+		if peerPort == 0 {
+			port = bgptest.Start(t, ctx, s, 65000, id)
+		} else if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: id, ListenPort: -1}); err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() { _ = s.Stop(ctx) })
 		if err := s.AddPeer(ctx, bgp.PeerConfig{
 			Neighbor: "127.0.0.1", Passive: peerPort == 0, RemotePort: uint16(peerPort), PeerASN: 65000,

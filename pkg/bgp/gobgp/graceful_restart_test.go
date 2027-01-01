@@ -146,6 +146,7 @@ func stopSpeaker(t *testing.T, s *gobgp.Session) {
 // always has.
 func TestStopWithoutGracefulRestartWithdraws(t *testing.T) {
 	sp, port := startSpeaker(t)
+	t.Cleanup(func() { _ = sp.Stop(context.Background()) })
 	h := startHelper(t, port, true)
 	addHelperPeer(t, sp, nil)
 	waitHelperEstablished(t, h)
@@ -179,6 +180,7 @@ func checkGracefulRestart(t *testing.T, port int32) error {
 	if err := sp.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: port}); err != nil {
 		return err
 	}
+	t.Cleanup(func() { _ = sp.Stop(ctx) })
 	h := startHelper(t, port, true)
 	addHelperPeer(t, sp, gr)
 	waitHelperEstablished(t, h)
@@ -392,6 +394,7 @@ func checkDynamicRestart(t *testing.T, port int32) error {
 	if err := sp.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: port}); err != nil {
 		return err
 	}
+	t.Cleanup(func() { _ = sp.Stop(ctx) })
 	h := startHelper(t, port, true)
 	addHelperRange(t, sp, gr.Clone())
 	waitHelperEstablished(t, h)

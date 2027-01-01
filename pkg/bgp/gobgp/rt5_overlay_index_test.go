@@ -16,12 +16,8 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/bgptest"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
-)
-
-const (
-	rt5OverlayPE1ListenPort = 10221 // remote PE (RT5 source, plain gobgp)
-	rt5OverlayPE2ListenPort = 10222 // Vinbero PE
 )
 
 const rt5ESIAndGWWarning = "EVPN RT5 carries both a non-zero ESI and a GW IP address; treating it as a withdraw (RFC 9136 Sec. 3.2)"
@@ -34,15 +30,11 @@ func TestSubscribe_RT5WithESIAndGWIsAWithdraw(t *testing.T) {
 	ctx := context.Background()
 	core, logs := observer.New(zapcore.WarnLevel)
 	pe2 := gobgp.NewSession(zap.New(core))
-	if err := pe2.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: rt5OverlayPE2ListenPort,
-	}); err != nil {
-		t.Fatalf("PE2 Start: %v", err)
-	}
+	pe2Port := bgptest.Start(t, ctx, pe2, 65002, "10.0.0.2")
 	t.Cleanup(func() { _ = pe2.Stop(ctx) })
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65001, HoldTimeSec: 90, KeepaliveSec: 30,
-		Families: []bgp.Family{bgp.FamilyEVPN},
+		Families: []bgp.Family{bgp.FamilyEVPN}, Passive: true,
 	}); err != nil {
 		t.Fatalf("PE2 AddPeer: %v", err)
 	}
@@ -65,14 +57,14 @@ func TestSubscribe_RT5WithESIAndGWIsAWithdraw(t *testing.T) {
 	go pe1.Serve()
 	t.Cleanup(func() { pe1.Stop() })
 	if err := pe1.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: rt5OverlayPE1ListenPort},
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: -1},
 	}); err != nil {
 		t.Fatalf("PE1 StartBgp: %v", err)
 	}
 	if err := pe1.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: rt5OverlayPE2ListenPort, LocalAddress: "127.0.0.1",
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(pe2Port), LocalAddress: "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN},

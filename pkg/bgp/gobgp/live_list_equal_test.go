@@ -26,7 +26,12 @@ func TestListedRouteEqualsTheLiveOne(t *testing.T) {
 	start := func(asn uint32, id string, peer bgp.PeerConfig) (*gobgp.Session, int32) {
 		t.Helper()
 		s := gobgp.NewSession(zap.NewNop())
-		port := bgptest.Start(t, ctx, s, asn, id)
+		var port int32
+		if peer.Passive {
+			port = bgptest.Start(t, ctx, s, asn, id)
+		} else if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: id, ListenPort: -1}); err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() { _ = s.Stop(ctx) })
 		peer.Neighbor, peer.HoldTimeSec, peer.KeepaliveSec = "127.0.0.1", 90, 30
 		peer.Families = []bgp.Family{bgp.FamilyVPNv4}
