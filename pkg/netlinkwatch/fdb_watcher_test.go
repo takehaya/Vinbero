@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
@@ -385,5 +386,62 @@ func TestFDBWatcherLearnedDeleteAfterRefusedClaim(t *testing.T) {
 	claims, releases := c.snapshot()
 	if len(claims) != 1 || len(releases) != 1 || releases[0] != otherMAC.String() || len(ops.deleted) != 0 {
 		t.Fatalf("claims %v, releases %v, deletes %v", claims, releases, ops.deleted)
+	}
+}
+
+func TestFDBWatcherOverlapLookupWarning(t *testing.T) {
+	w, ops, sink := newBridgeTestWatcher(t)
+	var flush []netlink.NeighUpdate
+	for i := range 64 {
+		mac := net.HardwareAddr{0xaa, 0, 0, 0, 1, byte(i)}
+		w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, mac, unix.NUD_REACHABLE))
+		flush = append(flush, bridgeUpdate(unix.RTM_DELNEIGH, mac, unix.NUD_REACHABLE))
+	}
+	w.RegisterBridge(11, 100)
+	core, logs := observer.New(zap.WarnLevel)
+	w.logger = zap.New(core)
+	calls := 0
+	w.deviceAttrs = func(int) (*netlink.LinkAttrs, error) {
+		calls++
+		return nil, unix.EMFILE
+	}
+	for _, del := range flush {
+		w.handleNeighUpdate(del)
+	}
+	if calls != len(flush) || logs.Len() != 1 || len(ops.deleted) != 0 || len(sink.events) != len(flush) {
+		t.Fatalf("lookups %d warnings %d deletes %v events %d", calls, logs.Len(), ops.deleted, len(sink.events))
+	}
+	w.lastPortLookupWarning = w.lastPortLookupWarning.Add(-30 * time.Second)
+	w.handleNeighUpdate(flush[0])
+	if logs.Len() != 2 {
+		t.Fatalf("got %d warnings, want another after 30 seconds", logs.Len())
+	}
+	w.deviceAttrs = bridgePortAttrs
+	w.handleNeighUpdate(flush[0])
+	if len(ops.deleted) != 1 || len(sink.events) != len(flush)+1 {
+		t.Fatal("warning limit suppressed a genuine delete after recovery")
+	}
+}
+
+func TestFDBWatcherPreloadedBridgeCounts(t *testing.T) {
+	for _, op := range []string{"unregister", "rebind"} {
+		t.Run(op, func(t *testing.T) {
+			w := &FDBWatcher{logger: zap.NewNop(), allowed: map[int]uint16{5: 10, 6: 10}}
+			if op == "rebind" {
+				w.RegisterBridge(5, 20)
+				if w.bridgeCount[20] != 1 {
+					t.Fatal("missed new domain on rebind")
+				}
+			} else {
+				w.UnregisterBridge(5)
+			}
+			if w.bridgeCount[10] != 1 {
+				t.Fatal("lost the other bridge in the original domain")
+			}
+			w.UnregisterBridge(6)
+			if _, ok := w.bridgeCount[10]; ok {
+				t.Fatal("empty domain retained a bridge count")
+			}
+		})
 	}
 }

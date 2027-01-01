@@ -2576,9 +2576,8 @@ func seedVrfDevices(resMgr *netresource.ResourceManager, mgr *vrf.Manager) error
 // seeds under the bridge's own name as a synthetic VRF (to move it under its
 // real VRF, stop the daemon, set the record's "vrf" field in the state file,
 // and restart — detaching instead would delete the kernel bridge). Records
-// with bd_id 0 or a duplicated bd_id are skipped with a warning: the facet
-// model requires a unique non-zero bd_id, and the pre-facet lookup failed
-// closed on duplicates, so skipping every claimant preserves that.
+// with bd_id 0 or a duplicated bd_id cannot seed a facet. Warn once per
+// bridge here. The FDB watcher still registers every nonzero bd_id.
 func seedVrfBridges(resMgr *netresource.ResourceManager, mgr *vrf.Manager, cfgVRFs config.VRFsConfig, lg *zap.Logger) error {
 	// A config entry that declares this bridge names its intended owner: use
 	// it for legacy ownerless records so an upgrade with a persisted bridge
@@ -2597,13 +2596,14 @@ func seedVrfBridges(resMgr *netresource.ResourceManager, mgr *vrf.Manager, cfgVR
 	}
 	for _, mb := range bridges {
 		if mb.BdID == 0 {
-			lg.Warn("skipping persisted bridge with bd_id 0 (not seedable as a VRF facet; fix the state file)",
+			lg.Warn("cannot restore a VRF bridge facet for bd_id 0. The FDB watcher skips this bridge and EVPN cannot advertise its MACs. Fix the state file",
 				zap.String("bridge", mb.Name))
 			continue
 		}
 		if counts[mb.BdID] > 1 {
-			lg.Warn("skipping persisted bridges with a duplicated bd_id (fail closed; fix the state file)",
-				zap.String("bridge", mb.Name), zap.Uint16("bd_id", mb.BdID))
+			lg.Warn("multiple bridges share a bridge domain in the state file. All are watched in tc mode, with one link lookup per learned MAC deletion in this domain. "+
+				"Skipping this VRF bridge facet prevents EVPN from advertising its MACs unless a facet is configured separately. Fix the state file",
+				zap.String("bridge", mb.Name), zap.Uint16("bd_id", mb.BdID), zap.Int("bridge_count", counts[mb.BdID]))
 			continue
 		}
 		owner := mb.VRF

@@ -263,7 +263,18 @@ On an Ethernet Segment this requires `--auto-esi-routes`. A static remote entry 
 
 ### Local entries of the bridge and ageing
 
-In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto-advertisement turns it into RT2 routes.
+In a tc-mode BD, the FDB watcher copies entries from the kernel bridge's FDB into `fdb_map`.
+With EVPN auto-advertisement enabled for the BD, vinberod advertises learned MACs as RT2 routes.
+
+At startup, the watcher skips bridges with `bd_id` zero because Vinbero cannot learn MACs in BD zero.
+If several bridges in the state file share a nonzero `bd_id`, the watcher registers all of them.
+In tc mode, this lets a static End.DT2 SID with no bridge forward to a host known only to one of those bridges.
+Before deleting a learned MAC in that BD, the watcher makes one link lookup to check which bridge owns the port.
+
+Vinberod warns once per bridge with a zero or duplicate `bd_id` and skips restoring its VRF bridge facet from the state file.
+Without a bridge facet for the BD, EVPN cannot advertise those MACs.
+Vinberod still registers bridge facets declared in the configuration.
+Correct the affected records in the state file.
 
 - The MACs of the bridge's ports and the bridge's own MAC are copied into `fdb_map` but are not advertised as RT2. Decapsulated frames are redirected to the bridge's transmit path, so they never reach the host. A MAC that the operator placed on a port, as with `bridge fdb add MAC dev tap0 master`, is advertised as RT2.
 - When a bridge adopts a port's MAC, Linux may report the deletion of the permanent entry only on the bridge.
@@ -275,7 +286,9 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
   If the port has moved to the other bridge, vinberod keeps the local FDB entry and its RT2.
   If a remote route has already replaced the local entry, vinberod leaves that route in place and withdraws the old local advertisement.
   If the port is gone, normal deletion applies.
-  If the lookup fails for another reason, vinberod logs a warning and keeps the entry, which can still age out.
+  If the lookup fails for another reason, vinberod keeps the entry, which can still age out.
+  The FDB watcher logs at most one such warning every 30 seconds across all ports and BDs.
+  This limit applies only to logging.
 - Both ageing passes keep a local MAC while the bridge holds it on the port recorded in `fdb_map`. If the host moves to another bridge port, the old entry ages normally even if XDP does not watch the new port. Ageing withdraws the RT2. The bridge can report the MAC again when it relearns it or when vinberod replays the FDB.
 - When the bridge expires a MAC, vinberod keeps its local entry and RT2 if `fdb_map` was refreshed within the last 30 seconds. This covers hosts that send only to remote hosts through XDP. A bridge FDB replay also refreshes the timestamp. Without further updates, the entry ages out.
 - For an older entry on the same port, bridge expiry withdraws the RT2. If XDP learns the MAC again, the next ageing cycle restores the RT2.
