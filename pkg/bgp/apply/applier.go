@@ -330,7 +330,7 @@ func (a *Applier) Close() {
 	if a.evpn != nil {
 		a.evpn.esMu.Lock()
 		for esi := range a.evpn.linkRetries {
-			a.cancelLegacyRetryLocked(esi)
+			a.finishLegacyRetryLocked(esi, "cancelled")
 		}
 		a.evpn.linkRetries = nil
 		for esi := range a.evpn.dfTimers {

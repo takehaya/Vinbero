@@ -263,9 +263,10 @@ func TestKeepEarlierDF_HeldDFStandsOverTheOperatorDF(t *testing.T) {
 	fh.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:9:9::").As16()
 	vm := vrfbgp.NewManager()
 	a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
-	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{
-		testESI: netip.MustParseAddr("fd00:2:2::").As16(),
-	}})
+	manual := netip.MustParseAddr("fd00:2:2::").As16()
+	fh.esis[testESI].DfPeSrcAddr = manual
+	book := useDFBook(t, a, fh, false)
+	fh.esis[testESI].DfPeSrcAddr = fh.esis[testESI].LocalPeSrcAddr
 	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
 	a.ElectRestoredDF(testESI)
 	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
@@ -275,7 +276,7 @@ func TestKeepEarlierDF_HeldDFStandsOverTheOperatorDF(t *testing.T) {
 	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
 		t.Errorf("DF = %s after the hold with no RT4, want the operator's fd00:2:2::", got)
 	}
-	if got := a.ReplacedDF(testESI); got != ([16]byte{}) {
+	if got := displaced(book); got != ([16]byte{}) {
 		t.Errorf("the manual DF is back in force but still marked replaced: %x", got)
 	}
 }

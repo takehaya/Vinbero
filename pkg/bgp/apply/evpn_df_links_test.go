@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
@@ -417,12 +418,12 @@ type failingDFBook struct {
 	failures int
 }
 
-func (b *failingDFBook) WriteDF(id [bpf.ESILen]byte, df [16]byte) error {
+func (b *failingDFBook) WriteDF(id [bpf.ESILen]byte, previous, df [16]byte, manual bool) ([16]byte, error) {
 	if b.failures > 0 {
 		b.failures--
-		return errors.New("DF write failed")
+		return [16]byte{}, errors.New("DF write failed")
 	}
-	return b.fakeDFBook.WriteDF(id, df)
+	return b.fakeDFBook.WriteDF(id, previous, df, manual)
 }
 
 func TestLegacyDFLinkRecovery(t *testing.T) {
@@ -446,7 +447,8 @@ func TestLegacyDFLinkRecovery(t *testing.T) {
 				}
 				if err := p.a.WriteOperatorDF(testESI, func() error {
 					book.operator = map[[bpf.ESILen]byte][16]byte{testESI: two.LocalPeSrcAddr}
-					return p.a.writeDF(testESI, two.LocalPeSrcAddr)
+					_, err := p.a.fdbBd.SetEsiDfPe(testESI, two.LocalPeSrcAddr)
+					return err
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -657,7 +659,8 @@ func TestDFLinkManualDF(t *testing.T) {
 					if err := a.WriteOperatorDF(id, func() error {
 						a.evpn.esMu.Lock()
 						defer a.evpn.esMu.Unlock()
-						return a.writeDF(id, manual)
+						_, err := a.fdbBd.SetEsiDfPe(id, manual)
+						return err
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -697,4 +700,136 @@ func TestDFLinkWire(t *testing.T) {
 		p[0].links(false)
 		waitDFMesh(t, p, "DF lost", 2, 3)
 	})
+}
+
+func TestLegacyDFRetryLogs(t *testing.T) {
+	for _, fault := range []string{"read", "write", "cancel", "deferred"} {
+		t.Run(fault, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, f := evpnApplier(t)
+				defer a.Close()
+				origin := netip.MustParseAddr("2001:db8::1")
+				seedLocalEsi(f, testESI, origin.String())
+				core, logs := observer.New(zap.InfoLevel)
+				a.logger = zap.New(core)
+				book := &failingDFBook{fakeDFBook: &fakeDFBook{fh: f}}
+				a.SetESBook(book)
+				change := func() { a.LegacyRT4Changed(testESI, origin) }
+				if fault == "deferred" {
+					if err := a.WriteOperatorDF(testESI, func() error { change(); return nil }); err != nil {
+						t.Fatal(err)
+					}
+					if logs.FilterLevelExact(zap.WarnLevel).Len() != 0 {
+						t.Fatal("successful deferred election reported a retry")
+					}
+					logs.TakeAll()
+				}
+				counter := &dfReadCounter{fdbBdOps: a.fdbBd}
+				a.fdbBd = counter
+				if fault == "write" {
+					book.failures = 5
+				} else {
+					f.esiGetErr = errors.New("read failed")
+				}
+				if fault == "deferred" {
+					if err := a.WriteOperatorDF(testESI, func() error { change(); return nil }); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					change()
+				}
+				time.Sleep(4 * time.Second)
+				synctest.Wait()
+				if count := counter.reads.Load(); count != 5 {
+					t.Fatalf("expected one attempt and four retries, got %d reads", count)
+				}
+				entries := logs.TakeAll()
+				if len(entries) != 1 || entries[0].Level != zap.WarnLevel || entries[0].ContextMap()["esi"] != bpf.FormatESI(testESI) {
+					t.Fatalf("want one warning over five attempts, got %v", entries)
+				}
+				a.evpn.esMu.Lock()
+				f.esiGetErr = nil
+				a.evpn.esMu.Unlock()
+				if fault == "cancel" {
+					a.Close()
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				entries = logs.TakeAll()
+				if len(entries) != 1 || entries[0].Level != zap.InfoLevel || entries[0].ContextMap()["esi"] != bpf.FormatESI(testESI) {
+					t.Fatalf("want one retry completion, got %v", entries)
+				}
+			})
+		})
+	}
+}
+
+func TestLegacyDFRetryGuards(t *testing.T) {
+	for _, event := range []string{"fired", "reelect", "closed", "close during save", "provisional delete", "provisional election"} {
+		t.Run(event, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, f := evpnApplier(t)
+				defer a.Close()
+				origin := netip.MustParseAddr("2001:db8::1")
+				manual := netip.MustParseAddr("2001:db8::2").As16()
+				seedLocalEsi(f, testESI, origin.String())
+				e := f.esis[testESI]
+				e.DfPeSrcAddr = manual
+				change := func() { a.LegacyRT4Changed(testESI, origin) }
+				if event == "closed" {
+					a.Close()
+					change()
+				} else if event == "close during save" {
+					if err := a.WriteOperatorDF(testESI, func() error { change(); a.Close(); return nil }); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					f.esiGetErr = errors.New("read failed")
+					change()
+				}
+				want := manual
+				switch event {
+				case "fired":
+					// Run the callback of an already fired timer after
+					// the newer command wins esMu and cancels it.
+					r := a.evpn.linkRetries[testESI]
+					if err := a.WriteOperatorDF(testESI, func() error {
+						f.esiGetErr = nil
+						e.DfPeSrcAddr = manual
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					a.retryLegacyLink(testESI, r)
+				case "reelect":
+					a.ReelectDF(testESI) // its own lookup fails too
+				case "provisional delete", "provisional election":
+					failure := errors.New("save failed")
+					err := a.WriteOperatorES(testESI, func() error {
+						f.esiGetErr = nil
+						if event == "provisional delete" {
+							delete(f.esis, testESI)
+						}
+						a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "2001:db8::2")})
+						f.esis[testESI] = e
+						e.DfPeSrcAddr = manual
+						f.esiGetErr = errors.New("replay failed")
+						return failure
+					})
+					if !errors.Is(err, failure) {
+						t.Fatal(err)
+					}
+					want = origin.As16()
+				}
+				a.evpn.esMu.Lock()
+				f.esiGetErr = nil
+				a.evpn.esMu.Unlock()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if e.DfPeSrcAddr != want {
+					t.Fatalf("DF after %s = %x, want %x", event, e.DfPeSrcAddr, want)
+				}
+			})
+		})
+	}
 }

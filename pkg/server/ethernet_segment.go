@@ -132,14 +132,6 @@ func (s *EthernetSegmentServer) SetOperatorDFWrite(f func(esi [bpf.ESILen]byte, 
 	s.operatorDF = f
 }
 
-func (s *EthernetSegmentServer) withReplacements(read func(func([bpf.ESILen]byte) [16]byte)) {
-	if s.df != nil {
-		s.df.WithDFReplacements(read)
-	} else {
-		read(func([bpf.ESILen]byte) [16]byte { return [16]byte{} })
-	}
-}
-
 // writeSegment runs write, a create or delete of esi, through
 // operatorWrite, which runs DF election again once it succeeds, before the
 // operator's next write of a segment. Without one it runs reElect itself.
@@ -163,7 +155,7 @@ func (s *EthernetSegmentServer) writeSegment(esi [bpf.ESILen]byte, write func() 
 		return changed, err
 	}
 	if s.segments != nil {
-		defer s.segments.BeginOperatorWrite(esi, [16]byte{})()
+		defer s.segments.BeginOperatorWrite(esi)()
 	}
 	changed, err := write()
 	if err == nil && changed && s.reElect != nil {
@@ -231,7 +223,7 @@ func (s *EthernetSegmentServer) setDFLocked(esi [bpf.ESILen]byte, df [bpf.IPv6Ad
 	}
 	if s.operatorDF == nil {
 		if s.segments != nil {
-			defer s.segments.BeginOperatorWrite(esi, [16]byte{})()
+			defer s.segments.BeginOperatorWrite(esi)()
 		}
 		return s.writeDF(esi, df)
 	}
@@ -338,18 +330,11 @@ func electingAddr(field, addr string) ([bpf.IPv6AddrLen]byte, error) {
 // currentDF keeps the DF and replacement in a command response together.
 // A peer election can run even while the command holds opMu.
 func (s *EthernetSegmentServer) currentDF(esi [bpf.ESILen]byte) (*bpf.EsiEntry, [16]byte) {
-	var entry *bpf.EsiEntry
-	var mark [16]byte
-	s.withReplacements(func(replaced func([bpf.ESILen]byte) [16]byte) {
-		get := s.getEsi
-		if s.segments != nil {
-			get = s.segments.ReplyEntry
-		}
-		if cur, err := get(esi); err == nil {
-			entry, mark = cur, replaced(esi)
-		}
-	})
-	return entry, mark
+	if s.segments != nil {
+		return s.segments.ReplyEntry(esi)
+	}
+	entry, _ := s.getEsi(esi)
+	return entry, [16]byte{}
 }
 
 func (s *EthernetSegmentServer) entryToProto(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, offline *offlineLinks) *v1.EthernetSegment {
@@ -572,9 +557,7 @@ func (s *EthernetSegmentServer) EsList(
 	var settings map[[bpf.ESILen]byte]vinbero.SegmentSettings
 	var err error
 	if s.segments != nil {
-		s.withReplacements(func(replaced func([bpf.ESILen]byte) [16]byte) {
-			entries, settings, err = s.segments.ListSnapshot(replaced)
-		})
+		entries, settings, err = s.segments.ListSnapshot()
 	} else {
 		entries, err = s.mapOps.ListEsi()
 	}

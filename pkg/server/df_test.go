@@ -564,21 +564,11 @@ func TestEsListCommittedDF(t *testing.T) {
 	check()
 	// A segment with no current DF cannot report a displaced choice.
 	out := &v1.EthernetSegment{}
-	describeLegacyDF(&bpf.EsiEntry{LocalAttached: 1}, out, a.ReplacedDF(id))
+	_, displaced := s.segments.ReplyEntry(id)
+	describeLegacyDF(&bpf.EsiEntry{LocalAttached: 1}, out, displaced)
 	if out.ReplacedDfPeSrcAddr != "" {
 		t.Fatal("reported a replacement without a current DF")
 	}
-}
-
-// Deliver a peer RT4 just as a command reads its replacement status.
-type dfReadHook struct {
-	dfController
-	apply func()
-}
-
-func (h dfReadHook) WithDFReplacements(read func(func([bpf.ESILen]byte) [16]byte)) {
-	h.apply()
-	h.dfController.WithDFReplacements(read)
 }
 
 func TestDFReplyDuringElection(t *testing.T) {
@@ -588,11 +578,16 @@ func TestDFReplyDuringElection(t *testing.T) {
 	if _, err := s.createOne(&v1.EthernetSegment{Esi: raw, LocalAttached: true, LocalPeSrcAddr: "fc00::2"}); err != nil {
 		t.Fatal(err)
 	}
-	s.df = dfReadHook{a, func() {
+	// Deliver the RT4 between the operator write and the reply.
+	s.SetOperatorDFWrite(func(esi [bpf.ESILen]byte, write func() error) error {
+		if err := a.WriteOperatorDF(esi, write); err != nil {
+			return err
+		}
 		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{
 			Type: bgp.EVPNRouteTypeEthernetSegment, RD: "65000:2", ESI: id, ESImportRT: "01:00:00:00:00:01", NextHop: "fc00::1",
 		}})
-	}}
+		return nil
+	})
 	resp, err := s.EsSetDf(t.Context(), connect.NewRequest(&v1.EsSetDfRequest{Esi: raw, DfPeSrcAddr: "fc00::2"}))
 	if err != nil || resp.Msg.Updated.DfPeSrcAddr != "fc00::1" || resp.Msg.Updated.ReplacedDfPeSrcAddr != "fc00::2" {
 		t.Fatalf("inconsistent reply: %v %v", resp, err)
@@ -601,7 +596,8 @@ func TestDFReplyDuringElection(t *testing.T) {
 
 type dfReplyMaps struct {
 	*bpf.MapOperations
-	fail bool
+	fail   bool
+	onList func()
 }
 
 func (m *dfReplyMaps) GetEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
@@ -637,5 +633,50 @@ func TestDFReplyReadOutage(t *testing.T) {
 	resp, err := s.EsSetDf(t.Context(), connect.NewRequest(&v1.EsSetDfRequest{Esi: raw, DfPeSrcAddr: "fc00::2"}))
 	if err != nil || resp.Msg.Updated.DfPeSrcAddr != "fc00::1" || resp.Msg.Updated.ReplacedDfPeSrcAddr != "fc00::2" {
 		t.Fatalf("lost the successful election during a read outage: %v %v", resp, err)
+	}
+}
+
+func (m *dfReplyMaps) ListEsi() (map[[bpf.ESILen]byte]*bpf.EsiEntry, error) {
+	if m.onList != nil {
+		m.onList()
+	}
+	return m.MapOperations.ListEsi()
+}
+
+func TestEsListAfterFailedSnapshotRead(t *testing.T) {
+	s, a, _, store := dfTestServer(t)
+	maps := &dfReplyMaps{MapOperations: s.mapOps}
+	book := vinbero.NewEthernetSegments(maps, store, nil)
+	s.SetSegments(book)
+	a.SetESBook(book)
+	const raw = "01:00:00:00:00:00:00:00:01:00"
+	id, _ := bpf.ParseESI(raw)
+	if _, err := s.createOne(&v1.EthernetSegment{Esi: raw, LocalAttached: true, LocalPeSrcAddr: "fc00::2"}); err != nil {
+		t.Fatal(err)
+	}
+	maps.onList = func() {
+		// The map walk must not hold the election lock.
+		done := make(chan struct{})
+		go func() {
+			a.DFOrigins(id, &bpf.EsiEntry{})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("map walk blocked access to election state")
+		}
+	}
+	maps.fail = true
+	err := a.WriteOperatorDF(id, func() error {
+		maps.fail = false
+		resp, err := s.EsList(t.Context(), connect.NewRequest(&v1.EsListRequest{}))
+		if err != nil || len(resp.Msg.Entries) != 1 || resp.Msg.Entries[0].LocalPeSrcAddr != "fc00::2" {
+			t.Errorf("expected entry from map walk: %v %v", resp, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

@@ -160,12 +160,6 @@ func TestAutoESIRT4FailureMessage(t *testing.T) {
 
 type noopDF struct{}
 
-func (d noopDF) WithDFReplacements(read func(func([bpf.ESILen]byte) [16]byte)) {
-	read(d.ReplacedDF)
-}
-
-func (noopDF) ReplacedDF([bpf.ESILen]byte) [16]byte { return [16]byte{} }
-
 func (noopDF) RT4Sent([bpf.ESILen]byte)         {}
 func (noopDF) RT4Failed([bpf.ESILen]byte) error { return nil }
 func (noopDF) DFOrigins([bpf.ESILen]byte, *bpf.EsiEntry) ([]netip.Addr, bool, string) {

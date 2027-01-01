@@ -341,7 +341,7 @@ func TestEthernetSegmentsOperatorDF(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("after create", s, pe2, true)
-	if err := s.WriteDF(esi1, pe3); err != nil {
+	if _, err := s.WriteDF(esi1, pe2, pe3, false); err != nil {
 		t.Fatal(err)
 	}
 	want("after an election", s, pe2, true)

@@ -51,12 +51,14 @@ func (a *Applier) LegacyRT4Changed(esi [bpf.ESILen]byte, origin netip.Addr) {
 	if a.evpn.linkRetries == nil {
 		return // closed
 	}
-	a.cancelLegacyRetryLocked(esi)
+	a.finishLegacyRetryLocked(esi, "cancelled")
 	if w := a.evpn.esWriting; w != nil && w.esi == esi {
 		w.legacyOrigin = origin
 		return
 	}
-	a.tryLegacyLinkLocked(esi, origin)
+	r := &legacyRetry{origin: origin}
+	a.evpn.linkRetries[esi] = r
+	a.tryLegacyLinkLocked(esi, r)
 }
 
 // A new pointer is a new generation. Stop alone cannot prevent a fired
@@ -66,28 +68,31 @@ type legacyRetry struct {
 	timer  *time.Timer
 }
 
-func (a *Applier) cancelLegacyRetryLocked(esi [bpf.ESILen]byte) {
-	if r := a.evpn.linkRetries[esi]; r != nil {
-		r.timer.Stop()
-		delete(a.evpn.linkRetries, esi)
+// A link election has a timer only after its first failure.
+func (a *Applier) finishLegacyRetryLocked(esi [bpf.ESILen]byte, outcome string) bool {
+	r := a.evpn.linkRetries[esi]
+	delete(a.evpn.linkRetries, esi)
+	if r == nil || r.timer == nil {
+		return false
 	}
+	r.timer.Stop()
+	a.logger.Info("EVPN legacy DF retry ended", zap.String("esi", bpf.FormatESI(esi)), zap.String("outcome", outcome))
+	return true
 }
 
-func (a *Applier) scheduleLegacyRetryLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
-	if a.evpn.linkRetries == nil {
+func (a *Applier) retryLegacyLink(esi [bpf.ESILen]byte, r *legacyRetry) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	if a.evpn.linkRetries[esi] != r {
 		return
 	}
-	r := &legacyRetry{origin: origin}
-	a.evpn.linkRetries[esi] = r
-	r.timer = time.AfterFunc(time.Second, func() {
-		a.evpn.esMu.Lock()
-		defer a.evpn.esMu.Unlock()
-		if a.evpn.linkRetries[esi] != r {
-			return
-		}
-		delete(a.evpn.linkRetries, esi)
-		a.tryLegacyLinkLocked(esi, r.origin)
-	})
+	// A timer predating a write must wait. Only rollback can keep it.
+	if w := a.evpn.esWriting; w == nil || w.esi != esi {
+		a.tryLegacyLinkLocked(esi, r)
+	}
+	if a.evpn.linkRetries[esi] == r {
+		r.timer.Reset(time.Second)
+	}
 }
 
 func matchesLegacyLink(entry *bpf.EsiEntry, origin netip.Addr) bool {
@@ -103,24 +108,19 @@ func (a *Applier) checkLegacyRetryLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEnt
 		return
 	}
 	if errors.Is(err, ebpf.ErrKeyNotExist) || err == nil && !matchesLegacyLink(entry, r.origin) {
-		a.cancelLegacyRetryLocked(esi)
+		a.finishLegacyRetryLocked(esi, "cancelled")
+	} else if err != nil && r.timer == nil {
+		a.logger.Warn("EVPN legacy DF election failed, retrying every second", zap.String("esi", bpf.FormatESI(esi)), zap.Error(err))
+		r.timer = time.AfterFunc(time.Second, func() { a.retryLegacyLink(esi, r) })
 	}
 }
 
 // Retry the election only. The RT4 has already been sent or withdrawn.
-func (a *Applier) tryLegacyLinkLocked(esi [bpf.ESILen]byte, origin netip.Addr) {
-	if w := a.evpn.esWriting; w != nil && w.esi == esi {
-		// This timer predates the write. Only rollback can keep it.
-		a.scheduleLegacyRetryLocked(esi, origin)
-		return
-	}
+func (a *Applier) tryLegacyLinkLocked(esi [bpf.ESILen]byte, r *legacyRetry) {
 	entry, err := a.fdbBd.GetEsi(esi)
-	retry := err != nil && !errors.Is(err, ebpf.ErrKeyNotExist)
-	if err == nil && matchesLegacyLink(entry, origin) {
-		retry = a.electDF(esi, entry)
-	}
-	if retry {
-		a.scheduleLegacyRetryLocked(esi, origin)
+	a.checkLegacyRetryLocked(esi, entry, err)
+	if err == nil && matchesLegacyLink(entry, r.origin) {
+		a.electDF(esi, entry)
 	}
 }
 
@@ -265,7 +265,9 @@ func (a *Applier) refreshESLocal(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool, err
 		a.attachedLocked(esi)
 		return entry, true, nil
 	case err != nil && !errors.Is(err, ebpf.ErrKeyNotExist):
-		a.logger.Warn("read EVPN ES attachment; keeping the last one read", zap.Error(err))
+		if a.evpn.linkRetries[esi] == nil {
+			a.logger.Warn("read EVPN ES attachment; keeping the last one read", zap.Error(err))
+		}
 		_, local := a.evpn.esLocal[esi]
 		return nil, local, err
 	}
