@@ -791,7 +791,7 @@ graceful restart では plugin store に保存した path 情報を pin 済み g
 
 共有の headend reconciler は、owner と family ごとに前回 apply 成功時の集合 (以下、記録) を保持します。headend の宣言は、この記録との差分として適用します。増減・変更分だけを読み書きし、同じ entry には触れず owner map の全走査も省きます。対象は headend v4/v6 の宣言と composition の headend です。
 
-composition の MUP uplink と EVPN service map は別の apply です。これらは記録を使わず、毎回 map から owner の entry を読みます。宣言どおりの MAC FDB entry は書き直さず、同一 endpoint の gate 確保も 1 回にまとめますが、uplink と peer は毎回書き直します。map が満杯 (`ENOSPC` や `E2BIG`) になるとその回の MUP uplink 書き込みを打ち切り、それ以外のエラーでは該当分だけ飛ばして継続します。最後に未参照の gate を解放しますが、既存 uplink の更新に失敗した場合はその gate を残します。
+composition の MUP uplink と EVPN service map は別の apply です。これらは記録を使わず、毎回 map から owner の entry を読みます。宣言どおりの MAC FDB entry は書き直さず、同一 endpoint の gate 確保も 1 回にまとめますが、uplink と peer は毎回書き直します。map が満杯 (`ENOSPC` や `E2BIG`) になるとその回の MUP uplink 書き込みを打ち切り、それ以外のエラーでは該当分だけ飛ばして継続します。最後に未参照の gate を解放しますが、既存 uplink の更新に失敗した場合はその gate を残します。公開後に宣言した composition の headend が共有 MUP gate の lease と競合すると、`apply_commit` は 2 を返します。gate への最後の参照がなくなり、host が lease を解放すると、待っていた worker が起きます。
 
 composition の宣言 (revision を除く) と導出値が前回成功時と byte 単位で一致することがあります。そのときは正規化と scope 検査だけでその revision を適用済みにし、reconciler へは進みません。この省略は、instance 開始直後、入力喪失後、途中失敗後、または後から ADVERTISE を適用した直後には行いません。VRF binding による再導出は [scope が縛る軸と grant 内の自由](#scope-が縛る軸と-grant-内の自由) を参照してください。
 
@@ -969,7 +969,7 @@ input policy を持つ plugin を稼働中に同名で再登録すると、host 
 - local SID は設定変更や同集合の別 SID の再試行中も利用可能で、解放前には参照広告の withdraw と参照 headend の削除を先に完了させます。
 - headend map に空きがないときは、同 owner に残した未宣言の headend を除いて再試行します。他方 family の満杯や `max_headend_entries` 超過時は両 family から除去します。ただし composition が再試行待ちの間は、`GROUPS` 用の空き確保のために headend を消しません。
 - 同じ内容で宣言された headend や広告は書き換えや再送を起こしません。composition でも内容が変わらない経路は広告を継続し、新宣言が受け付けられると戻り値が 4 でも再登録期限は解除されます。
-- 期限付き引き継ぎの間、host は書きかけの転送や前 instance から引き継いだ保留宣言を再試行しますが、元の期限は延びません。`max_headend_entries` などの quota を下げても、登録時点では既存出力を消さず新 instance の宣言から適用します。
+- 期限付き引き継ぎの間、host は書きかけの転送や前 instance から引き継いだ保留宣言を再試行しますが、元の期限は延びません。公開時に host は新しい worker を起こし、replay で置き換えなかった保留宣言を再試行させます。headend の lease がまだ競合していれば、新しい worker がその解放を待ちます。`max_headend_entries` などの quota を下げても、登録時点では既存出力を消さず新 instance の宣言から適用します。
 - 新 instance の宣言前に入力を失った場合は `on_input_loss` に従います。`KEEP` は広告を withdraw して他出力を期限待ちとし、`REMOVE` と `STRICT` は即時削除します。どの設定でも map entry と SR Policy は撤去します。
 - 前 instance が停止していた場合、または入力障害・未回復喪失・未完了削除がある場合は、登録時に owner 出力を消して新 instance の replay で書き直します。trap 復旧中だけは map 宣言と SR Policy に引き継ぎ期限を適用します。新 instance が引き継ぎ前に停止した場合は全出力を削除し、完了まで再試行します。
 

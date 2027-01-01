@@ -1331,6 +1331,13 @@ func (p *PluginOps) numberStagedLocked() {
 			p.numberCommitLocked(txn)
 		}
 	}
+	// Replay kept only inherited retries. Restore their watches on this worker.
+	if p.strictInputs && len(p.pending) != 0 {
+		select {
+		case p.routeWake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (p *PluginOps) stageCommitLocked(txn *applyTxn) {

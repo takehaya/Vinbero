@@ -10,6 +10,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/headend"
 )
 
 // No guest events. Inside synctest, Wait lets the worker process every
@@ -26,6 +27,13 @@ func idleHeadendWorker(t *testing.T, p *PluginOps, beforeBatch func()) *worker {
 func headendPair(t *testing.T) (*PluginOps, *PluginOps, *serviceFake) {
 	t.Helper()
 	a, f := compositionOps(t)
+	b := headendWaiter(t, a)
+	publishComposition(t, b)
+	return a, b, f
+}
+
+func headendWaiter(t *testing.T, a *PluginOps) *PluginOps {
+	t.Helper()
 	b, err := NewPluginOps(PluginOpsConfig{
 		Owner: ownerB, HeadendReconciler: a.headend, ApplyMutex: a.applyMu,
 		Services: a.services, Policy: a.policy, StrictInputs: true, Capabilities: a.caps, Guard: a.guard,
@@ -33,8 +41,7 @@ func headendPair(t *testing.T) (*PluginOps, *PluginOps, *serviceFake) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishComposition(t, b)
-	return a, b, f
+	return b
 }
 
 func TestHeadendReleaseMovesOnlyTheWithdrawnRow(t *testing.T) {
@@ -180,6 +187,78 @@ func TestHeadendReleaseDoesNotSpinOnRPCOwner(t *testing.T) {
 		if retries != 1 || b.PendingDeclarations() != 1 {
 			t.Errorf("got %d retries and %d pending, want one wake and only RPC pending", retries, b.PendingDeclarations())
 		}
+	})
+}
+
+func TestHeadendReleaseAcrossTakeover(t *testing.T) {
+	for _, when := range []string{"during replay", "after publication"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b, f := headendPair(t)
+				old := idleHeadendWorker(t, b, b.RetryPending)
+				if err := putGroups(a, grp("move", [2]byte{1, 1})); err != nil {
+					t.Fatal(err)
+				}
+				if err := putComposition(b, forwardingComposition(1, [2]byte{1, 9})); !errors.Is(err, ErrLeaseHeld) {
+					t.Fatalf("expected a refused composition, got %v", err)
+				}
+				old.close()
+				b.retire()
+				next := headendWaiter(t, a)
+				next.groups.sources = newSourceTracker(next.policy, next.logger)
+				idleHeadendWorker(t, next, next.RetryPending)
+				if _, err := next.keepOutputs(t.Context(), b, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				next.beginInputReplay()
+				if when == "after publication" {
+					publishComposition(t, next)
+					synctest.Wait()
+				}
+				time.Sleep(time.Second)
+				if err := putGroups(a, grp("move")); err != nil {
+					t.Fatal(err)
+				}
+				if when == "during replay" {
+					synctest.Wait()
+					wantOwned(t, next, f)
+					publishComposition(t, next)
+				}
+				synctest.Wait()
+				wantOwned(t, next, f, "10.0.0.1/32/9")
+			})
+		})
+	}
+}
+
+func TestHeadendReleaseOfSharedMUPGate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, f := compositionOps(t)
+		idleHeadendWorker(t, p, p.RetryPending)
+		af, key, mode, err := gateEntry("10.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs := func(owner bpf.OwnerTag, n int) {
+			t.Helper()
+			if err := p.headend.SetGateReferences(af, 0, key, mode, owner, n); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		refs(ownerA, 1)
+		refs(ownerB, 1)
+		err = putComposition(p, forwardingComposition(1, [2]byte{1, 9}))
+		var conflict *LeaseError
+		if !errors.As(err, &conflict) || conflict.Holder != headend.MUPGateOwner {
+			t.Errorf("expected the gate's lease, got %v", err)
+		}
+		refs(ownerA, 0)
+		if f.owner4[key] != headend.MUPGateOwner {
+			t.Fatal("lost a gate still in use")
+		}
+		refs(ownerB, 0)
+		wantOwned(t, p, f, "10.0.0.1/32/9")
 	})
 }
 
