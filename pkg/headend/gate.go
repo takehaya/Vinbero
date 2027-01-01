@@ -179,22 +179,18 @@ func (r *Reconciler) CheckReplacement(owner bpf.OwnerTag, af Family, key ID, gat
 	if err != nil {
 		return err
 	}
+	allowed := !found || holder == owner || gate && (holder == MUPGateOwner || isLegacyMUPGateOwner(holder))
+	if release && holder == MUPGateOwner {
+		refs := r.gateRefs[gateID(af, key.VRF, key.Prefix)]
+		allowed = allowed || len(refs) == 1 && refs[owner] > 0
+	}
 	if r.leases != nil {
-		if h, ok := r.leases.HolderOf(af.leaseKind(), leaseKey(key)); ok && h != owner && h != MUPGateOwner {
+		if h, ok := r.leases.HolderOf(af.leaseKind(), leaseKey(key)); ok && h != owner && (h != MUPGateOwner || !allowed) {
 			return &ownership.LeaseError{Kind: af.leaseKind(), Key: leaseKey(key), Holder: h}
 		}
 	}
-	if !found || holder == owner {
+	if allowed {
 		return nil
-	}
-	if gate && (holder == MUPGateOwner || isLegacyMUPGateOwner(holder)) {
-		return nil
-	}
-	if release && holder == MUPGateOwner {
-		refs := r.gateRefs[gateID(af, key.VRF, key.Prefix)]
-		if len(refs) == 1 && refs[owner] > 0 {
-			return nil
-		}
 	}
 	return ownerConflict(af, key, holder, owner)
 }

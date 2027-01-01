@@ -791,7 +791,7 @@ graceful restart では plugin store に保存した path 情報を pin 済み g
 
 共有の headend reconciler は、owner と family ごとに前回 apply 成功時の集合 (以下、記録) を保持します。headend の宣言は、この記録との差分として適用します。増減・変更分だけを読み書きし、同じ entry には触れず owner map の全走査も省きます。対象は headend v4/v6 の宣言と composition の headend です。
 
-composition の MUP uplink と EVPN service map は別の apply です。これらは記録を使わず、毎回 map から owner の entry を読みます。宣言どおりの MAC FDB entry は書き直さず、同一 endpoint の gate 確保も 1 回にまとめますが、uplink と peer は毎回書き直します。map が満杯 (`ENOSPC` や `E2BIG`) になるとその回の MUP uplink 書き込みを打ち切り、それ以外のエラーでは該当分だけ飛ばして継続します。最後に未参照の gate を解放しますが、既存 uplink の更新に失敗した場合はその gate を残します。
+composition の MUP uplink と EVPN service map は別の apply です。これらは記録を使わず、毎回 map から owner の entry を読みます。宣言どおりの MAC FDB entry は書き直さず、同一 endpoint の gate 確保も 1 回にまとめますが、uplink と peer は毎回書き直します。map が満杯 (`ENOSPC` や `E2BIG`) になるとその回の MUP uplink 書き込みを打ち切り、それ以外のエラーでは該当分だけ飛ばして継続します。最後に未参照の gate を解放しますが、既存 uplink の更新に失敗した場合はその gate を残します。公開後に宣言した composition の headend が共有 MUP gate の lease と競合すると、`apply_commit` は 2 を返します。gate への最後の参照がなくなり、host が lease を解放すると、待っていた worker が起きます。
 
 composition の宣言 (revision を除く) と導出値が前回成功時と byte 単位で一致することがあります。そのときは正規化と scope 検査だけでその revision を適用済みにし、reconciler へは進みません。この省略は、instance 開始直後、入力喪失後、途中失敗後、または後から ADVERTISE を適用した直後には行いません。VRF binding による再導出は [scope が縛る軸と grant 内の自由](#scope-が縛る軸と-grant-内の自由) を参照してください。
 
@@ -826,7 +826,7 @@ group には input context と source を指定します。source は path の i
 
 1 つの entry は plugin 内で 1 つの group (composition の headend を含む) にしか属せません。1 回の宣言で 2 つの group を置き換える場合は entry を移せます。別 group が持つ entry を名指しした group は拒否します。
 
-host は未適用の group 宣言を key ごとに最新 1 件保持します。公開済みなら commit 時に、公開前や replay 中は公開時に適用します。他 owner 衝突や entry 上限で拒否された group も、[path の quota](#headend-の経路の切り替え) を満たしていれば残して次の event 前に再試行します。同宣言内の他 group はそのまま適用します。entry を渡し合う組は一括で適用します。replay で宣言されなかった group の削除が拒否 group と組み合わさる場合があります。map 変更途中の失敗後を除き、他 group が求める entry だけを残して縮めます。
+host は未適用の group 宣言を key ごとに最新 1 件保持します。公開済みなら commit 時に、公開前や replay 中は公開時に適用します。[path の quota](#headend-の経路の切り替え) を満たしていても、他の owner との競合や entry 数の上限で適用できない group は保留し、同じ宣言の他の group は適用します。headend の lease が解放されると、その lease を待っていた worker は次の event を待たずに保留中の group を再試行します。entry を渡し合う組は一括で適用します。replay で宣言されなかった group の削除が拒否 group と組み合わさる場合があります。map 変更途中の失敗後を除き、他 group が求める entry だけを残して縮めます。
 
 map を変え始めた後に apply が失敗した場合は、削除対象だった entry を map で 1 件ずつ確認します。不在分は記録から外し、消せなかった entry は記録に残して再試行します。不要な書き直しを避けるため、後続の成功か掃除完了までは分割適用前の全量 apply を抑止します。どの group の記録にもない書きかけ entry は全量 apply で掃除し、失敗時は 14 秒間隔で再試行します。
 
@@ -910,7 +910,7 @@ inventory 記録は entry より先に更新し、途中失敗時は書き戻し
 - 集合全体の宣言では、同じ kind の新 commit が届くと再試行待ちの旧宣言を捨て、GROUPS では key ごとに置き換えます。
 - publication は worker が end of replay と保留した live event を処理し終えた後の host 側 barrier で行います。replay 中の drop や再走査要求で世代を進め、古い世代の完了通知では公開しません。公開前に保留できる集合は kind ごとに最大 1 つ (GROUPS は key ごとに最新) で、公開時は commit 順に適用します。ADVERTISE と COMPOSITION が両方保留されている場合は後に commit された経路宣言を優先し、先の composition は転送書き込みのみ適用します。後の宣言が拒否された場合は元の順で適用します。
 - local SID の変更・削除は、参照する広告の withdraw が成功してから実行し、withdraw 失敗時は SID を維持します。名前の重複や quota 超過は広告変更前に拒否します。
-- 公開前に宣言されて公開時に適用できなかった transaction は保持し、次の配送前に再試行します。保留件数は `pending_declarations` に表示し、初回失敗を warning に記録します。起動途中の restore で未登録の locator や VRF を参照した宣言が、後から自動回復できるようにするためです。
+- host は公開時に適用できなかった transaction を保持し、次の配送前に再試行します。他の owner が持つ headend の lease が原因で適用できなかった場合は、その lease の解放時にも worker が再試行します。保留件数は `pending_declarations` に表示し、初回の失敗を warning として記録します。これにより、起動時に復元した plugin は、未登録だった locator や VRF が使えるようになると自動で復旧できます。
 
 wazero には fuel metering がありません。実行予算 (call budget) を超過すると context cancel で module ごと閉じられ、instance 自体を作り直します。budget は guest コードと host 関数の処理時間を数えますが、他 plugin の reconcile が持つ lock (`applyMu`) を待つ時間は除外します。詳細は [既知の限界](#既知の限界) を参照してください。budget が尽きた呼び出しからの `apply_begin`、`apply_put`、`apply_commit` は拒否し、宣言が data plane に届かないようにします。
 
@@ -969,11 +969,13 @@ input policy を持つ plugin を稼働中に同名で再登録すると、host 
 - local SID は設定変更や同集合の別 SID の再試行中も利用可能で、解放前には参照広告の withdraw と参照 headend の削除を先に完了させます。
 - headend map に空きがないときは、同 owner に残した未宣言の headend を除いて再試行します。他方 family の満杯や `max_headend_entries` 超過時は両 family から除去します。ただし composition が再試行待ちの間は、`GROUPS` 用の空き確保のために headend を消しません。
 - 同じ内容で宣言された headend や広告は書き換えや再送を起こしません。composition でも内容が変わらない経路は広告を継続し、新宣言が受け付けられると戻り値が 4 でも再登録期限は解除されます。
-- 期限付き引き継ぎの間、host は書きかけの転送や前 instance から引き継いだ保留宣言を再試行しますが、元の期限は延びません。`max_headend_entries` などの quota を下げても、登録時点では既存出力を消さず新 instance の宣言から適用します。
+- 期限付き引き継ぎの間、host は書きかけの転送や前 instance から引き継いだ保留宣言を再試行しますが、元の期限は延びません。公開時に host は新しい worker を起こし、replay で置き換えなかった保留宣言を再試行させます。headend の lease がまだ競合していれば、新しい worker がその解放を待ちます。`max_headend_entries` などの quota を下げても、登録時点では既存出力を消さず新 instance の宣言から適用します。
 - 新 instance の宣言前に入力を失った場合は `on_input_loss` に従います。`KEEP` は広告を withdraw して他出力を期限待ちとし、`REMOVE` と `STRICT` は即時削除します。どの設定でも map entry と SR Policy は撤去します。
 - 前 instance が停止していた場合、または入力障害・未回復喪失・未完了削除がある場合は、登録時に owner 出力を消して新 instance の replay で書き直します。trap 復旧中だけは map 宣言と SR Policy に引き継ぎ期限を適用します。新 instance が引き継ぎ前に停止した場合は全出力を削除し、完了まで再試行します。
 
-2 つの plugin で headend prefix を重ねても構いませんが、1 entry の owner は 1 つです。宛先を別 plugin へ移すには、前の plugin をその宛先を選ばない設定で再登録してください。前の plugin の新宣言がそろった時点で entry が空き、他方 plugin の拒否されていた宣言は次の event 前か 15 秒ごとの再試行で適用されます。
+同じ VRF で 2 つの plugin が同じ headend prefix を宣言できます。先に lease を取得した plugin が、手放すまでその entry を保持します。宛先を移すには、最初の plugin からその経路を取り下げるか、その宛先を選ばない設定で再登録します。host は転送表の行と owner の記録を削除してから lease を解放し、その lease のために宣言を保留している plugin の worker を起こします。複数の plugin が待っている場合は、解放後に最初に lease を取得した plugin が entry を引き継ぎます。公開後の `HEADEND_V4` または `HEADEND_V6` の宣言を host が拒否して保持しなかった場合は、plugin が宣言し直す必要があります。
+
+input policy を持つ plugin が停止したときや、再登録で出力を消すときは、待っていた plugin が解放直後に headend を取得できるため、新しい instance が replay で同じ prefix を宣言すると、今度はその instance が lease の解放を待つことがあります。
 
 ### daemon の再起動と復元した group
 
@@ -1089,6 +1091,12 @@ graceful restart のためだけに残す entry は `quotas.max_headend_entries`
 [headend の差分適用](#headend-の差分適用) の全量 apply は外部改変や不整合を検出するための仕組みです。ただし、次の全量 apply (既定 30 秒間隔、daemon 設定項目なし) までは host 外での変更が残ります。差分適用でも宣言全 entry の decode と検査は行うため、省けるのは BPF map への syscall だけです。
 
 全量 apply の所要時間は map の大きさに比例します。reconcile は plugin をまたいで `applyMu` で直列化されますが、他 plugin の reconcile 待ち時間は呼び出し元の call budget に数えません。そのため遅い隣 plugin によって instance を失うことはありません。ただし実時間の応答が `call_timeout_ms` を超えることがあります。自身の全量 apply や共有 headend writer の lock 待ちは budget に数えるため、map が大きい環境では `call_timeout_ms` を適切に引き上げてください。`applyMu` 取得時点で budget が尽きていた commit は適用されず timeout 扱いになります。
+
+古い行を削除してから新しい行を書き込むまで、転送が短時間途切れることがあります。worker が `applyMu` を取得し、宣言を再確認するためです。
+
+最初の lease の解放で worker はすぐに起きます。解放通知を受けて再試行するたびに、worker はその処理にかかった時間の 10 倍 (最長 1 秒) だけ待ってから次の解放通知を処理します。この間に headend や BGP 広告の lease が複数解放されても、再試行は 1 回にまとめます。
+
+保留中の宣言は、これまでどおり次の event 前か 15 秒ごとの timer でも再試行します。運用者が RPC で直接書き込んだ行には lease がないため、削除後もこの再試行を待ちます。組み込みの BGP applier が lease を解放すると、待っている plugin の worker が起きます。逆に組み込みの BGP applier が VPN prefix を待つ場合は、間隔を延ばしながら追跡中の経路を再試行します。
 
 binding の `MaxPrefixes` は plugin の広告と auto-advertise exporter (`pkg/bgp/export`) の広告を別々に数えます。両方が動く VRF ではそれぞれ上限まで広告できます。
 

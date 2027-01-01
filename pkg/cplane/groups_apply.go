@@ -315,6 +315,9 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	}
 	errs := make([]error, 0, len(failed)+1)
 	for _, key := range slices.Sorted(maps.Keys(failed)) {
+		if p.groupDecl[key] == pending[key] {
+			p.watchHeadend(failed[key], &p.rowReleases)
+		}
 		if cur := p.groupDecl[key]; cur == nil || cur == pending[key] || cur == p.admitted[key] {
 			errs = append(errs, failed[key])
 		}

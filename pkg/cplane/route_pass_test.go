@@ -1,7 +1,9 @@
 package cplane
 
 import (
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -45,6 +47,56 @@ func TestLeaseReleaseWakesTheOwner(t *testing.T) {
 	if set.LiveCount(ownerA) != 2 || p.PendingDeclarations() != 0 {
 		t.Fatalf("live %v, pending %d", set.LiveRoutes(ownerA), p.PendingDeclarations())
 	}
+}
+
+func TestWorkerPacesLeaseWakes(t *testing.T) {
+	t.Run("ten times the retry", func(t *testing.T) {
+		testWorkerPacesLeaseWakes(t, 10*time.Millisecond, 10, 110*time.Millisecond)
+	})
+	t.Run("at most a second", func(t *testing.T) {
+		testWorkerPacesLeaseWakes(t, 200*time.Millisecond, 5, 1200*time.Millisecond)
+	})
+}
+
+func testWorkerPacesLeaseWakes(t *testing.T, cost time.Duration, releases int, second time.Duration) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		p, set, _ := twoVRFOps(t)
+		start := time.Now()
+		var runs []time.Duration
+		idleHeadendWorker(t, p, func() {
+			runs = append(runs, time.Since(start))
+			p.RetryPending()
+			time.Sleep(cost)
+		})
+		r := AdvertisedRoute{Family: bgp.FamilyVPNv4, RD: testRD, VRF: testVRF, Prefix: "10.7.0.0/24"}
+		if err := set.leases.Acquire(LeaseAdvertise, r.key(), ownerB); err != nil {
+			t.Fatal(err)
+		}
+		if err := declareAdvertise(t, p, declaredVPNRoute(r.Prefix)); !acceptedWaiting(err) {
+			t.Fatalf("commit: %v", err)
+		}
+
+		for range releases {
+			if err := p.leases.Acquire(LeaseHeadendV4, r.Prefix, ownerB); err != nil {
+				t.Fatal(err)
+			}
+			p.leases.WatchRelease(LeaseHeadendV4, r.Prefix, p.owner, &p.rowReleases, p.routeWake)
+			p.leases.Release(LeaseHeadendV4, r.Prefix, ownerB)
+			time.Sleep(cost)
+		}
+		synctest.Wait()
+		if len(p.routeWake) != 1 {
+			t.Fatal("no row wake queued during the pause")
+		}
+		// The advertisement lease is released with a row wake already queued.
+		set.leases.ReleaseOwner(ownerB)
+		time.Sleep(second + cost - time.Since(start))
+		synctest.Wait()
+		if !slices.Equal(runs, []time.Duration{0, second}) || set.LiveCount(ownerA) != 1 {
+			t.Fatalf("retry times %v, live %d, want [0s %v] and 1", runs, set.LiveCount(ownerA), second)
+		}
+	})
 }
 
 func TestRebindingAnUnwithdrawnKeyEndsTheRetry(t *testing.T) {
