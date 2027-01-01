@@ -22,6 +22,7 @@ type dfLink struct {
 	policy     string
 	lastReason string
 	early      *list.Element
+	resume     bool // lost a sole member's rank, awaiting link recovery
 }
 
 type bridgeCount struct{ total, running, unknown uint32 }
@@ -115,25 +116,31 @@ func (e *EVPNExporter) reconcileRT4Locked(id esiID, configured bool) (bool, erro
 			s.covered = nil
 			err = e.withdrawADLocked(s, nil)
 		}
-		if _, ok := e.es[id]; ok {
+		prev, installed := e.es[id]
+		if installed {
 			e.logger.Info("withdrawing RT4, no running bridge circuit", zap.String("esi", bpf.FormatESI(id)))
 			e.disableESLocked(id)
 		}
 		if df != nil && want.rfc {
 			// The applier retries the reset and reports its current state.
 			// Keep the automatic A-D retry limited to failed withdrawals.
-			if reset := df.RT4Failed(id); e.ad.segments[id] == nil {
+			sole, reset := df.RT4Lost(id)
+			if installed {
+				d.resume = sole && prev == want && !configured && !e.ad.deferDF
+			}
+			if e.ad.segments[id] == nil {
 				err = reset
 			}
 		}
 		return false, err
 	}
+	returning := false
 	push := (configured && e.ad.segments[id] == nil) || e.es[id] != want || e.rt4Adds[id] != nil
 	if push {
 		// A failed withdrawal left the RT4 installed. Replacing it
 		// in place does not change the peers' candidate set.
 		_, installed := e.es[id]
-		returning := !configured && !installed && e.rt4Retry[id][want.rd] == nil
+		returning = !configured && !installed && e.rt4Retry[id][want.rd] == nil
 		if err := e.pushRT4Locked(id, want.rd, want.localPE, want.rfc); err != nil {
 			return true, e.rt4FailedLocked(id, df, err)
 		}
@@ -145,8 +152,11 @@ func (e *EVPNExporter) reconcileRT4Locked(id esiID, configured bool) (bool, erro
 	// An operator write cancels the wait even when the same automatic RT4
 	// stays installed. Rearm it without sending a redundant update.
 	if (push || configured) && df != nil && want.rfc && !e.ad.deferDF {
-		df.RT4SentFrom(id, want.localPE)
+		// Only a tracked segment has a confirmed running circuit here.
+		// Deleting the last circuit can restore RT4 by configuration alone.
+		df.RT4SentFrom(id, want.localPE, returning && d.resume && status.Tracked)
 	}
+	d.resume = false
 	return true, nil
 }
 
@@ -184,7 +194,8 @@ func (e *EVPNExporter) rt4FailedLocked(id esiID, df adDF, err error) error {
 		e.disableESLocked(id)
 	}
 	if df != nil && e.links[id].want.rfc {
-		err = errors.Join(err, df.RT4Failed(id))
+		_, reset := df.RT4Lost(id)
+		err = errors.Join(err, reset)
 	}
 	e.rt4Adds[id] = err
 	return err
@@ -253,11 +264,19 @@ func (e *EVPNExporter) runEarlyRT4() <-chan time.Time {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for e.earlyRT4.Len() != 0 {
-		r := e.earlyRT4.Front().Value.(earlyRT4Retry)
+		front := e.earlyRT4.Front()
+		r := front.Value.(earlyRT4Retry)
+		d := e.links[r.id]
+		if d == nil || d.early != front {
+			// A stale entry must not block this queue or cancel a successor.
+			e.earlyRT4.Remove(front)
+			continue
+		}
 		if delay := time.Until(r.due); delay > 0 {
 			return time.After(delay)
 		}
-		e.cancelEarlyLocked(r.id)
+		e.earlyRT4.Remove(front)
+		d.early = nil
 		if r.withdraw == "" {
 			if e.rt4Adds[r.id] != nil {
 				e.syncADLocked(r.id)
@@ -265,7 +284,7 @@ func (e *EVPNExporter) runEarlyRT4() <-chan time.Time {
 			continue
 		}
 		s := e.linkStatusLocked(r.id)
-		if e.rt4Retry[r.id][r.withdraw] != nil && (r.withdraw != e.links[r.id].want.rd || s.Tracked && s.Running == 0) {
+		if e.rt4Retry[r.id][r.withdraw] != nil && (r.withdraw != d.want.rd || s.Tracked && s.Running == 0) {
 			e.withdrawRT4Locked(r.id, r.withdraw)
 		}
 	}
