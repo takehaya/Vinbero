@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -793,10 +792,9 @@ func ipExtCounter(t *testing.T, name string) uint64 {
 	return 0
 }
 
-// A TCP flow whose segments are handed over in bursts: the node forgets
-// the pod's neighbour every few milliseconds during a transfer, and the
-// segments the sender sends in a burst (ACK-clocked, from softirq) reach
-// the uplink's NAPI poll together. GRO on the uplink merges the passed
+// The node forgets the pod's neighbour before each burst of a TCP flow.
+// The segments the sender sends in a burst (ACK-clocked, from softirq)
+// reach the uplink's NAPI poll together. GRO on the uplink merges the passed
 // segments, which carry the same hand-over, and tc hands each merged skb to
 // bpf_redirect_neigh, which queues it until the neighbour resolves. Every
 // byte arrives, at the pod in the VRF.
@@ -827,26 +825,13 @@ func TestDecapHandOverTCPWithGRO(t *testing.T) {
 	data := make([]byte, 16<<20)
 	_, _ = rand.Read(data)
 	kernel0, tc0 := e.stat("DECAP_KERNEL"), e.stat("DECAP_TC_NEIGH")
-	written := make(chan error, 1)
-	go func() { _, err := conn.Write(data); written <- err }()
-	read := make(chan error, 1)
-	got := make([]byte, len(data))
-	go func() {
-		_ = peer.SetReadDeadline(time.Now().Add(60 * time.Second))
-		_, err := io.ReadFull(peer, got)
-		read <- err
-	}()
-	forget := &netlink.Neigh{LinkIndex: e.host.Attrs().Index, Family: netlink.FAMILY_V4, IP: net.ParseIP(dlPod4)}
-	for done := false; !done; {
-		select {
-		case err := <-read:
-			must(t, "read", err)
-			done = true
-		case <-time.After(2 * time.Millisecond):
-			_ = netlink.NeighDel(forget) // absent between resolutions
+	index := e.host.Attrs().Index
+	got := transferGROBursts(t, conn, peer, data, func() {
+		forgetNeigh(t, index, dlPod4)
+		if neighValid(t, index, dlPod4) {
+			t.Fatalf("pod neighbour still resolved after deletion\n%s", e.dump())
 		}
-	}
-	must(t, "write", <-written)
+	}, e.dump)
 	if !bytes.Equal(got, data) {
 		t.Fatal("the pod read different bytes")
 	}
