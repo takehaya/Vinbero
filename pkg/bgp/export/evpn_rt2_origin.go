@@ -136,15 +136,17 @@ type hostDecision struct {
 }
 
 // decideLocked gathers the facts for mac, decides, and remembers the circuit
-// a local row names. Keep checking a neighbour behind another member of
-// that segment so it can be advertised when the member withdraws.
+// a local row names. Keep checking a neighbour behind another member only
+// while the local circuit can still advertise the same segment ESI.
 func (e *EVPNExporter) decideLocked(bd uint16, st *bdState, mac string) hostDecision {
 	f, at, clear := e.rt2FactsLocked(bd, st, mac)
 	d := hostDecision{rt2Decision: decideRT2(f), row: f.row}
 	elsewhere, unsettled := st.unsettled[mac]
 	if f.row == rowRemote {
 		st.lostRow(mac)
-		if last := st.onSegment[mac].esi; last != (esiID{}) && last == f.remoteESI && len(st.hostsByMAC[mac]) != 0 {
+		last := st.onSegment[mac].esi
+		if f.at == atUp && f.covered && last != (esiID{}) &&
+			f.segment == last && f.remoteESI == last && len(st.hostsByMAC[mac]) != 0 {
 			st.unsettled[mac] = true
 		} else if !elsewhere || last != (esiID{}) {
 			delete(st.unsettled, mac)

@@ -972,6 +972,7 @@ VLAN 間の移動や通知の欠落で古い ESI が残る場合、次の FDB �
 - FDB entry が remote になると、ホストの経路を取り下げます。ただし、最後にそのような segment で学習したホストでは、ESI が 0 で sequence number も大きくない経路による remote entry は移動とみなしません。同じ segment のほかの PE が再起動した直後に、そのような経路を広告することがあるためです。この場合は広告を続けますが、remote entry が 15〜20 秒たっても残っていれば、経路を取り下げます。`fdb delete` のように、ホスト自身の entry が通知なしに消えていた場合は、次の FDB 照合かそのホストに関する通知から数えます。
   remote entry が消えてから次の remote entry が入るまでに、worker の実行、FDB 照合、通知のいずれでも空白期間を検出できなかった場合は、最初の待ち時間の残りだけ待ちます。
 - SVI に neighbour が残り、remote entry の ESI がホストを最後に学習した回線について自 PE が記憶している 0 以外の ESI と一致すれば、自 PE は 5 秒おきに再試行します。
+  再試行するのは、その回線が引き続き同じ segment で稼働し、自動広告が有効で、その segment の per-ES RT1 が bridge domain を含む間だけです。
   1 回につき最大 1,024 ホストの枠は、位置が不明なホストと共通です。
   同じ segment のほかの PE が経路を取り下げて entry が消えると、フレームや neighbour の通知を待たずに、segment の ESI を付けて MAC+IP 経路を広告できます。
   別の segment の ESI または ESI 0 の remote entry を検出すると、再試行を打ち切ります。

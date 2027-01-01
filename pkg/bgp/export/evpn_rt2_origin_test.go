@@ -1402,6 +1402,19 @@ func TestAutoESINextRowEndsMemory(t *testing.T) {
 	})
 }
 
+func (h *adHost) ageBehindPeer(t *testing.T) {
+	t.Helper()
+	h.learn()
+	mac := adMAC.String()
+	h.entries[mac] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+	h.OnLocalMAC(100, adMAC, false)
+	h.WithdrawGoneMACs()
+	h.none(t, "behind the other member")
+	if !h.bds[100].unsettled[mac] {
+		t.Fatal("worker will miss the other member's withdrawal")
+	}
+}
+
 // Only a neighbour still behind the same segment's other member should
 // come back when the remote row goes.
 func TestAutoESIQuietNeighbour(t *testing.T) {
@@ -1418,16 +1431,9 @@ func TestAutoESIQuietNeighbour(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newADHost(t, true)
-			h.learn()
+			h.ageBehindPeer(t)
 			mac := adMAC.String()
-			h.entries[mac] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
-			h.OnLocalMAC(100, adMAC, false)
-			h.WithdrawGoneMACs()
-			h.none(t, "behind the other member")
 			st := h.bds[100]
-			if !st.unsettled[mac] {
-				t.Fatal("worker will miss the other member's withdrawal")
-			}
 
 			h.entries[mac].Esi = tc.remote
 			if !tc.neighbour {
@@ -1436,10 +1442,8 @@ func TestAutoESIQuietNeighbour(t *testing.T) {
 			fdb := &countingFDB{fdbEntrySidOps: h.sidOps.(*fdbEntrySidOps)}
 			h.sidOps = fdb
 			h.settleHosts()
-			// One read to check for a competing advertisement and one
-			// to decide. The ESI comes from that same decision's read.
-			if fdb.reads > 2 {
-				t.Fatalf("worker read the remote row %d times, want at most 2", fdb.reads)
+			if fdb.reads > 1 {
+				t.Fatalf("worker read the remote row %d times, want at most 1", fdb.reads)
 			}
 			h.WithdrawGoneMACs()
 			h.none(t, "still remote")
@@ -1462,6 +1466,87 @@ func TestAutoESIQuietNeighbour(t *testing.T) {
 				t.Fatal("still marked after the remote row went")
 			}
 		})
+	}
+}
+
+// The peer's row still names the old segment when the local circuit changes.
+func TestAutoESIQuietNeighbourLosesSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		untagged bool
+		change   func(*testing.T, *adHost)
+	}{
+		{"opt out", false, func(t *testing.T, h *adHost) {
+			if err := h.EnableES(adID, adRD, testLocalPE); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"circuit leaves segment", false, func(_ *testing.T, h *adHost) {
+			h.CircuitChanged(7, 10, 100, esiID{}, true)
+		}},
+		{"port becomes mixed", true, func(_ *testing.T, h *adHost) {
+			h.CircuitChanged(7, 20, 100, esiID{}, true)
+		}},
+		{"link down", false, func(_ *testing.T, h *adHost) {
+			h.CircuitPortChanged(7, false)
+		}},
+		{"A-D coverage lost", false, func(_ *testing.T, h *adHost) {
+			delete(h.ad.segments[adID].covered, 100)
+		}},
+		{"circuit changes segment", false, func(t *testing.T, h *adHost) {
+			other := esiID{0, 7}
+			if err := h.ConfigureES(other, "10.0.0.1:8", testLocalPE, false, true); err != nil {
+				t.Fatal(err)
+			}
+			h.CircuitChanged(7, 10, 100, other, true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newADHost(t, true)
+			if tc.untagged {
+				h.row.PeerIndex = 0
+			}
+			h.ageBehindPeer(t)
+			tc.change(t, h)
+			h.settleHosts()
+			if _, marked := h.bds[100].unsettled[adMAC.String()]; marked {
+				t.Error("still marked while the peer advertises on the old segment")
+			}
+			delete(h.entries, adMAC.String())
+			h.settleHosts()
+			h.none(t, "after withdrawal")
+		})
+	}
+}
+
+func TestAutoESIQuietNeighbourReadBound(t *testing.T) {
+	h := newADHost(t, true)
+	const total = 2500
+	for i := range total {
+		mac := net.HardwareAddr{2, 0xaa, byte(i >> 8), byte(i), 0, 1}
+		ip := netip.AddrFrom4([4]byte{10, 99, byte(i >> 8), byte(i)})
+		h.entries[mac.String()] = h.row
+		h.OnLocalMAC(100, mac, true)
+		h.OnLocalNeigh(100, mac, ip, true)
+		h.entries[mac.String()] = &bpf.FdbEntry{IsRemote: 1, Esi: adID}
+		h.OnLocalMAC(100, mac, false)
+	}
+	h.WithdrawGoneMACs()
+	h.none(t, "behind the other member")
+	marked := 0
+	for _, retry := range h.bds[100].unsettled {
+		if retry {
+			marked++
+		}
+	}
+	if marked != total {
+		t.Fatalf("marked %d neighbours, want %d", marked, total)
+	}
+	fdb := &countingFDB{fdbEntrySidOps: h.sidOps.(*fdbEntrySidOps)}
+	h.sidOps = fdb
+	h.settleHosts()
+	if fdb.reads != maxRetries {
+		t.Fatalf("%d FDB reads for %d neighbours, want %d", fdb.reads, total, maxRetries)
 	}
 }
 

@@ -980,6 +980,7 @@ A host is on the circuit its local FDB entry names. Without a local entry it is 
 - A remote FDB entry withdraws the host. The exception is a host last seen on such a segment, if the entry comes from a route with ESI zero and without a higher sequence number. That is no move but probably another member that has just restarted, so the host stays advertised. If the entry is still there after 15 to 20 seconds, the PE withdraws the host. When the host's own entry went without an event, as with `fdb delete`, that time starts at the next FDB pass or event of the host.
   If one remote entry replaces another before a worker run, FDB pass or event reveals the gap, the new entry gets only the time left on the first wait.
 - If the SVI still has the neighbour and the remote entry carries the same nonzero ESI the PE remembers for the host's last circuit, the PE retries every five seconds under the same 1,024-host limit.
+  The PE retries only while that circuit is up on the same segment, automatic routes are enabled and the segment's per-ES RT1 covers the bridge domain.
   When the other member withdraws and the entry disappears, the PE can advertise MAC+IP with the segment ESI without waiting for a frame or a neighbour event.
   A remote entry on another segment or with ESI zero ends these retries.
   If that entry disappears or `fdb create` replaces it, the next neighbour event can advertise the host again.
