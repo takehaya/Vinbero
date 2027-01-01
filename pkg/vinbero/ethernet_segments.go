@@ -147,6 +147,7 @@ type segmentWrite struct {
 	settings       SegmentSettings
 	read, finished bool
 	result         *bpf.EsiEntry // last surviving election during the command
+	original       *bpf.EsiEntry // non-nil while the old attachment stands
 }
 
 func (s *EthernetSegments) settingsLocked(esi [bpf.ESILen]byte) SegmentSettings {
@@ -161,7 +162,7 @@ func (s *EthernetSegments) BeginOperatorWrite(esi [bpf.ESILen]byte) func() ([16]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, err := s.previous(esi)
-	w := &segmentWrite{esi: esi, entry: prev, settings: s.settingsLocked(esi), read: err == nil}
+	w := &segmentWrite{esi: esi, entry: prev, original: prev, settings: s.settingsLocked(esi), read: err == nil}
 	s.command = w
 	return func() ([16]byte, [16]byte) {
 		s.mu.Lock()
@@ -441,6 +442,7 @@ func (s *EthernetSegments) changedLocked(esi [bpf.ESILen]byte, prev *bpf.EsiEntr
 	u := &segmentUndo{EsiEntry: prev, choice: c}
 	if w := s.command; w != nil && !w.finished && w.esi == esi {
 		u.result, w.result = w.result, nil
+		w.original = nil
 		if c.armed != nil {
 			c.armed = &df
 			s.operatorDF[esi] = c
@@ -454,8 +456,19 @@ func (s *EthernetSegments) restoreLocked(esi [bpf.ESILen]byte, prev *segmentUndo
 		s.operatorDF[esi] = prev.choice
 	}
 	if w := s.command; w != nil && !w.finished && w.esi == esi {
-		w.result = prev.result
+		w.result, w.original = prev.result, prev.EsiEntry
 	}
+}
+
+// UnchangedAttachment identifies the local PE after a rejected or undone
+// write if the next lookup fails. Never replay its possibly stale DF.
+func (s *EthernetSegments) UnchangedAttachment(esi [bpf.ESILen]byte) *bpf.EsiEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w := s.command; w != nil && !w.finished && w.esi == esi {
+		return w.original
+	}
+	return nil
 }
 
 // replace writes entry for esi (nil removes it) and returns the entry it

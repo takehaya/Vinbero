@@ -153,6 +153,8 @@ func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, _, df [16]byte, _ bool) ([16]
 
 func (*fakeDFBook) BeginOperatorWrite([bpf.ESILen]byte) func() ([16]byte, [16]byte) { return nil }
 
+func (*fakeDFBook) UnchangedAttachment([bpf.ESILen]byte) *bpf.EsiEntry { return nil }
+
 type dfBookMaps struct{ *fakeHeadend }
 
 func (m dfBookMaps) GetEsi(id [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
@@ -973,7 +975,7 @@ func testLegacyDFManualRestoration(t *testing.T) {
 // A failed read is not evidence that a segment without an RD has never
 // elected a peer. Otherwise its manual DF can pin the departing peer.
 func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
-	for _, when := range []string{"set", "during save", "rollback", "create", "reelect", "restore"} {
+	for _, when := range []string{"set", "during save", "rollback", "rejected create", "create rollback", "delete rollback", "create", "reelect", "restore"} {
 		t.Run(when, func(t *testing.T) {
 			shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
 			store := &dfSaveStore{}
@@ -990,8 +992,8 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			if err := a.WriteOperatorES(testESI, create); err != nil {
 				t.Fatal(err)
 			}
-			during := when == "during save" || when == "rollback"
-			if !during {
+			during := when == "during save" || when == "rollback" || when == "create rollback" || when == "delete rollback"
+			if !during && when != "rejected create" {
 				a.Apply(peer)
 			}
 			store.save = func() error {
@@ -1004,13 +1006,35 @@ func TestLegacyDFPeerWithdrawalAfterReadFailure(t *testing.T) {
 			failure := errors.New("save failed")
 			var err error
 			switch when {
-			case "rollback":
+			case "rejected create":
+				err = a.WriteOperatorES(testESI, func() error {
+					a.Apply(peer)
+					shared.fail = "read outage"
+					return create()
+				})
+				if err == nil {
+					t.Fatal("create succeeded without reading the old entry")
+				}
+				err, shared.fail = nil, ""
+			case "rollback", "create rollback", "delete rollback":
 				store.save = func() error {
 					a.Apply(peer)
 					return failure
 				}
-				err = a.WriteOperatorDF(testESI, func() error {
-					_, err := book.SetDF(testESI, local)
+				write := a.WriteOperatorES
+				if when == "rollback" {
+					write = a.WriteOperatorDF
+				}
+				err = write(testESI, func() error {
+					var err error
+					switch when {
+					case "create rollback":
+						err = create()
+					case "delete rollback":
+						_, err = book.Delete(testESI)
+					default:
+						_, err = book.SetDF(testESI, local)
+					}
 					shared.fail = "replay read"
 					return err
 				})
